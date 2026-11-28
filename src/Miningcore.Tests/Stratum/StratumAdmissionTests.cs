@@ -377,9 +377,10 @@ public partial class StratumAdmissionTests
         using var reader = new StreamReader(client.GetStream(), Encoding.UTF8, false, 1024, true);
         return await reader.ReadLineAsync().WaitAsync(Timeout);
     }
-    internal static async Task Closed(TcpClient client)
+    internal static Task Closed(TcpClient client) => Closed(client.GetStream());
+    internal static async Task Closed(NetworkStream stream)
     {
-        try { Assert.Equal(0, await client.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(Timeout)); }
+        try { Assert.Equal(0, await stream.ReadAsync(new byte[1]).AsTask().WaitAsync(Timeout)); }
         catch(IOException ex) when(ex.InnerException is SocketException { SocketErrorCode:
             SocketError.ConnectionReset or SocketError.ConnectionAborted }) { }
     }
@@ -398,6 +399,7 @@ public partial class StratumAdmissionTests
         private int requests;
         internal int Accepted => Volatile.Read(ref accepted);
         internal int Requests => Volatile.Read(ref requests);
+        internal int Registered => connections.Count;
         internal IMessageBus Bus => messageBus;
         internal IBanManager Bans => banManager;
         internal string PoolId => poolConfig.Id;

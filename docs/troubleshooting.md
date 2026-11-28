@@ -361,6 +361,14 @@ still log at Error with the server connection ID. In RC.2, a generic `PoolBase.F
 error cannot identify an idle eviction: neither the gap between entries nor a lack of accepted
 shares establishes why a connection closed.
 
+After RC.2, a Warn `PeerDrainTimeout` means a peer already closed its sending side
+and dispatch was still draining five seconds later. The server closes the socket,
+not the accounting operation. It is not evidence of a rejected or lost share.
+For repeated warnings and persistently high active admission, check persistence,
+daemon latency and financial fail-stop diagnostics before changing connection limits.
+Do not replay a share or bypass accounting based on this warning. See
+[what still owns the slot](stratum-connection-admission.md#after-a-miner-closes-its-sending-side).
+
 For Bitcoin direct SOLO, no `mining.notify` is sent before successful authorization. Repeated
 authorization with another address clears that connection's old jobs and creates a new immutable
 projection. An old or another connection's job ID must fail instead of redirecting its payout.

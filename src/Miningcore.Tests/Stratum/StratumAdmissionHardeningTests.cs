@@ -22,6 +22,89 @@ public partial class StratumAdmissionTests
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PeerEof_SocketGraceDoesNotEndAccountingOrReleaseCapacity(bool exceedGrace, bool holdCallback)
+    {
+        using var logs = new LogFactory();
+        var target = new NLog.Targets.MemoryTarget { Layout = "${level}|${message}${exception:format=tostring}" };
+        var config = new NLog.Config.LoggingConfiguration();
+        config.AddRule(LogLevel.Warn, LogLevel.Fatal, target);
+        logs.Configuration = config;
+        await using var server = new Server(new StratumAdmissionConfig(), log: logs.GetLogger("peer-drain"));
+        var entered = new TaskCompletionSource<StratumConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var admitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var removing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseObserver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseCallback = new ManualResetEventSlim();
+        var acknowledgements = 0;
+        server.Handler = async (c, _, token) =>
+        {
+            c.PeerDrainGrace = exceedGrace ? TimeSpan.FromMilliseconds(50) : TimeSpan.FromMinutes(1);
+            using var registration = token.Register(() =>
+            {
+                cancelled.TrySetResult();
+                if(holdCallback)
+                    Assert.True(releaseCallback.Wait(Timeout));
+            });
+            var share = new Miningcore.Blockchain.Share();
+            share.SetPersistenceAdmission(admitted.Task);
+            var accounting = server.Account(share, () =>
+            {
+                Interlocked.Increment(ref acknowledgements);
+                return Task.CompletedTask;
+            });
+            entered.TrySetResult(c);
+            await accounting;
+        };
+        server.BeforeRemoval = () => { removing.TrySetResult(); return releaseObserver.Task; };
+        using var client = await server.Connect();
+        var stream = client.GetStream(); // acquire before half-close (required on Windows)
+        try
+        {
+            await Send(client, "{\"id\":1,\"method\":\"ping\"}");
+            var connection = await entered.Task.WaitAsync(Timeout);
+            client.Client.Shutdown(SocketShutdown.Send);
+            await cancelled.Task.WaitAsync(Timeout);
+            if(exceedGrace)
+                await Closed(stream); // observe actual network closure while the receipt is still pending
+            Assert.True(connection.IsTransportStopping);
+            Assert.True(connection.IsAlive);
+            Assert.False(connection.IsDisconnectRequested);
+            Assert.Equal(0, Volatile.Read(ref acknowledgements));
+            Assert.Equal(1, server.Registered);
+            Assert.Equal(1, server.TrackedConnectionTaskCount);
+            Assert.Equal(1, server.ConnectionAdmission.Snapshot.Active);
+
+            releaseCallback.Set();
+            admitted.SetResult();
+            await removing.Task.WaitAsync(Timeout);
+            if(!exceedGrace)
+                Assert.Equal(0, await stream.ReadAsync(new byte[1]).AsTask().WaitAsync(Timeout)); // FIN
+            Assert.Equal(StratumConnectionCompletionReason.PeerEof, connection.CompletionReason);
+            Assert.False(connection.IsAlive);
+            Assert.Equal(1, Volatile.Read(ref acknowledgements));
+            Assert.Equal(0, server.Registered);
+            Assert.Equal(1, server.TrackedConnectionTaskCount);
+            Assert.Equal(1, server.ConnectionAdmission.Snapshot.Active);
+            if(exceedGrace)
+                Assert.Equal($"Warn|Stratum diagnostic {{\"event\":\"PeerDrainTimeout\",\"connectionId\":\"{connection.ConnectionId}\"}}",
+                    Assert.Single(target.Logs));
+            else
+                Assert.Empty(target.Logs);
+        }
+        finally
+        {
+            releaseCallback.Set();
+            admitted.TrySetResult();
+            releaseObserver.TrySetResult();
+        }
+        await server.Empty();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
     public async Task StartupExpiry_IsCountedWithoutErrorsOrBans_IncludingTls(bool auto, bool tls)

@@ -98,6 +98,8 @@ public class StratumConnection
         (!validatedProxyIdentity || RemoteEndpoint.Address.Equals(TransportEndpoint.Address))
             ? null : RemoteEndpoint?.Address;
     internal TimeSpan StartupTimeout { get; set; } = TimeSpan.FromSeconds(10);
+    // Transport grace only. Never a deadline for an admitted accounting operation.
+    internal TimeSpan PeerDrainGrace { get; set; } = TimeSpan.FromSeconds(5);
     internal TimeSpan ProofFrameTimeout { get; set; } = TimeSpan.FromSeconds(30);
     private Action finishStartup;
 
@@ -293,26 +295,42 @@ public class StratumConnection
                 // request handler has reached an admitted-or-rejected outcome. Handlers receive
                 // cancellation and are then explicitly drained below.
                 Volatile.Write(ref transportStopping, 1);
-                cts.Cancel();
-                CompleteSendQueue();
-
+                var peerDrainExpired = false;
+                Exception socketCleanupError = null;
                 Exception error = null;
-                try
+                // Arm before synchronous cancellation: even a slow callback cannot hold the
+                // socket open. Dispose the registration (joining any running callback) before
+                // deciding linger/completion. Keep the original cancel-then-complete ordering.
+                using(var deadline = peerEof ? new CancellationTokenSource() : null)
+                using(deadline?.Token.Register(() =>
                 {
-                    await Task.WhenAll(tasks);
-                }
-                catch(Exception ex)
+                    peerDrainExpired = true;
+                    try { StratumSocketCleanup.CloseAbortively(socket); }
+                    catch(Exception ex) { socketCleanupError = ex; }
+                    if(!ct.IsCancellationRequested && !failStopToken.IsCancellationRequested)
+                        ActionUtils.Guard(() => StratumDiagnostics.Write(logger, LogLevel.Warn,
+                            StratumDiagnostics.Event.PeerDrainTimeout, ConnectionId));
+                }) ?? default)
                 {
-                    // Terminal request cleanup may abort the socket before this
-                    // observer runs. Preserve the owned handler failure ahead of
-                    // secondary receive/send errors caused by that teardown.
-                    error = new[] { processTask, receiveTask, sendTask }
-                        .Where(task => task.IsFaulted)
-                        .SelectMany(task => task.Exception!.Flatten().InnerExceptions)
-                        .FirstOrDefault(candidate =>
-                            candidate is not OperationCanceledException) ??
-                        (ex is OperationCanceledException ? null : ex);
+                    deadline?.CancelAfter(PeerDrainGrace);
+                    try { cts.Cancel(); }
+                    catch(Exception ex) { error = ex; }
+                    CompleteSendQueue();
+
+                    // A failed cancellation callback must not detach admitted work.
+                    try { await Task.WhenAll(tasks); }
+                    catch(Exception ex)
+                    {
+                        var handlerError = processTask.Exception?.Flatten().InnerExceptions
+                            .FirstOrDefault(candidate => candidate is not OperationCanceledException);
+                        error = handlerError ?? error ?? new[] { receiveTask, sendTask }
+                            .Where(task => task.IsFaulted)
+                            .SelectMany(task => task.Exception!.Flatten().InnerExceptions)
+                            .FirstOrDefault(candidate => candidate is not OperationCanceledException) ??
+                            (ex is OperationCanceledException ? null : ex);
+                    }
                 }
+                error ??= socketCleanupError;
 
                 await receivePipe.Reader.CompleteAsync();
                 await receivePipe.Writer.CompleteAsync();
@@ -326,7 +344,7 @@ public class StratumConnection
                     // A peer-driven clean EOF may close gracefully. Host shutdown and the
                     // independent financial fail-stop gate remain abortive so accepted sockets
                     // cannot delay exclusive listener reacquisition.
-                    if(peerEof &&
+                    if(peerEof && !peerDrainExpired &&
                         Volatile.Read(ref startupState) != 2 &&
                         !ct.IsCancellationRequested &&
                         !failStopToken.IsCancellationRequested)

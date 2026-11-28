@@ -212,6 +212,45 @@ It does not release their admission/accounting ownership before handler drain.
 The deadline callback registration is disposed before either CTS, waiting for an
 in-flight callback before its target CTS can be disposed.
 
+### After a miner closes its sending side
+
+On observed peer EOF, dispatch signals cancellation and completes the outgoing queue.
+A clean drain within five seconds retains the normal graceful TCP close. If dispatch is
+still draining after that grace, it aborts the accepted socket and reports one Warn
+`PeerDrainTimeout` for that server-generated connection ID. This is neither an idle
+eviction nor a ban. Host shutdown and financial fail-stop have their own teardown
+paths; an independent request failure is still reported as a failure.
+
+The socket deadline is **not** an accounting deadline. The handler still owns its
+request and input until it returns. Dispatch observes its result and cancellation
+callbacks before completing. The terminal callback unregisters the connection;
+the server task observer then removes the tracked task and returns admission capacity.
+A closed socket can therefore still count as active. No new miner gets that slot just
+because the socket grace elapsed. There is no new operator setting.
+
+The request-path audit identified the following boundaries:
+
+| Request path | What can still own work after peer cancellation |
+| --- | --- |
+| Alephium, Equihash, Ergo, Handshake, Nexa, Progpow, Satoshicash, Warthog, Xelis | Address validation and share submission pass the request token into the manager. Daemon calls can observe cancellation; local share verification and the subsequent accounting receipt do not acquire a hard deadline from that token. |
+| Conceal, Cryptonote, Zano; Ethereum V1/V2 | Address checks can be local. Submission passes the token to the job manager; synchronous proof processing, candidate handling and the shared publication path are not one interruptible network read. |
+| Beam; Kaspa | Beam calls its share processor synchronously; Kaspa passes cancellation into candidate submission and streaming RPC reads. Neither a synchronous proof check nor every RPC write/stream completion has a peer-level completion deadline. |
+| Bitcoin and merged Bitcoin-family pools; BitcoinBlake2b | Assignment serialization, candidate submission and accepted-share publication have distinct lifetimes. Accepted work can deliberately use a token independent of the peer while completing its assignment or publishing its result. |
+| Pearl | Proof slot admission is nonblocking and verification receives the request token. Candidate commit, worker commit and publication must still report the outcome of work already owned. |
+
+Across these paths, the five-second network write timeout bounds an individual
+write/flush, not a pool handler. In particular, `PublishShareAndAcknowledgeAsync`
+waits for a share's persistence receipt before invoking its acknowledgement. Dropping
+that wait on EOF would make admission capacity look available while the result was
+still outstanding. The separate server shutdown deadline is not a per-peer deadline.
+
+For verification, the disposable TCP test
+`PeerEof_SocketGraceDoesNotEndAccountingOrReleaseCapacity` uses a controlled
+persistence receipt. It checks a graceful FIN for prompt completion and socket
+closure before the delayed receipt is released, then checks registration, task
+tracking and admission through their separate release points. The receipt is a
+test gate, not a live coin or payout transaction. See the [test lab](../scripts/test-lab/README.md).
+
 Firmware that reconnects after a refused `d=` authorization or difficulty change
 may now see TCP EOF/reset before subscribe receives a reply. This is distinct from
 a protocol authorization error: no Stratum retry response can be sent before a

@@ -8,6 +8,11 @@ connection ID. To monitor idle evictions independently, use the best-effort `idl
 `miningcore_stratum_admission_total`. The timeout and banning policies are unchanged.
 See [miner and share checks](troubleshooting.md#miner-and-share-checks).
 
+If a peer closes its sending side while a request is still completing, Miningcore
+now gives the socket five seconds to drain before closing it. In-flight share
+accounting and the corresponding admission slot remain owned until work finishes.
+See [peer shutdown and admission](stratum-connection-admission.md#after-a-miner-closes-its-sending-side).
+
 ## v0.4.0-rc.2 highlights
 
 RC.2 adds database-wide wallet payout admission, guided ownership recovery and
