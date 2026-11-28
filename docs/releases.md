@@ -8,6 +8,11 @@ Existing RC.2 archives do not contain the new check. Stage it from a verified re
 that does; never skip it after a restore. This is an operator step, not an automatic
 migration or a change to runtime grants.
 
+Existing dedicated logins created with the old default INHERIT must be updated to
+NOINHERIT inside the reviewed provisioning transaction. Keep existing credentials.
+Acceptance now also rejects object ownership, delegable grants and memberships in
+either direction. Review inherited access before the change; a refusal rolls it back.
+
 ## Unreleased (after v0.4.0-rc.2): Stratum idle-worker diagnostics
 
 Expected idle evictions now log once at Info instead of producing a generic broadcast Error.

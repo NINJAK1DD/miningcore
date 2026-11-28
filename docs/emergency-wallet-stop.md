@@ -128,14 +128,22 @@ Mining-side direct allocation and block submission are outside this wallet contr
    [restricted-role schema preflight and restore procedure](operator-schema-privileges.md).
    For a new identity, stage it with `CREATE ROLE wallet_stop_operator NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;`
    and provision its credential separately. Run the following as administrator in **one file**
-   with `psql -X -1 -v ON_ERROR_STOP=1 -d DATABASE -v expected_database=DATABASE -v preflight=/opt/miningcore/scripts/ops/check-public-schema-create.sql -f provision.sql`.
-   Set the expected database from your deployment inventory and use the verified, administrator-readable absolute script path, substituting your
-   operator identity throughout. For a previously enabled login, omit the final ALTER.
+   with `psql -X -1 -v ON_ERROR_STOP=1 -d DATABASE -v expected_database=DATABASE -v runtime_role=miningcore -v operator_sql_dir=/opt/miningcore/scripts/ops -f provision.sql`.
+   Set the expected database from your deployment inventory and use the verified, administrator-readable absolute SQL directory, substituting your
+   operator identity throughout. Supply the exact application login from inventory. For a previously
+   enabled login, omit only the LOGIN step; retain NOINHERIT for legacy identities. Review memberships
+   before changing them. Grant CONNECT to the operator, not PUBLIC, on a hardened database.
 
    ```sql
    \set restricted_role wallet_stop_operator
+   \set ON_ERROR_STOP on
+   SAVEPOINT mc_provision;
+   RELEASE SAVEPOINT mc_provision;
    SET LOCAL search_path = pg_catalog, pg_temp;
+   \set preflight :operator_sql_dir '/check-public-schema-create.sql'
    \i :preflight
+   ALTER ROLE wallet_stop_operator NOINHERIT;
+   GRANT CONNECT ON DATABASE :"expected_database" TO wallet_stop_operator;
    GRANT USAGE ON SCHEMA miningcore_payout_control TO wallet_stop_operator;
    GRANT SELECT ON ALL TABLES IN SCHEMA miningcore_payout_control TO wallet_stop_operator;
    GRANT EXECUTE ON FUNCTION
@@ -143,8 +151,15 @@ Mining-side direct allocation and block submission are outside this wallet contr
        miningcore_payout_control.reconcile_batch(uuid,bigint,text)
        TO wallet_stop_operator;
    ALTER ROLE wallet_stop_operator LOGIN;
+   \set login_check :operator_sql_dir '/check-financial-login.sql'
+   \i :login_check
    SELECT r.rolcanlogin AND NOT (r.rolinherit OR r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
-       AND NOT EXISTS (SELECT FROM pg_auth_members m WHERE m.member=r.oid)
+       AND EXISTS (SELECT FROM pg_roles app WHERE app.rolname::text COLLATE "C"=:'runtime_role'
+           AND app.rolcanlogin AND app.oid<>r.oid AND miningcore_payout_control.runtime_role_safe(app.rolname))
+       AND NOT EXISTS (SELECT FROM pg_proc p CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a
+           WHERE p.oid IN ('miningcore_payout_control.set_paused(boolean,bigint,text)'::regprocedure,
+                           'miningcore_payout_control.reconcile_batch(uuid,bigint,text)'::regprocedure)
+             AND a.grantee=0 AND a.privilege_type='EXECUTE')
        AND has_database_privilege(r.oid, current_database(), 'CONNECT')
        AND has_schema_privilege(r.oid, n.oid, 'USAGE')
        AND NOT has_schema_privilege(r.oid, n.oid, 'CREATE') AND n.nspowner<>r.oid
@@ -154,10 +169,12 @@ Mining-side direct allocation and block submission are outside this wallet contr
            (p.oid NOT IN ('miningcore_payout_control.set_paused(boolean,bigint,text)'::regprocedure,
                           'miningcore_payout_control.reconcile_batch(uuid,bigint,text)'::regprocedure)
             AND has_function_privilege(r.oid,p.oid,'EXECUTE'))))
-       AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace=n.oid AND c.relkind IN ('r','p')
+       AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace=n.oid AND c.relkind IN ('r','p','v','m','f')
            AND (c.relowner=r.oid OR NOT has_table_privilege(r.oid,c.oid,'SELECT')
                 OR has_table_privilege(r.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
                 OR has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE,REFERENCES')))
+       AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace=n.oid
+           AND CASE WHEN c.relkind='S' THEN has_sequence_privilege(r.oid,c.oid,'SELECT,USAGE,UPDATE') ELSE false END)
        AS wallet_permissions_ok
    FROM pg_roles r CROSS JOIN pg_namespace n
    WHERE r.rolname=:'restricted_role' AND n.nspname='miningcore_payout_control' \gset

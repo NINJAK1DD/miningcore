@@ -18,10 +18,25 @@ env.update(PGHOST="127.0.0.1", PGPORT=match[1], PGUSER="miningcore", PGPASSWORD=
 preflight = "scripts/ops/check-public-schema-create.sql"
 
 
+def client(program):
+    command = [str(bin_dir / program)]
+    cid = os.environ.get("MININGCORE_TEST_POSTGRES_CONTAINER")
+    if cid:
+        if not re.fullmatch("[0-9a-f]{64}", cid):
+            raise ValueError("Expected a disposable container ID")
+        # Pass secret values only via environment, never in the command line.
+        options = [arg for key in ("PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "FIXTURE_PASSWORD")
+                   for arg in ("-e", key)]
+        command = ["docker", "exec", "-i", *options, cid, *command]
+    return command
+
+
 def sql(query, *, user=None, role=None, error=None, db=None, atomic=False,
         expected="miningcore_tests", include=None):
-    args = [bin_dir / "psql", "-XqAtw", "-v", "ON_ERROR_STOP=1"]
+    args = ["-XqAtw", "-v", "ON_ERROR_STOP=1"]
     args += ["-v", "preflight=" + str(include or repo / preflight)]
+    args += ["-v", "operator_sql_dir=" + str(include or repo / "scripts/ops"),
+             "-v", "runtime_role=app_runtime"]
     if expected is not None:
         args += ["-v", "expected_database=" + expected]
     if role is not None:
@@ -33,7 +48,7 @@ def sql(query, *, user=None, role=None, error=None, db=None, atomic=False,
         session["PGDATABASE"] = db
     if user:
         session.update(PGUSER=user, PGPASSWORD=env["FIXTURE_PASSWORD"])
-    result = subprocess.run(args + ["-f", "-"], input=query, text=True, cwd=repo,
+    result = subprocess.run(client("psql") + args + ["-f", "-"], input=query, text=True, cwd=repo,
                             env=session, capture_output=True, timeout=30)
     diagnostic = result.stderr.replace(env["FIXTURE_PASSWORD"], "[redacted]").replace(env["PGPASSWORD"], "[redacted]")
     if error:
@@ -79,7 +94,7 @@ sql("ALTER DATABASE legacy_source OWNER TO wallet_operator;")
 check("wallet_operator", "ownership", db="legacy_source")
 sql("ALTER DATABASE legacy_source OWNER TO miningcore;")
 sql("GRANT CREATE ON SCHEMA public TO PUBLIC;", db="legacy_source")
-dump = subprocess.run([bin_dir / "pg_dump", "--schema-only", "-d", "legacy_source"],
+dump = subprocess.run(client("pg_dump") + ["--schema-only", "-d", "legacy_source"],
                       capture_output=True, text=True, check=True, env=env, timeout=30).stdout
 sql(dump)
 for role in ["recovery_user", "wallet_operator"]:
@@ -118,9 +133,9 @@ check("wallet_operator", "can assume")
 sql("REVOKE creator_group FROM intermediate; ALTER ROLE intermediate CREATEROLE;")
 check("wallet_operator", "administrative authority")
 sql("REVOKE intermediate FROM wallet_operator; ALTER ROLE intermediate NOCREATEROLE;")
-for flag in ("CREATEROLE", "CREATEDB", "REPLICATION", "BYPASSRLS"):
+for flag in ("SUPERUSER", "CREATEROLE", "CREATEDB", "REPLICATION", "BYPASSRLS"):
     sql("ALTER ROLE wallet_operator " + flag + ";")
-    check("wallet_operator", "administrative authority")
+    check("wallet_operator", "administrative authority: " + flag)
     sql("ALTER ROLE wallet_operator NO" + flag + ";")
 # ACL preflight is not an object-inventory or custom-schema certificate.
 sql("CREATE TABLE public.legacy_evidence(id integer); ALTER TABLE public.legacy_evidence OWNER TO wallet_operator; "
@@ -163,16 +178,21 @@ wallet = wallet.replace("wallet_stop_operator", "wallet_operator")
 def catalog_state():
     # Fresh administrator session; compare ACLs (including functions), owners,
     # LOGIN flags and memberships, not merely the expected error string.
-    return sql("""SELECT oid, rolcanlogin FROM pg_roles ORDER BY oid;
+    return sql("""SELECT oid, rolcanlogin, rolinherit FROM pg_roles ORDER BY oid;
         SELECT roleid, member, admin_option FROM pg_auth_members ORDER BY 1,2,3;
         SELECT oid, nspowner, nspacl FROM pg_namespace ORDER BY oid;
         SELECT oid, relowner, relacl FROM pg_class ORDER BY oid;
+        SELECT attrelid, attnum, attacl FROM pg_attribute WHERE attacl IS NOT NULL ORDER BY 1,2;
         SELECT oid, proowner, proacl FROM pg_proc ORDER BY oid;
         SELECT oid, datacl FROM pg_database ORDER BY oid;""")
 
 
-for batch, role, refusal in [(wallet, "wallet_operator", "Dedicated wallet permission check failed"),
-                             (recovery, "recovery_user", "Dedicated recovery permission check failed")]:
+sql("REVOKE CONNECT ON DATABASE miningcore_tests FROM PUBLIC; GRANT CONNECT ON DATABASE miningcore_tests TO app_runtime;")
+for batch, role in [(wallet, "wallet_operator"), (recovery, "recovery_user")]:
+    sql(f"ALTER ROLE {role} INHERIT;")
+    before = catalog_state()
+    sql(batch, error="SAVEPOINT can only be used in transaction blocks")
+    equal(catalog_state(), before)
     sql("GRANT CREATE ON SCHEMA public TO PUBLIC;")
     before = catalog_state()
     sql(batch, atomic=True, error="PUBLIC has CREATE")
@@ -185,9 +205,47 @@ for batch, role, refusal in [(wallet, "wallet_operator", "Dedicated wallet permi
     # acceptance must reject it AFTER all grants and LOGIN were issued.
     sql(f"GRANT intermediate TO {role};")
     before = catalog_state()
-    sql(batch, atomic=True, error=refusal)
+    sql(batch, atomic=True, error="incoming or outgoing")
     equal(catalog_state(), before)
     sql(f"REVOKE intermediate FROM {role};")
+    sql(f"GRANT {role} TO intermediate;")
+    before = catalog_state()
+    sql(batch, atomic=True, error="incoming or outgoing")
+    equal(catalog_state(), before)
+    sql(f"REVOKE {role} FROM intermediate;")
+    sql(f"CREATE TABLE public.legacy_owned(i int); ALTER TABLE public.legacy_owned OWNER TO {role};")
+    before = catalog_state()
+    sql(batch, atomic=True, error="owns objects")
+    equal(catalog_state(), before)
+    sql("DROP TABLE public.legacy_owned;")
+
+
+def reject_grant(batch, resource, grantee, *, privilege="EXECUTE", delegation=True):
+    option = " WITH GRANT OPTION" if delegation else ""
+    sql(f"GRANT {privilege} ON {resource} TO {grantee}{option};")
+    before = catalog_state()
+    sql(batch, atomic=True, error="WITH GRANT OPTION" if delegation else "wallet permission check failed")
+    equal(catalog_state(), before)
+    sql(f"REVOKE {privilege} ON {resource} FROM {grantee};")
+
+
+control = "miningcore_payout_control."
+pause = control + "set_paused(boolean,bigint,text)"
+reconcile = control + "reconcile_batch(uuid,bigint,text)"
+audit = sql("SELECT 'miningcore_audit_' || 'public.payout_manager_ownership'::regclass::oid;")
+append = audit + ".record_payout_recovery(uuid,uuid,bigint,text,integer,timestamptz,timestamptz,text,integer,text)"
+for func in (pause, reconcile):
+    reject_grant(wallet, "FUNCTION " + func, "wallet_operator")
+    for grantee in ("PUBLIC", "app_runtime"):
+        reject_grant(wallet, "FUNCTION " + func, grantee, delegation=False)
+reject_grant(recovery, "FUNCTION " + append, "recovery_user")
+reject_grant(recovery, "SCHEMA public", "recovery_user", privilege="USAGE")
+reject_grant(wallet, "TABLE " + control + "state", "wallet_operator", privilege="SELECT")
+reject_grant(recovery, "TABLE public.payment_batches", "recovery_user", privilege="SELECT(poolid)")
+sql("CREATE VIEW miningcore_payout_control.test_view AS SELECT id FROM miningcore_payout_control.state; "
+    "CREATE SEQUENCE miningcore_payout_control.test_seq;")
+reject_grant(wallet, "TABLE " + control + "test_view", "wallet_operator", privilege="UPDATE", delegation=False)
+reject_grant(wallet, "SEQUENCE " + control + "test_seq", "wallet_operator", privilege="USAGE", delegation=False)
 sql("GRANT UPDATE(revision) ON miningcore_payout_control.state TO wallet_operator;")
 before = catalog_state()
 sql(wallet, atomic=True, error="Dedicated wallet permission check failed")
@@ -195,6 +253,16 @@ equal(catalog_state(), before)
 sql("REVOKE UPDATE(revision) ON miningcore_payout_control.state FROM wallet_operator;")
 sql(recovery, atomic=True)
 sql(wallet, atomic=True)
+# A legacy LOGIN INHERIT needs no credential rotation or separate ALTER.
+for batch, role in [(recovery, "recovery_user"), (wallet, "wallet_operator")]:
+    sql(f"ALTER ROLE {role} INHERIT;")
+    if role == "recovery_user":
+        sql(recovery_block("CHECK"), atomic=True, error="must be NOINHERIT")
+    sql(batch.replace(f"ALTER ROLE {role} LOGIN;", ""), atomic=True)
+    equal(sql("SELECT rolcanlogin AND NOT rolinherit FROM pg_roles WHERE rolname=current_user;", user=role), "t")
+standalone = sql("SET TRANSACTION READ ONLY; SET LOCAL search_path = public;\n" + recovery_block("CHECK")
+                 + "\nSHOW search_path; SHOW transaction_read_only;", atomic=True)
+equal(standalone.splitlines()[-2:], ["pg_catalog, pg_temp", "on"])
 
 for role in ["recovery_user", "wallet_operator"]:
     before = catalog_state()
@@ -203,12 +271,24 @@ for role in ["recovery_user", "wallet_operator"]:
     equal(catalog_state(), before)
     equal(sql("SELECT session_user, has_schema_privilege(current_user,'public','CREATE');", user=role), role + "|f")
     sql("CREATE TABLE public.denied(i int);", user=role, error="permission denied for schema")
-audit = sql("SELECT 'miningcore_audit_' || 'public.payout_manager_ownership'::regclass::oid;")
 sql(f"""BEGIN;
 SELECT pg_advisory_xact_lock(19779,5259609);
 SELECT * FROM {audit}.record_payout_recovery(gen_random_uuid(),gen_random_uuid(),1,'lab',1,now(),now(),'lab',2,'lab check');
 ROLLBACK;""", user="recovery_user")
 equal(sql("BEGIN; SELECT miningcore_payout_control.set_paused(true,1,'lab check'); ROLLBACK;", user="wallet_operator"), "2")
+token = "00000000-0000-4000-8000-000000000001"
+sql(f"INSERT INTO {control}batches(batch_id,owner_id,generation,pool_id,payout_digest) "
+    f"VALUES('{token}', gen_random_uuid(),1,'lab',repeat('0',64));")
+equal(sql(f"BEGIN; SELECT pg_advisory_xact_lock(19779,5259609); "
+          f"SELECT {control}reconcile_batch('{token}',1,'lab check'); COMMIT;", user="wallet_operator"), "2")
+equal(sql(f"SELECT resolution FROM {control}batches WHERE batch_id='{token}';"), "reconciled")
+for call in ("set_paused(true,2,'lab')", f"reconcile_batch('{token}',2,'lab')"):
+    sql("SELECT " + control + call + ";", user="app_runtime", error="permission denied")
+for call in (f"begin_batch('{token}','{token}',1,'lab',repeat('0',64))", f"finish_batch('{token}','{token}',1)"):
+    sql("SELECT " + control + call + ";", user="wallet_operator", error="permission denied")
+for table in ("state", "events"):
+    sql("DELETE FROM " + control + table + " WHERE false;", user="wallet_operator", error="permission denied")
+sql("SET ROLE wallet_operator;", user="app_runtime", error="permission denied")
 sql("CREATE TABLE public.app_probe(i int); INSERT INTO public.app_probe VALUES (1);", user="app_runtime")
 equal(sql("SELECT i FROM public.app_probe;", user="app_runtime"), "1")
-print("PASS: database binding, restored ACLs, role administration, final grant rollback, and actual login operations")
+print("PASS: atomic legacy upgrades, isolated non-delegating logins, rollback, and restricted wallet/recovery operations")

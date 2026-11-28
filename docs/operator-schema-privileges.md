@@ -41,8 +41,20 @@ CREATE, direct and assumable ownership and who may administer its creator roles.
 activate a custom-schema deployment until all pass. Keep the object-specific checks for
 ownership, audit and wallet-control functions. A matching database name does not establish
 server identity, test credentials or certify all privileges of a login.
-For an older archive without the script, stage it from a separately verified revision
-containing it; do not substitute an unchecked success.
+For an older archive without the tools, stage the preflight and the
+[financial-login acceptance check](../scripts/ops/check-financial-login.sql) from the
+same verified revision as the recipes. Use their absolute parent directory as
+`operator_sql_dir`. Acceptance is stricter than the public-schema check: the login
+must own no objects in the current database, have no incoming or outgoing memberships,
+and have no grant options on database, schema, relation, column or function privileges.
+If it stops, inventory the underlying ACLs and any grants already delegated to others;
+the checks do not remove them. Do not substitute an unchecked success.
+
+For a legacy INHERIT login, review its memberships first and keep the documented
+NOINHERIT change inside the grant transaction. A SAVEPOINT error means the file was
+not run in a transaction: use the documented `psql -X -1` invocation, not individual
+commands. Neither a failed acceptance check nor the preflight is a reason to grant
+CONNECT or EXECUTE to PUBLIC.
 
 ## If the check stops
 

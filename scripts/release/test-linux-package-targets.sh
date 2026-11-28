@@ -235,7 +235,7 @@ for ubuntu_version in "${MININGCORE_LINUX_RELEASE_TARGETS[@]}"; do
       exit 1
     fi
   done
-  for operator in resolve_blake2b_allocation_hold.sql check-public-schema-create.sql; do
+  for operator in resolve_blake2b_allocation_hold.sql check-public-schema-create.sql check-financial-login.sql; do
     tar -xOf "$output_dir/$archive" "$package_root/scripts/ops/$operator" |
       cmp - "$repository_root/scripts/ops/$operator"
     if tar -tzf "$output_dir/$archive" | grep -Fx "$package_root/migrations/$operator" >/dev/null; then

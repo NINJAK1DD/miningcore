@@ -25,7 +25,7 @@ def sql(query, target=database, env=None, success=True):
     args = ["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", target]
     if r"\i :preflight" in query:
         args += ["-1", "-v", "expected_database=" + database, "-v",
-                 "preflight=" + str(repo / "scripts/ops/check-public-schema-create.sql"), "-f", "-"]
+                 "operator_sql_dir=" + str(repo / "scripts/ops"), "-f", "-"]
     result = subprocess.run(args,
                             input=query, capture_output=True, text=True, env=env, cwd=repo, timeout=30)
     assert (result.returncode == 0) == success, result.stdout + result.stderr
@@ -41,11 +41,13 @@ def block(name):
 
 
 def verify(success=True):
-    result = subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", database],
+    result = subprocess.run(["psql", "-X", "-1", "-v", "ON_ERROR_STOP=1", "-d", database,
+                             "-v", "expected_database=" + database, "-v", "operator_sql_dir=" + str(repo / "scripts/ops"),
+                             "-c", "SET TRANSACTION READ ONLY", "-f", "-"],
                             input=block("CHECK"), capture_output=True, text=True, timeout=30)
     assert (result.returncode == 0) == success, result.stdout + result.stderr
     assert ("Dedicated recovery permission check passed" in result.stdout if success else
-            "Dedicated recovery permission check failed" in result.stderr), result.stdout + result.stderr
+            any(msg in result.stderr for msg in ("Dedicated recovery permission check failed", "Dedicated login "))), result.stdout + result.stderr
 
 
 def migrate():

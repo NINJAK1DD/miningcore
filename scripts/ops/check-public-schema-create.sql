@@ -20,6 +20,13 @@ WITH target AS (
     WHERE pg_catalog.pg_has_role(t.role_oid, r.oid,
         CASE WHEN pg_catalog.current_setting('server_version_num')::pg_catalog.int4 OPERATOR(pg_catalog.>=) 160000
              THEN 'SET' ELSE 'MEMBER' END)
+), authority AS (
+    SELECT CASE WHEN r.rolsuper THEN 'SUPERUSER' WHEN r.rolcreatedb THEN 'CREATEDB'
+                WHEN r.rolcreaterole THEN 'CREATEROLE' WHEN r.rolreplication THEN 'REPLICATION'
+                WHEN r.rolbypassrls THEN 'BYPASSRLS' ELSE 'ADMIN OPTION' END AS reason, r.oid
+    FROM reachable r WHERE r.rolsuper OR r.rolcreatedb OR r.rolcreaterole
+       OR r.rolreplication OR r.rolbypassrls OR EXISTS (SELECT FROM pg_catalog.pg_auth_members m
+           WHERE m.member OPERATOR(pg_catalog.=) r.oid AND m.admin_option)
 )
 SELECT pg_catalog.current_database()::pg_catalog.text COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) :'expected_database' AS database_ok,
     pg_catalog.current_setting('server_version_num') AS version,
@@ -31,9 +38,9 @@ SELECT pg_catalog.current_database()::pg_catalog.text COLLATE pg_catalog."C" OPE
         OR pg_catalog.pg_has_role(t.role_oid, n.nspowner, 'USAGE') AS role_create,
     EXISTS (SELECT FROM reachable r WHERE pg_catalog.has_schema_privilege(r.oid, n.oid, 'CREATE')
                    OR pg_catalog.pg_has_role(r.oid, n.nspowner, 'USAGE')) AS reachable_create,
-    EXISTS (SELECT FROM reachable r WHERE r.rolsuper OR r.rolcreatedb OR r.rolcreaterole
-               OR r.rolreplication OR r.rolbypassrls OR EXISTS (SELECT FROM pg_catalog.pg_auth_members m
-                   WHERE m.member OPERATOR(pg_catalog.=) r.oid AND m.admin_option)) AS reachable_admin
+    EXISTS (SELECT FROM authority) AS reachable_admin,
+    (SELECT reason FROM authority ORDER BY (authority.oid OPERATOR(pg_catalog.=) t.role_oid) DESC,
+        reason COLLATE pg_catalog."C" LIMIT 1) AS admin_reason
 FROM target t LEFT JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.schema_oid
 \gset mc_schema_
 
@@ -52,13 +59,14 @@ FROM target t LEFT JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=
 \if :mc_schema_public_create
   DO $$ BEGIN RAISE EXCEPTION 'PUBLIC has CREATE on schema public; inventory consumers and remediate on a restore before activation'; END $$;
 \endif
+\if :mc_schema_reachable_admin
+  \warn Restricted role administrative authority: :mc_schema_admin_reason
+  DO $$ BEGIN RAISE EXCEPTION 'Restricted role has administrative authority directly or via an assumable role'; END $$;
+\endif
 \if :mc_schema_role_create
   DO $$ BEGIN RAISE EXCEPTION 'Restricted role has effective CREATE or ownership of schema public; review grants, ownership and inherited roles'; END $$;
 \endif
 \if :mc_schema_reachable_create
   DO $$ BEGIN RAISE EXCEPTION 'Restricted role can assume a role with CREATE or ownership of schema public; review SET ROLE memberships'; END $$;
-\endif
-\if :mc_schema_reachable_admin
-  DO $$ BEGIN RAISE EXCEPTION 'Restricted role has administrative authority directly or via an assumable role; review administrative attributes and ADMIN OPTION'; END $$;
 \endif
 \echo Restricted role public-schema CREATE check passed: database :expected_database role :restricted_role server_version_num :mc_schema_version

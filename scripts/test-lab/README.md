@@ -74,7 +74,10 @@ bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-operator-sc
 The PostgreSQL 15–18 compatibility jobs also run this fixture with each major's
 own server and client. To reproduce one lane with Docker, run
 `bash scripts/test-lab/test-operator-schema-matrix.sh 15` (or 16, 17, 18).
-It creates a private temporary cluster, not a connection to an existing service.
+It uses pinned official PostgreSQL image digests and the host's Python 3; the test
+container has no external network, port mapping or apt installation. Refresh the
+fixture digests when qualifying new maintenance releases. The regular PPS service
+jobs continue to track their respective major tags separately.
 
 The fixture restores a legacy schema ACL into a fresh cluster and runs the documented
 provisioning batches and actual SCRAM logins. It exercises rollback, inherited and
