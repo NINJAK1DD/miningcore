@@ -245,6 +245,8 @@ for ubuntu_version in "${MININGCORE_LINUX_RELEASE_TARGETS[@]}"; do
   done
   tar -xOf "$output_dir/$archive" "$package_root/docs/bitcoin-blake2b.md" |
     grep -F '../scripts/ops/resolve_blake2b_allocation_hold.sql' >/dev/null
+  tar -xOf "$output_dir/$archive" "$package_root/docs/operator-schema-privileges.md" |
+    grep -F '../scripts/ops/check-public-schema-create.sql' >/dev/null
 
   operator=release_pearl_payout_intent.sql
   tar -xOf "$output_dir/$archive" "$package_root/scripts/ops/$operator" |

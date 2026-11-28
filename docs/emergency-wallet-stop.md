@@ -126,13 +126,16 @@ Mining-side direct allocation and block submission are outside this wallet contr
    manager, using SCRAM and verified TLS or a secured local socket. Keep credentials
    out of application configuration, logs and command lines. Follow the
    [restricted-role schema preflight and restore procedure](operator-schema-privileges.md).
-   From the verified source/archive root, run the following as administrator in **one file**
-   with `psql -X -1 -v ON_ERROR_STOP=1 -d DATABASE -f provision.sql`, substituting your
+   For a new identity, stage it with `CREATE ROLE wallet_stop_operator NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;`
+   and provision its credential separately. Run the following as administrator in **one file**
+   with `psql -X -1 -v ON_ERROR_STOP=1 -d DATABASE -v expected_database=DATABASE -v preflight=/opt/miningcore/scripts/ops/check-public-schema-create.sql -f provision.sql`.
+   Set the expected database from your deployment inventory and use the verified, administrator-readable absolute script path, substituting your
    operator identity throughout. For a previously enabled login, omit the final ALTER.
 
    ```sql
    \set restricted_role wallet_stop_operator
-   \i scripts/ops/check-public-schema-create.sql
+   SET LOCAL search_path = pg_catalog, pg_temp;
+   \i :preflight
    GRANT USAGE ON SCHEMA miningcore_payout_control TO wallet_stop_operator;
    GRANT SELECT ON ALL TABLES IN SCHEMA miningcore_payout_control TO wallet_stop_operator;
    GRANT EXECUTE ON FUNCTION
@@ -140,6 +143,29 @@ Mining-side direct allocation and block submission are outside this wallet contr
        miningcore_payout_control.reconcile_batch(uuid,bigint,text)
        TO wallet_stop_operator;
    ALTER ROLE wallet_stop_operator LOGIN;
+   SELECT r.rolcanlogin AND NOT (r.rolinherit OR r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
+       AND NOT EXISTS (SELECT FROM pg_auth_members m WHERE m.member=r.oid)
+       AND has_database_privilege(r.oid, current_database(), 'CONNECT')
+       AND has_schema_privilege(r.oid, n.oid, 'USAGE')
+       AND NOT has_schema_privilege(r.oid, n.oid, 'CREATE') AND n.nspowner<>r.oid
+       AND has_function_privilege(r.oid, 'miningcore_payout_control.set_paused(boolean,bigint,text)', 'EXECUTE')
+       AND has_function_privilege(r.oid, 'miningcore_payout_control.reconcile_batch(uuid,bigint,text)', 'EXECUTE')
+       AND NOT EXISTS (SELECT FROM pg_proc p WHERE p.pronamespace=n.oid AND (p.proowner=r.oid OR
+           (p.oid NOT IN ('miningcore_payout_control.set_paused(boolean,bigint,text)'::regprocedure,
+                          'miningcore_payout_control.reconcile_batch(uuid,bigint,text)'::regprocedure)
+            AND has_function_privilege(r.oid,p.oid,'EXECUTE'))))
+       AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace=n.oid AND c.relkind IN ('r','p')
+           AND (c.relowner=r.oid OR NOT has_table_privilege(r.oid,c.oid,'SELECT')
+                OR has_table_privilege(r.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                OR has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE,REFERENCES')))
+       AS wallet_permissions_ok
+   FROM pg_roles r CROSS JOIN pg_namespace n
+   WHERE r.rolname=:'restricted_role' AND n.nspname='miningcore_payout_control' \gset
+   \if :wallet_permissions_ok
+     \echo Dedicated wallet permission check passed
+   \else
+     DO $$ BEGIN RAISE EXCEPTION 'Dedicated wallet permission check failed; keep payout managers stopped and review effective grants'; END $$;
+   \endif
    ```
 
    Never grant operator rights to PUBLIC, the application or its assumable roles.

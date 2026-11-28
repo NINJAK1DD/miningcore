@@ -1,5 +1,13 @@
 # Installing a prebuilt Miningcore release
 
+## Unreleased (after v0.4.0-rc.2): Restricted PostgreSQL operator provisioning
+
+Before enabling a wallet operator or payout-recovery login, run the
+[restricted-role preflight and atomic grant procedure](operator-schema-privileges.md).
+Existing RC.2 archives do not contain the new check. Stage it from a verified revision
+that does; never skip it after a restore. This is an operator step, not an automatic
+migration or a change to runtime grants.
+
 ## Unreleased (after v0.4.0-rc.2): Stratum idle-worker diagnostics
 
 Expected idle evictions now log once at Info instead of producing a generic broadcast Error.

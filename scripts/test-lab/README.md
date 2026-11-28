@@ -71,6 +71,11 @@ From the repository root, as the ordinary lab user:
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-operator-schema-privileges.py
 ```
 
+The PostgreSQL 15–18 compatibility jobs also run this fixture with each major's
+own server and client. To reproduce one lane with Docker, run
+`bash scripts/test-lab/test-operator-schema-matrix.sh 15` (or 16, 17, 18).
+It creates a private temporary cluster, not a connection to an existing service.
+
 The fixture restores a legacy schema ACL into a fresh cluster and runs the documented
 provisioning batches and actual SCRAM logins. It exercises rollback, inherited and
 assumable roles, administrator-approved remediation, and the real recovery-audit and

@@ -6,7 +6,7 @@ defaults; it did not rewrite every existing ACL. `NOINHERIT` does not opt out of
 `PUBLIC`. Schema creation privileges matter even for a login with no table writes:
 do not trust a search-path schema in which an untrusted login can create objects.
 
-### Preflight
+## Preflight
 
 Keep writers stopped, wallet control paused, and coordinate a maintenance window
 without concurrent role, membership, ownership or ACL changes. Verify the server,
@@ -21,22 +21,30 @@ name (case-sensitive, without SQL identifier quotes) and use a protected service
 or local peer authentication. Do not pass passwords on the command line.
 
 ```sh
-psql -X -1 -v ON_ERROR_STOP=1 -d "$DATABASE" -v restricted_role="$ROLE" \
-  -c 'SET TRANSACTION READ ONLY' -f scripts/ops/check-public-schema-create.sql
+psql -X -1 -v ON_ERROR_STOP=1 -d "$DATABASE" -v expected_database="$EXPECTED_DATABASE" \
+  -v restricted_role="$ROLE" -c 'SET TRANSACTION READ ONLY' \
+  -f /opt/miningcore/scripts/ops/check-public-schema-create.sql
 ```
 
-A missing role/schema, PUBLIC grant, effective CREATE/ownership, or a path to a
-creator/owner via SET ROLE stops the check. Run it **again within the grant transaction**
+Use the expected database from trusted inventory, not a query against the connection.
+A database mismatch, missing role/schema, PUBLIC grant, effective CREATE/ownership,
+assumable creator/owner, or direct/assumable administrative attributes or ADMIN OPTION
+stops the check. An inert membership is not itself a schema privilege on PostgreSQL 16+;
+the final financial-login acceptance checks require standalone NOINHERIT identities with
+no memberships. Run the check **again within the grant transaction**
 as shown in the [recovery](database.md#dedicated-recovery-identity-and-permissions) and
 [wallet](emergency-wallet-stop.md#coordinated-installation-upgrade-and-rollback) procedures.
 Use a trusted administrator search path (pg_catalog first, no writable schemas, pg_temp last)
-for privilege administration. This check addresses schema `public` only; keep the other
-checks for the ownership, audit and wallet-control schemas, roles and functions. It does
-not infer the intended database, test credentials or certify all privileges of a login.
+for privilege administration. The mandatory check covers `public` only. For **each**
+custom application or trusted search-path schema, separately check PUBLIC ACLs, effective
+CREATE, direct and assumable ownership and who may administer its creator roles. Do not
+activate a custom-schema deployment until all pass. Keep the object-specific checks for
+ownership, audit and wallet-control functions. A matching database name does not establish
+server identity, test credentials or certify all privileges of a login.
 For an older archive without the script, stage it from a separately verified revision
 containing it; do not substitute an unchecked success.
 
-### If the check stops
+## If the check stops
 
 1. Keep privileged provisioning and service activation stopped. On a restorable copy,
    inventory schema ownership and privileges (`\dn+ public`), membership chains
@@ -44,6 +52,11 @@ containing it; do not substitute an unchecked success.
    `pg_database_owner`), existing objects, and every application, extension installer
    and maintenance job that actually needs to create objects. An ACL is not a consumer
    inventory. Preserve the original ACLs and an independently restorable backup.
+   Revocation does **not** remove or authenticate existing objects. Before activation,
+   compare objects and owners with a trusted baseline, including functions, procedures,
+   operators, types and names resembling `pg_catalog` objects. Inspect definitions,
+   dependencies, object grants and default privileges. Investigate unexplained objects
+   on an isolated restore; do not automatically drop or re-own them even if the check passes.
 2. Only after administrator approval, rehearse a single transaction: grant CREATE
    explicitly to each reviewed identity that needs it, then
    `REVOKE CREATE ON SCHEMA public FROM PUBLIC;`. Do **not** revoke USAGE just to remove
@@ -61,6 +74,6 @@ containing it; do not substitute an unchecked success.
    restore, not by releasing ownership or resuming a production wallet just to test access.
    Repeat after restores, role changes and migrations that regrant permissions.
 
-See PostgreSQL's [schema usage patterns](https://www.postgresql.org/docs/15/ddl-schemas.html),
-[privilege inquiry functions](https://www.postgresql.org/docs/18/functions-info.html)
-and [role membership rules](https://www.postgresql.org/docs/16/role-membership.html).
+See PostgreSQL's [schema usage patterns](https://www.postgresql.org/docs/current/ddl-schemas.html),
+[privilege inquiry functions](https://www.postgresql.org/docs/current/functions-info.html)
+and [role membership rules](https://www.postgresql.org/docs/current/role-membership.html).

@@ -899,7 +899,9 @@ ALTER ROLE miningcore_recovery IN DATABASE miningcore SET search_path TO public;
 After the audit migration, follow the [restricted-role schema preflight](operator-schema-privileges.md).
 From the verified source/archive root, put the next grants block, then
 `ALTER ROLE miningcore_recovery LOGIN;`, then the entire acceptance block below in **one**
-reviewed file. Run it non-interactively with `psql -X -1 -v ON_ERROR_STOP=1 -d miningcore -f provision.sql`.
+reviewed file. Run it non-interactively with `psql -X -1 -v ON_ERROR_STOP=1 -d miningcore -v expected_database=miningcore -v preflight=/opt/miningcore/scripts/ops/check-public-schema-create.sql -f provision.sql`.
+Set the expected database from inventory, not the connection itself. Substitute the verified absolute
+preflight path; both files must be readable by the OS account that actually runs psql.
 Do not paste the blocks separately into an autocommitting session. For an existing login,
 omit the creation/password and LOGIN steps; coordinate exclusive maintenance first.
 Repeat for each ownership schema, using a separate recovery login/search path where appropriate.
@@ -911,7 +913,8 @@ lock; `SELECT` on payment history permits its `ACCESS SHARE` lock. No direct aud
 ```sql
 \set ON_ERROR_STOP on
 \set restricted_role miningcore_recovery
-\i scripts/ops/check-public-schema-create.sql
+SET LOCAL search_path = pg_catalog, pg_temp;
+\i :preflight
 GRANT CONNECT ON DATABASE miningcore TO miningcore_recovery;
 GRANT USAGE ON SCHEMA public TO miningcore_recovery;
 GRANT SELECT, UPDATE ON public.payout_manager_ownership TO miningcore_recovery;
@@ -957,7 +960,7 @@ SELECT NOT has_function_privilege('miningcore', :'append_function', 'EXECUTE')
    AND NOT has_any_column_privilege('miningcore_recovery', format('%I.payout_manager_recovery_events', :'audit_schema'), 'INSERT,UPDATE,REFERENCES')
    AND NOT has_schema_privilege('miningcore_recovery', :'audit_schema', 'CREATE')
    AND EXISTS (SELECT FROM pg_roles WHERE rolname='miningcore_recovery' AND rolcanlogin
-       AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))
+       AND NOT (rolinherit OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))
    AND NOT EXISTS (SELECT FROM pg_roles r WHERE r.rolname <> 'miningcore_recovery'
        AND pg_has_role('miningcore_recovery', r.oid, 'MEMBER'))
    AND NOT EXISTS (SELECT FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner
@@ -1011,9 +1014,6 @@ migration is reapplied. `pg_upgrade` preserves OIDs, but still verify the audit 
 
 Before putting the restored database into service:
 
-Repeat the [public-schema preflight](operator-schema-privileges.md) for every dedicated
-recovery and wallet-operator role on the restored database, even on PostgreSQL 15 or later.
-
 1. Keep all payout managers stopped, verify the restored ownership markers and financial records,
    and retain the full backup plus an inventory of every ownership schema and historical audit
    schema/event UUID. Record schema/table/function owners and intended application/recovery logins;
@@ -1037,6 +1037,9 @@ recovery and wallet-operator role on the restored database, even on PostgreSQL 1
    selected schema. The others safely refuse guided release until their own migration is applied.
 3. Retain all old `miningcore_audit_*` schemas for the incident/backup retention period. Their
    append functions still identify the old relation and must not be used for new recovery.
+   Reapply grants using the atomic provisioning recipes and repeat the
+   [public-schema preflight](operator-schema-privileges.md) for every dedicated recovery
+   and wallet-operator login on the restored database before activation, even on PostgreSQL 15+.
    The migration automatically revokes EXECUTE from PUBLIC and non-owner grantees (including
    delegated grants) on obsolete append functions when the schema, history table and function
    are all owned by the administrator running it. It preserves historical rows and SELECT/USAGE.
