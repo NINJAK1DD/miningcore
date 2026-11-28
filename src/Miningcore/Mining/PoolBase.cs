@@ -398,17 +398,17 @@ public abstract class PoolBase : StratumServer,
 
             try
             {
-                if(!_ct.IsCancellationRequested && connection.IsAlive && connection.Context.IsAuthorized)
+                if(CanContinueSweep() && connection.Context.IsAuthorized)
                 {
-                    await SuspiciousMinerEffortCheck(connection, ct);
-                    // The effort lookup may have yielded while the transport was closing.
-                    if(!connection.IsAlive || connection.IsDisconnectRequested)
+                    await SuspiciousMinerEffortCheck(connection, _ct);
+                    // The effort lookup may have yielded during cancellation or transport drain.
+                    if(!CanContinueSweep())
                         return;
 
                     if(IsIdleTimeoutExceeded(connection))
                     {
                         // Concurrent broadcasts can observe the same idle connection before teardown.
-                        if(connection.TryBeginDisconnect())
+                        if(CanContinueSweep() && connection.TryBeginDisconnect())
                         {
                             Disconnect(connection);
                             logger.Info(() => $"[{connection.ConnectionId}] Worker disconnected: idle timeout exceeded");
@@ -433,6 +433,9 @@ public abstract class PoolBase : StratumServer,
 
                 Disconnect(connection);
             }
+
+            bool CanContinueSweep() => !_ct.IsCancellationRequested && connection.IsAlive &&
+                !connection.IsDisconnectRequested && !connection.IsTransportStopping;
         });
     }
 

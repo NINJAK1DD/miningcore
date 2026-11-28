@@ -347,11 +347,14 @@ For Bitcoin, the clock starts when the connection is initialized and is refreshe
 submission that reaches the worker-state check, before share validation. A submission dropped
 as too old before that check does not refresh it. Other pool families can record different activity.
 
-Miningcore checks authorized connections during miner sweeps, including job broadcasts and
-periodic idle VarDiff updates. It evicts only when the recorded inactivity **exceeds**
+Miningcore checks authorized connections during job broadcasts. If at least one listening port
+has VarDiff enabled, it also runs a periodic sweep (`vardiffIdleSweepInterval`, default 30 seconds).
+These are opportunities to check inactivity, not a guaranteed maximum disconnect delay. A sweep
+evicts only when the recorded inactivity **exceeds**
 `clientConnectionTimeout` (seconds); zero disables this check. There is no timer that closes a
-socket at the exact threshold. If monitoring these evictions, use
-`miningcore_stratum_admission_total{outcome="idle-timeout"}`. Unexpected sweep failures
+socket at the exact threshold. For monitoring, a claimed idle eviction attempts to publish one
+`idle-timeout` event. Delivery and the increment of `miningcore_stratum_admission_total{outcome="idle-timeout"}`
+are best effort; a missing increment does not imply the socket stayed open. Unexpected sweep failures
 still log at Error with the server connection ID. In RC.2, a generic `PoolBase.ForEachMinerAsync`
 error cannot identify an idle eviction: neither the gap between entries nor a lack of accepted
 shares establishes why a connection closed.

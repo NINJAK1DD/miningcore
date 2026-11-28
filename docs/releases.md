@@ -4,7 +4,7 @@
 
 Expected idle evictions now log once at Info instead of producing a generic broadcast Error.
 Keep alerts for unexpected `PoolBase.ForEachMinerAsync` errors; they now include the server
-connection ID. To count idle evictions independently, use the fixed `idle-timeout` outcome of
+connection ID. To monitor idle evictions independently, use the best-effort `idle-timeout` outcome of
 `miningcore_stratum_admission_total`. The timeout and banning policies are unchanged.
 See [miner and share checks](troubleshooting.md#miner-and-share-checks).
 
