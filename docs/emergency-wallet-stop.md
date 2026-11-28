@@ -122,18 +122,24 @@ Mining-side direct allocation and block submission are outside this wallet contr
    for effective statistics privileges. Admission/completion validate a non-null backend
    start time before using it, so a later privilege loss fails closed with an explicit
    owner-visibility error, without inserting a partial batch or clearing outstanding work.
-3. Provision an individually attributable operator LOGIN through your credential
+3. Stage an individually attributable operator role as NOLOGIN through your credential
    manager, using SCRAM and verified TLS or a secured local socket. Keep credentials
-   out of application configuration, logs and command lines. As administrator, grant
-   the following, substituting your operator identity:
+   out of application configuration, logs and command lines. Follow the
+   [restricted-role schema preflight and restore procedure](operator-schema-privileges.md).
+   From the verified source/archive root, run the following as administrator in **one file**
+   with `psql -X -1 -v ON_ERROR_STOP=1 -d DATABASE -f provision.sql`, substituting your
+   operator identity throughout. For a previously enabled login, omit the final ALTER.
 
    ```sql
+   \set restricted_role wallet_stop_operator
+   \i scripts/ops/check-public-schema-create.sql
    GRANT USAGE ON SCHEMA miningcore_payout_control TO wallet_stop_operator;
    GRANT SELECT ON ALL TABLES IN SCHEMA miningcore_payout_control TO wallet_stop_operator;
    GRANT EXECUTE ON FUNCTION
        miningcore_payout_control.set_paused(boolean,bigint,text),
        miningcore_payout_control.reconcile_batch(uuid,bigint,text)
        TO wallet_stop_operator;
+   ALTER ROLE wallet_stop_operator LOGIN;
    ```
 
    Never grant operator rights to PUBLIC, the application or its assumable roles.

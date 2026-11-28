@@ -252,6 +252,9 @@ jobs:
         "${pg_bin}/postgres" --version
         echo "MININGCORE_TEST_POSTGRES_BIN=${pg_bin}" >> "$GITHUB_ENV"
 
+    - name: Verify restricted operator provisioning on a disposable PostgreSQL restore
+      run: bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-operator-schema-privileges.py
+
     - name: Install pinned Bitcoin Core regtest dependency
       shell: bash
       env:

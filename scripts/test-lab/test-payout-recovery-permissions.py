@@ -23,7 +23,7 @@ password = secrets.token_hex(32)
 
 def sql(query, target=database, env=None, success=True):
     result = subprocess.run(["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", target],
-                            input=query, capture_output=True, text=True, env=env, timeout=30)
+                            input=query, capture_output=True, text=True, env=env, cwd=repo, timeout=30)
     assert (result.returncode == 0) == success, result.stdout + result.stderr
     return result.stdout.strip()
 

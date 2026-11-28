@@ -63,6 +63,20 @@ at `/opt/miningcore-test-lab/bin/{bitcoind,litecoind,dogecoind}`. PostgreSQL ser
 binaries must be installed under `/usr/lib/postgresql/*/bin` (or selected with
 `MININGCORE_TEST_POSTGRES_BIN`).
 
+## Restricted operator schema privileges
+
+From the repository root, as the ordinary lab user:
+
+```sh
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-operator-schema-privileges.py
+```
+
+The fixture restores a legacy schema ACL into a fresh cluster and runs the documented
+provisioning batches and actual SCRAM logins. It exercises rollback, inherited and
+assumable roles, administrator-approved remediation, and the real recovery-audit and
+wallet-control functions. It needs no wallet or production credentials. See the
+[operator runbook](../../docs/operator-schema-privileges.md).
+
 ## Run the suite
 
 ### Admission and relay review verification — 18 November 2026

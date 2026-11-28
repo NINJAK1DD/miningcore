@@ -887,16 +887,21 @@ its successor has a different OID and audit schema.
 This example uses database `miningcore`, ownership schema `public`, application login `miningcore`
 and a new database login `miningcore_recovery`. Substitute your deployment's names throughout.
 Keep payout managers stopped while changing permissions. As the separate database administrator,
-create the restricted login once, set its password interactively (never on the command line), and
-configure the destination's normal SCRAM/TLS authentication policy for it:
+stage a new role **without LOGIN**. Configure authentication separately (for SCRAM use
+psql's interactive password prompt, never a password on the command line):
 
 ```sql
-CREATE ROLE miningcore_recovery LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE miningcore_recovery NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 \password miningcore_recovery
 ALTER ROLE miningcore_recovery IN DATABASE miningcore SET search_path TO public;
 ```
 
-In `psql -X -v ON_ERROR_STOP=1 -d miningcore`, apply these grants after the audit migration.
+After the audit migration, follow the [restricted-role schema preflight](operator-schema-privileges.md).
+From the verified source/archive root, put the next grants block, then
+`ALTER ROLE miningcore_recovery LOGIN;`, then the entire acceptance block below in **one**
+reviewed file. Run it non-interactively with `psql -X -1 -v ON_ERROR_STOP=1 -d miningcore -f provision.sql`.
+Do not paste the blocks separately into an autocommitting session. For an existing login,
+omit the creation/password and LOGIN steps; coordinate exclusive maintenance first.
 Repeat for each ownership schema, using a separate recovery login/search path where appropriate.
 The audit schema is derived from the current ownership table, so do not copy an OID from another
 database or an earlier restore. `SELECT, UPDATE` on ownership also permits its `ROW EXCLUSIVE`
@@ -905,6 +910,8 @@ lock; `SELECT` on payment history permits its `ACCESS SHARE` lock. No direct aud
 <!-- BEGIN DEDICATED RECOVERY GRANTS -->
 ```sql
 \set ON_ERROR_STOP on
+\set restricted_role miningcore_recovery
+\i scripts/ops/check-public-schema-create.sql
 GRANT CONNECT ON DATABASE miningcore TO miningcore_recovery;
 GRANT USAGE ON SCHEMA public TO miningcore_recovery;
 GRANT SELECT, UPDATE ON public.payout_manager_ownership TO miningcore_recovery;
@@ -917,7 +924,8 @@ GRANT EXECUTE ON FUNCTION :"audit_schema".record_payout_recovery(uuid,uuid,bigin
 ```
 <!-- END DEDICATED RECOVERY GRANTS -->
 
-Save the following read-only acceptance check in your deployment automation and run it with
+Repeat the public-schema preflight as well as the following read-only acceptance check
+after each migration or restore. Save the acceptance check in your deployment automation and run it with
 `psql -X -v ON_ERROR_STOP=1 -d miningcore -f recovery-permissions-check.sql` **after every migration
 or restore and after reapplying the grants above**. A nonzero exit must block service activation.
 It checks effective privileges, including PUBLIC/inherited grants, and rejects application membership
@@ -1002,6 +1010,9 @@ recovery endpoint for the new ownership table. Guided release safely refuses unt
 migration is reapplied. `pg_upgrade` preserves OIDs, but still verify the audit boundary after an upgrade.
 
 Before putting the restored database into service:
+
+Repeat the [public-schema preflight](operator-schema-privileges.md) for every dedicated
+recovery and wallet-operator role on the restored database, even on PostgreSQL 15 or later.
 
 1. Keep all payout managers stopped, verify the restored ownership markers and financial records,
    and retain the full backup plus an inventory of every ownership schema and historical audit
