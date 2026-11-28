@@ -1,5 +1,13 @@
 # Installing a prebuilt Miningcore release
 
+## Unreleased (after v0.4.0-rc.2): Stratum idle-worker diagnostics
+
+Expected idle evictions now log once at Info instead of producing a generic broadcast Error.
+Keep alerts for unexpected `PoolBase.ForEachMinerAsync` errors; they now include the server
+connection ID. To count idle evictions independently, use the fixed `idle-timeout` outcome of
+`miningcore_stratum_admission_total`. The timeout and banning policies are unchanged.
+See [miner and share checks](troubleshooting.md#miner-and-share-checks).
+
 ## v0.4.0-rc.2 highlights
 
 RC.2 adds database-wide wallet payout admission, guided ownership recovery and

@@ -401,14 +401,18 @@ public abstract class PoolBase : StratumServer,
                 if(!_ct.IsCancellationRequested && connection.IsAlive && connection.Context.IsAuthorized)
                 {
                     await SuspiciousMinerEffortCheck(connection, ct);
-                    if(poolConfig.ClientConnectionTimeout > 0 &&
-                        (clock.Now - connection.Context.LastActivity).TotalSeconds > poolConfig.ClientConnectionTimeout)
+                    // The effort lookup may have yielded while the transport was closing.
+                    if(!connection.IsAlive || connection.IsDisconnectRequested)
+                        return;
+
+                    if(IsIdleTimeoutExceeded(connection))
                     {
                         // Concurrent broadcasts can observe the same idle connection before teardown.
                         if(connection.TryBeginDisconnect())
                         {
                             Disconnect(connection);
                             logger.Info(() => $"[{connection.ConnectionId}] Worker disconnected: idle timeout exceeded");
+                            Guard(() => PublishTelemetry(TelemetryCategory.StratumAdmission, "idle-timeout", TimeSpan.Zero));
                         }
                         return;
                     }
@@ -424,12 +428,17 @@ public abstract class PoolBase : StratumServer,
             catch(Exception ex)
             {
                 if(!assignmentFailureReports.TryGetValue(connection, out _))
-                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "PoolBase.ForEachMinerAsync", failure: ex);
+                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "PoolBase.ForEachMinerAsync", failure: ex,
+                        connectionId: connection.ConnectionId);
 
                 Disconnect(connection);
             }
         });
     }
+
+    protected bool IsIdleTimeoutExceeded(StratumConnection connection) =>
+        poolConfig.ClientConnectionTimeout > 0 &&
+        (clock.Now - connection.Context.LastActivity).TotalSeconds > poolConfig.ClientConnectionTimeout;
 
     protected async Task SuspiciousMinerEffortCheck(StratumConnection connection, CancellationToken ct)
     {

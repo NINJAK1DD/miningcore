@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -17,6 +18,7 @@ using Miningcore.JsonRpc;
 using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Nicehash;
+using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Stratum;
@@ -388,14 +390,11 @@ public class PoolBaseVarDiffTests
         worker.Pool.AddConnection(peer.Connection);
         worker.Pool.Config.ClientConnectionTimeout = timeout;
         worker.Connection.Context.IsAuthorized = peer.Connection.Context.IsAuthorized = true;
+        // Both fixture clocks start at the same fixed instant; only this worker is aged.
         worker.Connection.Context.LastActivity = worker.Connection.Context.LastActivity.AddSeconds(-elapsed);
         using var logs = new LogFactory();
-        var target = new NLog.Targets.MemoryTarget { Layout = "${level}|${message}" };
-        var logging = new NLog.Config.LoggingConfiguration();
-        logging.AddRule(LogLevel.Info, LogLevel.Fatal, target);
-        logs.Configuration = logging;
-        worker.Pool.SetLogger(logs.GetLogger("worker-timeout"));
-        var delivered = new System.Collections.Concurrent.ConcurrentBag<StratumConnection>();
+        var target = worker.Pool.CaptureSweepLogs(logs);
+        var delivered = new ConcurrentBag<StratumConnection>();
 
         await worker.Pool.Sweep(connection =>
         {
@@ -408,9 +407,91 @@ public class PoolBaseVarDiffTests
         Assert.Equal(!evicted, delivered.Contains(worker.Connection));
         Assert.Equal(evicted, worker.Connection.IsDisconnectRequested);
         if(evicted)
+        {
+            await worker.Completion.WaitAsync(Timeout);
+            Assert.False(worker.Connection.IsAlive);
+            Assert.False(worker.Pool.IsRegistered(worker.Connection));
             Assert.Equal($"Info|[{worker.Connection.ConnectionId}] Worker disconnected: idle timeout exceeded", Assert.Single(target.Logs));
+        }
         else
             Assert.Empty(target.Logs);
+    }
+
+    [Fact]
+    public async Task IdleJobBroadcasts_ClaimOneEvictionBeforeEnteringAssignment()
+    {
+        var now = Fixture.StartTime;
+        var clock = Substitute.For<IMasterClock>();
+        clock.Now.Returns(now);
+        await using var worker = new Fixture(poolClock: clock);
+        await using var peer = new Fixture();
+        worker.Pool.Config.ClientConnectionTimeout = 600;
+        worker.Connection.Context.IsAuthorized = peer.Connection.Context.IsAuthorized = true;
+        worker.Connection.Context.LastActivity = now.AddSeconds(-601);
+        using var logs = new LogFactory();
+        var target = worker.Pool.CaptureSweepLogs(logs);
+        // Park the first sweep *inside* the timeout check with only the idle worker registered.
+        // The second sweep must finish delivering to the peer and closing the worker before
+        // the first can try to claim that same disconnect. Transport uses its own fixed clock.
+        var sampled = Signal();
+        using var resume = new ManualResetEventSlim();
+        var samples = 0;
+        clock.Now.Returns(_ =>
+        {
+            if(Interlocked.Increment(ref samples) == 1)
+            {
+                sampled.SetResult();
+                if(!resume.Wait(Timeout))
+                    throw new TimeoutException("Timed out waiting for the overlapping broadcast");
+            }
+            return now;
+        });
+        var attempts = new ConcurrentBag<StratumConnection>();
+        var firstDeliveries = new ConcurrentBag<StratumConnection>();
+        var secondDeliveries = new ConcurrentBag<StratumConnection>();
+        worker.Pool.EnteringAssignment = attempts.Add;
+        var first = worker.Pool.Broadcast(c => { firstDeliveries.Add(c); return Task.CompletedTask; });
+        try
+        {
+            await sampled.Task.WaitAsync(Timeout);
+            worker.Pool.AddConnection(peer.Connection);
+            await worker.Pool.Broadcast(c => { secondDeliveries.Add(c); return Task.CompletedTask; }).WaitAsync(Timeout);
+        }
+        finally
+        {
+            resume.Set();
+            await first.WaitAsync(Timeout);
+        }
+        await worker.Completion.WaitAsync(Timeout);
+        // The in-progress enumeration need not see a newly registered peer.
+        Assert.All(firstDeliveries, c => Assert.Same(peer.Connection, c));
+        Assert.Same(peer.Connection, Assert.Single(secondDeliveries));
+        Assert.DoesNotContain(worker.Connection, attempts);
+        Assert.False(peer.Connection.IsDisconnectRequested);
+        Assert.Equal(1, worker.Connection.Context.AssignmentGate.CurrentCount);
+        Assert.False(worker.Pool.IsRegistered(worker.Connection));
+        Assert.Equal($"Info|[{worker.Connection.ConnectionId}] Worker disconnected: idle timeout exceeded", Assert.Single(target.Logs));
+        worker.Pool.Bus.Received(1).SendMessage(Arg.Is<TelemetryEvent>(e =>
+            e.Category == TelemetryCategory.StratumAdmission && e.Info == "idle-timeout"), Arg.Any<string>());
+    }
+
+    [Fact]
+    public async Task MinerSweep_LeavesAnAlreadyClaimedDisconnectToItsOwner()
+    {
+        await using var worker = new Fixture();
+        worker.Pool.Config.ClientConnectionTimeout = 600;
+        worker.Connection.Context.IsAuthorized = true;
+        worker.Connection.Context.LastActivity = Fixture.StartTime.AddSeconds(-601);
+        using var logs = new LogFactory();
+        var target = worker.Pool.CaptureSweepLogs(logs);
+        Assert.True(worker.Connection.TryBeginDisconnect());
+        var deliveries = 0;
+        await worker.Pool.Sweep(_ => { deliveries++; return Task.CompletedTask; }).WaitAsync(Timeout);
+        Assert.Equal(0, deliveries);
+        Assert.True(worker.Connection.IsAlive);
+        Assert.Empty(target.Logs);
+        worker.Pool.Bus.DidNotReceive().SendMessage(Arg.Is<TelemetryEvent>(e =>
+            e.Category == TelemetryCategory.StratumAdmission && e.Info == "idle-timeout"), Arg.Any<string>());
     }
 
     [Theory]
@@ -446,8 +527,10 @@ public class PoolBaseVarDiffTests
     public async Task MinerSweep_CallbackTimeoutIsNotAnIdleEviction()
     {
         await using var fixture = new Fixture();
+        await using var peer = new Fixture();
+        fixture.Pool.AddConnection(peer.Connection);
         fixture.Pool.Config.ClientConnectionTimeout = 600;
-        fixture.Connection.Context.IsAuthorized = true;
+        fixture.Connection.Context.IsAuthorized = peer.Connection.Context.IsAuthorized = true;
         using var logs = new LogFactory();
         var target = new NLog.Targets.MemoryTarget { Layout = "${level}|${message}|${exception}" };
         var logging = new NLog.Config.LoggingConfiguration();
@@ -455,13 +538,25 @@ public class PoolBaseVarDiffTests
         logs.Configuration = logging;
         fixture.Pool.SetLogger(logs.GetLogger("broadcast-failure"));
 
-        await fixture.Pool.Sweep(_ => throw new TimeoutException("private diagnostic sentinel")).WaitAsync(Timeout);
+        var deliveries = 0;
+        await fixture.Pool.Sweep(connection =>
+        {
+            if(connection == fixture.Connection)
+                throw new TimeoutException("private diagnostic sentinel");
+            Interlocked.Increment(ref deliveries);
+            return Task.CompletedTask;
+        }).WaitAsync(Timeout);
+        await fixture.Completion.WaitAsync(Timeout);
 
         var message = Assert.Single(target.Logs);
         Assert.StartsWith("Error|", message);
         Assert.Contains("PoolBase.ForEachMinerAsync", message);
+        Assert.Contains($"\"connectionId\":\"{fixture.Connection.ConnectionId}\"", message);
         Assert.DoesNotContain("private diagnostic sentinel", message);
         Assert.True(fixture.Connection.IsDisconnectRequested);
+        Assert.Equal(1, deliveries);
+        Assert.True(peer.Connection.IsAlive);
+        Assert.False(peer.Connection.IsDisconnectRequested);
     }
 
     [Theory]
@@ -515,15 +610,18 @@ public class PoolBaseVarDiffTests
         internal TestPool Pool { get; }
         internal StratumConnection Connection { get; }
 
-        internal Fixture(string family = null, bool deferred = false)
+        internal static readonly DateTime StartTime = DateTime.UnixEpoch.AddDays(20000);
+        internal Task Completion => dispatch;
+
+        internal Fixture(string family = null, bool deferred = false, IMasterClock poolClock = null)
         {
             var builder = new ContainerBuilder();
             builder.RegisterInstance(Substitute.For<IBlockRepository>());
             builder.RegisterInstance(Substitute.For<IShareRepository>());
             container = builder.Build();
-            var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch.AddDays(20000) };
+            var clock = new MockMasterClock { CurrentTime = StartTime };
             var streams = new RecyclableMemoryStreamManager();
-            Pool = new TestPool(container, clock, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), cache),
+            Pool = new TestPool(container, poolClock ?? clock, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), cache),
                 family, deferred) { VarDiffTimeProvider = Time };
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
@@ -539,7 +637,7 @@ public class PoolBaseVarDiffTests
             Pool.Connect(Connection, endpoint);
             Pool.AddConnection(Connection);
             dispatch = Connection.DispatchAsync(socket, stop.Token, new StratumEndpoint(endpoint, port),
-                (IPEndPoint) socket.RemoteEndPoint, null, (_, _, _) => Task.CompletedTask, _ => { }, (_, _) => { });
+                (IPEndPoint) socket.RemoteEndPoint, null, (_, _, _) => Task.CompletedTask, Pool.Completed, Pool.Failed);
             Assert.Null(VarDiffManager.Update(Connection.Context, options, clock));
         }
 
@@ -572,11 +670,26 @@ public class PoolBaseVarDiffTests
         }
 
         internal void SetLogger(ILogger value) => logger = value;
+        internal NLog.Targets.MemoryTarget CaptureSweepLogs(LogFactory logs)
+        {
+            var target = new NLog.Targets.MemoryTarget { Layout = "${level}|${message}" };
+            var logging = new NLog.Config.LoggingConfiguration();
+            logging.AddRule(LogLevel.Info, LogLevel.Fatal, target);
+            logs.Configuration = logging;
+            SetLogger(logs.GetLogger("miner-sweep"));
+            return target;
+        }
         internal void Connect(StratumConnection connection, IPEndPoint endpoint) => OnConnect(connection, endpoint);
         internal void AddConnection(StratumConnection connection) => RegisterConnection(connection);
+        internal Action<StratumConnection> Completed => OnConnectionComplete;
+        internal Action<StratumConnection, Exception> Failed => OnConnectionError;
+        internal bool IsRegistered(StratumConnection connection) => connections.ContainsKey(connection.ConnectionId);
+        internal IMessageBus Bus => messageBus;
+        internal Action<StratumConnection> EnteringAssignment;
         internal Task Sweep(Func<StratumConnection, Task> operation) => ForEachMinerAsync((c, _) => operation(c));
         internal Task Sweep(Func<Task> operation, CancellationToken ct) => ForEachMinerAsync((_, _) => operation(), ct);
         internal Task Broadcast(Func<Task> operation) => ForEachMinerAssignmentAsync((_, _) => operation());
+        internal Task Broadcast(Func<StratumConnection, Task> operation) => ForEachMinerAssignmentAsync((c, _) => operation(c));
         internal Task BroadcastGuarded(Func<Task> operation) => Miningcore.Util.ActionUtils.Guard(() => Broadcast(operation));
         internal Task Retarget(StratumConnection connection, bool idle, CancellationToken ct = default) =>
             UpdateVarDiffAsync(connection, idle, ct);
@@ -593,6 +706,7 @@ public class PoolBaseVarDiffTests
 
         internal override async ValueTask<WorkerAssignmentLease> EnterAssignmentAsync(StratumConnection connection, CancellationToken ct, bool skipIfBusy = false)
         {
+            EnteringAssignment?.Invoke(connection);
             var wait = base.EnterAssignmentAsync(connection, ct, skipIfBusy);
             if(!wait.IsCompleted)
                 AssignmentWaiting?.Invoke();

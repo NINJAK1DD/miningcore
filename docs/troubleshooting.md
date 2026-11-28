@@ -340,11 +340,21 @@ Check, in order:
 One miner submitting shares proves the endpoint works for that route; it does not validate another
 network, TLS proxy or firewall path.
 
-After RC.2, an informational `Worker disconnected: idle timeout exceeded` line identifies the
-server connection whose last recorded activity was older than the pool's `clientConnectionTimeout`
-(seconds) when checked. This is an expected disconnect, not a ban or a broadcast failure.
-A generic `PoolBase.ForEachMinerAsync` error in RC.2 does **not** establish that the worker was
-idle; the interval between log entries or a lack of accepted shares alone cannot establish that.
+In builds containing the [idle-timeout change](https://github.com/NINJAK1DD/miningcore/pull/298)
+(not v0.4.0-rc.2), `Worker disconnected: idle timeout exceeded` at Info identifies the
+server connection evicted for inactivity. This is not a ban or a broadcast failure.
+For Bitcoin, the clock starts when the connection is initialized and is refreshed by a share
+submission that reaches the worker-state check, before share validation. A submission dropped
+as too old before that check does not refresh it. Other pool families can record different activity.
+
+Miningcore checks authorized connections during miner sweeps, including job broadcasts and
+periodic idle VarDiff updates. It evicts only when the recorded inactivity **exceeds**
+`clientConnectionTimeout` (seconds); zero disables this check. There is no timer that closes a
+socket at the exact threshold. If monitoring these evictions, use
+`miningcore_stratum_admission_total{outcome="idle-timeout"}`. Unexpected sweep failures
+still log at Error with the server connection ID. In RC.2, a generic `PoolBase.ForEachMinerAsync`
+error cannot identify an idle eviction: neither the gap between entries nor a lack of accepted
+shares establishes why a connection closed.
 
 For Bitcoin direct SOLO, no `mining.notify` is sent before successful authorization. Repeated
 authorization with another address clears that connection's old jobs and creates a new immutable
