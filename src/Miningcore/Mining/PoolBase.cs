@@ -398,10 +398,26 @@ public abstract class PoolBase : StratumServer,
 
             try
             {
-                if(!_ct.IsCancellationRequested && connection.IsAlive && connection.Context.IsAuthorized)
+                if(CanContinueSweep() && connection.Context.IsAuthorized)
                 {
-                    await SuspiciousMinerEffortCheck(connection, ct);
-                    ZombieCheck(connection);
+                    await SuspiciousMinerEffortCheck(connection, _ct);
+                    // The effort lookup may have yielded during cancellation or transport drain.
+                    if(!CanContinueSweep())
+                        return;
+
+                    if(IsIdleTimeoutExceeded(connection))
+                    {
+                        // The claim deduplicates sweeps; the activity and transport-state
+                        // samples are not atomic with it (peer EOF can still race this point).
+                        if(CanContinueSweep() && connection.TryBeginDisconnect())
+                        {
+                            Disconnect(connection);
+                            logger.Info(() => $"[{connection.ConnectionId}] Worker disconnected: idle timeout exceeded");
+                            GuardPublicationCleanup(connection, () =>
+                                PublishTelemetry(TelemetryCategory.StratumAdmission, "idle-timeout", TimeSpan.Zero));
+                        }
+                        return;
+                    }
 
                     await func(connection, _ct);
                 }
@@ -414,11 +430,25 @@ public abstract class PoolBase : StratumServer,
             catch(Exception ex)
             {
                 if(!assignmentFailureReports.TryGetValue(connection, out _))
-                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "PoolBase.ForEachMinerAsync", failure: ex);
+                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "PoolBase.ForEachMinerAsync", failure: ex,
+                        connectionId: connection.ConnectionId);
 
                 Disconnect(connection);
             }
+
+            bool CanContinueSweep() => !_ct.IsCancellationRequested && connection.IsAlive &&
+                !connection.IsDisconnectRequested && !connection.IsTransportStopping;
         });
+    }
+
+    protected bool IsIdleTimeoutExceeded(StratumConnection connection) =>
+        poolConfig.ClientConnectionTimeout > 0 &&
+        (clock.Now - connection.Context.LastActivity).TotalSeconds > poolConfig.ClientConnectionTimeout;
+
+    protected void GuardPublicationCleanup(StratumConnection connection, Action cleanup)
+    {
+        Guard(cleanup, error => Guard(() => StratumDiagnostics.Write(logger, NLog.LogLevel.Debug,
+            StratumDiagnostics.Event.PublicationCleanupFailure, connection.ConnectionId, error)));
     }
 
     protected async Task SuspiciousMinerEffortCheck(StratumConnection connection, CancellationToken ct)
@@ -441,17 +471,6 @@ public abstract class PoolBase : StratumServer,
                     throw new Exception($"Detected suspicious over-sharing-worker: Current effort over {poolConfig.Banning.MinerEffortPercent.Value}%; automatic ban applied: {banned}");
                 }
             }
-        }
-    }
-
-    protected void ZombieCheck(StratumConnection connection)
-    {
-        if(poolConfig.ClientConnectionTimeout > 0)
-        {
-            var lastActivityAgo = clock.Now - connection.Context.LastActivity;
-
-            if(lastActivityAgo.TotalSeconds > poolConfig.ClientConnectionTimeout)
-                throw new Exception($"Detected zombie-worker (idle-timeout exceeded)");
         }
     }
 

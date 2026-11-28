@@ -93,14 +93,17 @@ public class HostedServiceStartupTests
             Metrics.WithCustomRegistry(registry), registry);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await publisher.StartAsync(CancellationToken.None).WaitAsync(timeout.Token);
-        foreach(var outcome in new[] { "difficulty-refused", "difficulty-disconnect", "duplicate-subscribe-warning", "duplicate-subscribe", "publication-failure", "miner-controlled-value" })
+        // ObserveOn preserves input order. Seeing the final allowed sample proves the
+        // preceding unknown outcome has been processed before we assert its absence.
+        foreach(var outcome in new[] { "difficulty-refused", "difficulty-disconnect", "duplicate-subscribe-warning", "duplicate-subscribe", "publication-failure", "miner-controlled-value", "idle-timeout" })
             telemetry.OnNext(new TelemetryEvent("pool", TelemetryCategory.StratumAdmission, outcome, TimeSpan.Zero));
         var metrics = await WaitForMetricsAsync(registry, text =>
             text.Contains("miningcore_stratum_admission_total{pool=\"pool\",outcome=\"difficulty-refused\"} 1") &&
             text.Contains("miningcore_stratum_admission_total{pool=\"pool\",outcome=\"difficulty-disconnect\"} 1") &&
             text.Contains("miningcore_stratum_admission_total{pool=\"pool\",outcome=\"duplicate-subscribe-warning\"} 1") &&
             text.Contains("miningcore_stratum_admission_total{pool=\"pool\",outcome=\"duplicate-subscribe\"} 1") &&
-            text.Contains("miningcore_stratum_admission_total{pool=\"pool\",outcome=\"publication-failure\"} 1"), timeout.Token);
+            text.Contains("miningcore_stratum_admission_total{pool=\"pool\",outcome=\"publication-failure\"} 1") &&
+            text.Contains("miningcore_stratum_admission_total{pool=\"pool\",outcome=\"idle-timeout\"} 1"), timeout.Token);
         Assert.DoesNotContain("miner-controlled-value", metrics);
         await publisher.StopAsync(timeout.Token);
     }
