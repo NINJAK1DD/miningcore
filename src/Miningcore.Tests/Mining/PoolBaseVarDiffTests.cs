@@ -601,7 +601,8 @@ public class PoolBaseVarDiffTests
         worker.Connection.Context.IsAuthorized = peer.Connection.Context.IsAuthorized = true;
         worker.Connection.Context.LastActivity = Fixture.StartTime.AddSeconds(-601);
         using var logs = new LogFactory();
-        var target = worker.Pool.CaptureSweepLogs(logs);
+        var target = worker.Pool.CaptureSweepLogs(logs, LogLevel.Debug);
+        target.Layout = "${level}|${message}${exception:format=tostring}";
         var attempts = 0;
         worker.Pool.Bus.When(x => x.SendMessage(Arg.Is<TelemetryEvent>(e =>
             e.Category == TelemetryCategory.StratumAdmission && e.Info == "idle-timeout"), Arg.Any<string>()))
@@ -615,7 +616,11 @@ public class PoolBaseVarDiffTests
         Assert.False(worker.Pool.IsRegistered(worker.Connection));
         Assert.Same(peer.Connection, Assert.Single(deliveries));
         Assert.False(peer.Connection.IsDisconnectRequested);
-        Assert.Equal($"Info|[{worker.Connection.ConnectionId}] Worker disconnected: idle timeout exceeded", Assert.Single(target.Logs));
+        Assert.Equal($"Info|[{worker.Connection.ConnectionId}] Worker disconnected: idle timeout exceeded",
+            Assert.Single(target.Logs.Where(line => !line.StartsWith("Debug|"))));
+        Assert.Equal("Debug|Stratum diagnostic " +
+            $"{{\"event\":\"PublicationCleanupFailure\",\"connectionId\":\"{worker.Connection.ConnectionId}\",\"failure\":\"invalid-operation\"}}",
+            Assert.Single(target.Logs.Where(line => line.Contains("PublicationCleanupFailure"))));
     }
 
     [Theory]
@@ -798,11 +803,11 @@ public class PoolBaseVarDiffTests
         }
 
         internal void SetLogger(ILogger value) => logger = value;
-        internal NLog.Targets.MemoryTarget CaptureSweepLogs(LogFactory logs)
+        internal NLog.Targets.MemoryTarget CaptureSweepLogs(LogFactory logs, LogLevel minimum = null)
         {
             var target = new NLog.Targets.MemoryTarget { Layout = "${level}|${message}" };
             var logging = new NLog.Config.LoggingConfiguration();
-            logging.AddRule(LogLevel.Info, LogLevel.Fatal, target);
+            logging.AddRule(minimum ?? LogLevel.Info, LogLevel.Fatal, target);
             logs.Configuration = logging;
             SetLogger(logs.GetLogger("miner-sweep"));
             return target;

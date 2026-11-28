@@ -407,12 +407,14 @@ public abstract class PoolBase : StratumServer,
 
                     if(IsIdleTimeoutExceeded(connection))
                     {
-                        // Concurrent broadcasts can observe the same idle connection before teardown.
+                        // The claim deduplicates sweeps; the activity and transport-state
+                        // samples are not atomic with it (peer EOF can still race this point).
                         if(CanContinueSweep() && connection.TryBeginDisconnect())
                         {
                             Disconnect(connection);
                             logger.Info(() => $"[{connection.ConnectionId}] Worker disconnected: idle timeout exceeded");
-                            Guard(() => PublishTelemetry(TelemetryCategory.StratumAdmission, "idle-timeout", TimeSpan.Zero));
+                            GuardPublicationCleanup(connection, () =>
+                                PublishTelemetry(TelemetryCategory.StratumAdmission, "idle-timeout", TimeSpan.Zero));
                         }
                         return;
                     }
@@ -442,6 +444,12 @@ public abstract class PoolBase : StratumServer,
     protected bool IsIdleTimeoutExceeded(StratumConnection connection) =>
         poolConfig.ClientConnectionTimeout > 0 &&
         (clock.Now - connection.Context.LastActivity).TotalSeconds > poolConfig.ClientConnectionTimeout;
+
+    protected void GuardPublicationCleanup(StratumConnection connection, Action cleanup)
+    {
+        Guard(cleanup, error => Guard(() => StratumDiagnostics.Write(logger, NLog.LogLevel.Debug,
+            StratumDiagnostics.Event.PublicationCleanupFailure, connection.ConnectionId, error)));
+    }
 
     protected async Task SuspiciousMinerEffortCheck(StratumConnection connection, CancellationToken ct)
     {
