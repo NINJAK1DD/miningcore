@@ -340,6 +340,27 @@ Check, in order:
 One miner submitting shares proves the endpoint works for that route; it does not validate another
 network, TLS proxy or firewall path.
 
+In builds containing the [idle-timeout change](https://github.com/NINJAK1DD/miningcore/pull/298)
+(not v0.4.0-rc.2), `Worker disconnected: idle timeout exceeded` at Info identifies the
+server connection evicted for inactivity. This is not a ban or a broadcast failure.
+For Bitcoin, the clock starts when the connection is initialized and is refreshed by a share
+submission that reaches the worker-state check, before share validation. A submission dropped
+as too old before that check does not refresh it. Other pool families can record different activity.
+
+Miningcore checks authorized connections during job broadcasts. If at least one listening port
+has VarDiff enabled, it also runs a periodic sweep (`vardiffIdleSweepInterval`, default 30 seconds).
+These are opportunities to check inactivity, not a guaranteed maximum disconnect delay. A sweep
+evicts only when the recorded inactivity **exceeds**
+`clientConnectionTimeout` (seconds); zero disables this check. There is no timer that closes a
+socket at the exact threshold. If the sweep observes peer shutdown or an already-claimed disconnect,
+it skips that connection without an idle log or metric. A claimed idle eviction attempts to publish
+one `idle-timeout` event. Delivery and the increment of `miningcore_stratum_admission_total{outcome="idle-timeout"}`
+are best effort; a missing increment does not imply the socket stayed open. If publishing the event
+throws, look for a Debug `PublicationCleanupFailure` with the same connection ID. Unexpected sweep failures
+still log at Error with the server connection ID. In RC.2, a generic `PoolBase.ForEachMinerAsync`
+error cannot identify an idle eviction: neither the gap between entries nor a lack of accepted
+shares establishes why a connection closed.
+
 For Bitcoin direct SOLO, no `mining.notify` is sent before successful authorization. Repeated
 authorization with another address clears that connection's old jobs and creates a new immutable
 projection. An old or another connection's job ID must fail instead of redirecting its payout.
