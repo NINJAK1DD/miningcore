@@ -1294,12 +1294,6 @@ public class BitcoinPool : PoolBase
             PublishTelemetry(TelemetryCategory.StratumAdmission, "publication-failure", TimeSpan.Zero));
     }
 
-    protected void GuardPublicationCleanup(StratumConnection connection, Action cleanup)
-    {
-        Guard(cleanup, error => Guard(() => StratumDiagnostics.Write(logger, NLog.LogLevel.Debug,
-            StratumDiagnostics.Event.PublicationCleanupFailure, connection.ConnectionId, error)));
-    }
-
     protected override async Task OnVarDiffUpdateAsync(StratumConnection connection, double newDiff, CancellationToken ct)
     {
         if(connection.IsDisconnectRequested)
