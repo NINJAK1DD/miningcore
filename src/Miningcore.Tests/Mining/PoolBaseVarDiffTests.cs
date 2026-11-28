@@ -378,6 +378,42 @@ public class PoolBaseVarDiffTests
     }
 
     [Theory]
+    [InlineData(600, 601, true)]
+    [InlineData(600, 600, false)]
+    [InlineData(0, 601, false)]
+    public async Task MinerSweep_IdleTimeoutIsInformationalAndDoesNotInterruptPeers(int timeout, int elapsed, bool evicted)
+    {
+        await using var worker = new Fixture();
+        await using var peer = new Fixture();
+        worker.Pool.AddConnection(peer.Connection);
+        worker.Pool.Config.ClientConnectionTimeout = timeout;
+        worker.Connection.Context.IsAuthorized = peer.Connection.Context.IsAuthorized = true;
+        worker.Connection.Context.LastActivity = worker.Connection.Context.LastActivity.AddSeconds(-elapsed);
+        using var logs = new LogFactory();
+        var target = new NLog.Targets.MemoryTarget { Layout = "${level}|${message}" };
+        var logging = new NLog.Config.LoggingConfiguration();
+        logging.AddRule(LogLevel.Info, LogLevel.Fatal, target);
+        logs.Configuration = logging;
+        worker.Pool.SetLogger(logs.GetLogger("worker-timeout"));
+        var delivered = new System.Collections.Concurrent.ConcurrentBag<StratumConnection>();
+
+        await worker.Pool.Sweep(connection =>
+        {
+            delivered.Add(connection);
+            return Task.CompletedTask;
+        }).WaitAsync(Timeout);
+
+        Assert.Contains(peer.Connection, delivered);
+        Assert.False(peer.Connection.IsDisconnectRequested);
+        Assert.Equal(!evicted, delivered.Contains(worker.Connection));
+        Assert.Equal(evicted, worker.Connection.IsDisconnectRequested);
+        if(evicted)
+            Assert.Equal($"Info|[{worker.Connection.ConnectionId}] Worker disconnected: idle timeout exceeded", Assert.Single(target.Logs));
+        else
+            Assert.Empty(target.Logs);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task MinerSweep_OnlySuppressesCancellationOfItsOwningToken(bool shutdown)
@@ -404,6 +440,28 @@ public class PoolBaseVarDiffTests
             await sweep;
         Assert.Equal(shutdown ? 0 : 1, target.Logs.Count);
         Assert.Equal(!shutdown, fixture.Connection.IsDisconnectRequested);
+    }
+
+    [Fact]
+    public async Task MinerSweep_CallbackTimeoutIsNotAnIdleEviction()
+    {
+        await using var fixture = new Fixture();
+        fixture.Pool.Config.ClientConnectionTimeout = 600;
+        fixture.Connection.Context.IsAuthorized = true;
+        using var logs = new LogFactory();
+        var target = new NLog.Targets.MemoryTarget { Layout = "${level}|${message}|${exception}" };
+        var logging = new NLog.Config.LoggingConfiguration();
+        logging.AddRule(LogLevel.Info, LogLevel.Fatal, target);
+        logs.Configuration = logging;
+        fixture.Pool.SetLogger(logs.GetLogger("broadcast-failure"));
+
+        await fixture.Pool.Sweep(_ => throw new TimeoutException("private diagnostic sentinel")).WaitAsync(Timeout);
+
+        var message = Assert.Single(target.Logs);
+        Assert.StartsWith("Error|", message);
+        Assert.Contains("PoolBase.ForEachMinerAsync", message);
+        Assert.DoesNotContain("private diagnostic sentinel", message);
+        Assert.True(fixture.Connection.IsDisconnectRequested);
     }
 
     [Theory]
@@ -516,6 +574,7 @@ public class PoolBaseVarDiffTests
         internal void SetLogger(ILogger value) => logger = value;
         internal void Connect(StratumConnection connection, IPEndPoint endpoint) => OnConnect(connection, endpoint);
         internal void AddConnection(StratumConnection connection) => RegisterConnection(connection);
+        internal Task Sweep(Func<StratumConnection, Task> operation) => ForEachMinerAsync((c, _) => operation(c));
         internal Task Sweep(Func<Task> operation, CancellationToken ct) => ForEachMinerAsync((_, _) => operation(), ct);
         internal Task Broadcast(Func<Task> operation) => ForEachMinerAssignmentAsync((_, _) => operation());
         internal Task BroadcastGuarded(Func<Task> operation) => Miningcore.Util.ActionUtils.Guard(() => Broadcast(operation));

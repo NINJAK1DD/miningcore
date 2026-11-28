@@ -401,7 +401,17 @@ public abstract class PoolBase : StratumServer,
                 if(!_ct.IsCancellationRequested && connection.IsAlive && connection.Context.IsAuthorized)
                 {
                     await SuspiciousMinerEffortCheck(connection, ct);
-                    ZombieCheck(connection);
+                    if(poolConfig.ClientConnectionTimeout > 0 &&
+                        (clock.Now - connection.Context.LastActivity).TotalSeconds > poolConfig.ClientConnectionTimeout)
+                    {
+                        // Concurrent broadcasts can observe the same idle connection before teardown.
+                        if(connection.TryBeginDisconnect())
+                        {
+                            Disconnect(connection);
+                            logger.Info(() => $"[{connection.ConnectionId}] Worker disconnected: idle timeout exceeded");
+                        }
+                        return;
+                    }
 
                     await func(connection, _ct);
                 }
@@ -441,17 +451,6 @@ public abstract class PoolBase : StratumServer,
                     throw new Exception($"Detected suspicious over-sharing-worker: Current effort over {poolConfig.Banning.MinerEffortPercent.Value}%; automatic ban applied: {banned}");
                 }
             }
-        }
-    }
-
-    protected void ZombieCheck(StratumConnection connection)
-    {
-        if(poolConfig.ClientConnectionTimeout > 0)
-        {
-            var lastActivityAgo = clock.Now - connection.Context.LastActivity;
-
-            if(lastActivityAgo.TotalSeconds > poolConfig.ClientConnectionTimeout)
-                throw new Exception($"Detected zombie-worker (idle-timeout exceeded)");
         }
     }
 

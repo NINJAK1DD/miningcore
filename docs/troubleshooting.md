@@ -340,6 +340,12 @@ Check, in order:
 One miner submitting shares proves the endpoint works for that route; it does not validate another
 network, TLS proxy or firewall path.
 
+After RC.2, an informational `Worker disconnected: idle timeout exceeded` line identifies the
+server connection whose last recorded activity was older than the pool's `clientConnectionTimeout`
+(seconds) when checked. This is an expected disconnect, not a ban or a broadcast failure.
+A generic `PoolBase.ForEachMinerAsync` error in RC.2 does **not** establish that the worker was
+idle; the interval between log entries or a lack of accepted shares alone cannot establish that.
+
 For Bitcoin direct SOLO, no `mining.notify` is sent before successful authorization. Repeated
 authorization with another address clears that connection's old jobs and creates a new immutable
 projection. An old or another connection's job ID must fail instead of redirecting its payout.
