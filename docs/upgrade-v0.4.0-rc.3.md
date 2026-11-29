@@ -52,6 +52,10 @@ These requirements apply to fresh and direct upgrades as well as commissioned RC
    containers, verify the versioned digest and revision and retain protected
    mounts. RC.3 refreshes container base digests, not the .NET servicing floor.
 3. Rehearse a fresh install and the applicable upgrade/restore in isolation.
+   Complete cross-cluster release acceptance before first production activation.
+   Use the [separately administered staging-cluster procedure](database.md#cross-cluster-release-acceptance)
+   or document why prior equivalent evidence still applies. The later soak checks
+   a fresh post-migration backup; it does not defer this pre-activation gate.
    Pause new wallet admission where applicable and reconcile in-flight batches.
    Stop and independently verify all database writers and payout-capable processes
    are stopped before migration or activation. Take a fresh

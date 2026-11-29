@@ -44,11 +44,69 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
     [InlineData("-connect=127.0.0.1")]
     [InlineData("-addnode=localhost")]
     [InlineData("-regtest.seednode=localhost")]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("=1")]
+    [InlineData("-dnsseed")]
+    [InlineData("-forcednsseed")]
+    [InlineData("-noconnect")]
+    [InlineData("--dnsseed=1")]
     public async Task SingleNodeFixture_RefusesPeerOverridesBeforeLaunch(string option)
     {
         var ex = await Assert.ThrowsAsync<ArgumentException>(() =>
             BitcoinCoreRegtestNode.StartAsync(true, "must-not-launch", new[] { option }));
         Assert.Equal("extraArguments", ex.ParamName);
+    }
+
+    [BitcoinCoreIntegrationFact]
+    public Task SingleNodeCore_DisablesPeerDiscoveryAcrossGracefulRestart() =>
+        AssertSingleNodeIsolationAsync(null);
+
+    internal static async Task AssertSingleNodeIsolationAsync(string binary)
+    {
+        // The daemon echoing an allowed identification option proves it survived
+        // validation, process launch and restart. Don't launch a missing executable.
+        const string comment = "MiningcoreIsolationTest";
+        await using var node = await BitcoinCoreRegtestNode.StartAsync(true, binary,
+            new[] { $"-uacomment={comment}" }, initialBlocks: 0);
+        var log = Path.Combine(node.DataDirectory, "regtest", "debug.log");
+        for(var launch = 1; launch <= 2; launch++)
+        {
+            if(launch == 2) await node.RestartAsync();
+            Assert.Contains(comment, (await node.RootRpcAsync("getnetworkinfo"))["subversion"].Value<string>());
+            Assert.Empty((JArray) await node.RootRpcAsync("getpeerinfo"));
+            // An empty peer list alone would also pass during a pending DNS lookup.
+            Assert.Equal(launch, CountDisabledSeedStarts(log));
+        }
+    }
+
+    private static int CountDisabledSeedStarts(string log)
+    {
+        using var stream = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream);
+        var count = 0;
+        while(reader.ReadLine() is { } line)
+        {
+            Assert.False(line.Contains("Adding fixed seeds", StringComparison.OrdinalIgnoreCase),
+                "Single-node regtest unexpectedly attempted fixed seed discovery");
+            if(line.Contains("DNS seeding disabled", StringComparison.Ordinal)) count++;
+        }
+        return count;
+    }
+
+    [Fact]
+    public void SingleNodeFixture_ReadsSeedDiagnosticsWhileWriterIsOpen()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Truncate, FileAccess.Write, FileShare.Read);
+            using var writer = new StreamWriter(stream);
+            writer.WriteLine("DNS seeding disabled");
+            writer.Flush();
+            Assert.Equal(1, CountDisabledSeedStarts(path));
+        }
+        finally { File.Delete(path); }
     }
 
     [BitcoinCoreIntegrationFact]

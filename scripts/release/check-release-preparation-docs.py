@@ -23,22 +23,26 @@ def prose(text):
     return ' '.join(re.sub(r'^> ?', '', text, flags=re.MULTILINE).split())
 
 
-def headings(text):
-    """Read ATX and setext headings, ignoring fenced and indented examples."""
+def outside_fences(text):
+    """Keep real Markdown lines; fenced examples are paragraph boundaries."""
     fence = None
-    paragraph = []
     for line in text.splitlines():
         marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line)
         if marker:
-            paragraph = []
             delimiter, trailing = marker.groups()
             if fence is None:
                 fence = (delimiter[0], len(delimiter))
             elif delimiter[0] == fence[0] and len(delimiter) >= fence[1] and not trailing.strip():
                 fence = None
-            continue
-        if fence is not None:
-            continue
+            yield ''
+        elif fence is None:
+            yield line
+
+
+def headings(text):
+    """Read ATX and setext headings, ignoring fenced and indented examples."""
+    paragraph = []
+    for line in outside_fences(text):
         underline = re.fullmatch(r' {0,3}(=+|-+)[ \t]*', line)
         if underline:
             if paragraph:
@@ -89,7 +93,9 @@ def validate(documents, baseline):
         route = re.escape(prefix + 'upgrade-v0.4.0-rc.3.md')
         require(re.search(r'\]\(' + route + r'(?:#[\w-]+)?\)', documents[name]), f'{name}: missing current upgrade link')
     guide = documents['docs/upgrade-v0.4.0-rc.3.md']
-    sections = re.split(r'^## (.+)$', guide, flags=re.MULTILINE)
+    sections = re.split(r'^ {0,3}##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$', '\n'.join(outside_fences(guide)), flags=re.MULTILINE)
+    names = sections[1::2]
+    require(len(names) == len(set(names)), 'Duplicate RC.3 guide section')
     parts = dict(zip(sections[1::2], sections[2::2]))
     matrix = parts.get('Pick the right database path', '')
     for label, instructions in {
@@ -108,7 +114,8 @@ def validate(documents, baseline):
             'dependency-security.md#published-dependency-and-runtime-acceptance', 'persistence.postgres.enableLegacyTimestamps',
             'true for legacy timestamp without time zone, false for timestamptz.', 'postgres-tls.md',
             'matching random keys of at least 32 characters on both endpoints.', 'Verify native hash support on the target host'),
-        'Stage and cut over': ('Stop and independently verify all database writers and payout-capable processes are stopped',
+        'Stage and cut over': ('Complete cross-cluster release acceptance before first production activation.',
+            'Stop and independently verify all database writers and payout-capable processes are stopped',
             'Never run old and new payout owners together.', 'Deploy the same validated binary to all participating nodes while stopped.'),
         'Soak checklist before stable': ('Start a new observation window **when RC.3 is deployed**, not when RC.2 was installed.',
             'Review at **72 hours** and again at **seven days**.', 'Restore a **post-migration backup** on a separately administered staging PostgreSQL cluster.',

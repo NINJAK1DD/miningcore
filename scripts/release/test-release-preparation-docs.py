@@ -100,6 +100,7 @@ class ReleasePreparationTests(unittest.TestCase):
                          ('Verify both .NET and ASP.NET Core', 'Verify either .NET or ASP.NET Core'),
                          ('true for legacy timestamp', 'false for legacy timestamp'),
                          ('at least 32 characters', 'at most 32 characters'),
+                         ('before first production activation', 'during the later soak'),
                          ('Stop and independently verify', 'Assume'), ('Never run old and new', 'Run old and new'),
                          ('all participating nodes while stopped', 'participating nodes as they restart'),
                          ('when RC.3 is deployed', 'when RC.2 is deployed'),
@@ -111,6 +112,20 @@ class ReleasePreparationTests(unittest.TestCase):
                          ('stable aliases did not move', 'stable aliases moved')]:
             with self.subTest(instruction=old):
                 self.mutation('docs/upgrade-v0.4.0-rc.3.md', old, new)
+
+    def test_rc3_duplicate_section_rejected_even_if_last_copy_is_valid(self):
+        self.mutation('docs/upgrade-v0.4.0-rc.3.md', '## Stage and cut over',
+                      '## Stage and cut over ##\nDo not follow this example.\n\n## Stage and cut over')
+
+    def test_rc3_fenced_examples_neither_define_sections_nor_satisfy_instructions(self):
+        name = 'docs/upgrade-v0.4.0-rc.3.md'
+        clause = 'Complete cross-cluster release acceptance before first production activation.'
+        for marker in ('```', '~~~~'):
+            with self.subTest(marker=marker):
+                documents = self.original.copy()
+                documents[name] += f'\n{marker}md\n## Stage and cut over\n{clause}\n{marker}\n'
+                self.assertEqual([], guard.validate(documents, self.baseline))
+                self.mutation(name, clause, f'\n{marker}md\n{clause}\n{marker}\n')
 
     def test_rc3_database_instructions_cannot_move_to_another_row(self):
         name = 'docs/upgrade-v0.4.0-rc.3.md'
