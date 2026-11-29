@@ -2690,9 +2690,10 @@ Release candidates are for controlled validation, not the default production ins
 
 The setup block below is for a new container installation only. It downloads a configuration
 and creates an administrative token. Existing operators must not run it over their configuration
-or environment file. For RC.2 follow the [coordinated rollout](upgrade-v0.4.0-rc.2.md);
+or environment file. For RC.3 follow the [candidate cutover](upgrade-v0.4.0-rc.3.md#stage-and-cut-over);
+for RC.2 follow the [coordinated rollout](upgrade-v0.4.0-rc.2.md);
 for RC.1 use its [container upgrade path](upgrade-v0.4.0-rc.1.md#container-upgrades).
-Retain mounts, credentials and persistent state in either case.
+Retain mounts, credentials and persistent state in every case.
 
 ```console
 export MININGCORE_VERSION=v0.3.0  # Replace with the published release you selected.

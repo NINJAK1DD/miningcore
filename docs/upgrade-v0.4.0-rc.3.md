@@ -68,7 +68,8 @@ private or aggregated; green CI and elapsed time alone are not acceptance.
   restore. Preserve evidence and reconcile before rollback. A behavior-changing
   fix needs a fresh targeted soak; do not mark these gates complete from PR CI.
 
-For release qualification, run the [documented lab](../scripts/test-lab/README.md)
+For release qualification, use `scripts/test-lab/README.md` from a source checkout
+of the selected commit (the lab is not shipped in the archive). Run the suite
 with disposable PostgreSQL, BTC/LTC/DOGE and the checksum-pinned Knots regtest.
 Record the tested commit, failures and skips; repeat against the selected merge
 commit before tagging. Verify package identities and stable aliases separately
