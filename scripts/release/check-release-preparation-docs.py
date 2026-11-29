@@ -23,10 +23,27 @@ def prose(text):
     return ' '.join(re.sub(r'^> ?', '', text, flags=re.MULTILINE).split())
 
 
-def outside_fences(text):
-    """Keep real Markdown lines; fenced examples are paragraph boundaries."""
+def outside_fences(text, *, operator_prose=False):
+    """Keep Markdown lines outside examples; RC.3 gate text must also be visible."""
     fence = None
+    comment = False
     for line in text.splitlines():
+        if operator_prose and fence is None:
+            # Contract instructions in this guide use at most three columns of
+            # indentation. Never credit a four-column or tab-indented example.
+            if not comment and line.expandtabs(4).startswith('    '):
+                yield ''
+                continue
+            visible = ''
+            while line:
+                if comment:
+                    _, end, line = line.partition('-->')
+                    comment = not end
+                else:
+                    before, start, line = line.partition('<!--')
+                    visible += before
+                    comment = bool(start)
+            line = visible
         marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line)
         if marker:
             delimiter, trailing = marker.groups()
@@ -93,7 +110,7 @@ def validate(documents, baseline):
         route = re.escape(prefix + 'upgrade-v0.4.0-rc.3.md')
         require(re.search(r'\]\(' + route + r'(?:#[\w-]+)?\)', documents[name]), f'{name}: missing current upgrade link')
     guide = documents['docs/upgrade-v0.4.0-rc.3.md']
-    sections = re.split(r'^ {0,3}##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$', '\n'.join(outside_fences(guide)), flags=re.MULTILINE)
+    sections = re.split(r'^ {0,3}##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$', '\n'.join(outside_fences(guide, operator_prose=True)), flags=re.MULTILINE)
     names = sections[1::2]
     require(len(names) == len(set(names)), 'Duplicate RC.3 guide section')
     parts = dict(zip(sections[1::2], sections[2::2]))

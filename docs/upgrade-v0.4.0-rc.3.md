@@ -91,6 +91,10 @@ private or aggregated; green CI and elapsed time alone are not acceptance.
   See [Stratum admission](stratum-connection-admission.md#after-a-miner-closes-its-sending-side).
 - [ ] Reconcile wallet history, outstanding batches, shares and any block or
   payment for each pool. Distinguish no-work cycles from actual settlement.
+  A receipt can commit before its wallet-control batch closes. Check whether
+  that same batch completes normally; investigate persistent outstanding batches
+  using the [wallet reconciliation procedure](emergency-wallet-stop.md). A
+  receipt alone is not a reason to replay a send or mark a batch reconciled.
   If no eligible SOLO block occurs, record that limitation and exercise settlement
   on an isolated private chain; never manufacture a production payout or replay
   a share because its acknowledgement was lost.

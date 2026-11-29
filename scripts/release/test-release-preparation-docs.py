@@ -130,6 +130,16 @@ class ReleasePreparationTests(unittest.TestCase):
                 self.assertEqual([], guard.validate(documents, self.baseline))
                 self.mutation(name, clause, f'\n{marker}md\n{clause}\n{marker}\n')
 
+    def test_rc3_hidden_instructions_do_not_count(self):
+        name = 'docs/upgrade-v0.4.0-rc.3.md'
+        clause = 'Complete cross-cluster release acceptance before first production activation.'
+        for hidden in (f'<!-- {clause} -->', f'<!--\n{clause}\n-->', f'\n\n    {clause}\n', f'\n\n\t{clause}\n'):
+            with self.subTest(hidden=hidden):
+                self.mutation(name, clause, hidden)
+        documents = self.original.copy()
+        documents[name] += '\n<!--\n## Stage and cut over\n-->\n'
+        self.assertEqual([], guard.validate(documents, self.baseline))
+
     def test_rc3_database_instructions_cannot_move_to_another_row(self):
         name = 'docs/upgrade-v0.4.0-rc.3.md'
         rows = [line.split(' | ') for line in self.original[name].splitlines()

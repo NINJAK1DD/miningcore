@@ -67,19 +67,43 @@ public partial class WalletPayoutControlIntegrationTests
         await db.SetPaused(false);
         // Receipts commit in the handler. The admitting session closes the control
         // batch only after the handler returns to the manager, in a separate transaction.
-        await Until(async () => (await restart.State())["walletReturned"].Value<bool>());
+        await Until(async ct => (await restart.State(ct))["walletReturned"].Value<bool>());
         await AssertWalletReceipts(db, wallet, 2);
         var open = await db.Admin.QuerySingleAsync<Guid>(
             "SELECT batch_id FROM miningcore_payout_control.batches WHERE completed IS NULL");
         await restart.ReleaseHandler();
-        await Until(async () => await db.Admin.ExecuteScalarAsync<bool>(
+        await Until(ct => db.Admin.ExecuteScalarAsync<bool>(new CommandDefinition(
             "SELECT EXISTS (SELECT FROM miningcore_payout_control.batches WHERE batch_id=@open AND completed IS NOT NULL AND resolution='completed')",
-            new { open }), seconds: 45, timeoutMessage: "Restarted payout owner did not normally complete the observed batch.");
+            new { open }, cancellationToken: ct)), seconds: 45, timeoutMessage: "Restarted payout owner did not normally complete the observed batch.");
+        await AssertCycles(restart, (await restart.State())["cycles"].Value<int>() + 3);
+        await restart.Stop();
+        Assert.Null(await db.Admin.ExecuteScalarAsync<Guid?>("SELECT owner_id FROM payout_manager_ownership"));
+        Assert.Equal(0m, await db.Admin.ExecuteScalarAsync<decimal>("SELECT coalesce(sum(amount),0) FROM balances"));
         Assert.Equal(0, (await db.State()).OutstandingBatches);
         Assert.Equal(2, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches"));
         await AssertWalletReceipts(db, wallet, 2);
         output.WriteLine("Two wallet receipts were visible while one control batch was open; that same batch completed normally without reconciliation or another send.");
         output.WriteLine("Three separate service processes shared one runtime login/database/wallet; local pause, global pause, exclusive ownership and restart verified.");
+    }
+
+    [WalletControlFact]
+    public async Task ObserverStop_ClosesHeldBatchAndReleasesOwnership()
+    {
+        await using var db = await Database.Create();
+        await using var wallet = await Node.StartAsync(true);
+        var cluster = TopologyConfig(wallet, await wallet.GetNewAddressAsync(), false);
+        await db.Admin.ExecuteAsync("INSERT INTO balances(poolid,address,amount,created,updated) VALUES(@pool,@address,1,now(),now())",
+            new { pool = cluster.Pools[0].Id, address = cluster.Pools[0].Address });
+        await db.SetPaused(false);
+        await using var observer = await TopologyProcess.Start(db, cluster, mode: "payout-topology-observe-wallet-return");
+        await Until(async ct => (await observer.State(ct))["walletReturned"].Value<bool>());
+        var batch = await db.Admin.QuerySingleAsync<Guid>("SELECT batch_id FROM miningcore_payout_control.batches WHERE completed IS NULL");
+        await observer.Stop(); // Deliberately no release-handler command.
+        Assert.Equal("completed", await db.Admin.QuerySingleAsync<string>(
+            "SELECT resolution FROM miningcore_payout_control.batches WHERE batch_id=@batch AND completed IS NOT NULL", new { batch }));
+        Assert.Null(await db.Admin.ExecuteScalarAsync<Guid?>("SELECT owner_id FROM payout_manager_ownership"));
+        Assert.Equal(0, (await db.State()).OutstandingBatches);
+        await AssertWalletReceipts(db, wallet, 1);
     }
 
     [WalletControlFact]
@@ -197,17 +221,43 @@ public partial class WalletPayoutControlIntegrationTests
 
     private static Task<int> PaymentCount(Database db) => db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM payments");
     private static Task<int> PendingCount(Database db) => db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE status='pending'");
-    private static async Task Until(Func<Task<bool>> condition, int seconds = 180, string timeoutMessage = null)
+    private static Task Until(Func<Task<bool>> condition, int seconds = 180) => Until(_ => condition(), seconds);
+
+    private static async Task Until(Func<CancellationToken, Task<bool>> condition, int seconds = 180, string timeoutMessage = null)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
-        try { while(!await condition()) await Task.Delay(100, deadline.Token); }
+        try { await PollUntil(condition, deadline.Token); }
         catch(OperationCanceledException) when(deadline.IsCancellationRequested && timeoutMessage != null)
         {
             throw new TimeoutException(timeoutMessage);
         }
     }
+    private static async Task PollUntil(Func<CancellationToken, Task<bool>> condition, CancellationToken ct)
+    {
+        while(true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var satisfied = await condition(ct);
+            ct.ThrowIfCancellationRequested(); // A late success is still a timeout.
+            if(satisfied) return;
+            await Task.Delay(100, ct);
+        }
+    }
+
+    [Fact]
+    public async Task PollUntil_RejectsSuccessAfterCancellation()
+    {
+        using var deadline = new CancellationTokenSource();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PollUntil(ct =>
+        {
+            Assert.Equal(deadline.Token, ct);
+            deadline.Cancel();
+            return Task.FromResult(true);
+        }, deadline.Token));
+    }
+
     private static Task AssertCycles(TopologyProcess process, int count) =>
-        Until(async () => (await process.State())["cycles"].Value<int>() >= count);
+        Until(async ct => (await process.State(ct))["cycles"].Value<int>() >= count);
 
     private static async Task SeedBlocks(Database db, Node wallet, PoolConfig pool, int count)
     {
@@ -272,18 +322,19 @@ public partial class WalletPayoutControlIntegrationTests
             }
             catch { await child.DisposeAsync(); throw; }
         }
-        private async Task<string> Read()
+        private async Task<string> Read(CancellationToken ct = default)
         {
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(45));
             while(await process.StandardOutput.ReadLineAsync(deadline.Token) is { } line)
                 if(line.StartsWith("LAB ", StringComparison.Ordinal)) return line[4..];
             throw new InvalidOperationException("Lab node exited: " + await errors);
         }
-        public async Task<JObject> State()
+        public async Task<JObject> State(CancellationToken ct = default)
         {
-            await process.StandardInput.WriteLineAsync("state");
-            await process.StandardInput.FlushAsync();
-            return JObject.Parse(await Read());
+            await process.StandardInput.WriteLineAsync("state".AsMemory(), ct);
+            await process.StandardInput.FlushAsync(ct);
+            return JObject.Parse(await Read(ct));
         }
         public async Task ReleaseHandler()
         {

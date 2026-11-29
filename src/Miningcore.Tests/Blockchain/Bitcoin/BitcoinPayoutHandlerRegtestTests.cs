@@ -73,6 +73,8 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
         for(var launch = 1; launch <= 2; launch++)
         {
             if(launch == 2) await node.RestartAsync();
+            foreach(var flag in new[] { "-connect=0", "-dnsseed=0", "-fixedseeds=0" })
+                Assert.True(node.HasLaunchArgument(flag), $"Missing regtest isolation flag: {flag}");
             Assert.Contains(comment, (await node.RootRpcAsync("getnetworkinfo"))["subversion"].Value<string>());
             Assert.Empty((JArray) await node.RootRpcAsync("getpeerinfo"));
             // An empty peer list alone would also pass during a pending DNS lookup.
@@ -369,6 +371,7 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
         }
 
         public string DataDirectory { get; }
+        internal bool HasLaunchArgument(string argument) => process.StartInfo.ArgumentList.Contains(argument);
         public int RpcPort { get; }
 
         public DaemonEndpointConfig WalletEndpoint => new()

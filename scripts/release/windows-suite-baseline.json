@@ -4,6 +4,11 @@
   "minimum_total": 6284,
   "required_passes": [
     {
+      "class": "Miningcore.Tests.Blockchain.Bitcoin.BitcoinPayoutHandlerRegtestTests",
+      "method": "SingleNodeFixture_ReadsSeedDiagnosticsWhileWriterIsOpen",
+      "case": "SingleNodeFixture_ReadsSeedDiagnosticsWhileWriterIsOpen"
+    },
+    {
       "class": "Miningcore.Tests.Blockchain.Pearl.PearlConsensusTests",
       "method": "CompleteBlockMatchesOfficialPythonGatewayAndNodeIncludingCompactSizeBoundaries",
       "case": "CompleteBlockMatchesOfficialPythonGatewayAndNodeIncludingCompactSizeBoundaries"
@@ -1369,6 +1374,11 @@
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "MixedLocalPauseProcesses_ShareWalletAndDatabaseWithoutSharingOwnership",
       "case": "MixedLocalPauseProcesses_ShareWalletAndDatabaseWithoutSharingOwnership"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "ObserverStop_ClosesHeldBatchAndReleasesOwnership",
+      "case": "ObserverStop_ClosesHeldBatchAndReleasesOwnership"
     },
     {
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
