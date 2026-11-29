@@ -146,6 +146,7 @@ public partial class StratumDiagnosticTests
         public override long Length => throw new NotSupportedException();
         public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
         public override void Flush() => wire?.Flush();
+        public override Task FlushAsync(CancellationToken ct) => (wire ?? Stream.Null).FlushAsync(ct);
         public override void Write(byte[] b, int i, int n) => throw new NotSupportedException();
         public override int Read(byte[] b, int i, int n) => throw new NotSupportedException();
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();

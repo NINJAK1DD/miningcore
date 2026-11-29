@@ -138,6 +138,19 @@ public class StratumConnectionTests : TestBase
                 new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(line)));
     }
 
+    [Fact]
+    public async Task DisconnectDuringStartup_DoesNotAdmitParsedRequest()
+    {
+        var connection = new StratumConnection(logger, rmsm, clock, ConnectionId, false);
+        var wrapper = new PrivateObject(connection);
+        wrapper.SetField("finishStartup", (Action) (() => Assert.True(connection.TryBeginDisconnect())));
+        Func<StratumConnection, JsonRpcRequest, CancellationToken, Task> handler =
+            (_, _, _) => throw new InvalidOperationException("Unexpected handler after disconnect");
+        await (Task) wrapper.Invoke(ProcessRequestAsyncMethod, CancellationToken.None, handler,
+            new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes("{\"id\":1,\"method\":\"ping\"}")));
+        Assert.True(connection.IsDisconnectRequested);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

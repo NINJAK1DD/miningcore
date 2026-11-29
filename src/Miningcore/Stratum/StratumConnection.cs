@@ -124,6 +124,7 @@ public class StratumConnection
 
     internal bool IsDisconnectRequested => Volatile.Read(ref disconnectRequested) != 0;
     internal bool IsTransportStopping => Volatile.Read(ref transportStopping) != 0;
+    private bool IsRequestProcessingStopping => IsTransportStopping || IsDisconnectRequested;
     internal bool TryBeginDisconnect() => Interlocked.Exchange(ref disconnectRequested, 1) == 0;
     // Stop outbound admission without changing transport cancellation state.
     // Dispatch owns teardown; publication tests can exercise a declined enqueue
@@ -663,7 +664,7 @@ public class StratumConnection
                 SequencePosition? position;
                 do
                 {
-                    if(IsDisconnectRequested || IsTransportStopping)
+                    if(IsRequestProcessingStopping)
                         return;
 
                     // Scan buffer for line terminator
@@ -831,7 +832,7 @@ public class StratumConnection
         Func<StratumConnection, JsonRpcRequest, CancellationToken, Task> onRequestAsync,
         ReadOnlySequence<byte> lineBuffer, ShareReceipt receipt)
     {
-        if(IsTransportStopping || IsDisconnectRequested)
+        if(IsRequestProcessingStopping)
             return;
         inputPolicy.ValidateJson(lineBuffer);
         await using var stream = rmsm.GetStream(nameof(StratumConnection), lineBuffer.ToSpan()) as RecyclableMemoryStream;
@@ -842,12 +843,11 @@ public class StratumConnection
         if(request == null)
             throw new JsonException("Unable to deserialize request");
 
-        // Parsing can race teardown. Check again before completing startup or
-        // handing the request to a handler; the early check is only a fast path.
-        if(IsTransportStopping || IsDisconnectRequested)
-            return;
         if(finishStartup != null)
         {
+            // Parsing can race teardown. Don't complete startup for a stopped request.
+            if(IsRequestProcessingStopping)
+                return;
             ct.ThrowIfCancellationRequested();
             finishStartup();
             finishStartup = null;
@@ -855,7 +855,7 @@ public class StratumConnection
 
         // Admission point for this line. A handler admitted before stopping
         // retains its receipt; parsing a buffered line does not confer ownership.
-        if(IsTransportStopping || IsDisconnectRequested)
+        if(IsRequestProcessingStopping)
             return;
         using(context?.UseShareReceipt(receipt))
             await onRequestAsync(this, request, ct);
