@@ -127,7 +127,9 @@ public partial class StratumDiagnosticTests
                     await release.WaitAsync(Deadline);
                     throw new IOException("controlled copy failure");
                 }
-                var write = wire.WriteAsync(bytes, ct);
+                // Isolate the actual socket abort from ordinary sender cancellation.
+                // The fixture owns and closes this loopback socket even on failure.
+                var write = wire.WriteAsync(bytes, CancellationToken.None);
                 if(!write.IsCompleted) writing.TrySetResult();
                 await write;
             }
@@ -180,7 +182,6 @@ public partial class StratumDiagnosticTests
         CopyProbe copy = null;
         int timeouts = 0;
         bool real = stage == "socket";
-        using var resumeCancel = new ManualResetEventSlim();
         StratumConnection connection = null;
         var server = new DiagnosticServer(container, Substitute.For<IMessageBus>(), logs.Logger)
         {
@@ -196,8 +197,6 @@ public partial class StratumDiagnosticTests
                 using var registration = ct.Register(() =>
                 {
                     stopping.TrySetResult();
-                    // Hold propagation to the sender until the socket close wins.
-                    if(real) resumeCancel.Wait(Deadline);
                     if(handlerFault && clock.IsArmed) throw new FormatException("callback failure");
                 });
                 await c.NotifyAsync("ping", real ? new string('x', 512 * 1024) : "ok");
@@ -234,7 +233,7 @@ public partial class StratumDiagnosticTests
             Assert.Equal(1, server.ConnectionCount);
             Assert.False(tcp.Dispatch.IsCompleted);
         }
-        finally { resumeCancel.Set(); release.TrySetResult(); await tcp.Dispatch.WaitAsync(Deadline); }
+        finally { release.TrySetResult(); await tcp.Dispatch.WaitAsync(Deadline); }
         Assert.Equal(handlerFault ? 1 : 0, server.Errors);
         Assert.Equal(handlerFault ? 0 : 1, server.Completions);
         Assert.Equal(handlerFault ? StratumConnectionCompletionReason.Unknown :
