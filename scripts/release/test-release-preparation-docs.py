@@ -69,9 +69,10 @@ class ReleasePreparationTests(unittest.TestCase):
             with self.subTest(term=term):
                 self.mutation(guide, term, 'OMITTED')
 
-    def test_rc2_routes_and_preparation_anchors(self):
+    def test_candidate_routes_and_preparation_anchors(self):
         self.mutation('docs/database.md', '`export MININGCORE_VERSION=v0.4.0-rc.2`', '`use dev`')
-        for name in ('README.md', 'docs/releases.md', 'docs/database.md'):
+        for name in ('README.md', 'docs/releases.md', 'docs/database.md', 'docs/README.md',
+                     'docs/configuration.md', 'docs/operations.md', 'docs/troubleshooting.md', 'scripts/test-lab/README.md'):
             documents = self.original.copy()
             documents[name] = documents[name].replace('upgrade-v0.4.0-rc.3.md', 'missing.md')
             self.assertTrue(guard.validate(documents, self.baseline), name)
@@ -79,11 +80,49 @@ class ReleasePreparationTests(unittest.TestCase):
                       'upcoming-v040-rc2', 'unreleased-after-v040-rc1-guided-payout-recovery-and-timestamp-setup'):
             self.mutation('docs/releases.md', f'id="{alias}"', 'id="missing"')
 
+    def test_rc3_historical_aliases_are_unique_and_attached_to_correct_headings(self):
+        for slug, title in [('restricted-postgresql-operator-provisioning', 'Restricted PostgreSQL operator provisioning'),
+                            ('stratum-idle-worker-diagnostics', 'Stratum idle-worker diagnostics'),
+                            ('stratum-peer-shutdown', 'Stratum peer shutdown')]:
+            alias = f'<a id="unreleased-after-v040-rc2-{slug}"></a>'
+            heading = f'## v0.4.0-rc.3: {title}'
+            for old, new in [(alias, ''), (alias, alias + '\n' + alias),
+                             (heading, '## v0.4.0-rc.3: another topic'), (heading, heading.replace('rc.3', 'rc.2'))]:
+                with self.subTest(slug=slug, mutation=new):
+                    self.mutation('docs/releases.md', old, new)
+
     def test_rc3_soak_and_database_boundaries(self):
-        for term in ('No new database migration from RC.2', 'operator-schema-privileges.md',
-                     '72 hours', 'seven days', 'post-migration backup', 'checksum-pinned Knots regtest'):
-            with self.subTest(term=term):
-                self.mutation('docs/upgrade-v0.4.0-rc.3.md', term, 'OMITTED')
+        # Keep the nouns in place while weakening the corresponding instruction.
+        for old, new in [('Do not rerun', 'Rerun'), ('Preserve protocol-2', 'Reset protocol-2'),
+                         ("Import **RC.3's** `createdb.sql` once", "Replay **RC.3's** `createdb.sql`"),
+                         ('also require separate administrator', 'may omit separate administrator'),
+                         ('pre-RC.2 interim build', 'any dev build'), ('operator-schema-privileges.md', 'missing.md'),
+                         ('Verify both .NET and ASP.NET Core', 'Verify either .NET or ASP.NET Core'),
+                         ('true for legacy timestamp', 'false for legacy timestamp'),
+                         ('at least 32 characters', 'at most 32 characters'),
+                         ('Stop and independently verify', 'Assume'), ('Never run old and new', 'Run old and new'),
+                         ('all participating nodes while stopped', 'participating nodes as they restart'),
+                         ('when RC.3 is deployed', 'when RC.2 is deployed'),
+                         ('at **72 hours**', 'optionally at **72 hours**'), ('again at **seven days**', 'optionally at **seven days**'),
+                         ('Restore a **post-migration backup**', 'Take a **post-migration backup**'),
+                         ('separately administered staging', 'same staging'), ('database.md#cross-cluster-release-acceptance', 'database.md'),
+                         ('and the checksum-pinned Knots regtest', 'without the checksum-pinned Knots regtest'),
+                         ('repeat against the selected merge', 'skip testing the selected merge'),
+                         ('stable aliases did not move', 'stable aliases moved')]:
+            with self.subTest(instruction=old):
+                self.mutation('docs/upgrade-v0.4.0-rc.3.md', old, new)
+
+    def test_rc3_database_instructions_cannot_move_to_another_row(self):
+        name = 'docs/upgrade-v0.4.0-rc.3.md'
+        rows = [line.split(' | ') for line in self.original[name].splitlines()
+                if line.startswith(('| Working RC.2', '| Fresh database', '| RC.1, v0.3.0'))]
+        self.assertEqual(3, len(rows))
+        for i, (label, instruction) in enumerate(rows):
+            other, other_instruction = rows[(i + 1) % len(rows)]
+            documents = self.original.copy()
+            documents[name] = documents[name].replace(label + ' | ' + instruction, label + ' | ' + other_instruction)
+            documents[name] = documents[name].replace(other + ' | ' + other_instruction, other + ' | ' + instruction)
+            self.assertTrue(guard.validate(documents, self.baseline), label)
 
     def test_shell_matrix_preflight(self):
         for shell in ('bash', 'dash', 'zsh'):

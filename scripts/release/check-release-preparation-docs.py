@@ -9,9 +9,11 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = ROOT / 'scripts/release/fixtures/v0.4.0-rc.1-legacy-release-anchors.txt'
-DOCUMENTS = ('README.md', 'docs/releases.md', 'docs/database.md',
+RC3_ROUTES = ('README.md', 'docs/README.md', 'docs/releases.md', 'docs/database.md',
+              'docs/configuration.md', 'docs/operations.md', 'docs/troubleshooting.md', 'scripts/test-lab/README.md')
+DOCUMENTS = RC3_ROUTES + (
              'docs/upgrade-v0.4.0-rc.1.md', 'docs/bitcoin-minimum-difficulty.md',
-             'docs/pps-arithmetic-migration.md', 'docs/troubleshooting.md',
+             'docs/pps-arithmetic-migration.md',
              'docs/upgrade-v0.4.0-rc.2.md', 'docs/upgrade-v0.4.0-rc.3.md')
 STABLE_BOUNDARY = 'The latest stable baseline remains v0.3.0 until a newer stable release is published.'
 NO_SQL = 'No new SQL solely for this upgrade when the v0.3.0 prerequisites are installed.'
@@ -82,12 +84,40 @@ def validate(documents, baseline):
         require(STABLE_BOUNDARY in prose(documents[name]), f'{name}: missing stable baseline')
 
     release = documents['docs/releases.md']
-    for name in ('README.md', 'docs/releases.md', 'docs/database.md'):
-        require('upgrade-v0.4.0-rc.3.md' in documents[name], f'{name}: missing current upgrade route')
-    rc3 = prose(documents['docs/upgrade-v0.4.0-rc.3.md'])
-    for boundary in ('No new database migration from RC.2', 'operator-schema-privileges.md',
-                     '72 hours', 'seven days', 'post-migration backup', 'checksum-pinned Knots regtest'):
-        require(boundary in rc3, f'RC.3 upgrade or soak boundary missing: {boundary}')
+    for name in RC3_ROUTES:
+        prefix = {'README.md': 'docs/', 'scripts/test-lab/README.md': '../../docs/'}.get(name, '')
+        route = re.escape(prefix + 'upgrade-v0.4.0-rc.3.md')
+        require(re.search(r'\]\(' + route + r'(?:#[\w-]+)?\)', documents[name]), f'{name}: missing current upgrade link')
+    guide = documents['docs/upgrade-v0.4.0-rc.3.md']
+    sections = re.split(r'^## (.+)$', guide, flags=re.MULTILINE)
+    parts = dict(zip(sections[1::2], sections[2::2]))
+    matrix = parts.get('Pick the right database path', '')
+    for label, instructions in {
+        'Working RC.2 or post-RC.2 dev build with verified RC.2 schema': (
+            'No new database migration from RC.2', 'Do not rerun `createdb.sql`, replay earlier migrations or reinstall wallet control.',
+            'Preserve protocol-2 state, role identities, journals and receipts.'),
+        'Fresh database': ("Import **RC.3's** `createdb.sql` once.", 'Wallet payout managers also require separate administrator provisioning;'),
+        'RC.1, v0.3.0, older or pre-RC.2 interim build': ('upgrade-v0.4.0-rc.2.md#database-preparation',
+            'Read RC.2 artifact instructions there as referring to RC.3 files.', 'Do not use the RC.1-only activation block.'),
+    }.items():
+        rows = [line for line in matrix.splitlines() if line.startswith(f'| {label} |')]
+        require(len(rows) == 1 and all(term in rows[0] for term in instructions), f'Invalid RC.3 database route: {label}')
+    for section, clauses in {
+        'Pick the right database path': ('operator-schema-privileges.md',),
+        'Inherited RC.2 prerequisites': ('Verify both .NET and ASP.NET Core 10.0.15 or later within .NET 10',
+            'dependency-security.md#published-dependency-and-runtime-acceptance', 'persistence.postgres.enableLegacyTimestamps',
+            'true for legacy timestamp without time zone, false for timestamptz.', 'postgres-tls.md',
+            'matching random keys of at least 32 characters on both endpoints.', 'Verify native hash support on the target host'),
+        'Stage and cut over': ('Stop and independently verify all database writers and payout-capable processes are stopped',
+            'Never run old and new payout owners together.', 'Deploy the same validated binary to all participating nodes while stopped.'),
+        'Soak checklist before stable': ('Start a new observation window **when RC.3 is deployed**, not when RC.2 was installed.',
+            'Review at **72 hours** and again at **seven days**.', 'Restore a **post-migration backup** on a separately administered staging PostgreSQL cluster.',
+            'database.md#cross-cluster-release-acceptance', 'A same-cluster restore is not equivalent.',
+            'Run the suite with disposable PostgreSQL, BTC/LTC/DOGE and the checksum-pinned Knots regtest.',
+            'repeat against the selected merge commit before tagging.', 'confirm that stable aliases did not move.'),
+    }.items():
+        for clause in clauses:
+            require(clause in prose(parts.get(section, '')), f'RC.3 {section}: missing {clause}')
     candidate = documents['docs/upgrade-v0.4.0-rc.2.md']
     for label, instructions in {
         'New empty database': ("Import RC.2's `createdb.sql` once", 'separate administrator installation'),

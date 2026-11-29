@@ -50,6 +50,23 @@ internal sealed class BitcoinBlake2bIntegrationFactAttribute : FactAttribute
 public class BitcoinBlake2bRegtestTests : TestBase
 {
     [BitcoinBlake2bIntegrationFact]
+    public async Task SingleNodeKnots_DisablesPeerDiscoveryAcrossGracefulRestart()
+    {
+        await using var node = await BitcoinPayoutHandlerRegtestTests.BitcoinCoreRegtestNode.StartAsync(
+            true, Environment.GetEnvironmentVariable(BitcoinBlake2bIntegrationFactAttribute.BinaryEnvironmentVariable),
+            initialBlocks: 0);
+        var log = Path.Combine(node.DataDirectory, "regtest", "debug.log");
+        for(var launch = 1; launch <= 2; launch++)
+        {
+            if(launch == 2) await node.RestartAsync();
+            Assert.Empty((JArray) await node.RootRpcAsync("getpeerinfo"));
+            // An empty peer list alone would also pass during a pending DNS lookup.
+            Assert.Equal(launch, File.ReadLines(log).Count(line =>
+                line.Contains("DNS seeding disabled", StringComparison.Ordinal)));
+        }
+    }
+
+    [BitcoinBlake2bIntegrationFact]
     public Task HeaderV2_AllPayoutSchemes_SubmitAcceptedCustodialBlocks() => ExerciseAsync(false);
 
     [BitcoinBlake2bLedgerIntegrationFact]

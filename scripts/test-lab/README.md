@@ -620,11 +620,11 @@ the audit receipt remains visible during recovery and the service console settin
 before normal startup continues.
 
 The automated restore drill uses two databases within one disposable cluster. Before production
-RC.2 deployment, also complete the [cross-cluster acceptance rehearsal](../../docs/database.md#cross-cluster-release-acceptance)
+deployment of RC.2 or later, also complete the [cross-cluster acceptance rehearsal](../../docs/database.md#cross-cluster-release-acceptance)
 between separately administered staging clusters. Record destination role/ACL, authentication and
 service checks there; a passing local drill does not establish those deployment-specific results.
 
-Before promoting the broader RC.3 release, enable the pinned Bitcoin BLAKE2b Knots regtest binary
+For the [RC.3 upgrade and soak checklist](../../docs/upgrade-v0.4.0-rc.3.md), enable the pinned Bitcoin BLAKE2b Knots regtest binary
 with `MININGCORE_TEST_BLAKE2B_BITCOIND` in addition to the three standard daemon variables. Use the
 checksum/version from `.github/workflows/dotnet.yml`, keep it in the isolated lab, and run the full
 suite through `with-postgres.sh`. This includes uncertain wallet submissions, mempool loss,
@@ -636,3 +636,5 @@ automatic peer connections, DNS seeding or fixed seeds. Disabling inbound P2P
 alone does not prevent DNS lookups during these tests: a pending resolver call
 can delay daemon shutdown and mask the restart/reorg being tested. Keep the
 bounded graceful restart; a forced kill is cleanup, not a successful restart.
+Use the pinned lab daemons; older substitutes lacking the fixed-seed switch
+are not qualified and must not be accommodated by dropping the isolation options.

@@ -38,6 +38,19 @@ namespace Miningcore.Tests.Blockchain.Bitcoin;
 [Collection(BitcoinCorePayoutIntegrationCollection.Name)]
 public class BitcoinPayoutHandlerRegtestTests : TestBase
 {
+    [Theory]
+    [InlineData("-dnsseed=1")]
+    [InlineData("-fixedseeds=1")]
+    [InlineData("-connect=127.0.0.1")]
+    [InlineData("-addnode=localhost")]
+    [InlineData("-regtest.seednode=localhost")]
+    public async Task SingleNodeFixture_RefusesPeerOverridesBeforeLaunch(string option)
+    {
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() =>
+            BitcoinCoreRegtestNode.StartAsync(true, "must-not-launch", new[] { option }));
+        Assert.Equal("extraArguments", ex.ParamName);
+    }
+
     [BitcoinCoreIntegrationFact]
     public async Task CustodialCoinbase_WalletMaturityWaitsForConfiguredDepth()
     {
@@ -312,6 +325,18 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
         public static async Task<BitcoinCoreRegtestNode> StartAsync(bool walletBroadcast,
             string binaryOverride = null, string[] extraArguments = null, int initialBlocks = 110)
         {
+            // Only chain, wallet and identification settings used by the fixtures.
+            // Reject other switches before allocating resources, including alternate
+            // spellings and network-specific overrides of the isolation settings.
+            foreach(var arg in extraArguments ?? Array.Empty<string>())
+            {
+                var separator = arg?.IndexOf('=') ?? -1;
+                if(separator < 1 || arg[..separator] is not ("-testactivationheight" or "-blake2b_headline" or
+                    "-testcoinbasematuritylong" or "-testcoinbasematuritylongexpiry" or "-mocktime" or
+                    "-prune" or "-fastprune" or "-persistmempool" or "-uacomment" or "-uaappend"))
+                    throw new ArgumentException("Unsupported single-node regtest option", nameof(extraArguments));
+            }
+
             var binary = binaryOverride ?? Environment.GetEnvironmentVariable(
                 BitcoinCoreIntegrationFactAttribute.BinaryEnvironmentVariable);
             var dataDirectory = Path.Combine(Path.GetTempPath(),
@@ -334,9 +359,9 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
                 "-server=1",
                 "-listen=0",
                 // Single-node regtest: -listen=0 only disables inbound P2P.
-                // A DNS seed lookup can hold up orderly stop/restart while the
-                // resolver times out. Wallet RPC and local mempool stay enabled.
-                "-noconnect",
+                // Even regtest has a dummySeed.invalid. lookup that can hold up
+                // orderly shutdown. Wallet RPC and the local mempool stay enabled.
+                "-connect=0",
                 "-dnsseed=0",
                 "-fixedseeds=0",
                 "-printtoconsole=1",

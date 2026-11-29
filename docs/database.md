@@ -1096,7 +1096,7 @@ Only resume production after normal wallet reconciliation and startup checks suc
 
 #### Cross-cluster release acceptance
 
-Before deploying this feature in RC.2, also rehearse the restore between separately administered
+Before deploying this feature in RC.2 or later, rehearse the restore between separately administered
 PostgreSQL clusters using isolated staging systems that match the intended deployment. The automated
 lab's two disposable databases exercise logical restore within one cluster; that result does not
 verify the destination's independently managed roles, authentication, TLS or service configuration.

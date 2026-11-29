@@ -45,7 +45,9 @@ These commands answer five initial questions:
 
 An active process alone does not prove mining or payouts are healthy.
 
-## When an RC.2 upgrade stops
+<a id="when-an-rc2-upgrade-stops"></a>
+
+## When an RC upgrade stops
 
 For RC.3 use the [upgrade and soak checklist](upgrade-v0.4.0-rc.3.md).
 For RC.2 use the [RC.2 cutover checklist](upgrade-v0.4.0-rc.2.md).

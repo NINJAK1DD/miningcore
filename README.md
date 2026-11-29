@@ -752,9 +752,10 @@ configuration, then run the image. This example uses a fixed Docker bridge gatew
 public API, binds the admin and metrics ports to host loopback, and publishes the merged-mining LTC
 Stratum port. Publish every additional port used by your configuration:
 
-The setup block below is for a new container installation. For RC.3 follow the
-[RC.3 rollout](docs/upgrade-v0.4.0-rc.3.md); for RC.1 follow its
-[container upgrade guide](docs/upgrade-v0.4.0-rc.1.md#container-upgrades).
+The setup block below is for a new container installation. For an upgrade, choose
+the **destination version**: [RC.3 candidate cutover](docs/upgrade-v0.4.0-rc.3.md#stage-and-cut-over),
+[RC.2 coordinated rollout](docs/upgrade-v0.4.0-rc.2.md), or
+[RC.1 container upgrade path](docs/upgrade-v0.4.0-rc.1.md#container-upgrades).
 Retain configuration, service environment and persistent state; do not rerun the new-install downloads over them.
 
 ```console
