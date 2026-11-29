@@ -1,6 +1,17 @@
 # Installing a prebuilt Miningcore release
 
-## Unreleased (after v0.4.0-rc.2): Restricted PostgreSQL operator provisioning
+## v0.4.0-rc.3 highlights
+
+RC.3 makes idle-worker disconnects distinguishable from broadcast failures, bounds
+socket retention after observed peer EOF without abandoning owned share accounting,
+and checks restricted PostgreSQL logins before provisioning. The SDK and ASP.NET
+container base digests were refreshed at the same versions. There is no new
+schema migration for an already commissioned RC.2 database and no new configuration
+key. Follow the [RC.3 upgrade and soak checklist](upgrade-v0.4.0-rc.3.md).
+
+<a id="unreleased-after-v040-rc2-restricted-postgresql-operator-provisioning"></a>
+
+## v0.4.0-rc.3: Restricted PostgreSQL operator provisioning
 
 Before enabling a wallet operator or payout-recovery login, run the
 [restricted-role preflight and atomic grant procedure](operator-schema-privileges.md).
@@ -15,7 +26,9 @@ memberships in either direction, and grant options within the scope of the
 [operator runbook](operator-schema-privileges.md). Review inherited access before
 the change; a refusal rolls it back.
 
-## Unreleased (after v0.4.0-rc.2): Stratum idle-worker diagnostics
+<a id="unreleased-after-v040-rc2-stratum-idle-worker-diagnostics"></a>
+
+## v0.4.0-rc.3: Stratum idle-worker diagnostics
 
 Expected idle evictions now log once at Info instead of producing a generic broadcast Error.
 Keep alerts for unexpected `PoolBase.ForEachMinerAsync` errors; they now include the server
@@ -23,7 +36,9 @@ connection ID. To monitor idle evictions independently, use the best-effort `idl
 `miningcore_stratum_admission_total`. The timeout and banning policies are unchanged.
 See [miner and share checks](troubleshooting.md#miner-and-share-checks).
 
-## Unreleased (after v0.4.0-rc.2): Stratum peer shutdown
+<a id="unreleased-after-v040-rc2-stratum-peer-shutdown"></a>
+
+## v0.4.0-rc.3: Stratum peer shutdown
 
 If a peer closes its sending side while a request is still completing, Miningcore
 now gives the socket five seconds to drain before closing it. In-flight share
@@ -399,6 +414,7 @@ Use this guide by task:
 | Upgrade or rollback | [Upgrade or roll back](#upgrade-or-roll-back) |
 | Container deployment | [GitHub Container Registry image](#use-the-github-container-registry-image) |
 | Install or upgrade to v0.3.0 | [v0.3.0 highlights](#v030-highlights) |
+| Upgrade to RC.3, rehearse or soak | [RC.3 operator checklist](upgrade-v0.4.0-rc.3.md) |
 | Upgrade RC.1 or v0.3.0 to RC.2 | [RC.2 operator checklist](upgrade-v0.4.0-rc.2.md) |
 | Upgrade v0.3.0 to v0.4.0-rc.1 | [RC.1 upgrade guide](upgrade-v0.4.0-rc.1.md) |
 | Existing v0.1.0 operator | [v0.2.0 highlights](#v020-highlights) |
@@ -2043,8 +2059,8 @@ download the archive matching the host and the checksum manifest:
 - `SHA256SUMS`
 
 The executable installation examples below use the published stable `v0.3.0`.
-For controlled candidate testing, follow the [RC.2 upgrade guide](upgrade-v0.4.0-rc.2.md)
-and substitute `v0.4.0-rc.2` only after its release page and required assets are available.
+For controlled candidate testing, follow the [RC.3 upgrade guide](upgrade-v0.4.0-rc.3.md)
+and substitute `v0.4.0-rc.3` only after its release page and required assets are available.
 
 ```console
 export MININGCORE_VERSION=v0.3.0
@@ -2372,6 +2388,11 @@ from its immutable release source, or the matching verified v0.3.0 archive's
 activation requirements using its own files. It does not use
 `MININGCORE_MIGRATION_PLAN` or the new RC.1 ownership preflight files; those files
 are not present in v0.3.0 archives. Do not run the RC.1 block below against them.
+
+### Upgrade to v0.4.0-rc.3
+
+Follow the [RC.3 staging, database decision and soak procedure](upgrade-v0.4.0-rc.3.md).
+The RC.1 activation block below is not a general-purpose upgrader.
 
 ### Upgrade to v0.4.0-rc.2
 
@@ -3506,7 +3527,7 @@ the task links at the top of this guide and the [troubleshooting guide](troubles
 
 ### Build and package contract
 
-The release workflow accepts SemVer tags reachable from `dev`, for example `v0.4.0-rc.2` or
+The release workflow accepts SemVer tags reachable from `dev`, for example `v0.4.0-rc.3` or
 `v0.3.0`. It first builds and smoke-tests the Ubuntu 26.04-based source `Dockerfile`, then builds and
 fully tests separate Ubuntu 26.04 primary and Ubuntu 22.04 compatibility archives. The Jammy archive
 is built inside an Ubuntu 22.04 job container on a maintained hosted runner, so its publication does
@@ -3740,10 +3761,10 @@ For a stable release such as v0.4.0, ship and link the stable guide
 install Ubuntu's `cmark-gfm` package so link validation uses an independent Markdown
 parser. When packaging locally, set `GITHUB_REPOSITORY`
 to the GitHub owner/repository that contains the selected commit (including fork builds).
-For changes after this candidate, use `## Unreleased (after v0.4.0-rc.2): subject`.
+For changes after this candidate, use `## Unreleased (after v0.4.0-rc.3): subject`.
 The documentation guard permits this next-cycle heading but rejects unqualified
 Unreleased entries and entries still assigned to the previous v0.3.0 boundary. Do not
-label a later change RC.2 or invent an RC.3 version just to pass CI.
+label a later change RC.3 or invent an RC.4 version just to pass CI.
 Keep the 33 pre-RC anchors in the independent frozen baseline under
 `scripts/release/fixtures/`; do not regenerate it from edited headings. The release
 documentation suite runs mutation tests for these links, both SOLO migration rows
@@ -3764,7 +3785,7 @@ fail that job rather than skipping coverage. Local/minimal environments may omit
 the flag and skip unavailable optional shells; set it to `1` to require the full matrix.
 Do not add a speculative `next-version` or edit assembly constants merely to prepare
 this PR: the validated release tag supplies the packaged version and source identity.
-Publication must mark `v0.4.0-rc.2` as a prerelease; it must not advance stable GHCR aliases.
+Publication must mark `v0.4.0-rc.3` as a prerelease; it must not advance stable GHCR aliases.
 After publication, record the actual source SHA, release URL, archive checksums/BUILD-INFO,
 runtime version, immutable container tag/digest and prerelease status. Confirm that all
 identities match the intended tag and that stable aliases were not advanced. Retain this
@@ -3780,7 +3801,7 @@ Record the full SHA of the release-preparation commit as it actually lands on `d
 (the merge commit, or the resulting squash/rebase commit). Validate and commission
 that exact source identity. Tag that recorded SHA, not the later tip of `dev` or
 the PR head/synthetic test-merge ref. Later changes may use the next-cycle Unreleased
-heading and must not silently enter RC.2 during a gap before tagging. If a later
+heading and must not silently enter RC.3 during a gap before tagging. If a later
 commit is deliberately selected instead, review its full delta and repeat the
 applicable validation/commissioning gates before recording the new release target.
 
@@ -3792,7 +3813,7 @@ applicable validation/commissioning gates before recording the new release targe
 Prefer a signed annotated tag:
 
 ```console
-NEXT_VERSION=v0.4.0-rc.2  # Replace with the next unused SemVer version.
+NEXT_VERSION=v0.4.0-rc.3  # Replace with the next unused SemVer version.
 RELEASE_COMMIT=REPLACE_WITH_REVIEWED_MERGE_SHA
 if [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] &&
    git fetch origin dev &&
@@ -3904,7 +3925,7 @@ do not move the Git tag:
 
 ```console
 export REPOSITORY=NINJAK1DD/miningcore
-export TAG=v0.4.0-rc.2
+export TAG=v0.4.0-rc.3
 export IMAGE=ghcr.io/ninjak1dd/miningcore
 export STAGING_TAG="publication-staging-$TAG"
 

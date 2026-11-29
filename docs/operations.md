@@ -7,7 +7,7 @@ must finish or be explicitly reconciled; pause does not establish wallet idlenes
 This is the day-to-day checklist for a production Miningcore service. It deliberately links to the
 authoritative procedures instead of duplicating recovery SQL or release commands.
 
-For v0.4.0-rc.2, review the [RC.2 upgrade and commissioning checklist](upgrade-v0.4.0-rc.2.md)
+For v0.4.0-rc.3, review the [RC.3 upgrade and commissioning checklist](upgrade-v0.4.0-rc.3.md)
 before replacing a service. The candidate is for controlled validation; dated mainnet
 evidence does not certify a newer binary or a different deployment.
 

@@ -624,7 +624,7 @@ RC.2 deployment, also complete the [cross-cluster acceptance rehearsal](../../do
 between separately administered staging clusters. Record destination role/ACL, authentication and
 service checks there; a passing local drill does not establish those deployment-specific results.
 
-Before promoting the broader RC.2 release, enable the pinned Bitcoin BLAKE2b Knots regtest binary
+Before promoting the broader RC.3 release, enable the pinned Bitcoin BLAKE2b Knots regtest binary
 with `MININGCORE_TEST_BLAKE2B_BITCOIND` in addition to the three standard daemon variables. Use the
 checksum/version from `.github/workflows/dotnet.yml`, keep it in the isolated lab, and run the full
 suite through `with-postgres.sh`. This includes uncertain wallet submissions, mempool loss,

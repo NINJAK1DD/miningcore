@@ -12,7 +12,7 @@ BASELINE = ROOT / 'scripts/release/fixtures/v0.4.0-rc.1-legacy-release-anchors.t
 DOCUMENTS = ('README.md', 'docs/releases.md', 'docs/database.md',
              'docs/upgrade-v0.4.0-rc.1.md', 'docs/bitcoin-minimum-difficulty.md',
              'docs/pps-arithmetic-migration.md', 'docs/troubleshooting.md',
-             'docs/upgrade-v0.4.0-rc.2.md')
+             'docs/upgrade-v0.4.0-rc.2.md', 'docs/upgrade-v0.4.0-rc.3.md')
 STABLE_BOUNDARY = 'The latest stable baseline remains v0.3.0 until a newer stable release is published.'
 NO_SQL = 'No new SQL solely for this upgrade when the v0.3.0 prerequisites are installed.'
 
@@ -69,8 +69,8 @@ def validate(documents, baseline):
     expected_assignments = {
         'README.md': Counter({('MININGCORE_VERSION', 'v0.3.0'): 3}),
         'docs/releases.md': Counter({('MININGCORE_VERSION', 'v0.3.0'): 2,
-                                     ('NEXT_VERSION', 'v0.4.0-rc.2'): 1,
-                                     ('TAG', 'v0.4.0-rc.2'): 1}),
+                                     ('NEXT_VERSION', 'v0.4.0-rc.3'): 1,
+                                     ('TAG', 'v0.4.0-rc.3'): 1}),
         'docs/database.md': Counter({('MININGCORE_VERSION', 'v0.4.0-rc.1'): 1}),
     }
     for name, expected in expected_assignments.items():
@@ -83,7 +83,11 @@ def validate(documents, baseline):
 
     release = documents['docs/releases.md']
     for name in ('README.md', 'docs/releases.md', 'docs/database.md'):
-        require('upgrade-v0.4.0-rc.2.md' in documents[name], f'{name}: missing current upgrade route')
+        require('upgrade-v0.4.0-rc.3.md' in documents[name], f'{name}: missing current upgrade route')
+    rc3 = prose(documents['docs/upgrade-v0.4.0-rc.3.md'])
+    for boundary in ('No new database migration from RC.2', 'operator-schema-privileges.md',
+                     '72 hours', 'seven days', 'post-migration backup', 'checksum-pinned Knots regtest'):
+        require(boundary in rc3, f'RC.3 upgrade or soak boundary missing: {boundary}')
     candidate = documents['docs/upgrade-v0.4.0-rc.2.md']
     for label, instructions in {
         'New empty database': ("Import RC.2's `createdb.sql` once", 'separate administrator installation'),
@@ -106,7 +110,7 @@ def validate(documents, baseline):
     for level, title in headings(release):
         if re.match(r'Unreleased\b', title, re.IGNORECASE):
             require(level == '##' and re.fullmatch(
-                r'Unreleased \(after v0\.4\.0-rc\.2\): \S.*', title) is not None,
+                r'Unreleased \(after v0\.4\.0-rc\.3\): \S.*', title) is not None,
                 f'Invalid next-cycle release heading: {level} {title}')
     for fragment in ('For a stable release, put the version flip in the final release-preparation commit',
                      'so its README and packaged INSTALL.md select that same stable version.',
@@ -147,8 +151,16 @@ def validate(documents, baseline):
         require(release.count(f'<a id="{alias}"></a>') == 1 and
                 f'<a id="{alias}"></a>\n\n## v0.4.0-rc.2: {heading}\n' in release,
                 f'Incorrect historical RC.2 anchor: {alias}')
+    rc3_aliases = set()
+    for heading in ('Restricted PostgreSQL operator provisioning', 'Stratum idle-worker diagnostics',
+                    'Stratum peer shutdown'):
+        alias = 'unreleased-after-v040-rc2-' + heading.lower().replace(' ', '-')
+        rc3_aliases.add(alias)
+        require(release.count(f'<a id="{alias}"></a>') == 1 and
+                f'<a id="{alias}"></a>\n\n## v0.4.0-rc.3: {heading}\n' in release,
+                f'Incorrect historical RC.3 anchor: {alias}')
     actual = [alias for alias in re.findall(r'^<a id="(unreleased[^"]*)"></a>$', release, re.MULTILINE)
-              if alias not in rc2_aliases]
+              if alias not in rc2_aliases and alias not in rc3_aliases]
     require(Counter(actual) == Counter(expected), 'Historical release anchors differ from the frozen baseline')
     pairs = re.findall(r'^<a id="(unreleased[^"]*)"></a>\n\n## v0\.4\.0-rc\.1: (.+)$',
                        release, re.MULTILINE)

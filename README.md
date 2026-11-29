@@ -57,8 +57,8 @@ different runtime packages; Ubuntu 24.04 is a source-build target. Use the
 > This quick start pins the published `v0.3.0` stable release.
 > The latest stable baseline remains v0.3.0 until a newer stable release is published.
 > For controlled candidate testing, read the
-> [RC.2 installation and upgrade checklist](docs/upgrade-v0.4.0-rc.2.md).
-> Select `v0.4.0-rc.2` only if its release page and required assets are available;
+> [RC.3 installation and upgrade checklist](docs/upgrade-v0.4.0-rc.3.md).
+> Select `v0.4.0-rc.3` only if its release page and required assets are available;
 > otherwise use the stable version below. Never substitute an unpublished tag into download commands.
 > To install another published version, select it
 > from the [releases page](https://github.com/NINJAK1DD/miningcore/releases) and substitute that tag
@@ -752,8 +752,8 @@ configuration, then run the image. This example uses a fixed Docker bridge gatew
 public API, binds the admin and metrics ports to host loopback, and publishes the merged-mining LTC
 Stratum port. Publish every additional port used by your configuration:
 
-The setup block below is for a new container installation. For RC.2 follow the
-[RC.2 rollout](docs/upgrade-v0.4.0-rc.2.md); for RC.1 follow its
+The setup block below is for a new container installation. For RC.3 follow the
+[RC.3 rollout](docs/upgrade-v0.4.0-rc.3.md); for RC.1 follow its
 [container upgrade guide](docs/upgrade-v0.4.0-rc.1.md#container-upgrades).
 Retain configuration, service environment and persistent state; do not rerun the new-install downloads over them.
 
