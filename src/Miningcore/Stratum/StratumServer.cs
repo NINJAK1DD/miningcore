@@ -476,6 +476,7 @@ public abstract class StratumServer
                 clusterConfig.Logging?.GPDRCompliant == true, failStop?.Token ?? default, InputPolicy)
             {
                 StartupTimeout = startupTimeout,
+                RecordPeerDrainTimeout = ConnectionAdmission.RecordPeerDrainTimeout,
                 ProxyPolicy = proxyPolicy,
                 IsBanned = address => FindBannedAddress(address, remoteEndpoint.Address) != null,
             };

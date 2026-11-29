@@ -50,7 +50,7 @@ using Xunit;
 
 namespace Miningcore.Tests.Stratum;
 
-public class StratumDiagnosticTests
+public partial class StratumDiagnosticTests
 {
     private const string Secret = "synthetic-stratum-secret";
     private const string Hostile = Secret + "\r\n\u0085\u2028\u2029forged-line";
@@ -219,10 +219,8 @@ public class StratumDiagnosticTests
         {
             Handler = (_, _, ct) =>
             {
-                // Peer EOF makes DispatchAsync cancel its I/O token outside the
-                // WhenAll catch. Throw there after cancelling the server token to
-                // exercise the outer catch with startup already owned, without a
-                // production hook or an unreliable pipe-completion failure.
+                // A failure from an owned cancellation callback survives the
+                // subsequent drain, even when server cancellation races it.
                 registration = ct.Register(() =>
                 {
                     cancelled.Cancel();
@@ -1380,6 +1378,7 @@ public class StratumDiagnosticTests
         private readonly CancellationTokenSource lifetime = new(Deadline);
         private CancellationTokenRegistration hostShutdownRegistration;
         private Socket accepted;
+        public SafeSocketHandle Handle { get; private set; }
         private DiagnosticServer server;
 
         public static async Task<TcpSession> Start(ILogger logger, DiagnosticServer server, PoolEndpoint settings = null,
@@ -1395,6 +1394,7 @@ public class StratumDiagnosticTests
                 var endpoint = new StratumEndpoint((IPEndPoint) listener.LocalEndpoint, settings ?? new PoolEndpoint());
                 await result.Client.ConnectAsync(endpoint.IPEndPoint, result.lifetime.Token);
                 result.accepted = await listener.AcceptSocketAsync(result.lifetime.Token);
+                result.Handle = result.accepted.SafeHandle;
                 var connection = new StratumConnection(logger, new RecyclableMemoryStreamManager(),
                     new StandardClock(), CorrelationIdGenerator.GetNextId(), false, failStop);
                 server.Initialize?.Invoke(connection);

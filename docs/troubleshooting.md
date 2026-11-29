@@ -364,6 +364,7 @@ shares establishes why a connection closed.
 After RC.2, a Warn `PeerDrainTimeout` means a peer already closed its sending side
 and dispatch was still draining five seconds later. The server closes the socket,
 not the accounting operation. It is not evidence of a rejected or lost share.
+Monitor the `peer-drain-timeout` reason on `miningcore_stratum_connections_admission_total`.
 For repeated warnings and persistently high active admission, check persistence,
 daemon latency and financial fail-stop diagnostics before changing connection limits.
 Do not replay a share or bypass accounting based on this warning. See

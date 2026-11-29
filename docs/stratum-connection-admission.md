@@ -158,7 +158,7 @@ Prometheus exports:
 
 | Metric | Labels / meaning |
 | --- | --- |
-| `miningcore_stratum_connections_admission_total` | `pool`, `reason`: `transport-admitted`, `identity-admitted`, `pool-rate`, `pool-concurrency`, `pending-identity-capacity`, `address-rate`, `address-concurrency`, `address-capacity`, `stopped`, `startup-timeout`. Transport and identity admissions are separate stages, not two connections; startup timeout is a later outcome. `stopped` counts transport/identity attempts reaching the stopped controller, not connections refused by the kernel after the listener closes. |
+| `miningcore_stratum_connections_admission_total` | `pool`, `reason`: `transport-admitted`, `identity-admitted`, `pool-rate`, `pool-concurrency`, `pending-identity-capacity`, `address-rate`, `address-concurrency`, `address-capacity`, `stopped`, `startup-timeout`, `peer-drain-timeout`. Transport and identity admissions are separate stages, not two connections; the two timeouts are later outcomes. `stopped` counts transport/identity attempts reaching the stopped controller, not connections refused by the kernel after the listener closes. |
 | `miningcore_stratum_admission_active` | `pool`: dispatches still holding capacity, including drain. |
 | `miningcore_stratum_admission_addresses` | `pool`: active and idle identities retained in the finite table. |
 | `miningcore_stratum_admission_pending_identities` | `pool`: dispatches awaiting a trusted-proxy identity. |
@@ -214,12 +214,18 @@ in-flight callback before its target CTS can be disposed.
 
 ### After a miner closes its sending side
 
-On observed peer EOF, dispatch signals cancellation and completes the outgoing queue.
+The five seconds start when a network read returns EOF, even if a request is
+already executing synchronously. Dispatch signals cancellation and completes
+the outgoing queue. A stalled sender, send timeout or queue overflow without
+observed EOF does not start this timer. Five seconds is the configured grace,
+not a real-time scheduling guarantee.
 A clean drain within five seconds retains the normal graceful TCP close. If dispatch is
 still draining after that grace, it aborts the accepted socket and reports one Warn
 `PeerDrainTimeout` for that server-generated connection ID. This is neither an idle
 eviction nor a ban. Host shutdown and financial fail-stop have their own teardown
 paths; an independent request failure is still reported as a failure.
+Alert on increases in `miningcore_stratum_connections_admission_total` with
+`reason="peer-drain-timeout"`; this counts expired socket drains, not rejected miners.
 
 The socket deadline is **not** an accounting deadline. The handler still owns its
 request and input until it returns. Dispatch observes its result and cancellation
