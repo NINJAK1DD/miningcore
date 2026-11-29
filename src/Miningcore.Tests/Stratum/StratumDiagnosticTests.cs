@@ -147,19 +147,29 @@ public partial class StratumDiagnosticTests
         using var logs = new Capture();
         using var cancelled = new CancellationTokenSource();
         using var container = new ContainerBuilder().Build();
-        var server = new DiagnosticServer(container, Substitute.For<IMessageBus>(), logs.Logger);
-        // Buffer is emitted synchronously after reading the bytes and before parsing.
-        // Cancel at that boundary so malformed JSON and shutdown deterministically
-        // reach terminal classification together, without adding a production test hook.
-        logs.OnMessage = message =>
+        var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        StratumConnection connection = null;
+        var server = new DiagnosticServer(container, Substitute.For<IMessageBus>(), logs.Logger)
         {
-            if(message.Contains("\"event\":\"Buffer\"", StringComparison.Ordinal))
-                cancelled.Cancel();
+            Initialize = c =>
+            {
+                connection = c;
+                // A parser fault stops the sibling sender. Request server cancellation
+                // during that cleanup, after parsing but before terminal classification.
+                c.SendMessageOverride = async (_, ct) =>
+                {
+                    sending.TrySetResult();
+                    try { await Task.Delay(Timeout.Infinite, ct); }
+                    finally { cancelled.Cancel(); }
+                };
+            },
         };
         await using(var tcp = await TcpSession.Start(logs.Logger, server,
             hostShutdown: failStop ? default : cancelled.Token,
             failStop: failStop ? cancelled.Token : default))
         {
+            await connection.NotifyAsync("ping", "ready");
+            await sending.Task.WaitAsync(Deadline);
             await tcp.Send("{\"" + Secret + "\":!}\n");
             await tcp.Dispatch.WaitAsync(Deadline);
         }
