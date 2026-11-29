@@ -102,15 +102,14 @@ public partial class StratumDiagnosticTests
 
     private sealed class PendingWrite(TaskCompletionSource writing, Task release) : MemoryStream
     {
-        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
+        public override async Task FlushAsync(CancellationToken ct)
         {
-            if(buffer.IsEmpty) throw new InvalidOperationException("Expected serialized notification");
+            if(Length == 0 || GetBuffer()[Length - 1] != (byte) '\n')
+                throw new InvalidOperationException("Expected framed notification before flush");
             writing.TrySetResult();
             await release;
             throw new IOException("closed TLS write") { Source = "System.Net.Security" };
         }
-        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
-            WriteAsync(buffer.AsMemory(offset, count), ct).AsTask();
     }
 
     [Theory]
@@ -152,7 +151,7 @@ public partial class StratumDiagnosticTests
                 using var registration = ct.Register(() =>
                 {
                     stopping.TrySetResult();
-                    if(handlerFault) throw new FormatException("callback failure");
+                    if(handlerFault && clock.IsArmed) throw new FormatException("callback failure");
                 });
                 await c.NotifyAsync("ping", true);
                 await release.Task;
