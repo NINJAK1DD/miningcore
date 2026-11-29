@@ -124,6 +124,23 @@ public class StratumConnectionTests : TestBase
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task StoppingRequest_SkipsParsingAndStartup(bool disconnect)
+    {
+        var connection = new StratumConnection(logger, rmsm, clock, ConnectionId, false);
+        var wrapper = new PrivateObject(connection);
+        if(disconnect) connection.TryBeginDisconnect();
+        else wrapper.SetField("transportStopping", 1);
+        wrapper.SetField("finishStartup", (Action) (() => throw new InvalidOperationException("Unexpected startup")));
+        Func<StratumConnection, JsonRpcRequest, CancellationToken, Task> handler =
+            (_, _, _) => throw new InvalidOperationException("Unexpected handler");
+        foreach(var line in new[] { "{", "{\"id\":1,\"method\":\"ping\"}" })
+            await (Task) wrapper.Invoke(ProcessRequestAsyncMethod, CancellationToken.None, handler,
+                new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(line)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task BufferedRequests_StopAtEachLineAfterDisconnectOrCancellation(bool cancel)
     {
         var connection = new StratumConnection(logger, rmsm, clock, ConnectionId, false);

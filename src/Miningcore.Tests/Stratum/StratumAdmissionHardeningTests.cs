@@ -41,6 +41,8 @@ public partial class StratumAdmissionTests
             using var first = await server.Connect();
             await Send(first, "{\"id\":1,\"method\":\"first\"}");
             first.Client.Shutdown(SocketShutdown.Send);
+            // Loopback send completion does not prove the peer's first read completes
+            // synchronously. This test asserts listener progress, not OS packet timing.
             start.Set();
             await entered.Task.WaitAsync(Timeout);
             using var second = await server.Connect();

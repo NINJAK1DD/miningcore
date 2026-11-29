@@ -226,6 +226,9 @@ eviction nor a ban. Host shutdown and financial fail-stop have their own teardow
 paths; an independent request failure is still reported as a failure.
 An explicit server disconnect already claimed at expiry is not counted or warned as a
 peer timeout. Once transport stopping is observed, no further buffered line is admitted.
+A FIN is not a batch boundary: a complete buffered request may be admitted before
+dispatch observes stopping. Already-admitted work finishes; receipt of bytes alone
+does not guarantee that all pipelined shares will be processed.
 After the deadline claims socket closure, an I/O or disposal failure at the network
 write is treated as teardown, even if a separate network fault coincided with it.
 This precedence does not apply to serialization, request handling or persistence.

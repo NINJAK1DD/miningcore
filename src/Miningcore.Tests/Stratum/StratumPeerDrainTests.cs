@@ -112,15 +112,55 @@ public partial class StratumDiagnosticTests
         }
     }
 
+    // Not a MemoryStream: the serializer's CopyToAsync must really write to the
+    // destination rather than using its optimized memory-to-memory copy.
+    private sealed class CopyProbe(Stream wire, TaskCompletionSource writing, Task release) : Stream
+    {
+        public readonly TaskCompletionSource FailedWrite = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken ct = default)
+        {
+            try
+            {
+                if(wire == null)
+                {
+                    writing.TrySetResult();
+                    await release.WaitAsync(Deadline);
+                    throw new IOException("controlled copy failure");
+                }
+                var write = wire.WriteAsync(bytes, ct);
+                if(!write.IsCompleted) writing.TrySetResult();
+                await write;
+            }
+            catch(Exception ex) when(ex is IOException or ObjectDisposedException or SocketException)
+            {
+                FailedWrite.TrySetResult();
+                throw;
+            }
+        }
+        public override Task WriteAsync(byte[] b, int i, int n, CancellationToken ct) => WriteAsync(b.AsMemory(i, n), ct).AsTask();
+        public override bool CanWrite => true;
+        public override bool CanSeek => false;
+        public override bool CanRead => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => wire?.Flush();
+        public override void Write(byte[] b, int i, int n) => throw new NotSupportedException();
+        public override int Read(byte[] b, int i, int n) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long length) => throw new NotSupportedException();
+    }
+
     [Theory]
-    [InlineData(false, false, false, false, false)]
-    [InlineData(true, false, false, false, false)]
-    [InlineData(true, false, false, true, false)]
-    [InlineData(false, true, false, false, false)]
-    [InlineData(false, false, true, false, false)]
-    [InlineData(false, false, false, false, true)]
+    [InlineData(false, false, false, false, false, "flush")]
+    [InlineData(true, false, false, false, false, "flush")]
+    [InlineData(true, false, false, true, false, "flush")]
+    [InlineData(false, true, false, false, false, "flush")]
+    [InlineData(false, false, true, false, false, "flush")]
+    [InlineData(false, false, false, false, true, "flush")]
+    [InlineData(false, false, false, false, false, "copy")]
+    [InlineData(false, false, false, false, false, "socket")]
     public async Task TlsDrain_PendingWriteDoesNotMaskTerminalOwner(bool auto, bool shutdown, bool failStop, bool handlerFault,
-        bool disconnect)
+        bool disconnect, string stage)
     {
         using var logs = new Capture();
         using var container = new ContainerBuilder().Build();
@@ -137,6 +177,10 @@ public partial class StratumDiagnosticTests
         var stopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var output = new PendingWrite(writing, release.Task);
+        CopyProbe copy = null;
+        int timeouts = 0;
+        bool real = stage == "socket";
+        using var resumeCancel = new ManualResetEventSlim();
         StratumConnection connection = null;
         var server = new DiagnosticServer(container, Substitute.For<IMessageBus>(), logs.Logger)
         {
@@ -144,16 +188,19 @@ public partial class StratumDiagnosticTests
             {
                 connection = c;
                 c.PeerDrainTimeProvider = clock;
-                c.OutputStreamOverride = output;
+                c.OutputStreamOverride = wire => stage == "flush" ? output :
+                    copy = new CopyProbe(real ? wire : null, writing, release.Task);
             },
             Handler = async (c, _, ct) =>
             {
                 using var registration = ct.Register(() =>
                 {
                     stopping.TrySetResult();
+                    // Hold propagation to the sender until the socket close wins.
+                    if(real) resumeCancel.Wait(Deadline);
                     if(handlerFault && clock.IsArmed) throw new FormatException("callback failure");
                 });
-                await c.NotifyAsync("ping", true);
+                await c.NotifyAsync("ping", real ? new string('x', 512 * 1024) : "ok");
                 await release.Task;
                 if(handlerFault) throw new IOException("independent handler failure");
             },
@@ -161,7 +208,8 @@ public partial class StratumDiagnosticTests
         var settings = new PoolEndpoint { Tls = !auto, TlsAuto = auto,
             TcpProxyProtocol = auto ? new TcpProxyProtocolConfig { Enable = true, Mandatory = true } : null };
         await using var tcp = await TcpSession.Start(logs.Logger, server, settings, certificate,
-            shutdown ? lifetime.Token : default, failStop ? lifetime.Token : default);
+            shutdown ? lifetime.Token : default, failStop ? lifetime.Token : default,
+            () => Interlocked.Increment(ref timeouts), smallBuffers: real);
         using var tls = new SslStream(tcp.Client.GetStream(), true, (_, cert, _, _) => cert?.GetCertHashString() == certificate.GetCertHashString());
         try
         {
@@ -182,10 +230,11 @@ public partial class StratumDiagnosticTests
             if(disconnect) connection.Disconnect();
             await clock.Expire();
             await StratumAdmissionTests.Until(() => tcp.Handle.IsClosed);
+            if(real) await copy.FailedWrite.Task.WaitAsync(Deadline);
             Assert.Equal(1, server.ConnectionCount);
             Assert.False(tcp.Dispatch.IsCompleted);
         }
-        finally { release.TrySetResult(); await tcp.Dispatch.WaitAsync(Deadline); }
+        finally { resumeCancel.Set(); release.TrySetResult(); await tcp.Dispatch.WaitAsync(Deadline); }
         Assert.Equal(handlerFault ? 1 : 0, server.Errors);
         Assert.Equal(handlerFault ? 0 : 1, server.Completions);
         Assert.Equal(handlerFault ? StratumConnectionCompletionReason.Unknown :
@@ -193,6 +242,8 @@ public partial class StratumDiagnosticTests
             shutdown ? StratumConnectionCompletionReason.HostShutdown : StratumConnectionCompletionReason.PeerEof,
             connection.CompletionReason);
         Assert.Equal(shutdown || failStop || disconnect ? 0 : 1, Array.FindAll(logs.Records, x => (string) x["event"] == "PeerDrainTimeout").Length);
+        Assert.Equal(shutdown || failStop || disconnect ? 0 : 1, timeouts);
+        if(stage != "flush") Assert.True(copy.FailedWrite.Task.IsCompletedSuccessfully);
         if(handlerFault)
             Assert.Contains(logs.Records, x => (string) x["event"] == "ConnectionError" && (string) x["failure"] == "io");
         server.Bans.DidNotReceiveWithAnyArgs().Ban(default, default);

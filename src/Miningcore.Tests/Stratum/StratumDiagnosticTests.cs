@@ -1383,7 +1383,7 @@ public partial class StratumDiagnosticTests
 
         public static async Task<TcpSession> Start(ILogger logger, DiagnosticServer server, PoolEndpoint settings = null,
             X509Certificate2 certificate = null, CancellationToken hostShutdown = default,
-            CancellationToken failStop = default)
+            CancellationToken failStop = default, Action recordTimeout = null, bool smallBuffers = false)
         {
             var result = new TcpSession { server = server };
             result.hostShutdownRegistration = hostShutdown.Register(result.lifetime.Cancel);
@@ -1392,11 +1392,13 @@ public partial class StratumDiagnosticTests
                 using var listener = new TcpListener(IPAddress.Loopback, 0);
                 listener.Start();
                 var endpoint = new StratumEndpoint((IPEndPoint) listener.LocalEndpoint, settings ?? new PoolEndpoint());
+                if(smallBuffers) result.Client.ReceiveBufferSize = 4096;
                 await result.Client.ConnectAsync(endpoint.IPEndPoint, result.lifetime.Token);
                 result.accepted = await listener.AcceptSocketAsync(result.lifetime.Token);
                 result.Handle = result.accepted.SafeHandle;
+                if(smallBuffers) result.accepted.SendBufferSize = 4096;
                 var connection = new StratumConnection(logger, new RecyclableMemoryStreamManager(),
-                    new StandardClock(), CorrelationIdGenerator.GetNextId(), false, failStop);
+                    new StandardClock(), CorrelationIdGenerator.GetNextId(), false, failStop) { RecordPeerDrainTimeout = recordTimeout };
                 server.Initialize?.Invoke(connection);
                 server.Register(connection);
                 result.Dispatch = connection.DispatchAsync(result.accepted, result.lifetime.Token, endpoint,

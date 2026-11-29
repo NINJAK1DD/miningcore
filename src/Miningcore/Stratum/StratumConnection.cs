@@ -87,7 +87,7 @@ public class StratumConnection
 
     internal Func<object, CancellationToken, Task> SendMessageOverride { get; set; }
     // Optional output-only sink for exercising the serialized write boundary.
-    internal Stream OutputStreamOverride { private get; set; }
+    internal Func<Stream, Stream> OutputStreamOverride { private get; set; }
     internal Func<IPAddress, bool> AdmitProxyIdentity { get; set; }
     internal Func<IPAddress, bool> IsBanned { get; set; }
     internal StratumProxyPolicy ProxyPolicy { get; init; }
@@ -805,7 +805,7 @@ public class StratumConnection
         stream.Position = 0;
         try
         {
-            var output = OutputStreamOverride ?? networkStream;
+            var output = OutputStreamOverride?.Invoke(networkStream) ?? networkStream;
             await stream.CopyToAsync(output, cts.Token);
             await output.FlushAsync(cts.Token);
         }
@@ -831,6 +831,8 @@ public class StratumConnection
         Func<StratumConnection, JsonRpcRequest, CancellationToken, Task> onRequestAsync,
         ReadOnlySequence<byte> lineBuffer, ShareReceipt receipt)
     {
+        if(IsTransportStopping || IsDisconnectRequested)
+            return;
         inputPolicy.ValidateJson(lineBuffer);
         await using var stream = rmsm.GetStream(nameof(StratumConnection), lineBuffer.ToSpan()) as RecyclableMemoryStream;
         using var reader = new JsonTextReader(new StreamReader(stream!, Encoding));
@@ -840,6 +842,10 @@ public class StratumConnection
         if(request == null)
             throw new JsonException("Unable to deserialize request");
 
+        // Parsing can race teardown. Check again before completing startup or
+        // handing the request to a handler; the early check is only a fast path.
+        if(IsTransportStopping || IsDisconnectRequested)
+            return;
         if(finishStartup != null)
         {
             ct.ThrowIfCancellationRequested();
