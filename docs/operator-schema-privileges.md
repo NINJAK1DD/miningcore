@@ -45,8 +45,13 @@ For an older archive without the tools, stage the preflight and the
 [financial-login acceptance check](../scripts/ops/check-financial-login.sql) from the
 same verified revision as the recipes. Use their absolute parent directory as
 `operator_sql_dir`. Acceptance is stricter than the public-schema check: the login
-must own no objects in the current database, have no incoming or outgoing memberships,
-and have no grant options on database, schema, relation, column or function privileges.
+must own neither objects in the current database nor cluster-shared objects such as
+databases and tablespaces. This does not scan database-local objects in other databases.
+The preflight checks ownership of the connected database even when the owner of
+`public` is a different role. Acceptance also requires no incoming or outgoing memberships.
+Its grant-option scan covers the connected database and its schemas, relations, columns
+and functions; it is not a cluster-wide audit of every object class or default privilege.
+On PostgreSQL 17+, the role-specific checks also refuse MAINTAIN on protected relations.
 If it stops, inventory the underlying ACLs and any grants already delegated to others;
 the checks do not remove them. Do not substitute an unchecked success.
 

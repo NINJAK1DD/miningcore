@@ -172,6 +172,8 @@ Mining-side direct allocation and block submission are outside this wallet contr
        AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace=n.oid AND c.relkind IN ('r','p','v','m','f')
            AND (c.relowner=r.oid OR NOT has_table_privilege(r.oid,c.oid,'SELECT')
                 OR has_table_privilege(r.oid,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                OR CASE WHEN current_setting('server_version_num')::integer >= 170000
+                        THEN has_table_privilege(r.oid,c.oid,'MAINTAIN') ELSE false END
                 OR has_any_column_privilege(r.oid,c.oid,'INSERT,UPDATE,REFERENCES')))
        AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace=n.oid
            AND CASE WHEN c.relkind='S' THEN has_sequence_privilege(r.oid,c.oid,'SELECT,USAGE,UPDATE') ELSE false END)

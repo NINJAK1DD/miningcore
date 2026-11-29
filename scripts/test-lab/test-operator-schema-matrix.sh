@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pin the official multi-arch manifests; refresh all four with maintenance updates.
+# Official multi-arch manifests pinned 2026-11-29; refresh all four with maintenance updates.
 # Run the Python driver on the host. No apt install or network in the test container.
 set -euo pipefail
 case "${1:-}" in

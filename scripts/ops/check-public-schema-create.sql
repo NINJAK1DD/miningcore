@@ -31,6 +31,9 @@ WITH target AS (
 SELECT pg_catalog.current_database()::pg_catalog.text COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) :'expected_database' AS database_ok,
     pg_catalog.current_setting('server_version_num') AS version,
     t.role_oid IS NOT NULL AS role_found, n.oid IS NOT NULL AS schema_found,
+    EXISTS (SELECT FROM reachable r CROSS JOIN pg_catalog.pg_database d
+            WHERE d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database()
+              AND pg_catalog.pg_has_role(r.oid, d.datdba, 'USAGE')) AS database_owner,
     EXISTS (SELECT FROM pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a
             WHERE a.grantee OPERATOR(pg_catalog.=) 0::pg_catalog.oid
               AND a.privilege_type OPERATOR(pg_catalog.=) 'CREATE') AS public_create,
@@ -65,6 +68,9 @@ FROM target t LEFT JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=
 \endif
 \if :mc_schema_role_create
   DO $$ BEGIN RAISE EXCEPTION 'Restricted role has effective CREATE or ownership of schema public; review grants, ownership and inherited roles'; END $$;
+\endif
+\if :mc_schema_database_owner
+  DO $$ BEGIN RAISE EXCEPTION 'Restricted role has current database ownership directly or through another role; review database ownership independently of schema public'; END $$;
 \endif
 \if :mc_schema_reachable_create
   DO $$ BEGIN RAISE EXCEPTION 'Restricted role can assume a role with CREATE or ownership of schema public; review SET ROLE memberships'; END $$;

@@ -966,6 +966,11 @@ SELECT NOT has_function_privilege('miningcore', :'append_function', 'EXECUTE')
    AND has_table_privilege('miningcore_recovery', format('%I.payout_manager_recovery_events', :'audit_schema'), 'SELECT')
    AND NOT has_table_privilege('miningcore_recovery', format('%I.payout_manager_recovery_events', :'audit_schema'), 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
    AND NOT has_any_column_privilege('miningcore_recovery', format('%I.payout_manager_recovery_events', :'audit_schema'), 'INSERT,UPDATE,REFERENCES')
+   AND CASE WHEN current_setting('server_version_num')::integer >= 170000 THEN NOT (
+       has_table_privilege('miningcore_recovery', 'public.payout_manager_ownership', 'MAINTAIN') OR
+       has_table_privilege('miningcore_recovery', 'public.payment_batches', 'MAINTAIN') OR
+       has_table_privilege('miningcore_recovery', format('%I.payout_manager_recovery_events', :'audit_schema'), 'MAINTAIN'))
+       ELSE true END
    AND NOT has_schema_privilege('miningcore_recovery', :'audit_schema', 'CREATE')
    AND EXISTS (SELECT FROM pg_roles WHERE rolname='miningcore_recovery' AND rolcanlogin
        AND NOT (rolinherit OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))

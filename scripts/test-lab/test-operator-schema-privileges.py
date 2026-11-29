@@ -64,6 +64,9 @@ def equal(actual, expected):
         raise RuntimeError(f"Expected {expected!r}, got {actual!r}")
 
 
+# A mismatch is a stop signal, not proof of isolation on its own. with-postgres.sh
+# creates the native scratch directory; the matrix launcher creates a new private
+# container and passes its ID to client(). Never point the driver at a shared cluster.
 if not re.fullmatch(r"/tmp/miningcore-lab-postgres\.[A-Za-z0-9]+/data", sql("SHOW data_directory;")):
     raise SystemExit("Not a fresh with-postgres.sh cluster")
 print("Disposable PostgreSQL", sql("SHOW server_version;"))
@@ -90,9 +93,28 @@ check("", "Restricted role not found")
 check(None, "Missing restricted_role")
 sql(r"\i :preflight", role="wallet_operator", expected=None, error="Missing expected_database")
 sql(r"\i :preflight", role="wallet_operator", db="legacy_source", error="Unexpected database")
+financial = "SET TRANSACTION READ ONLY;\n" + r"\i scripts/ops/check-financial-login.sql"
+sql(financial, atomic=True, error="Missing restricted_role")
+sql(financial, role="wallet_operator", expected=None, atomic=True, error="Missing expected_database")
+for missing in ("", "absent", "WALLET_OPERATOR"):
+    sql(financial, role=missing, atomic=True, error="Dedicated login not found")
+sql(financial, role="wallet_operator", db="legacy_source", atomic=True, error="Unexpected database")
 sql("ALTER DATABASE legacy_source OWNER TO wallet_operator;")
 check("wallet_operator", "ownership", db="legacy_source")
+# Emulate an upgraded database where public is owned independently of the database.
+sql("ALTER SCHEMA public OWNER TO miningcore; REVOKE CREATE ON SCHEMA public FROM PUBLIC;", db="legacy_source")
+equal(sql("SELECT has_schema_privilege('wallet_operator','public','CREATE');", db="legacy_source"), "f")
+check("wallet_operator", "database ownership", db="legacy_source")
+sql(financial, role="wallet_operator", db="legacy_source", expected="legacy_source", atomic=True, error="cluster-shared")
+# A database is a shared object even when acceptance runs in a different database.
+sql(financial, role="wallet_operator", atomic=True, error="cluster-shared")
+sql("ALTER DATABASE legacy_source OWNER TO creator_group; GRANT creator_group TO wallet_operator;")
+check("wallet_operator", "database ownership", db="legacy_source")
+sql("REVOKE creator_group FROM wallet_operator;")
 sql("ALTER DATABASE legacy_source OWNER TO miningcore;")
+check("wallet_operator", db="legacy_source")
+sql(financial, role="wallet_operator", db="legacy_source", expected="legacy_source", atomic=True)
+sql("ALTER SCHEMA public OWNER TO pg_database_owner;", db="legacy_source")
 sql("GRANT CREATE ON SCHEMA public TO PUBLIC;", db="legacy_source")
 dump = subprocess.run(client("pg_dump") + ["--schema-only", "-d", "legacy_source"],
                       capture_output=True, text=True, check=True, env=env, timeout=30).stdout
@@ -224,7 +246,8 @@ def reject_grant(batch, resource, grantee, *, privilege="EXECUTE", delegation=Tr
     option = " WITH GRANT OPTION" if delegation else ""
     sql(f"GRANT {privilege} ON {resource} TO {grantee}{option};")
     before = catalog_state()
-    sql(batch, atomic=True, error="WITH GRANT OPTION" if delegation else "wallet permission check failed")
+    refusal = "wallet permission check failed" if batch == wallet else "recovery permission check failed"
+    sql(batch, atomic=True, error="WITH GRANT OPTION" if delegation else refusal)
     equal(catalog_state(), before)
     sql(f"REVOKE {privilege} ON {resource} FROM {grantee};")
 
@@ -234,6 +257,10 @@ pause = control + "set_paused(boolean,bigint,text)"
 reconcile = control + "reconcile_batch(uuid,bigint,text)"
 audit = sql("SELECT 'miningcore_audit_' || 'public.payout_manager_ownership'::regclass::oid;")
 append = audit + ".record_payout_recovery(uuid,uuid,bigint,text,integer,timestamptz,timestamptz,text,integer,text)"
+if int(sql("SHOW server_version_num;")) >= 170000:
+    reject_grant(wallet, "TABLE " + control + "state", "wallet_operator", privilege="MAINTAIN", delegation=False)
+    for relation in ("public.payout_manager_ownership", "public.payment_batches", audit + ".payout_manager_recovery_events"):
+        reject_grant(recovery, "TABLE " + relation, "recovery_user", privilege="MAINTAIN", delegation=False)
 for func in (pause, reconcile):
     reject_grant(wallet, "FUNCTION " + func, "wallet_operator")
     for grantee in ("PUBLIC", "app_runtime"):

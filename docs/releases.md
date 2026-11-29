@@ -10,8 +10,10 @@ migration or a change to runtime grants.
 
 Existing dedicated logins created with the old default INHERIT must be updated to
 NOINHERIT inside the reviewed provisioning transaction. Keep existing credentials.
-Acceptance now also rejects object ownership, delegable grants and memberships in
-either direction. Review inherited access before the change; a refusal rolls it back.
+Acceptance rejects local or shared object ownership (including database ownership),
+memberships in either direction, and grant options within the scope of the
+[operator runbook](operator-schema-privileges.md). Review inherited access before
+the change; a refusal rolls it back.
 
 ## Unreleased (after v0.4.0-rc.2): Stratum idle-worker diagnostics
 
