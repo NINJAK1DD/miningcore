@@ -26,6 +26,7 @@ wallet balances or recovery files.
 | Operate and monitor a production service | [Operator handbook](operations.md) |
 | Diagnose startup, mining, payout or storage problems | [Troubleshooting](troubleshooting.md) |
 | Set up, back up, migrate or recover PostgreSQL | [Database and recovery](database.md) |
+| Check public-schema privileges before enabling restricted logins | [Operator schema preflight](operator-schema-privileges.md) |
 | Authenticate PostgreSQL TLS and migrate legacy flags | [PostgreSQL TLS policy](postgres-tls.md) |
 | Verify daemon HTTPS/WSS certificates and provision private CA trust | [Daemon RPC TLS](rpc-tls.md) |
 | Protect and rotate a Warthog payout wallet key after possible exposure | [Warthog wallet key security](warthog-wallet-key-security.md) |

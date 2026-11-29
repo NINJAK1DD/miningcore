@@ -887,16 +887,24 @@ its successor has a different OID and audit schema.
 This example uses database `miningcore`, ownership schema `public`, application login `miningcore`
 and a new database login `miningcore_recovery`. Substitute your deployment's names throughout.
 Keep payout managers stopped while changing permissions. As the separate database administrator,
-create the restricted login once, set its password interactively (never on the command line), and
-configure the destination's normal SCRAM/TLS authentication policy for it:
+stage a new role **without LOGIN**. Configure authentication separately (for SCRAM use
+psql's interactive password prompt, never a password on the command line):
 
 ```sql
-CREATE ROLE miningcore_recovery LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+CREATE ROLE miningcore_recovery NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 \password miningcore_recovery
 ALTER ROLE miningcore_recovery IN DATABASE miningcore SET search_path TO public;
 ```
 
-In `psql -X -v ON_ERROR_STOP=1 -d miningcore`, apply these grants after the audit migration.
+After the audit migration, follow the [restricted-role schema preflight](operator-schema-privileges.md).
+From the verified source/archive root, put the next grants block, then
+`ALTER ROLE miningcore_recovery LOGIN;`, then the entire acceptance block below in **one**
+reviewed file. Run it non-interactively with `psql -X -1 -v ON_ERROR_STOP=1 -d miningcore -v expected_database=miningcore -v operator_sql_dir=/opt/miningcore/scripts/ops -f provision.sql`.
+Set the expected database from inventory, not the connection itself. Use the absolute directory
+containing both verified operator SQL files, readable by the OS account that actually runs psql.
+Do not paste the blocks separately into an autocommitting session. For an existing login,
+omit creation/password and LOGIN, but keep the transactional NOINHERIT step: older
+instructions defaulted to INHERIT. Review memberships first; NOINHERIT does not remove them.
 Repeat for each ownership schema, using a separate recovery login/search path where appropriate.
 The audit schema is derived from the current ownership table, so do not copy an OID from another
 database or an earlier restore. `SELECT, UPDATE` on ownership also permits its `ROW EXCLUSIVE`
@@ -905,6 +913,13 @@ lock; `SELECT` on payment history permits its `ACCESS SHARE` lock. No direct aud
 <!-- BEGIN DEDICATED RECOVERY GRANTS -->
 ```sql
 \set ON_ERROR_STOP on
+\set restricted_role miningcore_recovery
+SAVEPOINT mc_provision;
+RELEASE SAVEPOINT mc_provision;
+SET LOCAL search_path = pg_catalog, pg_temp;
+\set preflight :operator_sql_dir '/check-public-schema-create.sql'
+\i :preflight
+ALTER ROLE miningcore_recovery NOINHERIT;
 GRANT CONNECT ON DATABASE miningcore TO miningcore_recovery;
 GRANT USAGE ON SCHEMA public TO miningcore_recovery;
 GRANT SELECT, UPDATE ON public.payout_manager_ownership TO miningcore_recovery;
@@ -917,8 +932,9 @@ GRANT EXECUTE ON FUNCTION :"audit_schema".record_payout_recovery(uuid,uuid,bigin
 ```
 <!-- END DEDICATED RECOVERY GRANTS -->
 
-Save the following read-only acceptance check in your deployment automation and run it with
-`psql -X -v ON_ERROR_STOP=1 -d miningcore -f recovery-permissions-check.sql` **after every migration
+Repeat the public-schema preflight as well as the following read-only acceptance check
+after each migration or restore. Save the acceptance check in your deployment automation and run it with
+`psql -X -1 -v ON_ERROR_STOP=1 -d miningcore -v expected_database=miningcore -v operator_sql_dir=/opt/miningcore/scripts/ops -c 'SET TRANSACTION READ ONLY' -f recovery-permissions-check.sql` **after every migration
 or restore and after reapplying the grants above**. A nonzero exit must block service activation.
 It checks effective privileges, including PUBLIC/inherited grants, and rejects application membership
 in any role with append access even if that membership is not inherited. Remove unintended role/grant paths
@@ -933,6 +949,9 @@ possible privilege on unrelated database objects.
 <!-- BEGIN DEDICATED RECOVERY CHECK -->
 ```sql
 \set ON_ERROR_STOP on
+\set restricted_role miningcore_recovery
+\set login_check :operator_sql_dir '/check-financial-login.sql'
+\i :login_check
 SELECT 'miningcore_audit_' || 'public.payout_manager_ownership'::regclass::oid::text AS audit_schema \gset
 SELECT format('%I.record_payout_recovery(uuid,uuid,bigint,text,integer,timestamptz,timestamptz,text,integer,text)', :'audit_schema') AS append_function \gset
 SELECT NOT has_function_privilege('miningcore', :'append_function', 'EXECUTE')
@@ -947,9 +966,14 @@ SELECT NOT has_function_privilege('miningcore', :'append_function', 'EXECUTE')
    AND has_table_privilege('miningcore_recovery', format('%I.payout_manager_recovery_events', :'audit_schema'), 'SELECT')
    AND NOT has_table_privilege('miningcore_recovery', format('%I.payout_manager_recovery_events', :'audit_schema'), 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
    AND NOT has_any_column_privilege('miningcore_recovery', format('%I.payout_manager_recovery_events', :'audit_schema'), 'INSERT,UPDATE,REFERENCES')
+   AND CASE WHEN current_setting('server_version_num')::integer >= 170000 THEN NOT (
+       has_table_privilege('miningcore_recovery', 'public.payout_manager_ownership', 'MAINTAIN') OR
+       has_table_privilege('miningcore_recovery', 'public.payment_batches', 'MAINTAIN') OR
+       has_table_privilege('miningcore_recovery', format('%I.payout_manager_recovery_events', :'audit_schema'), 'MAINTAIN'))
+       ELSE true END
    AND NOT has_schema_privilege('miningcore_recovery', :'audit_schema', 'CREATE')
    AND EXISTS (SELECT FROM pg_roles WHERE rolname='miningcore_recovery' AND rolcanlogin
-       AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))
+       AND NOT (rolinherit OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))
    AND NOT EXISTS (SELECT FROM pg_roles r WHERE r.rolname <> 'miningcore_recovery'
        AND pg_has_role('miningcore_recovery', r.oid, 'MEMBER'))
    AND NOT EXISTS (SELECT FROM pg_proc p JOIN pg_roles r ON r.oid=p.proowner
@@ -1026,6 +1050,9 @@ Before putting the restored database into service:
    selected schema. The others safely refuse guided release until their own migration is applied.
 3. Retain all old `miningcore_audit_*` schemas for the incident/backup retention period. Their
    append functions still identify the old relation and must not be used for new recovery.
+   Reapply grants using the atomic provisioning recipes and repeat the
+   [public-schema preflight](operator-schema-privileges.md) for every dedicated recovery
+   and wallet-operator login on the restored database before activation, even on PostgreSQL 15+.
    The migration automatically revokes EXECUTE from PUBLIC and non-owner grantees (including
    delegated grants) on obsolete append functions when the schema, history table and function
    are all owned by the administrator running it. It preserves historical rows and SELECT/USAGE.

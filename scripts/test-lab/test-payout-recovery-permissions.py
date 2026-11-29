@@ -22,8 +22,12 @@ password = secrets.token_hex(32)
 
 
 def sql(query, target=database, env=None, success=True):
-    result = subprocess.run(["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", target],
-                            input=query, capture_output=True, text=True, env=env, timeout=30)
+    args = ["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-d", target]
+    if r"\i :preflight" in query:
+        args += ["-1", "-v", "expected_database=" + database, "-v",
+                 "operator_sql_dir=" + str(repo / "scripts/ops"), "-f", "-"]
+    result = subprocess.run(args,
+                            input=query, capture_output=True, text=True, env=env, cwd=repo, timeout=30)
     assert (result.returncode == 0) == success, result.stdout + result.stderr
     return result.stdout.strip()
 
@@ -37,11 +41,13 @@ def block(name):
 
 
 def verify(success=True):
-    result = subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", database],
+    result = subprocess.run(["psql", "-X", "-1", "-v", "ON_ERROR_STOP=1", "-d", database,
+                             "-v", "expected_database=" + database, "-v", "operator_sql_dir=" + str(repo / "scripts/ops"),
+                             "-c", "SET TRANSACTION READ ONLY", "-f", "-"],
                             input=block("CHECK"), capture_output=True, text=True, timeout=30)
     assert (result.returncode == 0) == success, result.stdout + result.stderr
     assert ("Dedicated recovery permission check passed" in result.stdout if success else
-            "Dedicated recovery permission check failed" in result.stderr), result.stdout + result.stderr
+            any(msg in result.stderr for msg in ("Dedicated recovery permission check failed", "Dedicated login "))), result.stdout + result.stderr
 
 
 def migrate():
@@ -81,7 +87,7 @@ def restricted_terminal(config):
 
 sql(f"CREATE DATABASE {database} OWNER miningcore", os.environ["PGDATABASE"])
 try:
-    sql(f"""CREATE ROLE {recovery_role} LOGIN PASSWORD '{password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+    sql(f"""CREATE ROLE {recovery_role} LOGIN NOINHERIT PASSWORD '{password}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
         CREATE ROLE {group};
         ALTER ROLE {recovery_role} IN DATABASE {database} SET search_path TO public;
         REVOKE CONNECT ON DATABASE {database} FROM PUBLIC;
@@ -166,7 +172,7 @@ try:
     for member in ["miningcore", os.environ["PGUSER"], group]:
         sql(f"ALTER ROLE {recovery_role} NOINHERIT; GRANT {member} TO {recovery_role}")
         verify(False)
-        sql(f"REVOKE {member} FROM {recovery_role}; ALTER ROLE {recovery_role} INHERIT")
+        sql(f"REVOKE {member} FROM {recovery_role}")
         verify()
     sql(f"ALTER FUNCTION {function} OWNER TO {recovery_role}")
     verify(False)
