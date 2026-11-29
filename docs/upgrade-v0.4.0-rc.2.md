@@ -46,6 +46,8 @@ the directory in alphabetical order.
 | Interim development installation | Preserve audit history and reapply the documented [audit migration](releases.md#guided-recovery-migration-matrix) as applicable. For an existing protocol-1 control use `upgrade_wallet_payout_control_v2.sql` while paused as its trusted owner; never replay initial control installation or drop the schema. Verify existing protocol-2 owners and grants instead of reinstalling. |
 
 For wallet payouts, follow [coordinated wallet control installation](emergency-wallet-stop.md#coordinated-installation-upgrade-and-rollback).
+Before provisioning restricted roles on an upgraded or restored database, check for
+[legacy public-schema CREATE access](operator-schema-privileges.md).
 Install `add_wallet_payout_control.sql` only when the control is absent, as a
 separate trusted administrator with the exact runtime login and application search
 path. A non-superuser control owner needs effective inherited `pg_read_all_stats`;

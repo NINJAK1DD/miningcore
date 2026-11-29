@@ -544,6 +544,10 @@ jobs:
         dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj
         -p:MiningcoreStratumListenerSmoke=true
         --filter "FullyQualifiedName~PpsArithmeticSchema|FullyQualifiedName~ShareAccountingIntegrationTests|FullyQualifiedName~PayoutOwnershipRecoveryIntegrationTests"
+    - name: Verify restricted operator provisioning on this PostgreSQL major
+      env:
+        POSTGRES_MAJOR: ${{ matrix.postgres }}
+      run: bash scripts/test-lab/test-operator-schema-matrix.sh "$POSTGRES_MAJOR"
     - name: Test non-superuser wallet-control owners
       env:
         MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
