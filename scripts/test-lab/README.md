@@ -630,3 +630,9 @@ checksum/version from `.github/workflows/dotnet.yml`, keep it in the isolated la
 suite through `with-postgres.sh`. This includes uncertain wallet submissions, mempool loss,
 restart/revalidation and duplicate-payment checks. Record remaining optional daemon/hardware
 skips individually; a passing PostgreSQL recovery test does not replace wallet reconciliation.
+
+The single-node Bitcoin Core/Knots wallet fixture uses loopback RPC without
+automatic peer connections, DNS seeding or fixed seeds. Disabling inbound P2P
+alone does not prevent DNS lookups during these tests: a pending resolver call
+can delay daemon shutdown and mask the restart/reorg being tested. Keep the
+bounded graceful restart; a forced kill is cleanup, not a successful restart.

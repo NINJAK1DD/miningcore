@@ -333,6 +333,12 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
                 "-regtest=1",
                 "-server=1",
                 "-listen=0",
+                // Single-node regtest: -listen=0 only disables inbound P2P.
+                // A DNS seed lookup can hold up orderly stop/restart while the
+                // resolver times out. Wallet RPC and local mempool stay enabled.
+                "-noconnect",
+                "-dnsseed=0",
+                "-fixedseeds=0",
                 "-printtoconsole=1",
                 $"-datadir={dataDirectory}",
                 $"-rpcport={rpcPort}",
