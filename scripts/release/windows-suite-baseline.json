@@ -881,6 +881,11 @@
       "case": "HeaderV2_ZeroIntervalVarDiffPreservesAcceptedProofAndConnection"
     },
     {
+      "class": "Miningcore.Tests.Blockchain.BitcoinBlake2b.BitcoinBlake2bRegtestTests",
+      "method": "SingleNodeKnots_DisablesPeerDiscoveryAcrossGracefulRestart",
+      "case": "SingleNodeKnots_DisablesPeerDiscoveryAcrossGracefulRestart"
+    },
+    {
       "class": "Miningcore.Tests.Blockchain.BitcoinBlake2b.BitcoinBlake2bStartupTests",
       "method": "ProductionContainer_SetupJobManagerReachesRealDaemonAndPublishesJob",
       "case": "ProductionContainer_SetupJobManagerReachesRealDaemonAndPublishesJob"
