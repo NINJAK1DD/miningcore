@@ -86,6 +86,8 @@ public class StratumConnection
     private readonly StratumInputPolicy.ProofBuffer proofBuffer;
 
     internal Func<object, CancellationToken, Task> SendMessageOverride { get; set; }
+    // Optional output-only sink for exercising the serialized write boundary.
+    internal Stream OutputStreamOverride { private get; set; }
     internal Func<IPAddress, bool> AdmitProxyIdentity { get; set; }
     internal Func<IPAddress, bool> IsBanned { get; set; }
     internal StratumProxyPolicy ProxyPolicy { get; init; }
@@ -291,7 +293,7 @@ public class StratumConnection
                         Volatile.Write(ref transportStopping, 1);
                         try { StratumSocketCleanup.CloseAbortively(socket); }
                         catch(Exception ex) { socketCleanupError = ex; }
-                        if(!ct.IsCancellationRequested && !failStopToken.IsCancellationRequested)
+                        if(!IsDisconnectRequested && !ct.IsCancellationRequested && !failStopToken.IsCancellationRequested)
                         {
                             ActionUtils.Guard(() => StratumDiagnostics.Write(logger, LogLevel.Warn,
                                 StratumDiagnostics.Event.PeerDrainTimeout, ConnectionId));
@@ -367,7 +369,7 @@ public class StratumConnection
                     // A peer-driven clean EOF may close gracefully. Host shutdown and the
                     // independent financial fail-stop gate remain abortive so accepted sockets
                     // cannot delay exclusive listener reacquisition.
-                    if(peerEof && peerDrainExpired == 0 &&
+                    if(peerEof && !IsDisconnectRequested && Volatile.Read(ref peerDrainExpired) == 0 &&
                         Volatile.Read(ref startupState) != 2 &&
                         !ct.IsCancellationRequested &&
                         !failStopToken.IsCancellationRequested)
@@ -661,7 +663,7 @@ public class StratumConnection
                 SequencePosition? position;
                 do
                 {
-                    if(IsDisconnectRequested)
+                    if(IsDisconnectRequested || IsTransportStopping)
                         return;
 
                     // Scan buffer for line terminator
@@ -775,10 +777,7 @@ public class StratumConnection
             sendCt.ThrowIfCancellationRequested();
 
             if(SendMessageOverride != null)
-            {
-                    try { await SendMessageOverride(msg, sendCt); }
-                    catch(Exception ex) when(IsPeerDrainWriteFailure(ex)) { throw new StratumConnectionClosedException(); }
-            }
+                await SendMessageOverride(msg, sendCt);
             else
                 await SendMessage(msg, sendCt);
         }
@@ -806,8 +805,9 @@ public class StratumConnection
         stream.Position = 0;
         try
         {
-            await stream.CopyToAsync(networkStream, cts.Token);
-            await networkStream.FlushAsync(cts.Token);
+            var output = OutputStreamOverride ?? networkStream;
+            await stream.CopyToAsync(output, cts.Token);
+            await output.FlushAsync(cts.Token);
         }
         catch(Exception ex) when(IsPeerDrainWriteFailure(ex))
         {
@@ -847,6 +847,10 @@ public class StratumConnection
             finishStartup = null;
         }
 
+        // Admission point for this line. A handler admitted before stopping
+        // retains its receipt; parsing a buffered line does not confer ownership.
+        if(IsTransportStopping || IsDisconnectRequested)
+            return;
         using(context?.UseShareReceipt(receipt))
             await onRequestAsync(this, request, ct);
     }

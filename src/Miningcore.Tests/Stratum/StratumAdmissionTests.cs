@@ -414,6 +414,7 @@ public partial class StratumAdmissionTests
         internal Func<StratumConnection, Timestamped<JsonRpcRequest>, CancellationToken, Task> Handler;
         internal Func<Task> BeforeRemoval;
         internal bool ThrowOnConnect;
+        internal Action BeforeDispatch;
         internal Server(StratumAdmissionConfig config, TimeProvider time = null,
             TcpProxyProtocolConfig proxy = null, int ports = 1, bool tlsAuto = false, ILogger log = null,
             string tlsCertificate = null, IBanManager bans = null, IPAddress listenAddress = null,
@@ -533,6 +534,7 @@ public partial class StratumAdmissionTests
         protected override void OnConnect(StratumConnection connection, IPEndPoint endpoint)
         {
             Interlocked.Increment(ref accepted);
+            BeforeDispatch?.Invoke();
             if(ThrowOnConnect) throw new InvalidOperationException("Injected setup failure");
         }
         protected override Task OnRequestAsync(StratumConnection connection, Timestamped<JsonRpcRequest> request, CancellationToken ct)

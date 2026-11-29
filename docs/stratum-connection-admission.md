@@ -217,13 +217,18 @@ in-flight callback before its target CTS can be disposed.
 The five seconds start when a network read returns EOF, even if a request is
 already executing synchronously. Dispatch signals cancellation and completes
 the outgoing queue. A stalled sender, send timeout or queue overflow without
-observed EOF does not start this timer. Five seconds is the configured grace,
+observed EOF does not start this timer. Five seconds is the built-in grace,
 not a real-time scheduling guarantee.
 A clean drain within five seconds retains the normal graceful TCP close. If dispatch is
 still draining after that grace, it aborts the accepted socket and reports one Warn
 `PeerDrainTimeout` for that server-generated connection ID. This is neither an idle
 eviction nor a ban. Host shutdown and financial fail-stop have their own teardown
 paths; an independent request failure is still reported as a failure.
+An explicit server disconnect already claimed at expiry is not counted or warned as a
+peer timeout. Once transport stopping is observed, no further buffered line is admitted.
+After the deadline claims socket closure, an I/O or disposal failure at the network
+write is treated as teardown, even if a separate network fault coincided with it.
+This precedence does not apply to serialization, request handling or persistence.
 Alert on increases in `miningcore_stratum_connections_admission_total` with
 `reason="peer-drain-timeout"`; this counts expired socket drains, not rejected miners.
 
@@ -255,7 +260,10 @@ For verification, the disposable TCP test
 persistence receipt. It checks a graceful FIN for prompt completion and socket
 closure before the delayed receipt is released, then checks registration, task
 tracking and admission through their separate release points. The receipt is a
-test gate, not a live coin or payout transaction. See the [test lab](../scripts/test-lab/README.md).
+test gate, not a live coin or payout transaction.
+`BufferedRequest_DrainClockDoesNotDependOnHandlerYield` also checks queued lines and proof bytes;
+`TlsDrain_PendingWriteDoesNotMaskTerminalOwner` exercises the serialized write and terminal
+diagnostics. See the [test lab](../scripts/test-lab/README.md).
 
 Firmware that reconnects after a refused `d=` authorization or difficulty change
 may now see TCP EOF/reset before subscribe receives a reply. This is distinct from

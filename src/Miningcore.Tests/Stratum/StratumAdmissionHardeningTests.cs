@@ -19,6 +19,39 @@ namespace Miningcore.Tests.Stratum;
 
 public partial class StratumAdmissionTests
 {
+    [Fact]
+    public async Task BufferedSynchronousHandler_LeavesListenerFreeToAcceptAnotherMiner()
+    {
+        await using var server = new Server(new StratumAdmissionConfig());
+        using var start = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.BeforeDispatch = () => { if(!start.Wait(Timeout)) throw new TimeoutException(); };
+        server.Handler = (c, request, _) =>
+        {
+            if(request.Value.Method != "first") return c.RespondAsync(true, request.Value.Id);
+            entered.SetResult();
+            try { if(!finish.Wait(Timeout)) throw new TimeoutException(); }
+            finally { returned.SetResult(); }
+            return Task.CompletedTask;
+        };
+        try
+        {
+            using var first = await server.Connect();
+            await Send(first, "{\"id\":1,\"method\":\"first\"}");
+            first.Client.Shutdown(SocketShutdown.Send);
+            start.Set();
+            await entered.Task.WaitAsync(Timeout);
+            using var second = await server.Connect();
+            Assert.NotNull(await Exchange(second));
+            Assert.False(returned.Task.IsCompleted);
+            Assert.Equal(2, server.Accepted);
+        }
+        finally { start.Set(); finish.Set(); }
+        await server.Empty();
+    }
+
     [Theory]
     [InlineData(false, false, false)]
     [InlineData(true, false, false)]
