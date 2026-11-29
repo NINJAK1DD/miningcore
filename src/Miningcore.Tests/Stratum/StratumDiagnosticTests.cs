@@ -50,7 +50,7 @@ using Xunit;
 
 namespace Miningcore.Tests.Stratum;
 
-public class StratumDiagnosticTests
+public partial class StratumDiagnosticTests
 {
     private const string Secret = "synthetic-stratum-secret";
     private const string Hostile = Secret + "\r\n\u0085\u2028\u2029forged-line";
@@ -147,19 +147,29 @@ public class StratumDiagnosticTests
         using var logs = new Capture();
         using var cancelled = new CancellationTokenSource();
         using var container = new ContainerBuilder().Build();
-        var server = new DiagnosticServer(container, Substitute.For<IMessageBus>(), logs.Logger);
-        // Buffer is emitted synchronously after reading the bytes and before parsing.
-        // Cancel at that boundary so malformed JSON and shutdown deterministically
-        // reach terminal classification together, without adding a production test hook.
-        logs.OnMessage = message =>
+        var sending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        StratumConnection connection = null;
+        var server = new DiagnosticServer(container, Substitute.For<IMessageBus>(), logs.Logger)
         {
-            if(message.Contains("\"event\":\"Buffer\"", StringComparison.Ordinal))
-                cancelled.Cancel();
+            Initialize = c =>
+            {
+                connection = c;
+                // A parser fault stops the sibling sender. Request server cancellation
+                // during that cleanup, after parsing but before terminal classification.
+                c.SendMessageOverride = async (_, ct) =>
+                {
+                    sending.TrySetResult();
+                    try { await Task.Delay(Timeout.Infinite, ct); }
+                    finally { cancelled.Cancel(); }
+                };
+            },
         };
         await using(var tcp = await TcpSession.Start(logs.Logger, server,
             hostShutdown: failStop ? default : cancelled.Token,
             failStop: failStop ? cancelled.Token : default))
         {
+            await connection.NotifyAsync("ping", "ready");
+            await sending.Task.WaitAsync(Deadline);
             await tcp.Send("{\"" + Secret + "\":!}\n");
             await tcp.Dispatch.WaitAsync(Deadline);
         }
@@ -219,10 +229,8 @@ public class StratumDiagnosticTests
         {
             Handler = (_, _, ct) =>
             {
-                // Peer EOF makes DispatchAsync cancel its I/O token outside the
-                // WhenAll catch. Throw there after cancelling the server token to
-                // exercise the outer catch with startup already owned, without a
-                // production hook or an unreliable pipe-completion failure.
+                // A failure from an owned cancellation callback survives the
+                // subsequent drain, even when server cancellation races it.
                 registration = ct.Register(() =>
                 {
                     cancelled.Cancel();
@@ -1380,11 +1388,12 @@ public class StratumDiagnosticTests
         private readonly CancellationTokenSource lifetime = new(Deadline);
         private CancellationTokenRegistration hostShutdownRegistration;
         private Socket accepted;
+        public SafeSocketHandle Handle { get; private set; }
         private DiagnosticServer server;
 
         public static async Task<TcpSession> Start(ILogger logger, DiagnosticServer server, PoolEndpoint settings = null,
             X509Certificate2 certificate = null, CancellationToken hostShutdown = default,
-            CancellationToken failStop = default)
+            CancellationToken failStop = default, Action recordTimeout = null, bool smallBuffers = false)
         {
             var result = new TcpSession { server = server };
             result.hostShutdownRegistration = hostShutdown.Register(result.lifetime.Cancel);
@@ -1393,10 +1402,13 @@ public class StratumDiagnosticTests
                 using var listener = new TcpListener(IPAddress.Loopback, 0);
                 listener.Start();
                 var endpoint = new StratumEndpoint((IPEndPoint) listener.LocalEndpoint, settings ?? new PoolEndpoint());
+                if(smallBuffers) result.Client.ReceiveBufferSize = 4096;
                 await result.Client.ConnectAsync(endpoint.IPEndPoint, result.lifetime.Token);
                 result.accepted = await listener.AcceptSocketAsync(result.lifetime.Token);
+                result.Handle = result.accepted.SafeHandle;
+                if(smallBuffers) result.accepted.SendBufferSize = 4096;
                 var connection = new StratumConnection(logger, new RecyclableMemoryStreamManager(),
-                    new StandardClock(), CorrelationIdGenerator.GetNextId(), false, failStop);
+                    new StandardClock(), CorrelationIdGenerator.GetNextId(), false, failStop) { RecordPeerDrainTimeout = recordTimeout };
                 server.Initialize?.Invoke(connection);
                 server.Register(connection);
                 result.Dispatch = connection.DispatchAsync(result.accepted, result.lifetime.Token, endpoint,

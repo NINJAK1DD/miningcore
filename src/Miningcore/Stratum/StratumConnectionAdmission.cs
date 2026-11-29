@@ -213,6 +213,7 @@ internal sealed class StratumConnectionAdmission
     }
 
     internal void RecordStartupTimeout() => decisions.WithLabels(poolId, "startup-timeout").Inc();
+    internal void RecordPeerDrainTimeout() => decisions.WithLabels(poolId, "peer-drain-timeout").Inc();
 
     internal void Stop()
     {

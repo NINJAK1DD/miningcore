@@ -86,6 +86,8 @@ public class StratumConnection
     private readonly StratumInputPolicy.ProofBuffer proofBuffer;
 
     internal Func<object, CancellationToken, Task> SendMessageOverride { get; set; }
+    // Optional output-only sink for exercising the serialized write boundary.
+    internal Func<Stream, Stream> OutputStreamOverride { private get; set; }
     internal Func<IPAddress, bool> AdmitProxyIdentity { get; set; }
     internal Func<IPAddress, bool> IsBanned { get; set; }
     internal StratumProxyPolicy ProxyPolicy { get; init; }
@@ -98,6 +100,10 @@ public class StratumConnection
         (!validatedProxyIdentity || RemoteEndpoint.Address.Equals(TransportEndpoint.Address))
             ? null : RemoteEndpoint?.Address;
     internal TimeSpan StartupTimeout { get; set; } = TimeSpan.FromSeconds(10);
+    // Transport grace only. Never a deadline for an admitted accounting operation.
+    internal TimeSpan PeerDrainGrace { get; set; } = TimeSpan.FromSeconds(5);
+    internal TimeProvider PeerDrainTimeProvider { get; set; } = TimeProvider.System;
+    internal Action RecordPeerDrainTimeout { get; init; }
     internal TimeSpan ProofFrameTimeout { get; set; } = TimeSpan.FromSeconds(30);
     private Action finishStartup;
 
@@ -114,9 +120,11 @@ public class StratumConnection
     private long responseSequence;
     private int disconnectRequested;
     private int transportStopping;
+    private int peerDrainExpired;
 
     internal bool IsDisconnectRequested => Volatile.Read(ref disconnectRequested) != 0;
     internal bool IsTransportStopping => Volatile.Read(ref transportStopping) != 0;
+    private bool IsRequestProcessingStopping => IsTransportStopping || IsDisconnectRequested;
     internal bool TryBeginDisconnect() => Interlocked.Exchange(ref disconnectRequested, 1) == 0;
     // Stop outbound admission without changing transport cancellation state.
     // Dispatch owns teardown; publication tests can exercise a declined enqueue
@@ -266,8 +274,35 @@ public class StratumConnection
                 else
                     logger.Info(() => $"[{ConnectionId}] Connection from {RemoteEndpoint.Address.CensorOrReturn(gpdrCompliantLogging)}:{RemoteEndpoint.Port} accepted on port {endpoint.IPEndPoint.Port}");
 
-                // Async I/O loop(s)
-                var receiveTask = FillReceivePipeAsync(cts.Token);
+                // Return dispatch ownership to the accept loop even when buffered
+                // input lets a synchronous handler run before the next I/O await.
+                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                // Arm at the zero-byte read, not after starting the request loop: a
+                // buffered request may synchronously retain the dispatch thread.
+                ITimer deadline = null;
+                var drainDecided = 0;
+                Exception socketCleanupError = null;
+                void OnPeerEof()
+                {
+                    if(cts.IsCancellationRequested || IsDisconnectRequested || IsTransportStopping)
+                        return;
+                    deadline = PeerDrainTimeProvider.CreateTimer(_ =>
+                    {
+                        if(Interlocked.Exchange(ref drainDecided, 1) != 0)
+                            return;
+                        Volatile.Write(ref peerDrainExpired, 1);
+                        Volatile.Write(ref transportStopping, 1);
+                        try { StratumSocketCleanup.CloseAbortively(socket); }
+                        catch(Exception ex) { socketCleanupError = ex; }
+                        if(!IsDisconnectRequested && !ct.IsCancellationRequested && !failStopToken.IsCancellationRequested)
+                        {
+                            ActionUtils.Guard(() => StratumDiagnostics.Write(logger, LogLevel.Warn,
+                                StratumDiagnostics.Event.PeerDrainTimeout, ConnectionId));
+                            ActionUtils.Guard(() => RecordPeerDrainTimeout?.Invoke());
+                        }
+                    }, null, PeerDrainGrace, Timeout.InfiniteTimeSpan);
+                }
+                var receiveTask = FillReceivePipeAsync(cts.Token, OnPeerEof);
                 var processTask = ProcessReceivePipeAsync(cts.Token,
                     proxyPolicy, onRequestAsync);
                 var sendTask = ProcessSendQueueAsync(cts.Token);
@@ -284,7 +319,7 @@ public class StratumConnection
                 // healthy. An independent OCE from request handling or the send timeout is a
                 // server-side failure and must retain the default abortive close.
                 var peerEof = ReferenceEquals(completedTask, receiveTask) &&
-                    receiveTask.IsCompletedSuccessfully &&
+                    receiveTask.IsCompletedSuccessfully && deadline != null &&
                     Volatile.Read(ref startupState) != 2 &&
                     !ct.IsCancellationRequested &&
                     !failStopToken.IsCancellationRequested;
@@ -293,26 +328,35 @@ public class StratumConnection
                 // request handler has reached an admitted-or-rejected outcome. Handlers receive
                 // cancellation and are then explicitly drained below.
                 Volatile.Write(ref transportStopping, 1);
-                cts.Cancel();
-                CompleteSendQueue();
-
                 Exception error = null;
                 try
                 {
-                    await Task.WhenAll(tasks);
+                    try { cts.Cancel(); }
+                    catch(Exception ex) { error = ex; }
+                    CompleteSendQueue();
+
+                    // A failed cancellation callback must not detach admitted work.
+                    try { await Task.WhenAll(tasks); }
+                    catch(Exception ex)
+                    {
+                        var handlerError = processTask.Exception?.Flatten().InnerExceptions
+                            .FirstOrDefault(candidate => candidate is not OperationCanceledException);
+                        error = handlerError ?? error ?? new[] { receiveTask, sendTask }
+                            .Where(task => task.IsFaulted)
+                            .SelectMany(task => task.Exception!.Flatten().InnerExceptions)
+                            .FirstOrDefault(candidate => candidate is not OperationCanceledException) ??
+                            (ex is OperationCanceledException ? null : ex);
+                    }
                 }
-                catch(Exception ex)
+                finally
                 {
-                    // Terminal request cleanup may abort the socket before this
-                    // observer runs. Preserve the owned handler failure ahead of
-                    // secondary receive/send errors caused by that teardown.
-                    error = new[] { processTask, receiveTask, sendTask }
-                        .Where(task => task.IsFaulted)
-                        .SelectMany(task => task.Exception!.Flatten().InnerExceptions)
-                        .FirstOrDefault(candidate =>
-                            candidate is not OperationCanceledException) ??
-                        (ex is OperationCanceledException ? null : ex);
+                    Interlocked.Exchange(ref drainDecided, 1);
+                    // The receive task has finished installing the one-shot timer.
+                    // Join any winning callback before inspecting cleanup state or linger.
+                    if(deadline != null)
+                        await deadline.DisposeAsync();
                 }
+                error ??= socketCleanupError;
 
                 await receivePipe.Reader.CompleteAsync();
                 await receivePipe.Writer.CompleteAsync();
@@ -326,7 +370,7 @@ public class StratumConnection
                     // A peer-driven clean EOF may close gracefully. Host shutdown and the
                     // independent financial fail-stop gate remain abortive so accepted sockets
                     // cannot delay exclusive listener reacquisition.
-                    if(peerEof &&
+                    if(peerEof && !IsDisconnectRequested && Volatile.Read(ref peerDrainExpired) == 0 &&
                         Volatile.Read(ref startupState) != 2 &&
                         !ct.IsCancellationRequested &&
                         !failStopToken.IsCancellationRequested)
@@ -511,9 +555,9 @@ public class StratumConnection
         return Task.CompletedTask;
     }
 
-    private async Task FillReceivePipeAsync(CancellationToken ct)
+    private async Task FillReceivePipeAsync(CancellationToken ct, Action onPeerEof)
     {
-        if(inputPolicy.ProofSized) { await FillProofPipeAsync(ct); return; }
+        if(inputPolicy.ProofSized) { await FillProofPipeAsync(ct, onPeerEof); return; }
         long receivedBytes = 0;
         while(!ct.IsCancellationRequested)
         {
@@ -524,7 +568,10 @@ public class StratumConnection
             // read from network directly into pipe memory
             var cb = await networkStream.ReadAsync(memory, ct);
             if(cb == 0)
-                break; // EOF
+            {
+                onPeerEof();
+                break;
+            }
 
             StratumDiagnostics.Write(logger, LogLevel.Debug, StratumDiagnostics.Event.Receive, ConnectionId, bytes: cb);
 
@@ -544,7 +591,7 @@ public class StratumConnection
         }
     }
 
-    private async Task FillProofPipeAsync(CancellationToken ct)
+    private async Task FillProofPipeAsync(CancellationToken ct, Action onPeerEof)
     {
         long receivedBytes = 0, frameBytes = 0;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -555,7 +602,11 @@ public class StratumConnection
             while(!ct.IsCancellationRequested)
             {
                 var count = await networkStream.ReadAsync(staging.AsMemory(0, inputPolicy.ReadSize), deadline.Token);
-                if(count == 0) break;
+                if(count == 0)
+                {
+                    onPeerEof();
+                    break;
+                }
                 byteBudget.Charge(count);
                 LastReceive = clock.Now;
                 var receipt = context?.CaptureShareReceipt() ?? new ShareReceipt(TimeProvider.System, TimeProvider.System.GetTimestamp());
@@ -613,7 +664,7 @@ public class StratumConnection
                 SequencePosition? position;
                 do
                 {
-                    if(IsDisconnectRequested)
+                    if(IsRequestProcessingStopping)
                         return;
 
                     // Scan buffer for line terminator
@@ -753,9 +804,22 @@ public class StratumConnection
 
         // send
         stream.Position = 0;
-        await stream.CopyToAsync(networkStream, cts.Token);
-        await networkStream.FlushAsync(cts.Token);
+        try
+        {
+            var output = OutputStreamOverride?.Invoke(networkStream) ?? networkStream;
+            await stream.CopyToAsync(output, cts.Token);
+            await output.FlushAsync(cts.Token);
+        }
+        catch(Exception ex) when(IsPeerDrainWriteFailure(ex))
+        {
+            throw new StratumConnectionClosedException();
+        }
     }
+
+    // Only the actual transport write is expected to fail after our abort.
+    // Never suppress serialization, handler, receipt or cancellation-callback failures.
+    private bool IsPeerDrainWriteFailure(Exception ex) => Volatile.Read(ref peerDrainExpired) != 0 &&
+        ex is IOException or SocketException or ObjectDisposedException;
 
     // Synthetic callers without a network read use the current server clock.
     private Task ProcessRequestAsync(CancellationToken ct,
@@ -768,6 +832,8 @@ public class StratumConnection
         Func<StratumConnection, JsonRpcRequest, CancellationToken, Task> onRequestAsync,
         ReadOnlySequence<byte> lineBuffer, ShareReceipt receipt)
     {
+        if(IsRequestProcessingStopping)
+            return;
         inputPolicy.ValidateJson(lineBuffer);
         await using var stream = rmsm.GetStream(nameof(StratumConnection), lineBuffer.ToSpan()) as RecyclableMemoryStream;
         using var reader = new JsonTextReader(new StreamReader(stream!, Encoding));
@@ -779,11 +845,18 @@ public class StratumConnection
 
         if(finishStartup != null)
         {
+            // Parsing can race teardown. Don't complete startup for a stopped request.
+            if(IsRequestProcessingStopping)
+                return;
             ct.ThrowIfCancellationRequested();
             finishStartup();
             finishStartup = null;
         }
 
+        // Admission point for this line. A handler admitted before stopping
+        // retains its receipt; parsing a buffered line does not confer ownership.
+        if(IsRequestProcessingStopping)
+            return;
         using(context?.UseShareReceipt(receipt))
             await onRequestAsync(this, request, ct);
     }

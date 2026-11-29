@@ -377,9 +377,10 @@ public partial class StratumAdmissionTests
         using var reader = new StreamReader(client.GetStream(), Encoding.UTF8, false, 1024, true);
         return await reader.ReadLineAsync().WaitAsync(Timeout);
     }
-    internal static async Task Closed(TcpClient client)
+    internal static Task Closed(TcpClient client) => Closed(client.GetStream());
+    internal static async Task Closed(NetworkStream stream)
     {
-        try { Assert.Equal(0, await client.GetStream().ReadAsync(new byte[1]).AsTask().WaitAsync(Timeout)); }
+        try { Assert.Equal(0, await stream.ReadAsync(new byte[1]).AsTask().WaitAsync(Timeout)); }
         catch(IOException ex) when(ex.InnerException is SocketException { SocketErrorCode:
             SocketError.ConnectionReset or SocketError.ConnectionAborted }) { }
     }
@@ -398,6 +399,7 @@ public partial class StratumAdmissionTests
         private int requests;
         internal int Accepted => Volatile.Read(ref accepted);
         internal int Requests => Volatile.Read(ref requests);
+        internal int Registered => connections.Count;
         internal IMessageBus Bus => messageBus;
         internal IBanManager Bans => banManager;
         internal string PoolId => poolConfig.Id;
@@ -412,6 +414,7 @@ public partial class StratumAdmissionTests
         internal Func<StratumConnection, Timestamped<JsonRpcRequest>, CancellationToken, Task> Handler;
         internal Func<Task> BeforeRemoval;
         internal bool ThrowOnConnect;
+        internal Action BeforeDispatch;
         internal Server(StratumAdmissionConfig config, TimeProvider time = null,
             TcpProxyProtocolConfig proxy = null, int ports = 1, bool tlsAuto = false, ILogger log = null,
             string tlsCertificate = null, IBanManager bans = null, IPAddress listenAddress = null,
@@ -531,6 +534,7 @@ public partial class StratumAdmissionTests
         protected override void OnConnect(StratumConnection connection, IPEndPoint endpoint)
         {
             Interlocked.Increment(ref accepted);
+            BeforeDispatch?.Invoke();
             if(ThrowOnConnect) throw new InvalidOperationException("Injected setup failure");
         }
         protected override Task OnRequestAsync(StratumConnection connection, Timestamped<JsonRpcRequest> request, CancellationToken ct)

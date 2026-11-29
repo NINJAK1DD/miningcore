@@ -19,6 +19,144 @@ namespace Miningcore.Tests.Stratum;
 
 public partial class StratumAdmissionTests
 {
+    [Fact]
+    public async Task BufferedSynchronousHandler_LeavesListenerFreeToAcceptAnotherMiner()
+    {
+        await using var server = new Server(new StratumAdmissionConfig());
+        using var start = new ManualResetEventSlim();
+        using var finish = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.BeforeDispatch = () => { if(!start.Wait(Timeout)) throw new TimeoutException(); };
+        server.Handler = (c, request, _) =>
+        {
+            if(request.Value.Method != "first") return c.RespondAsync(true, request.Value.Id);
+            entered.SetResult();
+            try { if(!finish.Wait(Timeout)) throw new TimeoutException(); }
+            finally { returned.SetResult(); }
+            return Task.CompletedTask;
+        };
+        try
+        {
+            using var first = await server.Connect();
+            await Send(first, "{\"id\":1,\"method\":\"first\"}");
+            first.Client.Shutdown(SocketShutdown.Send);
+            // Loopback send completion does not prove the peer's first read completes
+            // synchronously. This test asserts listener progress, not OS packet timing.
+            start.Set();
+            await entered.Task.WaitAsync(Timeout);
+            using var second = await server.Connect();
+            Assert.NotNull(await Exchange(second));
+            Assert.False(returned.Task.IsCompleted);
+            Assert.Equal(2, server.Accepted);
+        }
+        finally { start.Set(); finish.Set(); }
+        await server.Empty();
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public async Task PeerEof_SocketGraceDoesNotEndAccountingOrReleaseCapacity(bool exceedGrace, bool holdCallback, bool throwOnCancel)
+    {
+        using var logs = new LogFactory();
+        var target = new NLog.Targets.MemoryTarget { Layout = "${level}|${message}${exception:format=tostring}" };
+        var config = new NLog.Config.LoggingConfiguration();
+        config.AddRule(LogLevel.Warn, LogLevel.Fatal, target);
+        logs.Configuration = config;
+        await using var server = new Server(new StratumAdmissionConfig { MaxConcurrentConnections = 1 }, log: logs.GetLogger("peer-drain"));
+        var entered = new TaskCompletionSource<StratumConnection>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var admitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var removing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseObserver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseCallback = new ManualResetEventSlim();
+        var acknowledgements = 0;
+        var callbackWaitTimedOut = false;
+        server.Handler = async (c, _, token) =>
+        {
+            Assert.Equal(TimeSpan.FromSeconds(5), c.PeerDrainGrace);
+            c.PeerDrainGrace = exceedGrace ? TimeSpan.FromMilliseconds(50) : TimeSpan.FromMinutes(1);
+            using var registration = token.Register(() =>
+            {
+                cancelled.TrySetResult();
+                if(holdCallback)
+                    callbackWaitTimedOut = !releaseCallback.Wait(Timeout);
+                if(throwOnCancel)
+                    throw new IOException("private callback detail");
+            });
+            var share = new Miningcore.Blockchain.Share();
+            share.SetPersistenceAdmission(admitted.Task);
+            var accounting = server.Account(share, () =>
+            {
+                Interlocked.Increment(ref acknowledgements);
+                return Task.CompletedTask;
+            });
+            entered.TrySetResult(c);
+            await accounting;
+        };
+        server.BeforeRemoval = () => { removing.TrySetResult(); return releaseObserver.Task; };
+        using var client = await server.Connect();
+        var stream = client.GetStream(); // acquire before half-close (required on Windows)
+        try
+        {
+            await Send(client, "{\"id\":1,\"method\":\"ping\"}");
+            var connection = await entered.Task.WaitAsync(Timeout);
+            client.Client.Shutdown(SocketShutdown.Send);
+            await cancelled.Task.WaitAsync(Timeout);
+            if(exceedGrace)
+                await Closed(stream); // observe actual network closure while the receipt is still pending
+            else
+                Assert.False(client.Client.Poll(0, SelectMode.SelectRead));
+            await server.Rejected();
+            Assert.True(connection.IsTransportStopping);
+            Assert.True(connection.IsAlive);
+            Assert.False(connection.IsDisconnectRequested);
+            Assert.Equal(0, Volatile.Read(ref acknowledgements));
+            Assert.Equal(1, server.Registered);
+            Assert.Equal(1, server.TrackedConnectionTaskCount);
+            Assert.Equal(1, server.ConnectionAdmission.Snapshot.Active);
+
+            releaseCallback.Set();
+            admitted.SetResult();
+            await removing.Task.WaitAsync(Timeout);
+            if(!exceedGrace)
+                Assert.Equal(0, await stream.ReadAsync(new byte[1]).AsTask().WaitAsync(Timeout)); // FIN
+            Assert.False(callbackWaitTimedOut);
+            Assert.Equal(throwOnCancel ? StratumConnectionCompletionReason.Unknown : StratumConnectionCompletionReason.PeerEof,
+                connection.CompletionReason);
+            Assert.False(connection.IsAlive);
+            Assert.Equal(1, Volatile.Read(ref acknowledgements));
+            Assert.Equal(0, server.Registered);
+            Assert.Equal(1, server.TrackedConnectionTaskCount);
+            Assert.Equal(1, server.ConnectionAdmission.Snapshot.Active);
+            var diagnostics = target.Logs.Where(x => x.Contains("Stratum diagnostic")).ToArray();
+            var timeouts = diagnostics.Where(x => x.Contains("PeerDrainTimeout"));
+            if(exceedGrace)
+            {
+                Assert.Equal($"Warn|Stratum diagnostic {{\"event\":\"PeerDrainTimeout\",\"connectionId\":\"{connection.ConnectionId}\"}}",
+                    Assert.Single(timeouts));
+                Assert.Contains(await Series(server), x => x.Contains("reason=\"peer-drain-timeout\"") && x.EndsWith(" 1"));
+            }
+            else
+                Assert.Empty(timeouts);
+            Assert.Equal(throwOnCancel ? 1 : 0, diagnostics.Count(x => x.Contains("\"event\":\"ConnectionError\"")));
+            Assert.DoesNotContain(target.Logs, x => x.Contains("private callback detail"));
+            server.Bans.DidNotReceiveWithAnyArgs().Ban(default, default);
+        }
+        finally
+        {
+            releaseCallback.Set();
+            admitted.TrySetResult();
+            releaseObserver.TrySetResult();
+        }
+        await server.Empty();
+        server.Handler = null;
+        await server.Exchange();
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

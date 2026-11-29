@@ -82,7 +82,8 @@ public class StratumConnectionTests : TestBase
             }
         };
         using var stop = new CancellationTokenSource(TestTimeout);
-        var fill = (Task) wrapper.Invoke("FillReceivePipeAsync", stop.Token);
+        // This isolated pipe fixture has no socket or dispatch-owned EOF deadline.
+        var fill = (Task) wrapper.Invoke("FillReceivePipeAsync", stop.Token, (Action) (() => { }));
         var process = (Task) wrapper.Invoke("ProcessReceivePipeAsync", stop.Token,
             new StratumProxyPolicy(null), handler);
         try
@@ -119,6 +120,36 @@ public class StratumConnectionTests : TestBase
     private static readonly RecyclableMemoryStreamManager rmsm = ModuleInitializer.Container.Resolve<RecyclableMemoryStreamManager>();
     private static readonly IMasterClock clock = ModuleInitializer.Container.Resolve<IMasterClock>();
     private static readonly ILogger logger = new NullLogger(LogManager.LogFactory);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StoppingRequest_SkipsParsingAndStartup(bool disconnect)
+    {
+        var connection = new StratumConnection(logger, rmsm, clock, ConnectionId, false);
+        var wrapper = new PrivateObject(connection);
+        if(disconnect) connection.TryBeginDisconnect();
+        else wrapper.SetField("transportStopping", 1);
+        wrapper.SetField("finishStartup", (Action) (() => throw new InvalidOperationException("Unexpected startup")));
+        Func<StratumConnection, JsonRpcRequest, CancellationToken, Task> handler =
+            (_, _, _) => throw new InvalidOperationException("Unexpected handler");
+        foreach(var line in new[] { "{", "{\"id\":1,\"method\":\"ping\"}" })
+            await (Task) wrapper.Invoke(ProcessRequestAsyncMethod, CancellationToken.None, handler,
+                new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(line)));
+    }
+
+    [Fact]
+    public async Task DisconnectDuringStartup_DoesNotAdmitParsedRequest()
+    {
+        var connection = new StratumConnection(logger, rmsm, clock, ConnectionId, false);
+        var wrapper = new PrivateObject(connection);
+        wrapper.SetField("finishStartup", (Action) (() => Assert.True(connection.TryBeginDisconnect())));
+        Func<StratumConnection, JsonRpcRequest, CancellationToken, Task> handler =
+            (_, _, _) => throw new InvalidOperationException("Unexpected handler after disconnect");
+        await (Task) wrapper.Invoke(ProcessRequestAsyncMethod, CancellationToken.None, handler,
+            new ReadOnlySequence<byte>(Encoding.UTF8.GetBytes("{\"id\":1,\"method\":\"ping\"}")));
+        Assert.True(connection.IsDisconnectRequested);
+    }
 
     [Theory]
     [InlineData(false)]

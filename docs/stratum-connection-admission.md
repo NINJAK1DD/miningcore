@@ -158,7 +158,7 @@ Prometheus exports:
 
 | Metric | Labels / meaning |
 | --- | --- |
-| `miningcore_stratum_connections_admission_total` | `pool`, `reason`: `transport-admitted`, `identity-admitted`, `pool-rate`, `pool-concurrency`, `pending-identity-capacity`, `address-rate`, `address-concurrency`, `address-capacity`, `stopped`, `startup-timeout`. Transport and identity admissions are separate stages, not two connections; startup timeout is a later outcome. `stopped` counts transport/identity attempts reaching the stopped controller, not connections refused by the kernel after the listener closes. |
+| `miningcore_stratum_connections_admission_total` | `pool`, `reason`: `transport-admitted`, `identity-admitted`, `pool-rate`, `pool-concurrency`, `pending-identity-capacity`, `address-rate`, `address-concurrency`, `address-capacity`, `stopped`, `startup-timeout`, `peer-drain-timeout`. Transport and identity admissions are separate stages, not two connections; the two timeouts are later outcomes. `stopped` counts transport/identity attempts reaching the stopped controller, not connections refused by the kernel after the listener closes. |
 | `miningcore_stratum_admission_active` | `pool`: dispatches still holding capacity, including drain. |
 | `miningcore_stratum_admission_addresses` | `pool`: active and idle identities retained in the finite table. |
 | `miningcore_stratum_admission_pending_identities` | `pool`: dispatches awaiting a trusted-proxy identity. |
@@ -211,6 +211,62 @@ cancellation through send-task completion; the direct link removes a scheduling 
 It does not release their admission/accounting ownership before handler drain.
 The deadline callback registration is disposed before either CTS, waiting for an
 in-flight callback before its target CTS can be disposed.
+
+### After a miner closes its sending side
+
+The five seconds start when a network read returns EOF, even if a request is
+already executing synchronously. Dispatch signals cancellation and completes
+the outgoing queue. A stalled sender, send timeout or queue overflow without
+observed EOF does not start this timer. Five seconds is the built-in grace,
+not a real-time scheduling guarantee.
+A clean drain within five seconds retains the normal graceful TCP close. If dispatch is
+still draining after that grace, it aborts the accepted socket and reports one Warn
+`PeerDrainTimeout` for that server-generated connection ID. This is neither an idle
+eviction nor a ban. Host shutdown and financial fail-stop have their own teardown
+paths; an independent request failure is still reported as a failure.
+An explicit server disconnect already claimed at expiry is not counted or warned as a
+peer timeout. Once transport stopping is observed, no further buffered line is admitted.
+A FIN is not a batch boundary: a complete buffered request may be admitted before
+dispatch observes stopping. Already-admitted work finishes; receipt of bytes alone
+does not guarantee that all pipelined shares will be processed.
+After the deadline claims socket closure, an I/O or disposal failure at the network
+write is treated as teardown, even if a separate network fault coincided with it.
+This precedence does not apply to serialization, request handling or persistence.
+Alert on increases in `miningcore_stratum_connections_admission_total` with
+`reason="peer-drain-timeout"`; this counts expired socket drains, not rejected miners.
+
+The socket deadline is **not** an accounting deadline. The handler still owns its
+request and input until it returns. Dispatch observes its result and cancellation
+callbacks before completing. The terminal callback unregisters the connection;
+the server task observer then removes the tracked task and returns admission capacity.
+A closed socket can therefore still count as active. No new miner gets that slot just
+because the socket grace elapsed. There is no new operator setting.
+
+The request-path audit identified the following boundaries:
+
+| Request path | What can still own work after peer cancellation |
+| --- | --- |
+| Alephium, Equihash, Ergo, Handshake, Nexa, Progpow, Satoshicash, Warthog, Xelis | Address validation and share submission pass the request token into the manager. Daemon calls can observe cancellation; local share verification and the subsequent accounting receipt do not acquire a hard deadline from that token. |
+| Conceal, Cryptonote, Zano; Ethereum V1/V2 | Address checks can be local. Submission passes the token to the job manager; synchronous proof processing, candidate handling and the shared publication path are not one interruptible network read. |
+| Beam; Kaspa | Beam calls its share processor synchronously; Kaspa passes cancellation into candidate submission and streaming RPC reads. Neither a synchronous proof check nor every RPC write/stream completion has a peer-level completion deadline. |
+| Bitcoin and merged Bitcoin-family pools; BitcoinBlake2b | Assignment serialization, candidate submission and accepted-share publication have distinct lifetimes. Accepted work can deliberately use a token independent of the peer while completing its assignment or publishing its result. |
+| Pearl | Proof slot admission is nonblocking and verification receives the request token. Candidate commit, worker commit and publication must still report the outcome of work already owned. |
+
+Across these paths, the five-second network write timeout bounds an individual
+write/flush, not a pool handler. In particular, `PublishShareAndAcknowledgeAsync`
+waits for a share's persistence receipt before invoking its acknowledgement. Dropping
+that wait on EOF would make admission capacity look available while the result was
+still outstanding. The separate server shutdown deadline is not a per-peer deadline.
+
+For verification, the disposable TCP test
+`PeerEof_SocketGraceDoesNotEndAccountingOrReleaseCapacity` uses a controlled
+persistence receipt. It checks a graceful FIN for prompt completion and socket
+closure before the delayed receipt is released, then checks registration, task
+tracking and admission through their separate release points. The receipt is a
+test gate, not a live coin or payout transaction.
+`BufferedRequest_DrainClockDoesNotDependOnHandlerYield` also checks queued lines and proof bytes;
+`TlsDrain_PendingWriteDoesNotMaskTerminalOwner` exercises the serialized write and terminal
+diagnostics. See the [test lab](../scripts/test-lab/README.md).
 
 Firmware that reconnects after a refused `d=` authorization or difficulty change
 may now see TCP EOF/reset before subscribe receives a reply. This is distinct from

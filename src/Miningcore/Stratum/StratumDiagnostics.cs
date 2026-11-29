@@ -18,7 +18,7 @@ internal static class StratumDiagnostics
         DifficultyBudgetDisconnect, DuplicateSubscription, AssignmentPublicationFailure,
         PublicationCleanupFailure, AssignmentMutationFailure,
         CancelledFailure,
-        BannedIdentity, AutomaticBanSuppressed,
+        BannedIdentity, AutomaticBanSuppressed, PeerDrainTimeout,
     }
 
     internal static string Method(string method) => method switch

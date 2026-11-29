@@ -25,6 +25,7 @@ internal sealed class StratumInputPolicy
     private int uploads;
     private sealed class Usage { internal long Bytes; internal long Reserved; internal int Uploads; }
     internal bool ProofSized { get; }
+    internal long BufferedBytes { get { lock(sync) return bufferedBytes; } }
     internal int MaximumLength => ProofSized ? PearlProofEncoding.MaximumEncodedCharacters + 4096 : 0x8000;
     internal int ReadSize => ProofSized ? 16384 : 0x8001;
     private StratumInputPolicy(bool proofSized, int maximumConnections = 1024, int maximumFrames = 256,
