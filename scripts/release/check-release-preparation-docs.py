@@ -115,6 +115,7 @@ def validate(documents, baseline):
             'true for legacy timestamp without time zone, false for timestamptz.', 'postgres-tls.md',
             'matching random keys of at least 32 characters on both endpoints.', 'Verify native hash support on the target host'),
         'Stage and cut over': ('Complete cross-cluster release acceptance before first production activation.',
+            '[separately administered staging-cluster procedure](database.md#cross-cluster-release-acceptance)',
             'Stop and independently verify all database writers and payout-capable processes are stopped',
             'Never run old and new payout owners together.', 'Deploy the same validated binary to all participating nodes while stopped.'),
         'Soak checklist before stable': ('Start a new observation window **when RC.3 is deployed**, not when RC.2 was installed.',

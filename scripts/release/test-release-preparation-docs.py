@@ -107,6 +107,9 @@ class ReleasePreparationTests(unittest.TestCase):
                          ('at **72 hours**', 'optionally at **72 hours**'), ('again at **seven days**', 'optionally at **seven days**'),
                          ('Restore a **post-migration backup**', 'Take a **post-migration backup**'),
                          ('separately administered staging', 'same staging'), ('database.md#cross-cluster-release-acceptance', 'database.md'),
+                         ('on a separately administered staging', 'on the same staging'),
+                         ('[cross-cluster release acceptance](database.md#cross-cluster-release-acceptance)',
+                          '[cross-cluster release acceptance](database.md)'),
                          ('and the checksum-pinned Knots regtest', 'without the checksum-pinned Knots regtest'),
                          ('repeat against the selected merge', 'skip testing the selected merge'),
                          ('stable aliases did not move', 'stable aliases moved')]:
