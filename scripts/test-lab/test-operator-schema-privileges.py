@@ -70,6 +70,7 @@ def equal(actual, expected):
 if not re.fullmatch(r"/tmp/miningcore-lab-postgres\.[A-Za-z0-9]+/data", sql("SHOW data_directory;")):
     raise SystemExit("Not a fresh with-postgres.sh cluster")
 print("Disposable PostgreSQL", sql("SHOW server_version;"))
+server_version_num = sql("SHOW server_version_num;")
 sql(r"""\getenv pw FIXTURE_PASSWORD
 CREATE ROLE app_runtime LOGIN PASSWORD :'pw';
 CREATE ROLE recovery_user NOLOGIN NOINHERIT PASSWORD :'pw';
@@ -87,7 +88,7 @@ def check(role, error=None, db=None):
 
 for role in ["recovery_user", "wallet_operator", "Quoted ' operator"]:
     equal(check(role), f"Restricted role public-schema CREATE check passed: database miningcore_tests role {role} "
-          f"server_version_num {sql('SHOW server_version_num;')}")
+          f"server_version_num {server_version_num}")
 check("absent", "Restricted role not found")
 check("", "Restricted role not found")
 check(None, "Missing restricted_role")
@@ -135,7 +136,7 @@ check("wallet_operator", "can assume")
 sql("ALTER ROLE recovery_user INHERIT; REVOKE CREATE ON SCHEMA public FROM recovery_user; GRANT creator_group TO recovery_user;")
 check("recovery_user", "effective CREATE")
 sql("REVOKE creator_group FROM recovery_user, wallet_operator; ALTER ROLE recovery_user NOINHERIT;")
-if int(sql("SHOW server_version_num;")) >= 160000:
+if int(server_version_num) >= 160000:
     sql("GRANT creator_group TO wallet_operator WITH INHERIT FALSE, SET FALSE;")
     check("wallet_operator")  # Membership alone does not confer either path on 16+.
     sql("REVOKE creator_group FROM wallet_operator;")
@@ -200,13 +201,14 @@ wallet = wallet.replace("wallet_stop_operator", "wallet_operator")
 def catalog_state():
     # Fresh administrator session; compare ACLs (including functions), owners,
     # LOGIN flags and memberships, not merely the expected error string.
-    return sql("""SELECT oid, rolcanlogin, rolinherit FROM pg_roles ORDER BY oid;
-        SELECT roleid, member, admin_option FROM pg_auth_members ORDER BY 1,2,3;
+    options = ", inherit_option, set_option" if int(server_version_num) >= 160000 else ""
+    return sql(f"""SELECT oid, rolcanlogin, rolinherit FROM pg_roles ORDER BY oid;
+        SELECT roleid, member, grantor, admin_option{options} FROM pg_auth_members ORDER BY roleid, member, grantor;
         SELECT oid, nspowner, nspacl FROM pg_namespace ORDER BY oid;
         SELECT oid, relowner, relacl FROM pg_class ORDER BY oid;
         SELECT attrelid, attnum, attacl FROM pg_attribute WHERE attacl IS NOT NULL ORDER BY 1,2;
         SELECT oid, proowner, proacl FROM pg_proc ORDER BY oid;
-        SELECT oid, datacl FROM pg_database ORDER BY oid;""")
+        SELECT oid, datdba, datacl FROM pg_database ORDER BY oid;""")
 
 
 sql("REVOKE CONNECT ON DATABASE miningcore_tests FROM PUBLIC; GRANT CONNECT ON DATABASE miningcore_tests TO app_runtime;")
@@ -222,6 +224,14 @@ for batch, role in [(wallet, "wallet_operator"), (recovery, "recovery_user")]:
     sql("REVOKE CREATE ON SCHEMA public FROM PUBLIC;")
     before = catalog_state()
     sql(batch, atomic=True, include=repo / "absent-preflight.sql", error="absent-preflight.sql")
+    equal(catalog_state(), before)
+    # Run the unmodified recipe against a preflight-only bundle. Echo sent SQL
+    # so an early include failure cannot pass for a rollback after enabling LOGIN.
+    partial = repo / "scripts/test-lab/fixtures/preflight-only"
+    trace = sql("\\set ECHO queries\n" + batch, atomic=True, include=partial,
+                error=str(partial / "check-financial-login.sql") + ": No such file or directory")
+    if "Restricted role public-schema CREATE check passed:" not in trace or f"ALTER ROLE {role} LOGIN;" not in trace:
+        raise RuntimeError("Missing-file test did not reach LOGIN after the successful preflight")
     equal(catalog_state(), before)
     # Harmless membership does not give CREATE; the real final standalone-role
     # acceptance must reject it AFTER all grants and LOGIN were issued.
@@ -257,7 +267,7 @@ pause = control + "set_paused(boolean,bigint,text)"
 reconcile = control + "reconcile_batch(uuid,bigint,text)"
 audit = sql("SELECT 'miningcore_audit_' || 'public.payout_manager_ownership'::regclass::oid;")
 append = audit + ".record_payout_recovery(uuid,uuid,bigint,text,integer,timestamptz,timestamptz,text,integer,text)"
-if int(sql("SHOW server_version_num;")) >= 170000:
+if int(server_version_num) >= 170000:
     reject_grant(wallet, "TABLE " + control + "state", "wallet_operator", privilege="MAINTAIN", delegation=False)
     for relation in ("public.payout_manager_ownership", "public.payment_batches", audit + ".payout_manager_recovery_events"):
         reject_grant(recovery, "TABLE " + relation, "recovery_user", privilege="MAINTAIN", delegation=False)
