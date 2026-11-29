@@ -82,7 +82,8 @@ public class StratumConnectionTests : TestBase
             }
         };
         using var stop = new CancellationTokenSource(TestTimeout);
-        var fill = (Task) wrapper.Invoke("FillReceivePipeAsync", stop.Token);
+        // This isolated pipe fixture has no socket or dispatch-owned EOF deadline.
+        var fill = (Task) wrapper.Invoke("FillReceivePipeAsync", stop.Token, (Action) (() => { }));
         var process = (Task) wrapper.Invoke("ProcessReceivePipeAsync", stop.Token,
             new StratumProxyPolicy(null), handler);
         try
