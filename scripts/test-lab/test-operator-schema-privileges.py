@@ -228,8 +228,11 @@ for batch, role in [(wallet, "wallet_operator"), (recovery, "recovery_user")]:
     # Run the unmodified recipe against a preflight-only bundle. Echo sent SQL
     # so an early include failure cannot pass for a rollback after enabling LOGIN.
     partial = repo / "scripts/test-lab/fixtures/preflight-only"
+    missing = partial / "check-financial-login.sql"
+    if missing.exists():
+        raise RuntimeError(f"Expected incomplete fixture, found {missing}")
     trace = sql("\\set ECHO queries\n" + batch, atomic=True, include=partial,
-                error=str(partial / "check-financial-login.sql") + ": No such file or directory")
+                error=str(missing))
     if "Restricted role public-schema CREATE check passed:" not in trace or f"ALTER ROLE {role} LOGIN;" not in trace:
         raise RuntimeError("Missing-file test did not reach LOGIN after the successful preflight")
     equal(catalog_state(), before)
