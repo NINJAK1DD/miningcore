@@ -52,11 +52,12 @@ documented migration order.
 
 Use the schema files from the **release you actually selected**. The install
 examples deliberately default to published stable v0.3.0; they do not silently
-install a candidate. Select RC.2 explicitly only when its verified assets are available,
-or use an immutable RC.2 source checkout.
+install a candidate. Select RC.3 explicitly only when its verified assets are available,
+or use an immutable RC.3 source checkout.
 
 | Database state | Correct path |
 | --- | --- |
+| RC.3 (fresh or existing) | Select the [RC.3 database path](upgrade-v0.4.0-rc.3.md#pick-the-right-database-path). A commissioned RC.2 database needs no new migration; restricted-role checks are separate. |
 | RC.2 (fresh or existing) | Follow the [RC.2 database checklist](upgrade-v0.4.0-rc.2.md#database-preparation). Wallet control requires a separate administrator step, even after a fresh schema import. |
 | New, empty database for RC.1 | Import that RC.1 release's `createdb.sql` once. It already includes the shared accounting/PPS arithmetic structures, direct-SOLO/payout/recovery structures and Pearl schema present in that release. Do not then replay the upgrade migrations. |
 | Existing v0.3.0 or older database | Never rerun `createdb.sql`. Back up and follow the [release-specific migration matrix](upgrade-v0.4.0-rc.1.md#database-migration-matrix); apply only the required upgrade scripts. Unchanged, prepared BTC SOLO or LTC/DOGE SOLO/SOLO needs no new SQL solely for RC.1. |
@@ -1095,7 +1096,7 @@ Only resume production after normal wallet reconciliation and startup checks suc
 
 #### Cross-cluster release acceptance
 
-Before deploying this feature in RC.2, also rehearse the restore between separately administered
+Before deploying this feature in RC.2 or later, rehearse the restore between separately administered
 PostgreSQL clusters using isolated staging systems that match the intended deployment. The automated
 lab's two disposable databases exercise logical restore within one cluster; that result does not
 verify the destination's independently managed roles, authentication, TLS or service configuration.

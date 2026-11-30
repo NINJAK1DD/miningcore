@@ -69,15 +69,99 @@ class ReleasePreparationTests(unittest.TestCase):
             with self.subTest(term=term):
                 self.mutation(guide, term, 'OMITTED')
 
-    def test_rc2_routes_and_preparation_anchors(self):
+    def test_candidate_routes_and_preparation_anchors(self):
         self.mutation('docs/database.md', '`export MININGCORE_VERSION=v0.4.0-rc.2`', '`use dev`')
-        for name in ('README.md', 'docs/releases.md', 'docs/database.md'):
+        for name in ('README.md', 'docs/releases.md', 'docs/database.md', 'docs/README.md',
+                     'docs/configuration.md', 'docs/operations.md', 'docs/troubleshooting.md', 'scripts/test-lab/README.md'):
             documents = self.original.copy()
-            documents[name] = documents[name].replace('upgrade-v0.4.0-rc.2.md', 'missing.md')
+            documents[name] = documents[name].replace('upgrade-v0.4.0-rc.3.md', 'missing.md')
             self.assertTrue(guard.validate(documents, self.baseline), name)
         for alias in ('emergency-wallet-control-protocol-2', 'rc2-payout-pause-deployment-and-rollback-warning',
                       'upcoming-v040-rc2', 'unreleased-after-v040-rc1-guided-payout-recovery-and-timestamp-setup'):
             self.mutation('docs/releases.md', f'id="{alias}"', 'id="missing"')
+
+    def test_rc3_historical_aliases_are_unique_and_attached_to_correct_headings(self):
+        for slug, title in [('restricted-postgresql-operator-provisioning', 'Restricted PostgreSQL operator provisioning'),
+                            ('stratum-idle-worker-diagnostics', 'Stratum idle-worker diagnostics'),
+                            ('stratum-peer-shutdown', 'Stratum peer shutdown')]:
+            alias = f'<a id="unreleased-after-v040-rc2-{slug}"></a>'
+            heading = f'## v0.4.0-rc.3: {title}'
+            for old, new in [(alias, ''), (alias, alias + '\n' + alias),
+                             (heading, '## v0.4.0-rc.3: another topic'), (heading, heading.replace('rc.3', 'rc.2'))]:
+                with self.subTest(slug=slug, mutation=new):
+                    self.mutation('docs/releases.md', old, new)
+
+    def test_rc3_soak_and_database_boundaries(self):
+        # Keep the nouns in place while weakening the corresponding instruction.
+        for old, new in [('Do not rerun', 'Rerun'), ('Preserve protocol-2', 'Reset protocol-2'),
+                         ("Import **RC.3's** `createdb.sql` once", "Replay **RC.3's** `createdb.sql`"),
+                         ('also require separate administrator', 'may omit separate administrator'),
+                         ('pre-RC.2 interim build', 'any dev build'), ('operator-schema-privileges.md', 'missing.md'),
+                         ('Verify both .NET and ASP.NET Core', 'Verify either .NET or ASP.NET Core'),
+                         ('true for legacy timestamp', 'false for legacy timestamp'),
+                         ('at least 32 characters', 'at most 32 characters'),
+                         ('before first production activation', 'during the later soak'),
+                         ('Stop and independently verify', 'Assume'), ('Never run old and new', 'Run old and new'),
+                         ('all participating nodes while stopped', 'participating nodes as they restart'),
+                         ('when RC.3 is deployed', 'when RC.2 is deployed'),
+                         ('at **72 hours**', 'optionally at **72 hours**'), ('again at **seven days**', 'optionally at **seven days**'),
+                         ('Restore a **post-migration backup**', 'Take a **post-migration backup**'),
+                         ('separately administered staging', 'same staging'), ('database.md#cross-cluster-release-acceptance', 'database.md'),
+                         ('on a separately administered staging', 'on the same staging'),
+                         ('[cross-cluster release acceptance](database.md#cross-cluster-release-acceptance)',
+                          '[cross-cluster release acceptance](database.md)'),
+                         ('and the checksum-pinned Knots regtest', 'without the checksum-pinned Knots regtest'),
+                         ('repeat against the selected merge', 'skip testing the selected merge'),
+                         ('stable aliases did not move', 'stable aliases moved')]:
+            with self.subTest(instruction=old):
+                self.mutation('docs/upgrade-v0.4.0-rc.3.md', old, new)
+
+    def test_rc3_soak_requires_receipt_boundary_and_read_only_investigation(self):
+        name = 'docs/upgrade-v0.4.0-rc.3.md'
+        boundary = 'A receipt can commit before its wallet-control batch closes.'
+        caution = 'A receipt alone is not a reason to replay a send or mark a batch reconciled.'
+        for old, new in ((boundary, ''), (boundary, boundary.replace('before', 'only after')),
+                         (caution, ''), (caution, caution.replace('is not', 'is')),
+                         (caution, caution.replace(' or mark a batch reconciled', '')),
+                         ('emergency-wallet-stop.md#read-only-reconciliation-evidence-report)', 'emergency-wallet-stop.md)')):
+            with self.subTest(old=old, new=new):
+                self.mutation(name, old, new)
+
+    def test_rc3_duplicate_section_rejected_even_if_last_copy_is_valid(self):
+        self.mutation('docs/upgrade-v0.4.0-rc.3.md', '## Stage and cut over',
+                      '## Stage and cut over ##\nDo not follow this example.\n\n## Stage and cut over')
+
+    def test_rc3_fenced_examples_neither_define_sections_nor_satisfy_instructions(self):
+        name = 'docs/upgrade-v0.4.0-rc.3.md'
+        clause = 'Complete cross-cluster release acceptance before first production activation.'
+        for marker in ('```', '~~~~'):
+            with self.subTest(marker=marker):
+                documents = self.original.copy()
+                documents[name] += f'\n{marker}md\n## Stage and cut over\n{clause}\n{marker}\n'
+                self.assertEqual([], guard.validate(documents, self.baseline))
+                self.mutation(name, clause, f'\n{marker}md\n{clause}\n{marker}\n')
+
+    def test_rc3_hidden_instructions_do_not_count(self):
+        name = 'docs/upgrade-v0.4.0-rc.3.md'
+        clause = 'Complete cross-cluster release acceptance before first production activation.'
+        for hidden in (f'<!-- {clause} -->', f'<!--\n{clause}\n-->', f'\n\n    {clause}\n', f'\n\n\t{clause}\n'):
+            with self.subTest(hidden=hidden):
+                self.mutation(name, clause, hidden)
+        documents = self.original.copy()
+        documents[name] += '\n<!--\n## Stage and cut over\n-->\n'
+        self.assertEqual([], guard.validate(documents, self.baseline))
+
+    def test_rc3_database_instructions_cannot_move_to_another_row(self):
+        name = 'docs/upgrade-v0.4.0-rc.3.md'
+        rows = [line.split(' | ') for line in self.original[name].splitlines()
+                if line.startswith(('| Working RC.2', '| Fresh database', '| RC.1, v0.3.0'))]
+        self.assertEqual(3, len(rows))
+        for i, (label, instruction) in enumerate(rows):
+            other, other_instruction = rows[(i + 1) % len(rows)]
+            documents = self.original.copy()
+            documents[name] = documents[name].replace(label + ' | ' + instruction, label + ' | ' + other_instruction)
+            documents[name] = documents[name].replace(other + ' | ' + other_instruction, other + ' | ' + instruction)
+            self.assertTrue(guard.validate(documents, self.baseline), label)
 
     def test_shell_matrix_preflight(self):
         for shell in ('bash', 'dash', 'zsh'):
@@ -101,14 +185,15 @@ class ReleasePreparationTests(unittest.TestCase):
 
     def test_future_unreleased_entry_allowed(self):
         documents = self.original.copy()
-        documents['docs/releases.md'] += '\n## Unreleased (after v0.4.0-rc.2): future fix\n'
+        documents['docs/releases.md'] += '\n## Unreleased (after v0.4.0-rc.3): future fix\n'
         self.assertEqual([], guard.validate(documents, self.baseline))
 
     def test_stale_or_unqualified_unreleased_entries_rejected(self):
         for heading in ('## Unreleased: future fix', '## Unreleased',
                         '## Unreleased (after v0.3.0): future fix',
                         '## Unreleased (after v0.4.0-rc.1): stale fix',
-                        '## Unreleased (after v0.4.0-rc.3): speculative fix'):
+                        '## Unreleased (after v0.4.0-rc.2): stale fix',
+                        '## Unreleased (after v0.4.0-rc.4): speculative fix'):
             with self.subTest(heading=heading):
                 documents = self.original.copy()
                 documents['docs/releases.md'] += '\n' + heading + '\n'
@@ -117,7 +202,7 @@ class ReleasePreparationTests(unittest.TestCase):
     def test_unreleased_heading_level_and_case_cannot_bypass_guard(self):
         for level in ('#', '##', '###', '####', '#####', '######'):
             for title in ('unreleased: fix', 'UNRELEASED: fix', 'Unreleased: fix',
-                          'Unreleased (after v0.4.0-rc.2): fix'):
+                          'Unreleased (after v0.4.0-rc.3): fix'):
                 if level == '##' and title.startswith('Unreleased (after'):
                     continue
                 with self.subTest(level=level, title=title):
@@ -134,7 +219,7 @@ class ReleasePreparationTests(unittest.TestCase):
 
     def test_setext_unreleased_entries_are_rejected(self):
         for title in ('Unreleased', 'unreleased: fix', 'UNRELEASED',
-                      'Unreleased (after v0.4.0-rc.2): fix'):
+                      'Unreleased (after v0.4.0-rc.3): fix'):
             for underline in ('===', '---'):
                 with self.subTest(title=title, underline=underline):
                     documents = self.original.copy()
@@ -238,8 +323,8 @@ git() {
                                                        failure=failure, replacements=replacements)
                 if not failure:
                     self.assertEqual(0, result.returncode, result.stderr)
-                    self.assertIn(f'tag -s v0.4.0-rc.2 {sha} -m Miningcore v0.4.0-rc.2', calls)
-                    self.assertIn('push origin v0.4.0-rc.2', calls)
+                    self.assertIn(f'tag -s v0.4.0-rc.3 {sha} -m Miningcore v0.4.0-rc.3', calls)
+                    self.assertIn('push origin v0.4.0-rc.3', calls)
                 else:
                     self.assertNotEqual(0, result.returncode, result.stderr)
                     if failure != 'push':

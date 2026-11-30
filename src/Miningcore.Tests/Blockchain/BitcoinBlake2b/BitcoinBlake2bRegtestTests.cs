@@ -50,6 +50,11 @@ internal sealed class BitcoinBlake2bIntegrationFactAttribute : FactAttribute
 public class BitcoinBlake2bRegtestTests : TestBase
 {
     [BitcoinBlake2bIntegrationFact]
+    public Task SingleNodeKnots_DisablesPeerDiscoveryAcrossGracefulRestart() =>
+        BitcoinPayoutHandlerRegtestTests.AssertSingleNodeIsolationAsync(
+            Environment.GetEnvironmentVariable(BitcoinBlake2bIntegrationFactAttribute.BinaryEnvironmentVariable));
+
+    [BitcoinBlake2bIntegrationFact]
     public Task HeaderV2_AllPayoutSchemes_SubmitAcceptedCustodialBlocks() => ExerciseAsync(false);
 
     [BitcoinBlake2bLedgerIntegrationFact]

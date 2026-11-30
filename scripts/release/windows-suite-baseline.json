@@ -4,6 +4,11 @@
   "minimum_total": 6284,
   "required_passes": [
     {
+      "class": "Miningcore.Tests.Blockchain.Bitcoin.BitcoinPayoutHandlerRegtestTests",
+      "method": "SingleNodeFixture_ReadsSeedDiagnosticsWhileWriterIsOpen",
+      "case": "SingleNodeFixture_ReadsSeedDiagnosticsWhileWriterIsOpen"
+    },
+    {
       "class": "Miningcore.Tests.Blockchain.Pearl.PearlConsensusTests",
       "method": "CompleteBlockMatchesOfficialPythonGatewayAndNodeIncludingCompactSizeBoundaries",
       "case": "CompleteBlockMatchesOfficialPythonGatewayAndNodeIncludingCompactSizeBoundaries"
@@ -722,6 +727,11 @@
     },
     {
       "class": "Miningcore.Tests.Blockchain.Bitcoin.BitcoinPayoutHandlerRegtestTests",
+      "method": "SingleNodeCore_DisablesPeerDiscoveryAcrossGracefulRestart",
+      "case": "SingleNodeCore_DisablesPeerDiscoveryAcrossGracefulRestart"
+    },
+    {
+      "class": "Miningcore.Tests.Blockchain.Bitcoin.BitcoinPayoutHandlerRegtestTests",
       "method": "BrokenSendMany_ReportsEveryWalletOnlyTransaction",
       "case": "BrokenSendMany_ReportsEveryWalletOnlyTransaction"
     },
@@ -879,6 +889,11 @@
       "class": "Miningcore.Tests.Blockchain.BitcoinBlake2b.BitcoinBlake2bRegtestTests",
       "method": "HeaderV2_ZeroIntervalVarDiffPreservesAcceptedProofAndConnection",
       "case": "HeaderV2_ZeroIntervalVarDiffPreservesAcceptedProofAndConnection"
+    },
+    {
+      "class": "Miningcore.Tests.Blockchain.BitcoinBlake2b.BitcoinBlake2bRegtestTests",
+      "method": "SingleNodeKnots_DisablesPeerDiscoveryAcrossGracefulRestart",
+      "case": "SingleNodeKnots_DisablesPeerDiscoveryAcrossGracefulRestart"
     },
     {
       "class": "Miningcore.Tests.Blockchain.BitcoinBlake2b.BitcoinBlake2bStartupTests",
@@ -1359,6 +1374,11 @@
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "MixedLocalPauseProcesses_ShareWalletAndDatabaseWithoutSharingOwnership",
       "case": "MixedLocalPauseProcesses_ShareWalletAndDatabaseWithoutSharingOwnership"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "ObserverStop_ClosesHeldBatchAndReleasesOwnership",
+      "case": "ObserverStop_ClosesHeldBatchAndReleasesOwnership"
     },
     {
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
@@ -1906,5 +1926,5 @@
       "case": "PreflightChecksBothActualFunctionOwnersForStatisticsVisibility"
     }
   ],
-  "source_note": "Discovery and new capability passes/fragmented-wallet skip observed in this artifact. Its legacy TLS golden assertion omitted the now-explicit GSS disable policy; that assertion is corrected separately. The validator still requires complete-suite success, every retained required regression, and the exact skip set on the new head. Protocol-2 security coverage adds three explicit WalletControlFact opt-ins for the isolated PostgreSQL/Bitcoin lab and one mandatory install/upgrade function-parity test. The Windows lane must pass parity and retain exactly these additional opt-in skips; the isolated lab must execute the three database cases. Seven explicitly opted-in Kerberos methods require a disposable MIT realm and PostgreSQL and remain expected skips on ordinary Windows CI. Their expanded cases must run in the documented Linux GSS lab."
+  "source_note": "Discovery and new capability passes/fragmented-wallet skip observed in this artifact. Its legacy TLS golden assertion omitted the now-explicit GSS disable policy; that assertion is corrected separately. The validator still requires complete-suite success, every retained required regression, and the exact skip set on the new head. Protocol-2 security coverage adds three explicit WalletControlFact opt-ins for the isolated PostgreSQL/Bitcoin lab and one mandatory install/upgrade function-parity test. The Windows lane must pass parity and retain exactly these additional opt-in skips; the isolated lab must execute the three database cases. Seven explicitly opted-in Kerberos methods require a disposable MIT realm and PostgreSQL and remain expected skips on ordinary Windows CI. Their expanded cases must run in the documented Linux GSS lab. The Knots restart-isolation skip was added manually and verified at 76bbcdd5651a111f762d5588903ddfd67cebd302 (run 46304960306); its Bitcoin Core counterpart is also explicitly inventoried because this Windows lane supplies neither daemon. Both cases must pass in the daemon-enabled Ubuntu lab."
 }

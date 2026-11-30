@@ -51,8 +51,8 @@ if(args.Length > 0 && string.Equals(args[0], "hold",
 if(args.Length == 1 && args[0] == "postgres-gss-probe")
     return await PostgresGssProbe.RunAsync();
 
-if(args.Length == 1 && args[0] == "payout-topology-node")
-    return await PayoutTopologyNode.RunAsync();
+if(args.Length == 1 && args[0] is "payout-topology-node" or "payout-topology-observe-wallet-return")
+    return await PayoutTopologyNode.RunAsync(args[0] == "payout-topology-observe-wallet-return");
 
 if(args.Length == 1 && args[0] == "pearl-relay-replay")
     return await PearlRelayReplay.RunAsync();

@@ -7,7 +7,8 @@ comments even though Miningcore accepts them.
 For a smaller topology-specific starting point, choose a direct, multi-coin, merged-mining or
 distributed-recorder file from the [example configuration index](../examples/README.md).
 
-Upgrading an existing pool? Preserve its configuration and credentials. The
+Upgrading an existing pool? Preserve its configuration and credentials. RC.3 adds no configuration
+keys; use its [upgrade and soak checklist](upgrade-v0.4.0-rc.3.md). The
 [RC.2 checklist](upgrade-v0.4.0-rc.2.md) covers the timestamp setting, PPS relay
 key requirements and the distinction between local and database-wide payout pause.
 
