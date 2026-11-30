@@ -116,6 +116,17 @@ class ReleasePreparationTests(unittest.TestCase):
             with self.subTest(instruction=old):
                 self.mutation('docs/upgrade-v0.4.0-rc.3.md', old, new)
 
+    def test_rc3_soak_requires_receipt_boundary_and_read_only_investigation(self):
+        name = 'docs/upgrade-v0.4.0-rc.3.md'
+        boundary = 'A receipt can commit before its wallet-control batch closes.'
+        caution = 'A receipt alone is not a reason to replay a send or mark a batch reconciled.'
+        for old, new in ((boundary, ''), (boundary, boundary.replace('before', 'only after')),
+                         (caution, ''), (caution, caution.replace('is not', 'is')),
+                         (caution, caution.replace(' or mark a batch reconciled', '')),
+                         ('emergency-wallet-stop.md#read-only-reconciliation-evidence-report)', 'emergency-wallet-stop.md)')):
+            with self.subTest(old=old, new=new):
+                self.mutation(name, old, new)
+
     def test_rc3_duplicate_section_rejected_even_if_last_copy_is_valid(self):
         self.mutation('docs/upgrade-v0.4.0-rc.3.md', '## Stage and cut over',
                       '## Stage and cut over ##\nDo not follow this example.\n\n## Stage and cut over')

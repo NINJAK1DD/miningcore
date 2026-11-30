@@ -93,8 +93,8 @@ private or aggregated; green CI and elapsed time alone are not acceptance.
   payment for each pool. Distinguish no-work cycles from actual settlement.
   A receipt can commit before its wallet-control batch closes. Check whether
   that same batch completes normally; investigate persistent outstanding batches
-  using the [wallet reconciliation procedure](emergency-wallet-stop.md). A
-  receipt alone is not a reason to replay a send or mark a batch reconciled.
+  using the [read-only reconciliation evidence report](emergency-wallet-stop.md#read-only-reconciliation-evidence-report).
+  A receipt alone is not a reason to replay a send or mark a batch reconciled.
   If no eligible SOLO block occurs, record that limitation and exercise settlement
   on an isolated private chain; never manufacture a production payout or replay
   a share because its acknowledgement was lost.

@@ -136,13 +136,18 @@ def validate(documents, baseline):
             'Stop and independently verify all database writers and payout-capable processes are stopped',
             'Never run old and new payout owners together.', 'Deploy the same validated binary to all participating nodes while stopped.'),
         'Soak checklist before stable': ('Start a new observation window **when RC.3 is deployed**, not when RC.2 was installed.',
+            'A receipt can commit before its wallet-control batch closes.',
+            '](emergency-wallet-stop.md#read-only-reconciliation-evidence-report)',
+            'A receipt alone is not a reason to replay a send or mark a batch reconciled.',
             'Review at **72 hours** and again at **seven days**.', 'Restore a **post-migration backup** on a separately administered staging PostgreSQL cluster.',
             'database.md#cross-cluster-release-acceptance', 'A same-cluster restore is not equivalent.',
             'Run the suite with disposable PostgreSQL, BTC/LTC/DOGE and the checksum-pinned Knots regtest.',
             'repeat against the selected merge commit before tagging.', 'confirm that stable aliases did not move.'),
     }.items():
         for clause in clauses:
-            require(clause in prose(parts.get(section, '')), f'RC.3 {section}: missing {clause}')
+            require(clause in prose(parts.get(section, '')),
+                    f'RC.3 {section}: missing visible instruction: {clause} '
+                    '(check section, wording and indentation; use at most 3 leading spaces outside code and comments)')
     candidate = documents['docs/upgrade-v0.4.0-rc.2.md']
     for label, instructions in {
         'New empty database': ("Import RC.2's `createdb.sql` once", 'separate administrator installation'),
