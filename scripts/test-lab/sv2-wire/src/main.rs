@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 // Common setup for a standard-jobs-only device. The payload is protocol 0, v2..2,
-// flags 1, "127.0.0.1", LE endpoint port, then four empty device strings.
-const SETUP_HEADER: [u8; 6] = [0, 0, 0, 25, 0, 0];
+// flags 1, "127.0.0.1", LE port, vendor "Miningcore", hardware "wire", firmware "1", and an empty device ID.
+const SETUP_HEADER: [u8; 6] = [0, 0, 0, 40, 0, 0];
 const SUCCESS_HEADER: [u8; 6] = [0, 0, 1, 6, 0, 0];
 const SUCCESS_BODY: [u8; 6] = [2, 0, 0, 0, 0, 0];
 
@@ -49,7 +49,7 @@ fn probe(port: u16, authority: [u8; 32], expect_trust: bool) -> Result<()> {
     let mut body = vec![0, 2, 0, 2, 0, 1, 0, 0, 0, 9];
     body.extend_from_slice(b"127.0.0.1");
     body.extend_from_slice(&port.to_le_bytes());
-    body.extend_from_slice(&[0; 4]);
+    body.extend_from_slice(b"\x0aMiningcore\x04wire\x011\x00");
     for mut plaintext in [SETUP_HEADER.to_vec(), body] {
         session.encrypt(&mut plaintext).map_err(|_| "encrypt failed")?;
         stream.write_all(&plaintext)?;
