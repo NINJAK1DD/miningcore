@@ -13,3 +13,11 @@ zeroize = "=1.8.2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.4", features = ["fs", "process"] }
+
+[[bin]]
+name = "miningcore-sv2-key"
+path = "src/key_cli.rs"
+
+[[bin]]
+name = "miningcore-sv2-transport"
+path = "src/worker.rs"
