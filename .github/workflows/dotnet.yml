@@ -229,6 +229,9 @@ jobs:
           cmake ninja-build build-essential libssl-dev pkg-config \
           libboost-all-dev libsodium-dev libzmq3-dev libgmp-dev qemu-user
 
+    - name: Verify offline SV2 certificates against the released client
+      run: cargo test --release --locked --target-dir "$RUNNER_TEMP/sv2-wire" --manifest-path scripts/test-lab/sv2-wire/Cargo.toml
+
     - name: Install isolated PostgreSQL TLS test dependency
       shell: bash
       env:
