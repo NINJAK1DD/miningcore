@@ -15,6 +15,27 @@ namespace Miningcore.Tests.Stratum;
 public class StratumListenerReservationCoordinatorTests
 {
     [Fact]
+    public async Task OccupiedSv2PortRollsBackEarlierV1Reservation()
+    {
+        using var occupied = StratumServer.CreateBoundSocket(new IPEndPoint(IPAddress.Loopback, 0));
+        occupied.Listen();
+        var pool = CreatePool("mixed", 0, "127.0.0.1");
+        pool.ExperimentalSv2 = new ExperimentalSv2Config { Enabled = true, Port = ((IPEndPoint) occupied.LocalEndPoint).Port };
+        IPEndPoint v1 = null;
+        var coordinator = new StratumListenerReservationCoordinator(endpoint =>
+        {
+            var socket = StratumServer.CreateBoundSocket(endpoint);
+            v1 = (IPEndPoint) socket.LocalEndPoint;
+            return socket;
+        }, addressInUseRetryWindow: TimeSpan.Zero, allowEphemeralTestPorts: true);
+
+        await Assert.ThrowsAsync<PoolStartupException>(() => coordinator.ReserveAllAsync(new[] {pool}));
+        Assert.NotNull(v1);
+        using var rebound = StratumServer.CreateBoundSocket(v1);
+        Assert.True(rebound.IsBound);
+    }
+
+    [Fact]
     public async Task ReservedSocket_IsBoundButDoesNotListenDuringPoolInitialization()
     {
         var pool = CreatePool("pool-a", 0, "127.0.0.1");

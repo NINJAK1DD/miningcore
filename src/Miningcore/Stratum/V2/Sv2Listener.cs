@@ -23,9 +23,14 @@ internal static class Sv2Listener
             // Each loop owns at most one peer through handshake, setup and disposal.
             await Task.WhenAll(Enumerable.Range(0, 16).Select(_ => AcceptLoopAsync()));
         }
+        catch(SocketException)
+        {
+            // Losing the accept socket retires this transport generation.
+        }
         finally
         {
             listener.Dispose();
+            worker.Stop();
         }
 
         if(!shutdown.IsCancellationRequested && !failStop.IsCancellationRequested)

@@ -181,7 +181,8 @@ internal static class ConfigurationDiagnosticProjection
     private static readonly IReadOnlyDictionary<Type, PropertyInfo[]> ExcludedMembers =
         new Dictionary<Type, PropertyInfo[]>
         {
-            [typeof(PoolConfig)] = Fields<PoolConfig>(nameof(PoolConfig.Extra), nameof(PoolConfig.Template)),
+            [typeof(PoolConfig)] = Fields<PoolConfig>(nameof(PoolConfig.Extra), nameof(PoolConfig.Template),
+                nameof(PoolConfig.ExperimentalSv2)),
             [typeof(DaemonEndpointConfig)] = Fields<DaemonEndpointConfig>(nameof(DaemonEndpointConfig.Extra)),
             [typeof(PoolPaymentProcessingConfig)] = Fields<PoolPaymentProcessingConfig>(
                 nameof(PoolPaymentProcessingConfig.Extra), nameof(PoolPaymentProcessingConfig.PayoutSchemeConfig)),

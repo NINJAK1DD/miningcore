@@ -645,15 +645,7 @@ Pool Fee:               {(poolConfig.RewardRecipients?.Any() == true ? poolConfi
             await SetupJobManager(ct);
             await InitStatsAsync(ct);
 
-            var sv2 = poolConfig.ExperimentalSv2;
-            if(sv2?.Enabled == true && (!SupportsExperimentalSv2 ||
-                listeners?.Count(x => x.Endpoint.IsSv2) != 1))
-                throw new PoolStartupException("Experimental SV2 requires a reserved Bitcoin SHA-256d regtest listener", poolConfig.Id);
-
-            await using var worker = sv2?.Enabled == true
-                ? await Sv2TransportProcess.StartAsync(Path.Combine(AppContext.BaseDirectory, "miningcore-sv2-transport"),
-                    sv2.ServerKeyFile, sv2.CertificateFile, sv2.AuthorityPublicKey, ct)
-                : null;
+            await using var worker = await StartExperimentalSv2Async(listeners, ct);
             using var stopWorker = worker == null ? default : ct.Register(worker.Stop);
             ct.ThrowIfCancellationRequested();
             if(listeners != null)
@@ -698,6 +690,24 @@ Pool Fee:               {(poolConfig.RewardRecipients?.Any() == true ? poolConfi
 
             disposables.Dispose();
             logger.Info(() => "Pool Offline");
+        }
+    }
+
+    private async Task<Sv2TransportProcess> StartExperimentalSv2Async(StratumListenerReservation[] listeners, CancellationToken ct)
+    {
+        if(poolConfig.ExperimentalSv2 is not { Enabled: true } config)
+            return null;
+        if(!OperatingSystem.IsLinux() || !SupportsExperimentalSv2 || listeners?.Count(x => x.Endpoint.IsSv2) != 1)
+            throw new TrustedPoolStartupException("Experimental SV2 requires a reserved Linux Bitcoin SHA-256d regtest listener", poolConfig.Id);
+        try
+        {
+            return await Sv2TransportProcess.StartAsync(Path.Combine(AppContext.BaseDirectory, "miningcore-sv2-transport"),
+                config.ServerKeyFile, config.CertificateFile, config.AuthorityPublicKey, ct);
+        }
+        catch(Exception ex) when(!ct.IsCancellationRequested && ex is IOException or OperationCanceledException or
+            InvalidDataException or System.ComponentModel.Win32Exception or UnauthorizedAccessException or ArgumentException)
+        {
+            throw new TrustedPoolStartupException("Experimental SV2 startup failed. Check the installed helper, protected key, certificate, authority pin and clock.", poolConfig.Id);
         }
     }
 

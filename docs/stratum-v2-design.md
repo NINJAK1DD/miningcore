@@ -1,6 +1,6 @@
 # Bitcoin Stratum V2 design and compatibility baseline
 
-Status on 2026-12-01: design and reference interoperability. Miningcore has no certified SV2 listener or payout mode. The executable evidence below uses the SRI pool. The delivery and production gates are tracked in [issue 190](https://github.com/NINJAK1DD/miningcore/issues/190).
+The experimental Miningcore regtest listener supports authenticated transport and lifecycle testing. The external mining demonstration below uses the SRI pool. Miningcore mining and payout modes still require qualification. The delivery and production gates are tracked in [issue 190](https://github.com/NINJAK1DD/miningcore/issues/190).
 
 The [experimental transport guide](../src/Miningcore.StratumV2/README.md) describes the source preview. The [standalone certificate library](../src/Miningcore.StratumV2/server-identity/README.md) includes the upstream integration record, licensing, trust model and reusable APIs.
 

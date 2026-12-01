@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using Miningcore.Blockchain.Bitcoin;
 using Miningcore.Configuration;
 using Miningcore.Stratum;
 using Xunit;
@@ -38,6 +39,47 @@ internal sealed class IPv6FactAttribute : FactAttribute
 
 public class StratumListenerConfigurationTests
 {
+    [Fact]
+    public void ExperimentalSv2RejectsProductionNetworksAndOtherCoins()
+    {
+        var pool = CreatePool("btc", 3310, "127.0.0.1");
+        var template = new BitcoinTemplate { Symbol = "BTC", CanonicalName = "Bitcoin", Family = CoinFamily.Bitcoin };
+        Assert.False(BitcoinPool.AllowsSv2Listener(NBitcoin.Network.Main, pool, template));
+        Assert.False(BitcoinPool.AllowsSv2Listener(NBitcoin.Network.TestNet, pool, template));
+        pool.Coin = "litecoin";
+        Assert.False(BitcoinPool.AllowsSv2Listener(NBitcoin.Network.RegTest, pool, template));
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 1)]
+    public void ExperimentalSv2ParticipatesInClusterConflictScanOnlyWhenEnabled(bool enabled, int expected)
+    {
+        var first = CreatePool("first", 3310, "127.0.0.1");
+        first.ExperimentalSv2 = new ExperimentalSv2Config { Enabled = enabled, Port = 3311 };
+        var second = CreatePool("second", 3311, "*");
+        Assert.Equal(expected, ClusterConfigValidator.FindStratumListenerConflicts(new[] {first, second}).Count);
+        second.Ports.Clear();
+        second.ExperimentalSv2 = new ExperimentalSv2Config { Enabled = true, Port = 3311 };
+        Assert.Equal(expected, ClusterConfigValidator.FindStratumListenerConflicts(new[] {first, second}).Count);
+    }
+
+    [Fact]
+    public void ExperimentalSv2ValidatesOnlyExplicitlyEnabledCredentialsAndRejectsUnsupportedPools()
+    {
+        var pool = CreatePool("first", 3310, "127.0.0.1");
+        var validator = new PoolConfigValidator();
+        pool.ExperimentalSv2 = new ExperimentalSv2Config();
+        Assert.DoesNotContain(validator.Validate(pool).Errors, x => x.PropertyName.StartsWith("ExperimentalSv2"));
+        pool.ExperimentalSv2.Enabled = true;
+        pool.Coin = "litecoin";
+        pool.EnableInternalStratum = false;
+        var errors = validator.Validate(pool).Errors.Select(x => x.PropertyName).ToArray();
+        foreach(var field in new[] {"ExperimentalSv2.Port", "ExperimentalSv2.ServerKeyFile",
+            "ExperimentalSv2.CertificateFile", "ExperimentalSv2.AuthorityPublicKey", "Coin", "EnableInternalStratum"})
+            Assert.Contains(field, errors);
+    }
+
     [Theory]
     [InlineData("127.0.0.1", 3032, "127.0.0.2", 3032, false)]
     [InlineData("2001:db8::1", 3032, "2001:db8::2", 3032, false)]
