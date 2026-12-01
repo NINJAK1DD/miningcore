@@ -98,7 +98,8 @@ public class Sv2TransportTests
                 Assert.Equal((ushort) 0, setup.Extension);
                 Assert.Equal((byte) 0, setup.Message);
                 var expected = new byte[] {0, 2, 0, 2, 0, 1, 0, 0, 0, 9}
-                    .Concat("127.0.0.1"u8.ToArray()).Concat(new byte[6]).ToArray();
+                    .Concat("127.0.0.1"u8.ToArray()).Concat(new byte[2])
+                    .Concat("\nMiningcore\u0004wire\u00011\0"u8.ToArray()).ToArray();
                 BinaryPrimitives.WriteUInt16LittleEndian(expected.AsSpan(19), checked((ushort) port));
                 Assert.Equal(expected, setup.Payload.ToArray());
                 await session.SendAsync(new Sv2Connection.Frame(0, 1, new byte[] {2, 0, 0, 0, 0, 0}), timeout, ct);
