@@ -1518,6 +1518,15 @@ public class ClusterMemoryConfig
     public int? RmsmMaximumFreeLargePoolBytes { get; set; }
 }
 
+public sealed class ExperimentalSv2Config
+{
+    public bool Enabled { get; set; }
+    public int Port { get; set; }
+    public string ServerKeyFile { get; set; }
+    public string CertificateFile { get; set; }
+    public string AuthorityPublicKey { get; set; }
+}
+
 public partial class PoolConfig
 {
     /// <summary>
@@ -1543,6 +1552,7 @@ public partial class PoolConfig
     public PoolPaymentProcessingConfig PaymentProcessing { get; set; }
     public PoolShareBasedBanningConfig Banning { get; set; }
     public StratumAdmissionConfig ConnectionAdmission { get; set; }
+    public ExperimentalSv2Config ExperimentalSv2 { get; set; }
     public RewardRecipient[] RewardRecipients { get; set; } = Array.Empty<RewardRecipient>();
     public string Address { get; set; }
     public string PubKey { get; set; }  // POS coins only

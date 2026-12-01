@@ -18,6 +18,7 @@ using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Stratum;
+using Miningcore.Stratum.V2;
 using Miningcore.Time;
 using Miningcore.Util;
 using Miningcore.VarDiff;
@@ -79,6 +80,7 @@ public abstract class PoolBase : StratumServer,
     internal TimeProvider VarDiffTimeProvider { get; set; } = TimeProvider.System;
 
     protected abstract Task SetupJobManager(CancellationToken ct);
+    protected virtual bool SupportsExperimentalSv2 => false;
     protected virtual void NotifyPoolOnline()
     {
         LogPoolInfo();
@@ -544,14 +546,14 @@ public abstract class PoolBase : StratumServer,
     }
 
     private async Task RunStratum(CancellationToken ct,
-        StratumListenerReservation[] listeners)
+        StratumListenerReservation[] listeners, Sv2TransportProcess sv2)
     {
         var varDiffEnabled = listeners.Any(x =>
-            x.Endpoint.PoolEndpoint.VarDiff != null);
+            x.Endpoint.PoolEndpoint?.VarDiff != null);
 
         var tasks = new List<Task>
         {
-            base.RunAsync(ct, listeners)
+            RunListenersAsync(ct, sv2, listeners)
         };
 
         if(varDiffEnabled)
@@ -643,6 +645,17 @@ Pool Fee:               {(poolConfig.RewardRecipients?.Any() == true ? poolConfi
             await SetupJobManager(ct);
             await InitStatsAsync(ct);
 
+            var sv2 = poolConfig.ExperimentalSv2;
+            if(sv2?.Enabled == true && (!SupportsExperimentalSv2 ||
+                listeners?.Count(x => x.Endpoint.IsSv2) != 1))
+                throw new PoolStartupException("Experimental SV2 requires a reserved Bitcoin SHA-256d regtest listener", poolConfig.Id);
+
+            await using var worker = sv2?.Enabled == true
+                ? await Sv2TransportProcess.StartAsync(Path.Combine(AppContext.BaseDirectory, "miningcore-sv2-transport"),
+                    sv2.ServerKeyFile, sv2.CertificateFile, sv2.AuthorityPublicKey, ct)
+                : null;
+            using var stopWorker = worker == null ? default : ct.Register(worker.Stop);
+            ct.ThrowIfCancellationRequested();
             if(listeners != null)
             {
                 foreach(var listener in listeners)
@@ -652,7 +665,7 @@ Pool Fee:               {(poolConfig.RewardRecipients?.Any() == true ? poolConfi
             NotifyPoolOnline();
 
             if(poolConfig.EnableInternalStratum == true)
-                await RunStratum(ct, listeners);
+                await RunStratum(ct, listeners, worker);
             else
                 await WaitForShutdownAsync(ct);
         }

@@ -174,7 +174,7 @@ internal sealed class Sv2TransportProcess : IAsyncDisposable
         };
     }
 
-    private void Stop()
+    internal void Stop()
     {
         stopped.Cancel();
         try

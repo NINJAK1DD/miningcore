@@ -19,6 +19,7 @@ using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Notifications.Messages;
 using Miningcore.Time;
+using Miningcore.Stratum.V2;
 using Miningcore.Util;
 using Newtonsoft.Json;
 using NLog;
@@ -106,8 +107,11 @@ public abstract class StratumServer
 
     // Takes ownership of incoming reservations, including fresh ones on a rejected
     // second call. Reservations already owned by the first run remain with that run.
-    internal async Task RunAsync(CancellationToken ct,
-        params StratumListenerReservation[] listeners)
+    internal Task RunAsync(CancellationToken ct, params StratumListenerReservation[] listeners) =>
+        RunListenersAsync(ct, null, listeners);
+
+    internal async Task RunListenersAsync(CancellationToken ct, Sv2TransportProcess sv2,
+        StratumListenerReservation[] listeners)
     {
         Contract.RequiresNonNull(listeners);
 
@@ -131,7 +135,7 @@ public abstract class StratumServer
 
             // Accept, cancellation, and final cleanup all use our copied reservation array.
             var proxyPolicy = StratumClusterProxyPolicy.For(clusterConfig);
-            var ports = cleanupListeners.Select(listener => (Listener: listener,
+            var ports = cleanupListeners.Where(listener => !listener.Endpoint.IsSv2).Select(listener => (Listener: listener,
                 Proxy: proxyPolicy.ForListener(listener.Endpoint.PoolEndpoint))).ToArray();
             var admissionConfig = (poolConfig.ConnectionAdmission ?? new StratumAdmissionConfig()).Snapshot();
             startupTimeout = TimeSpan.FromSeconds(admissionConfig.StartupTimeoutSeconds);
@@ -152,8 +156,15 @@ public abstract class StratumServer
                     listener.Dispose();
             });
 
-            await Task.WhenAll(ports.Select(x =>
-                Listen(x.Listener.Socket, x.Listener.Endpoint, x.Proxy, ct)));
+            var tasks = ports.Select(x => Listen(x.Listener.Socket, x.Listener.Endpoint, x.Proxy, ct)).ToList();
+            foreach(var listener in cleanupListeners.Where(x => x.Endpoint.IsSv2))
+            {
+                var failStop = ctx.ResolveOptional<IMiningFailStopCoordinator>();
+                tasks.Add(Sv2Listener.RunAsync(listener, sv2, ConnectionAdmission,
+                    peer => IsConnectionAdmissionOpen && FindBannedAddress(peer, peer) == null,
+                    logger, failStop?.Token ?? default, ct));
+            }
+            await Task.WhenAll(tasks);
         }
 
         finally

@@ -34,7 +34,7 @@ fn connect(port: u16) -> Result<TcpStream> {
     }
 }
 
-fn probe(port: u16, authority: [u8; 32], expect_trust: bool) -> Result<()> {
+fn probe(port: u16, authority: [u8; 32], expect_trust: bool, listener_only: bool) -> Result<()> {
     let mut stream = connect(port)?;
     let mut client = Initiator::from_raw_k(authority).map_err(|_| "invalid lab public key")?;
     stream.write_all(&client.step_0().map_err(|_| "initiator handshake failed")?)?;
@@ -56,12 +56,17 @@ fn probe(port: u16, authority: [u8; 32], expect_trust: bool) -> Result<()> {
     }
     // Read exactly one fixed-size authenticated header and one bounded fixture payload.
     // The test never allocates from a network-supplied length.
-    for expected in [SUCCESS_HEADER, SUCCESS_BODY] {
+    let response: [&[u8]; 2] = if listener_only {
+        [&[0, 0, 2, 25, 0, 0], b"\0\0\0\0\x14unsupported-protocol"]
+    } else {
+        [&SUCCESS_HEADER, &SUCCESS_BODY]
+    };
+    for expected in response {
         let mut ciphertext = vec![0; expected.len() + noise_sv2::AEAD_MAC_LEN];
         stream.read_exact(&mut ciphertext)?;
         session.decrypt(&mut ciphertext).map_err(|_| "decrypt failed")?;
         if ciphertext != expected {
-            return Err("unexpected SetupConnection.Success fixture".into());
+            return Err("unexpected authenticated setup response".into());
         }
     }
     Ok(())
@@ -69,8 +74,10 @@ fn probe(port: u16, authority: [u8; 32], expect_trust: bool) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [port, trusted, other] = args.as_slice() else {
-        return Err("expected loopback port and two hex authority public keys".into());
+    let (port, trusted, other, listener_only) = match args.as_slice() {
+        [port, trusted, other] => (port, trusted, other, false),
+        [port, trusted, other, mode] if mode == "--listener-only" => (port, trusted, other, true),
+        _ => return Err("expected loopback port, two public keys and optional --listener-only".into()),
     };
     let port = port.parse()?;
     let key = |value: &str| -> Result<[u8; 32]> {
@@ -78,8 +85,8 @@ fn main() -> Result<()> {
         hex::decode_to_slice(value, &mut key)?;
         Ok(key)
     };
-    probe(port, key(other)?, false)?;
-    probe(port, key(trusted)?, true)?;
+    probe(port, key(other)?, false, listener_only)?;
+    probe(port, key(trusted)?, true, listener_only)?;
     println!("Pool authority rejection and authenticated Common setup fixtures passed");
     Ok(())
 }

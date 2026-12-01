@@ -43,6 +43,10 @@ public class BitcoinPool : PoolBase
     }
 
     protected BitcoinJobManager manager;
+    protected override bool SupportsExperimentalSv2 =>
+        manager.Network == NBitcoin.Network.RegTest && BitcoinJob.IsCanonicalBitcoin(poolConfig, coin) &&
+        coin.HeaderHasherValue is Crypto.Hashing.Algorithms.Sha256D &&
+        Configuration.MergedMiningConfigLoader.GetNormalizedConfig(poolConfig)?.Enabled != true;
     private async Task NotifyAssignedDifficultyAsync(StratumConnection connection)
     {
         var context = connection.ContextAs<BitcoinWorkerContext>();
