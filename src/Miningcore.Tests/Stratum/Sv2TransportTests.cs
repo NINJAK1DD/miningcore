@@ -59,7 +59,7 @@ public class Sv2TransportTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
         var ct = deadline.Token;
         var tools = Environment.GetEnvironmentVariable("MININGCORE_TEST_SV2_TOOLS");
-        var keyTool = Path.Combine(tools, "miningcore-sv2-key");
+        var keyTool = Path.Combine(tools, "sv2-cert");
         var signer = Directory.CreateTempSubdirectory("sv2-offline-");
         var online = Directory.CreateTempSubdirectory("sv2-online-");
         try

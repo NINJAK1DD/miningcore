@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
 
-use miningcore_sv2::{
-    decode_public_key, encode_public_key, generate_key, issue_certificate, unix_time,
-    ServerIdentity,
-};
 use secp256k1::XOnlyPublicKey;
 use std::path::Path;
 use std::process::ExitCode;
+use sv2_server_identity::{
+    decode_public_key, encode_public_key, generate_key, issue_certificate, unix_time,
+    ServerIdentity,
+};
 
-fn run(args: &[String]) -> miningcore_sv2::Result<()> {
-    miningcore_sv2::protect_process()?;
+fn run(args: &[String]) -> sv2_server_identity::Result<()> {
+    sv2_server_identity::protect_process()?;
     match args {
         [cmd, output] if cmd == "generate" => {
             let public = generate_key(Path::new(output))?;
@@ -32,7 +32,7 @@ fn run(args: &[String]) -> miningcore_sv2::Result<()> {
             println!("Verified server certificate, expiry {}", identity.expires_at());
         }
         _ => return Err(
-            "usage: miningcore-sv2-key generate NEW_KEY | issue AUTHORITY_KEY SERVER_PUBLIC_HEX FROM_UNIX UNTIL_UNIX NEW_CERT | verify SERVER_KEY CERT AUTHORITY_BASE58CHECK"
+            "usage: sv2-cert generate NEW_KEY | issue AUTHORITY_KEY SERVER_PUBLIC_HEX FROM_UNIX UNTIL_UNIX NEW_CERT | verify SERVER_KEY CERT AUTHORITY_BASE58CHECK"
         ),
     }
     Ok(())

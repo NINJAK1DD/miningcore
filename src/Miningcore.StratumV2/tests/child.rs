@@ -1,9 +1,9 @@
 #![cfg(target_os = "linux")]
 
-use miningcore_sv2::{encode_public_key, generate_key, issue_certificate, unix_time};
 use noise_sv2::Initiator;
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
+use sv2_server_identity::{encode_public_key, generate_key, issue_certificate, unix_time};
 
 struct ChildSession(Child);
 

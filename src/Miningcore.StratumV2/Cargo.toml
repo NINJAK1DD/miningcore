@@ -3,20 +3,20 @@ name = "miningcore-sv2"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "MIT"
+
+[workspace]
+members = ["server-identity"]
+default-members = [".", "server-identity"]
+resolver = "2"
 
 [dependencies]
-bs58 = { version = "=0.4.0", features = ["check"] }
 noise_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "8228904217e51d8a1d06e2640f98cba5c71c22e9" }
+sv2-server-identity = { path = "server-identity" }
+
+[dev-dependencies]
 secp256k1 = { version = "=0.28.2", features = ["rand-std"] }
 tempfile = "=3.27.0"
-zeroize = "=1.8.2"
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "=1.1.4", features = ["fs", "process"] }
-
-[[bin]]
-name = "miningcore-sv2-key"
-path = "src/key_cli.rs"
 
 [[bin]]
 name = "miningcore-sv2-transport"

@@ -1,10 +1,10 @@
 #![cfg(unix)]
 
-use miningcore_sv2::{
-    decode_public_key, encode_public_key, generate_key, issue_certificate, ServerIdentity,
-};
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
+use sv2_server_identity::{
+    decode_public_key, encode_public_key, generate_key, issue_certificate, ServerIdentity,
+};
 
 #[test]
 fn offline_signer_and_online_identity_have_disjoint_secrets() {

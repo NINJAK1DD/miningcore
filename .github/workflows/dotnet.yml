@@ -230,7 +230,13 @@ jobs:
           libboost-all-dev libsodium-dev libzmq3-dev libgmp-dev qemu-user
 
     - name: Verify offline SV2 certificates against the released client
-      run: cargo test --release --locked --target-dir "$RUNNER_TEMP/sv2-wire" --manifest-path scripts/test-lab/sv2-wire/Cargo.toml
+      run: |
+        export CARGO_TARGET_DIR="$RUNNER_TEMP/sv2-wire"
+        cargo test --release --locked --manifest-path scripts/test-lab/sv2-wire/Cargo.toml
+        cargo test --workspace --release --locked --manifest-path src/Miningcore.StratumV2/Cargo.toml
+        cargo build --release --locked --manifest-path scripts/test-lab/sv2-wire/Cargo.toml
+        cargo build --workspace --release --locked --manifest-path src/Miningcore.StratumV2/Cargo.toml
+        echo "MININGCORE_TEST_SV2_TOOLS=$CARGO_TARGET_DIR/release" >> "$GITHUB_ENV"
 
     - name: Install isolated PostgreSQL TLS test dependency
       shell: bash

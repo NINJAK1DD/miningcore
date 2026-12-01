@@ -2,11 +2,11 @@
 
 //! Binary stdin/stdout only. The pool owns the listener, peer timeouts and admission.
 use miningcore_sv2::transport::{Header, ReadResult, Session, ENCRYPTED_HEADER_SIZE};
-use miningcore_sv2::{decode_public_key, protect_process, unix_time, Result, ServerIdentity};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use sv2_server_identity::{decode_public_key, protect_process, unix_time, Result, ServerIdentity};
 
 const MAGIC: &[u8; 8] = b"MCSV2\0\x01\0";
 const MAX_SESSIONS: usize = 256;

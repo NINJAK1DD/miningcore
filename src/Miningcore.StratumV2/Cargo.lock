@@ -210,12 +210,10 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "miningcore-sv2"
 version = "0.1.0"
 dependencies = [
- "bs58",
  "noise_sv2",
- "rustix",
  "secp256k1",
+ "sv2-server-identity",
  "tempfile",
- "zeroize",
 ]
 
 [[package]]
@@ -372,6 +370,18 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "sv2-server-identity"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "noise_sv2",
+ "rustix",
+ "secp256k1",
+ "tempfile",
+ "zeroize",
+]
 
 [[package]]
 name = "syn"
