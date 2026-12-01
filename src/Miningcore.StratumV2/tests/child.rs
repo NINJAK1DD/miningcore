@@ -46,11 +46,22 @@ fn actual_child_uses_only_preissued_certificate_and_scoped_session_state() {
     let public = generate_key(&server_key).unwrap();
     let now = unix_time().unwrap();
     issue_certificate(&authority_key, public, now - 60, now + 600, &cert).unwrap();
+    let next_key = online.path().join("next-key");
+    let next_public = generate_key(&next_key).unwrap();
+    let next_cert = online.path().join("next-cert");
+    issue_certificate(
+        &authority_key,
+        next_public,
+        now - 60,
+        now + 1200,
+        &next_cert,
+    )
+    .unwrap();
     drop(signer);
     let mut child = ChildSession(
         Command::new(env!("CARGO_BIN_EXE_miningcore-sv2-transport"))
-            .arg(server_key)
-            .arg(cert)
+            .arg(&server_key)
+            .arg(&cert)
             .arg(encode_public_key(authority))
             .env_clear()
             .current_dir(online.path())
@@ -107,6 +118,37 @@ fn actual_child_uses_only_preissued_certificate_and_scoped_session_state() {
     assert_eq!(child.exchange(5, 41, 6, &[]), (0x85, vec![]));
     assert_eq!(child.exchange(4, 41, 7, &success), (0xff, vec![]));
     assert_eq!(child.exchange(1, 41, 8, &[0; 64]), (0xff, vec![]));
+    // Keep an established connection through a partial file replacement and recovery.
+    let mut existing = Initiator::new(authority);
+    let (tag, reply) = child.exchange(1, 42, 9, &existing.step_0().unwrap());
+    assert_eq!(tag, 0x81);
+    let mut established = existing.step_2(reply.try_into().unwrap()).unwrap();
+    std::fs::rename(next_key, &server_key).unwrap();
+    assert_eq!(child.exchange(7, 0, 10, &[]), (0x86, vec![0; 5]));
+    let mut rejected = Initiator::new(authority);
+    assert_eq!(
+        child.exchange(1, 43, 11, &rejected.step_0().unwrap()),
+        (0xff, vec![])
+    );
+    std::fs::rename(next_cert, &cert).unwrap();
+    let (tag, status) = child.exchange(7, 0, 12, &[]);
+    assert_eq!(tag, 0x86);
+    assert_eq!(status[0], 1);
+    assert_eq!(
+        u32::from_le_bytes(status[1..].try_into().unwrap()),
+        now + 1200
+    );
+    assert_eq!(child.exchange(6, 0, 13, &[]), (tag, status));
+    let mut next = Initiator::new(authority);
+    let (tag, reply) = child.exchange(1, 44, 14, &next.step_0().unwrap());
+    assert_eq!(tag, 0x81);
+    next.step_2(reply.try_into().unwrap()).unwrap();
+    let mut header = vec![0, 0, 0, 16, 0, 0];
+    established.encrypt(&mut header).unwrap();
+    assert_eq!(
+        child.exchange(2, 42, 15, &header),
+        (0x82, 32u32.to_le_bytes().to_vec())
+    );
     drop(child.0.stdin.take());
     assert!(child.0.wait().unwrap().success());
 }

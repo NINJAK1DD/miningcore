@@ -18,10 +18,10 @@ internal sealed class Sv2TransportProcess : IAsyncDisposable
     private int disposed;
 
     internal CancellationToken Stopped => stopped.Token;
-    internal DateTimeOffset CertificateExpiry { get; private set; }
+    internal DateTimeOffset InitialCertificateExpiry { get; private set; }
 
-    internal enum Command : byte { Open = 1, Header, Chunk, Encrypt, Close }
-    internal enum Status : byte { Handshake = 0x81, Need, Frame, Wire, Closed, Rejected = 0xff }
+    internal enum Command : byte { Open = 1, Header, Chunk, Encrypt, Close, Inspect, Refresh }
+    internal enum Status : byte { Handshake = 0x81, Need, Frame, Wire, Closed, Credentials, Rejected = 0xff }
     internal sealed record Reply(ulong ConnectionId, Status Status, byte[] Data);
 
     private Sv2TransportProcess(Process process)
@@ -73,7 +73,7 @@ internal sealed class Sv2TransportProcess : IAsyncDisposable
             await worker.output.ReadExactlyAsync(ready, timeout.Token);
             if(!hello.AsSpan().SequenceEqual(ready.AsSpan(0, 24)))
                 throw new InvalidDataException("SV2 transport protocol mismatch");
-            worker.CertificateExpiry = DateTimeOffset.FromUnixTimeSeconds(BinaryPrimitives.ReadUInt32LittleEndian(ready.AsSpan(24)));
+            worker.InitialCertificateExpiry = DateTimeOffset.FromUnixTimeSeconds(BinaryPrimitives.ReadUInt32LittleEndian(ready.AsSpan(24)));
             return worker;
         }
         catch
@@ -92,6 +92,7 @@ internal sealed class Sv2TransportProcess : IAsyncDisposable
             Command.Header => connectionId != 0 && data.Length == 22,
             Command.Chunk => connectionId != 0 && data.Length is >= 17 and <= 65535,
             Command.Encrypt => connectionId != 0 && data.Length is >= 6 and <= MaximumPayload + 6,
+            Command.Inspect or Command.Refresh => connectionId == 0 && data.IsEmpty,
             Command.Close => connectionId != 0 && data.IsEmpty,
             _ => false,
         };
@@ -145,6 +146,18 @@ internal sealed class Sv2TransportProcess : IAsyncDisposable
         }
     }
 
+    internal sealed record CredentialStatus(bool CanAccept, DateTimeOffset? ExpiresAt);
+
+    internal async Task<CredentialStatus> InspectCredentialsAsync(bool reload, CancellationToken ct)
+    {
+        var reply = await ExchangeAsync(reload ? Command.Refresh : Command.Inspect, 0,
+            ReadOnlyMemory<byte>.Empty, ct);
+        if(reply.Status != Status.Credentials || reply.Data[0] > 1)
+            throw new InvalidDataException("Invalid transport credential status");
+        var expiry = BinaryPrimitives.ReadUInt32LittleEndian(reply.Data.AsSpan(1));
+        return new CredentialStatus(reply.Data[0] == 1, expiry == 0 ? null : DateTimeOffset.FromUnixTimeSeconds(expiry));
+    }
+
     private static bool IsValidResponse(Command command, Status status, uint length, int requestLength)
     {
         if(status == Status.Rejected)
@@ -155,6 +168,7 @@ internal sealed class Sv2TransportProcess : IAsyncDisposable
             (Command.Header or Command.Chunk, Status.Need) => length == 4,
             (Command.Header or Command.Chunk, Status.Frame) => length is >= 6 and <= MaximumPayload + 6,
             (Command.Encrypt, Status.Wire) => length == requestLength + 16 + 16 * ((requestLength - 6 + 65518) / 65519),
+            (Command.Inspect or Command.Refresh, Status.Credentials) => length == 5,
             (Command.Close, Status.Closed) => length == 0,
             _ => false,
         };

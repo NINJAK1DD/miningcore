@@ -197,7 +197,7 @@ impl ServerIdentity {
         Ok(identity)
     }
 
-    fn check_time(&self, now: u32) -> Result<()> {
+    pub fn check_time(&self, now: u32) -> Result<()> {
         // Require strict local validity for issuance of new sessions even when a client
         // tolerates a small clock difference during verification.
         if self.certificate.valid_from >= self.certificate.not_valid_after

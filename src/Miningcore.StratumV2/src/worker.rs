@@ -4,9 +4,10 @@
 use miningcore_sv2::transport::{Header, ReadResult, Session, ENCRYPTED_HEADER_SIZE};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::path::Path;
+mod online_identity;
+use online_identity::OnlineIdentity;
 use std::process::ExitCode;
-use sv2_server_identity::{decode_public_key, protect_process, unix_time, Result, ServerIdentity};
+use sv2_server_identity::{protect_process, Result};
 
 const MAGIC: &[u8; 8] = b"MCSV2\0\x01\0";
 const MAX_SESSIONS: usize = 256;
@@ -17,6 +18,9 @@ const HEADER: u8 = 2;
 const CHUNK: u8 = 3;
 const ENCRYPT: u8 = 4;
 const CLOSE: u8 = 5;
+const STATUS: u8 = 6;
+const REFRESH: u8 = 7;
+const CREDENTIALS: u8 = 0x86;
 const HANDSHAKE: u8 = 0x81;
 const NEED: u8 = 0x82;
 const FRAME: u8 = 0x83;
@@ -30,7 +34,7 @@ struct Peer {
 }
 
 struct Driver {
-    identity: ServerIdentity,
+    identity: OnlineIdentity,
     peers: HashMap<u64, Peer>,
     last_open: u64,
 }
@@ -43,7 +47,10 @@ fn encode_frame(header: Header, payload: &[u8]) -> Result<Vec<u8>> {
 
 impl Driver {
     fn dispatch(&mut self, tag: u8, id: u64, body: Vec<u8>) -> Result<(u8, Vec<u8>)> {
-        if id == 0 {
+        if id == 0 && matches!(tag, STATUS | REFRESH) {
+            return Ok((CREDENTIALS, self.identity.status(tag == REFRESH).to_vec()));
+        }
+        if id == 0 || matches!(tag, STATUS | REFRESH) {
             return Err("invalid connection ID");
         }
         if tag == OPEN {
@@ -52,7 +59,7 @@ impl Driver {
             }
             self.last_open = id;
             let act = body.try_into().map_err(|_| "invalid opening act")?;
-            let responder = self.identity.responder(unix_time()?)?;
+            let responder = self.identity.responder()?;
             let (response, cipher) = responder.step_1(act).map_err(|_| "handshake failed")?;
             self.peers.insert(
                 id,
@@ -135,7 +142,7 @@ impl Driver {
             return Err("unsupported IPC version");
         }
         out.write_all(&hello)
-            .and_then(|_| out.write_all(&self.identity.expires_at().to_le_bytes()))
+            .and_then(|_| out.write_all(&self.identity.expiry().to_le_bytes()))
             .and_then(|_| out.flush())
             .map_err(|_| "IPC hello failed")?;
         let mut expected = 1u64;
@@ -163,7 +170,7 @@ impl Driver {
                 HEADER => length == ENCRYPTED_HEADER_SIZE,
                 CHUNK => (17..=65535).contains(&length),
                 ENCRYPT => (6..=MAX_FRAME + 6).contains(&length),
-                CLOSE => length == 0,
+                CLOSE | STATUS | REFRESH => length == 0,
                 _ => false,
             };
             if !valid_length {
@@ -193,12 +200,7 @@ fn run() -> Result<()> {
     let [key, cert, authority] = args.as_slice() else {
         return Err("usage: miningcore-sv2-transport SERVER_KEY CERT AUTHORITY_BASE58CHECK");
     };
-    let identity = ServerIdentity::load(
-        Path::new(key),
-        Path::new(cert),
-        decode_public_key(authority)?,
-        unix_time()?,
-    )?;
+    let identity = OnlineIdentity::load(key, cert, authority)?;
     Driver {
         identity,
         peers: HashMap::new(),

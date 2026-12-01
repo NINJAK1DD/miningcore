@@ -51,7 +51,13 @@ fn credentials_require_exact_type_length_permissions_and_signature() {
     assert!(ServerIdentity::load(&server_key, &cert, authority, 15).is_err());
     fs::set_permissions(&server_key, fs::Permissions::from_mode(0o400)).unwrap();
     assert!(ServerIdentity::load(&server_key, &cert, authority, 15).is_ok());
+    assert!(ServerIdentity::load(&server_key, &cert, authority, 9).is_err());
+    assert!(ServerIdentity::load(&server_key, &cert, authority, 21).is_err());
     let original = fs::read(&cert).unwrap();
+    let mut unknown_version = original.clone();
+    unknown_version[0] = 1;
+    fs::write(&cert, &unknown_version).unwrap();
+    assert!(ServerIdentity::load(&server_key, &cert, authority, 15).is_err());
     let mut changed = original.clone();
     changed[20] ^= 1;
     for bytes in [&original[..73], &changed, &[0; 75][..]] {

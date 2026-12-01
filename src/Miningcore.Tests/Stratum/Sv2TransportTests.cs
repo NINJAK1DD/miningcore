@@ -78,7 +78,10 @@ public class Sv2TransportTests
             await RunAsync(keyTool, ct, "verify", serverFile, cert, pin);
             await using var worker = await Sv2TransportProcess.StartAsync(
                 Path.Combine(tools, "miningcore-sv2-transport"), serverFile, cert, pin, ct);
-            Assert.Equal(now + 600, worker.CertificateExpiry.ToUnixTimeSeconds());
+            Assert.Equal(now + 600, worker.InitialCertificateExpiry.ToUnixTimeSeconds());
+            var health = await worker.InspectCredentialsAsync(false, ct);
+            Assert.True(health.CanAccept);
+            Assert.Equal(now + 600, health.ExpiresAt.Value.ToUnixTimeSeconds());
 
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
@@ -105,6 +108,13 @@ public class Sv2TransportTests
                 await session.SendAsync(new Sv2Connection.Frame(0, 1, new byte[] {2, 0, 0, 0, 0, 0}), timeout, ct);
             }
             await client;
+            var good = await File.ReadAllBytesAsync(cert, ct);
+            await File.WriteAllBytesAsync(cert, new byte[74], ct);
+            var rejectedPair = await worker.InspectCredentialsAsync(true, ct);
+            Assert.False(rejectedPair.CanAccept);
+            Assert.Null(rejectedPair.ExpiresAt);
+            await File.WriteAllBytesAsync(cert, good, ct);
+            Assert.True((await worker.InspectCredentialsAsync(true, ct)).CanAccept);
         }
         finally
         {
