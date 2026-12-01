@@ -1,0 +1,9 @@
+[package]
+name = "sv2-wire-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+hex = "=0.4.3"
+noise_sv2 = "=2.1.0"
