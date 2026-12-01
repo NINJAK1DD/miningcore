@@ -507,6 +507,14 @@ jobs:
         dotnet test --logger:"console;verbosity=detailed" --logger:"trx;LogFileName=linux-full.trx" \
           --results-directory "$GITHUB_WORKSPACE/build/ci-tests" --no-build --verbosity normal src
         python3 scripts/release/test-native-family-evidence.py --self-test "$GITHUB_WORKSPACE/build/ci-tests/linux-full.trx"
+        python3 - <<'PY'
+        import xml.etree.ElementTree as ET
+        tree = ET.parse("build/ci-tests/linux-full.trx")
+        name = "ReleasedClientChecksOfflineAuthorityAndReceivesAuthenticatedSetupOverManagedSocket"
+        results = tree.findall(f".//{{*}}UnitTestResult[@testName='{name}']")
+        if [case.get("outcome") for case in results] != ["Passed"]:
+            raise SystemExit("Linux must execute and pass the live SV2 transport test")
+        PY
 
     - name: Report captured floating-point diagnostics
       if: ${{ always() && steps.linux_full_suite.outcome != 'skipped' }}
