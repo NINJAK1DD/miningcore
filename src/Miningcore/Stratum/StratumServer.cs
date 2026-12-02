@@ -398,7 +398,7 @@ public abstract class StratumServer
         }
     }
 
-    private async Task Listen(Socket server, StratumEndpoint port, StratumProxyPolicy proxyPolicy, CancellationToken ct)
+    internal async Task Listen(Socket server, StratumEndpoint port, StratumProxyPolicy proxyPolicy, CancellationToken ct)
     {
         var cert = GetTlsCert(port);
 
@@ -517,14 +517,14 @@ public abstract class StratumServer
                 admission?.Dispose();
 
                 if(registered)
-                    UnregisterConnection(connection);
+                    RollbackConnectionRegistration(connection);
             }
 
             if(ex is StratumAdmissionClosedException)
                 logger.Debug("Connection refused because local pool admission is closed");
             else
                 StratumDiagnostics.Write(logger, LogLevel.Error, StratumDiagnostics.Event.AcceptError,
-                    connection?.ConnectionId, ex);
+                    connection?.ConnectionId, ex, port: port.IPEndPoint.Port);
         });
     }
 
@@ -636,8 +636,25 @@ public abstract class StratumServer
         catch
         {
             // AcceptConnection has not taken ownership of this registration until we return.
-            connections.TryRemove(new KeyValuePair<string, StratumConnection>(connection.ConnectionId, connection));
+            RollbackConnectionRegistration(connection);
             throw;
+        }
+    }
+
+    private void RollbackConnectionRegistration(StratumConnection connection)
+    {
+        if(!connections.TryRemove(new KeyValuePair<string, StratumConnection>(connection.ConnectionId, connection)))
+            return;
+
+        // A subscriber may have seen the increment before another subscriber threw.
+        // Correct the gauge, but keep the original registration or setup error authoritative.
+        try
+        {
+            PublishTelemetry(TelemetryCategory.Connections, TimeSpan.Zero, true, connections.Count);
+        }
+        catch(Exception)
+        {
+            Guard(() => logger.Warn("Failed to publish the Stratum connection count during registration rollback"));
         }
     }
 

@@ -711,6 +711,7 @@ public partial class StratumDiagnosticTests
                     ["params"] = new JArray(Secret, Hostile) }.ToString(Formatting.None) + "\n");
                 Assert.True(JObject.Parse(await tcp.Reader.ReadLineAsync().WaitAsync(Deadline))["result"].Value<bool>());
                 await reached.Task.WaitAsync(Deadline);
+                Assert.False(worker.IsAuthorized); // Reply was queued, but the post-reply assignment has not started.
                 Assert.Same(job, worker.GetJob(job.JobId));
                 tcp.Client.Client.Shutdown(SocketShutdown.Send);
                 await cancelled.Task.WaitAsync(Deadline);
@@ -725,10 +726,7 @@ public partial class StratumDiagnosticTests
                     worker.AssignmentGate.Release();
             }
             await tcp.Dispatch.WaitAsync(Deadline);
-            // Pre-entry cleanup currently retains the flag; clearing it in the
-            // future is allowed. Both paths must disconnect and close jobs.
-            if(!beforeEntry)
-                Assert.False(worker.IsAuthorized);
+            Assert.False(worker.IsAuthorized);
             Assert.Equal(!beforeEntry, acquired);
             Assert.True(connection.IsDisconnectRequested);
             Assert.Null(worker.GetJob(job.JobId));
@@ -897,6 +895,8 @@ public partial class StratumDiagnosticTests
         var worker = new BitcoinWorkerContext();
         worker.Init(1, null, new StandardClock());
         worker.Stats.InvalidShares = 5;
+        if(effort)
+            worker.AuthorizeIdentity("effort-fixture", "rig");
         Exception effortFailure = null;
         var server = new DiagnosticServer(container, Substitute.For<IMessageBus>(), logs.Logger)
         {
@@ -1049,16 +1049,21 @@ public partial class StratumDiagnosticTests
     }
 
     [Fact]
-    public async Task Listener_UnexpectedAcceptCleanupFailure_RetainsPortWithoutExceptionText()
+    public async Task Listener_CleanupTelemetryFailure_PreservesRedactedSetupErrorAndPort()
     {
         using var logs = new Capture();
         using var container = new ContainerBuilder().Build();
         var bus = Substitute.For<IMessageBus>();
         bus.When(x => x.SendMessage(Arg.Is<TelemetryEvent>(x => x.Category == TelemetryCategory.Connections && x.Total == 0), Arg.Any<string>()))
-            .Do(_ => throw new Exception(Hostile));
+            .Do(_ => throw new FormatException(Hostile));
+        string connectionId = null;
         var server = new DiagnosticServer(container, bus, logs.Logger)
         {
-            Initialize = _ => throw new Exception(Hostile),
+            Initialize = connection =>
+            {
+                connectionId = connection.ConnectionId;
+                throw new TimeoutException(Hostile);
+            },
         };
         using var reservation = CreateReservation(new PoolEndpoint());
         using var lifetime = new CancellationTokenSource(Deadline);
@@ -1067,13 +1072,41 @@ public partial class StratumDiagnosticTests
         {
             using var client = new TcpClient(AddressFamily.InterNetwork);
             await ConnectForListenerTestAsync(client, reservation.Endpoint.IPEndPoint, lifetime.Token, expectAbort: true);
-            await logs.WaitForEvent("ListenError");
+            await logs.WaitForEvent("AcceptError");
         }
         finally { lifetime.Cancel(); await run.WaitAsync(Deadline); }
-        var record = Assert.Single(logs.Records.Where(x => x["event"].Value<string>() == "ListenError"));
-        Assert.Equal(reservation.Endpoint.IPEndPoint.Port, record["port"].Value<int>());
+        bus.Received(1).SendMessage(Arg.Is<TelemetryEvent>(e => e.Category == TelemetryCategory.Connections && e.Total == 0), Arg.Any<string>());
+        Assert.False(string.IsNullOrEmpty(connectionId));
+        // Exactly one diagnostic: cleanup must not escape to the listener as a second failure.
+        Assert.True(JToken.DeepEquals(new JObject
+        {
+            ["event"] = "AcceptError", ["failure"] = "timeout",
+            ["connectionId"] = connectionId, ["port"] = reservation.Endpoint.IPEndPoint.Port,
+        }, Assert.Single(logs.Records)));
         Assert.Equal(0, server.ConnectionCount);
-        using var rebound = StratumServer.CreateBoundSocket(reservation.Endpoint.IPEndPoint);
+        Assert.Equal(0, server.TrackedConnectionTaskCount);
+        Assert.True(reservation.Socket.SafeHandle.IsClosed);
+        logs.AssertSafe();
+    }
+
+    [Fact]
+    public async Task Listener_AcceptOnNonListeningSocket_ReportsPortWithoutConnectionIdentity()
+    {
+        using var logs = new Capture();
+        using var container = new ContainerBuilder().Build();
+        var server = new DiagnosticServer(container, Substitute.For<IMessageBus>(), logs.Logger);
+        using var socket = StratumServer.CreateBoundSocket(new IPEndPoint(IPAddress.Loopback, 0));
+        var endpoint = new StratumEndpoint((IPEndPoint) socket.LocalEndPoint, new PoolEndpoint());
+        using var lifetime = new CancellationTokenSource(Deadline);
+        // Leave the socket bound but not listening, then stop after the first accept failure.
+        logs.OnMessage = _ => lifetime.Cancel();
+        await server.Listen(socket, endpoint, new StratumProxyPolicy(null), lifetime.Token).WaitAsync(Deadline);
+
+        var record = Assert.Single(logs.Records);
+        Assert.Equal("ListenError", record["event"].Value<string>());
+        Assert.Equal(endpoint.IPEndPoint.Port, record["port"].Value<int>());
+        Assert.Null(record["connectionId"]);
+        Assert.Contains(record["failure"].Value<string>(), new[] { "invalid-operation", "socket" });
         logs.AssertSafe();
     }
 

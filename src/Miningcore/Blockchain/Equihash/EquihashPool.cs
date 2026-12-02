@@ -166,53 +166,69 @@ public class EquihashPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that workerName is an address
-        context.IsAuthorized = await manager.ValidateAddressAsync(minerName, ct);
-        context.Miner = minerName;
-        context.Worker = workerName;
+        var validAddress = await manager.ValidateAddressAsync(minerName, ct);
 
-        if(context.IsAuthorized)
+        if(validAddress)
         {
-            // Nicehash's stupid validator insists on "error" property present
-            // in successful responses which is a violation of the JSON-RPC spec
-            // [We miss you Oliver <3 We miss you so much <3 Respect the goddamn standards Nicehash :(]
-            var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
-
-            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-            {
-                response.Extra = new Dictionary<string, object>();
-                response.Extra["error"] = null;
-            }
-            
-            // respond
-            await connection.RespondAsync(response);
-
-            // log association
-            logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
 
-            // Nicehash support
-            var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+            var response = new JsonRpcResponse<object>(true, request.Id);
+            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+                response.Extra = new Dictionary<string, object> { ["error"] = null };
 
-            if(nicehashDiff.HasValue)
+            var ackBeforeLookup = context.IsNicehash && clusterConfig.Nicehash?.EnableAutoDiff == true;
+            WorkerAssignmentLease assignmentGate;
+            try
             {
-                if(!staticDiff.HasValue || nicehashDiff > staticDiff)
+                if(ackBeforeLookup)
                 {
-                    logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
-
-                    staticDiff = nicehashDiff;
+                    // Drain prior work before acknowledging a re-login; the remote lookup must not hold the gate.
+                    await SetWorkerUnauthorizedAsync(connection, ct);
+                    ct.ThrowIfCancellationRequested();
+                    if(connection.IsDisconnectRequested)
+                        return;
+                    await connection.RespondAsync(response);
                 }
 
-                else
-                    logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using miner supplied difficulty of {staticDiff.Value}");
+                // Nicehash support
+                var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+
+                if(nicehashDiff.HasValue)
+                {
+                    if(!staticDiff.HasValue || nicehashDiff > staticDiff)
+                    {
+                        logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
+
+                        staticDiff = nicehashDiff;
+                    }
+
+                    else
+                        logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using miner supplied difficulty of {staticDiff.Value}");
+                }
+
+                assignmentGate = await EnterAssignmentAsync(connection, ct);
+            }
+            catch(Exception ex) when(ackBeforeLookup || ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                // No new assignment owns the gate yet. End the failed login without sending another reply.
+                Guard(() => Disconnect(connection));
+                Guard(context.CloseDifficultyAssignments);
+                throw;
             }
 
-            var assignmentGate = await EnterAssignmentAsync(connection, ct);
             try
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
+                if(connection.IsDisconnectRequested)
+                    return;
+
+                context.AuthorizeIdentity(minerName, workerName);
+
+                if(!ackBeforeLookup)
+                    await connection.RespondAsync(response);
+
                 // Static diff
                 if(staticDiff.HasValue &&
                    (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
@@ -226,11 +242,13 @@ public class EquihashPool : PoolBase
                     await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
                 }
 
-                var minerJobParams = CreateWorkerJob(connection, context.IsAuthorized);
+                var minerJobParams = CreateWorkerJob(connection, cleanJob: true);
 
                 // send intial update
                 await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
                 await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+
+                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
             catch(Exception ex)
             {
@@ -242,7 +260,8 @@ public class EquihashPool : PoolBase
 
         else
         {
-            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, context.IsAuthorized);
+            await SetWorkerUnauthorizedAsync(connection, ct);
+            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
             if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
             {
@@ -438,7 +457,7 @@ public class EquihashPool : PoolBase
             }
         }
 
-        catch(StratumException ex)
+        catch(StratumException ex) when(!connection.IsDisconnectRequested)
         {
             await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
         }

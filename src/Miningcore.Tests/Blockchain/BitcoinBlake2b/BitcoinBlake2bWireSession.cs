@@ -125,7 +125,7 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
         PoolConfig config, BitcoinJobManager manager, IMessageBus bus,
         BitcoinBlake2bWireSession sharedPool = null, TimeProvider budgetTimeProvider = null, bool canonical = false,
         double difficulty = 1e-9, bool merged = false, VarDiffConfig varDiff = null,
-        TimeProvider varDiffTimeProvider = null)
+        TimeProvider varDiffTimeProvider = null, ClusterConfig cluster = null)
     {
         var streams = container.Resolve<RecyclableMemoryStreamManager>();
         scope = ((ILifetimeScope) container).BeginLifetimeScope(builder =>
@@ -140,7 +140,7 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
         {
             try
             {
-                pool.Configure(config, new ClusterConfig());
+                pool.Configure(config, cluster ?? new ClusterConfig());
             }
             catch
             {
@@ -212,6 +212,16 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
         writer.WriteLineAsync(JsonConvert.SerializeObject(new { id = ++requestId, method, @params = parameters }));
 
     internal Task AnnounceJobAsync(object jobParams) => pool.Announce(jobParams);
+    internal Task RunIdleSweepAsync() => ((PoolBase) pool).RunIdleVarDiffPassAsync(stop.Token);
+    internal async Task AuthorizeAsync(string miner = "test.worker")
+    {
+        await SendRequestAsync("mining.authorize", miner, "x");
+        Assert.True((await ReadAsync())["result"].Value<bool>());
+        // The success reply precedes the post-reply gate. This helper is for
+        // callers expecting no new assignment and a fully authorized session.
+        await SendRequestAsync("mining.extranonce.subscribe");
+        Assert.True((await ReadAsync())["result"].Value<bool>());
+    }
     internal object CreateJob() => pool.CreateJob(Connection);
     internal Task UpdateVarDiffAsync(double difficulty) => pool.UpdateVarDiff(Connection, difficulty);
     internal Task RetargetVarDiffAsync(bool idle, CancellationToken ct = default) => pool.RetargetVarDiff(Connection, idle, ct);
@@ -413,11 +423,11 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
                 await AfterConfigure();
         }
         protected override async Task ApplyStaticDifficultyAsync(StratumConnection connection, double? difficulty,
-            CancellationToken ct)
+            CancellationToken ct, bool deferJob)
         {
             if(BeforeStaticDifficulty != null)
                 await BeforeStaticDifficulty();
-            await base.ApplyStaticDifficultyAsync(connection, difficulty, ct);
+            await base.ApplyStaticDifficultyAsync(connection, difficulty, ct, deferJob);
         }
         public Task UpdateVarDiff(StratumConnection connection, double difficulty) =>
             OnVarDiffUpdateAsync(connection, difficulty, CancellationToken.None);

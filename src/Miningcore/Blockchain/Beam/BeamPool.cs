@@ -63,8 +63,6 @@ public class BeamPool : PoolBase
         var password = !string.IsNullOrEmpty(request?.Password) ? request.Password : null;
         var passParts = password?.Split(PasswordControlVarsSeparator);
 
-        context.UserAgent = request?.UserAgent;
-
         // extract worker/miner
         var split = workerValue?.Split('.');
         var minerName = split?.FirstOrDefault()?.Trim();
@@ -73,6 +71,7 @@ public class BeamPool : PoolBase
         // assumes that workerName is an address
         if(await ValidateLoginAddressAsync(minerName, ct))
         {
+            context.UserAgent = request.UserAgent;
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
 
@@ -97,8 +96,9 @@ public class BeamPool : PoolBase
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
-                context.Miner = minerName;
-                context.Worker = workerName;
+                if(connection.IsDisconnectRequested)
+                    return;
+
                 // Static diff
                 if(staticDiff.HasValue &&
                    (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
@@ -125,9 +125,9 @@ public class BeamPool : PoolBase
                 // respond
                 await connection.NotifyAsync(loginResponse);
 
-                // log association
-                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-
+                // A sweep that skips this worker precedes our template snapshot;
+                // a later sweep queues behind the login and first job.
+                context.AuthorizeIdentity(minerName, workerName);
                 var minerJobParams = CreateWorkerJob(connection);
                 logger.Info(() => $"Broadcasting job {minerJobParams[0]}");
 
@@ -142,9 +142,7 @@ public class BeamPool : PoolBase
 
                 // respond
                 await connection.NotifyAsync(jobResponse);
-                // Only expose the new session to sweeps after its nonce prefix, login
-                // reply and first job are installed/queued, under the same assignment gate.
-                context.IsAuthorized = true;
+                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
             catch(Exception ex)
             {
@@ -156,7 +154,7 @@ public class BeamPool : PoolBase
 
         else
         {
-            context.IsAuthorized = false;
+            await SetWorkerUnauthorizedAsync(connection, ct);
             // response
             var loginFailureResponse = new BeamLoginResponse {
                 Code = BeamConstants.BeamRpcLoginFailure,
@@ -482,6 +480,8 @@ public class BeamPool : PoolBase
 
         catch(StratumException ex)
         {
+            if(request.Method == BeamStratumMethods.Login)
+                await SetWorkerUnauthorizedAsync(connection, ct);
             await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
         }
     }

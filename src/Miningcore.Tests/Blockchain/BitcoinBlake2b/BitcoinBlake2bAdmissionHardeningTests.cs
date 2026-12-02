@@ -5,9 +5,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Miningcore.Blockchain.Bitcoin;
 using Miningcore.Blockchain.BitcoinBlake2b;
+using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.Stratum;
 using Newtonsoft.Json.Linq;
+using NSubstitute;
 using Xunit;
 
 namespace Miningcore.Tests.Blockchain.BitcoinBlake2b;
@@ -26,7 +28,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
             budgetTimeProvider: new ManualTimeProvider());
         await Subscribe(wire);
-        Assert.True((await wire.RequestAsync("mining.authorize", "test.worker", "ordinary"))["result"].Value<bool>());
+        await wire.AuthorizeAsync();
         var mutated = Signal();
         var release = Signal();
         var waiting = Signal();
@@ -72,7 +74,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
             budgetTimeProvider: new ManualTimeProvider());
         await Subscribe(wire);
-        Assert.True((await wire.RequestAsync("mining.authorize", "test.worker", "ordinary"))["result"].Value<bool>());
+        await wire.AuthorizeAsync();
         var snapshotReached = Signal();
         var waiting = Signal();
         using var release = new ManualResetEventSlim();
@@ -135,7 +137,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
             budgetTimeProvider: new ManualTimeProvider());
         await Subscribe(wire);
-        Assert.True((await wire.RequestAsync("mining.authorize", "test.worker", "ordinary"))["result"].Value<bool>());
+        await wire.AuthorizeAsync();
         var validating = Signal();
         var release = Signal();
         manager.BeforeValidation = async () =>
@@ -157,13 +159,196 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubscribeFirst_AuthorizeCatchesUpWithoutRepeatingAnUnchangedBlake2bAssignment(bool refresh)
+    {
+        var (config, manager, clock, bus) = Fixture();
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus);
+        await Subscribe(wire);
+        await Fence(wire);
+        var context = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        if(refresh)
+        {
+            var (_, replacement, _, _) = Fixture(jobId: "replacement");
+            manager.SetCurrentJob((BitcoinBlake2bJob) replacement.GetJobForStratum());
+            await wire.AnnounceJobAsync(manager.GetJobForStratum().GetJobParams(true)).WaitAsync(BarrierTimeout);
+        }
+        Assert.True(await context.AssignmentGate.WaitAsync(BarrierTimeout));
+        try
+        {
+            await wire.SendRequestAsync("mining.authorize", "test.worker", "ordinary");
+            Assert.True((await wire.ReadAsync().WaitAsync(BarrierTimeout))["result"].Value<bool>());
+            Assert.False(context.IsAuthorized);
+        }
+        finally { context.AssignmentGate.Release(); }
+        if(refresh)
+        {
+            var notify = await wire.ReadAsync();
+            AssertNotifyDifficulty(notify, context.Difficulty);
+            Assert.Same(manager.GetJobForStratum().BlockTemplate,
+                context.GetJob(notify["params"][0].Value<string>()).BlockTemplate);
+        }
+        await Fence(wire);
+        Assert.True(context.IsAuthorized);
+        Assert.Equal(refresh ? 2 : 1, wire.JobsCreated);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissedBlake2bBlockAtAuthorize_BindsOneCleanJobToFinalDifficulty(bool useStatic)
+    {
+        var (config, manager, clock, bus) = Fixture("1c0ffff0");
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus, difficulty: 8,
+            varDiff: new VarDiffConfig { MinDiff = 0.25, TargetTime = 10, RetargetTime = 1 });
+        await Subscribe(wire);
+        var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        var old = Assert.Single(worker.validJobs);
+        worker.EnqueueNewDifficulty(12);
+        var (_, next, _, _) = Fixture("1d00ffff", "next", nextBlock: true);
+        var template = (BitcoinBlake2bJob) next.GetJobForStratum();
+        manager.SetCurrentJob(template);
+        await wire.AnnounceJobAsync(template.GetJobParams(true));
+        Assert.Equal(1, wire.JobsCreated);
+
+        await wire.SendRequestAsync("mining.authorize", "test.worker", useStatic ? "d=4" : "x");
+        Assert.True((await wire.ReadAsync())["result"].Value<bool>());
+        var expected = useStatic ? 4d : 1d;
+        var set = await wire.ReadAsync();
+        Assert.Equal("mining.set_difficulty", set["method"].Value<string>());
+        Assert.Equal(expected, set["params"][0].Value<double>());
+        var notify = await wire.ReadAsync();
+        AssertNotifyDifficulty(notify, expected);
+        Assert.True(JToken.DeepEquals(notify["params"], JArray.FromObject(template.ForDifficulty(expected).GetJobParams(true))));
+        Assert.Same(template.BlockTemplate, worker.GetJob(notify["params"][0].Value<string>()).BlockTemplate);
+        Assert.Same(old, worker.GetJob(old.JobId));
+        Assert.Equal(useStatic, worker.VarDiff == null);
+        Assert.False(worker.HasPendingDifficulty);
+        await Fence(wire);
+        Assert.Equal(2, wire.JobsCreated);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FirstAuthorization_ValidationCompletingAfterClosureCannotReplyOrPublish(bool poolFault)
+    {
+        var (config, manager, clock, bus) = Fixture();
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus);
+        await Subscribe(wire);
+        var validating = Signal();
+        var resume = Signal();
+        manager.BeforeValidation = () =>
+        {
+            validating.TrySetResult();
+            return resume.Task.WaitAsync(BarrierTimeout);
+        };
+        var sequence = wire.Connection.ResponseSequence;
+        var authorization = wire.DispatchBufferedAsync("mining.authorize", "test.worker", "ordinary");
+        try
+        {
+            await validating.Task.WaitAsync(BarrierTimeout);
+            if(poolFault)
+                wire.FailJobPipeline();
+            else
+                wire.Connection.TryBeginDisconnect();
+        }
+        finally { resume.TrySetResult(); }
+        await authorization.WaitAsync(BarrierTimeout);
+        Assert.False(wire.Connection.Context.IsAuthorized);
+        Assert.Null(wire.Connection.Context.Miner);
+        Assert.Equal(sequence, wire.Connection.ResponseSequence);
+        Assert.Equal(1, wire.JobsCreated);
+    }
+
+    [Fact]
+    public async Task RejectedLogin_DrainsAssignmentGateAndQueuedBroadcastRechecksAuthorization()
+    {
+        var (config, manager, clock, bus) = Fixture();
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
+            cluster: new ClusterConfig { Banning = new ClusterBanningConfig { BanOnLoginFailure = false } });
+        await Subscribe(wire);
+        await wire.AuthorizeAsync();
+        var worker = wire.Connection.Context;
+        var responses = wire.Connection.ResponseSequence;
+        var waiting = Signal();
+        wire.AssignmentWaiting = () => waiting.TrySetResult();
+        await worker.AssignmentGate.WaitAsync();
+        Task broadcast;
+        try
+        {
+            broadcast = wire.AnnounceJobAsync(manager.GetJobForStratum().GetJobParams(true));
+            await waiting.Task.WaitAsync(BarrierTimeout);
+            var draining = Signal();
+            wire.AssignmentWaiting = () => draining.TrySetResult();
+            manager.AddressValid = false;
+            await wire.SendRequestAsync("mining.authorize", "other.worker", "x");
+            await draining.Task.WaitAsync(BarrierTimeout);
+            Assert.False(worker.IsAuthorized);
+            Assert.Equal(responses, wire.Connection.ResponseSequence);
+        }
+        finally { worker.AssignmentGate.Release(); }
+        await broadcast.WaitAsync(BarrierTimeout);
+        var rejection = await wire.ReadAsync();
+        Assert.False(rejection["result"].Value<bool>());
+        Assert.Equal((int) StratumError.UnauthorizedWorker, rejection["error"]["code"].Value<int>());
+        Assert.Equal(1, wire.JobsCreated);
+        await Fence(wire);
+    }
+
+    [Theory]
+    [InlineData("disconnect")]
+    [InlineData("pool-fault")]
+    [InlineData("cancel-after-acquire")]
+    public async Task RejectedLogin_ClosureDuringDrainSkipsDenialAndBan(string closure)
+    {
+        var (config, manager, clock, bus) = Fixture();
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus);
+        var bans = wire.EnableInvalidShareBanning(); // Login bans default to enabled.
+        await Subscribe(wire);
+        await wire.AuthorizeAsync();
+        var worker = wire.Connection.Context;
+        var sequence = wire.Connection.ResponseSequence;
+        using var cancel = new CancellationTokenSource();
+        var draining = Signal();
+        wire.AssignmentWaiting = () => draining.TrySetResult();
+        Assert.True(await worker.AssignmentGate.WaitAsync(BarrierTimeout));
+        Task rejection;
+        try
+        {
+            manager.AddressValid = false;
+            rejection = wire.DispatchBufferedAsync(cancel.Token, "mining.authorize", "other.worker", "x");
+            await draining.Task.WaitAsync(BarrierTimeout);
+            Assert.False(worker.IsAuthorized);
+            if(closure == "pool-fault")
+                wire.FailJobPipeline();
+            else if(closure == "disconnect")
+                wire.Connection.TryBeginDisconnect();
+            else
+                wire.AssignmentAcquired = cancel.Cancel;
+        }
+        finally { worker.AssignmentGate.Release(); }
+        if(closure == "cancel-after-acquire")
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => rejection.WaitAsync(BarrierTimeout));
+        else
+            await rejection.WaitAsync(BarrierTimeout);
+        Assert.Equal(sequence, wire.Connection.ResponseSequence);
+        bans.DidNotReceiveWithAnyArgs().Ban(default, default);
+        Assert.Equal(1, worker.AssignmentGate.CurrentCount);
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData(2e-9)]
     public async Task SubscribeNicehashLookup_DoesNotHoldAssignmentGateOrPublishPartialState(double? difficulty)
     {
-        var (config, manager, clock, bus) = Fixture();
-        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus);
-        Assert.True((await wire.RequestAsync("mining.authorize", "test.worker", "ordinary"))["result"].Value<bool>());
+        var (config, manager, clock, bus) = Fixture("1e00ffff");
+        var time = new ManualTimeProvider();
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
+            varDiffTimeProvider: time, varDiff: new VarDiffConfig { MinDiff = 1e-9, TargetTime = 10, RetargetTime = 1, VariancePercent = 1 });
+        await wire.AuthorizeAsync();
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(5));
         var lookupStarted = Signal();
         var release = Signal();
         var lookups = 0;
@@ -181,6 +366,8 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
             await wire.SendRequestAsync("mining.subscribe", "NiceHash/1.0");
             await lookupStarted.Task.WaitAsync(BarrierTimeout);
             await wire.AnnounceJobAsync(manager.GetJobForStratum().GetJobParams(false)).WaitAsync(BarrierTimeout);
+            await wire.RunIdleSweepAsync().WaitAsync(BarrierTimeout);
+            Assert.Null(context.VarDiff.LastUpdate);
             Assert.False(context.IsSubscribed);
             Assert.Null(context.UserAgent);
             Assert.Equal(extraNonce, context.ExtraNonce1);
@@ -193,6 +380,14 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         Assert.True(context.IsNicehash);
         Assert.Equal(1, lookups);
         Assert.Equal(1, wire.JobsCreated);
+        await Fence(wire);
+        if(!difficulty.HasValue)
+        {
+            await wire.RunIdleSweepAsync().WaitAsync(BarrierTimeout);
+            await Assignment(wire, 2e-9);
+        }
+        await wire.AnnounceJobAsync(manager.GetJobForStratum().GetJobParams(false)).WaitAsync(BarrierTimeout);
+        Assert.Equal("mining.notify", (await wire.ReadAsync())["method"].Value<string>());
         await Fence(wire);
     }
 

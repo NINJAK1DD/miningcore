@@ -53,15 +53,16 @@ public class BitcoinMinimumDifficultyTests : TestBase
             base(ctx, clock, bus, new BitcoinExtraNonceProvider("minimum", null)) { }
         internal Action BeforeJob;
         private int templates;
-        internal void Seed(bool merged, string parentBits = "207fffff", string auxiliaryBits = "207fffff")
+        internal void Seed(bool merged, string parentBits = "207fffff", string auxiliaryBits = "207fffff",
+            bool auxiliaryOnly = false, bool nextBlock = false)
         {
             network = Network.RegTest;
             var jobId = $"template-{++templates}";
             poolAddressDestination = new KeyId(new byte[20]);
-            var template = new BlockTemplate
+            var template = auxiliaryOnly ? currentJob.BlockTemplate : new BlockTemplate
             {
-                Height = 101, Version = 0x20000000, CurTime = 1_700_000_000,
-                PreviousBlockhash = new string('0', 64), CoinbaseValue = 5_000_000_000,
+                Height = nextBlock ? 102u : 101u, Version = 0x20000000, CurTime = 1_700_000_000,
+                PreviousBlockhash = new string(nextBlock ? '3' : '0', 64), CoinbaseValue = 5_000_000_000,
                 Bits = parentBits, Target = new Target(Convert.ToUInt32(parentBits, 16)).ToUInt256().ToString(),
                 Transactions = Array.Empty<BitcoinBlockTransaction>(),
             };
@@ -69,7 +70,7 @@ public class BitcoinMinimumDifficultyTests : TestBase
             {
                 var job = new MergedMiningBitcoinJob();
                 job.InitMerged(template, new AuxBlockTemplate
-                    { Hash = new string('1', 64), Bits = auxiliaryBits, Height = 101 },
+                    { Hash = new string(auxiliaryOnly ? '2' : '1', 64), Bits = auxiliaryBits, Height = 101 },
                     jobId, poolConfig, extraPoolConfig, clusterConfig, clock,
                     poolAddressDestination, network, false, coin.ShareMultiplier,
                     coin.CoinbaseHasherValue, coin.HeaderHasherValue, coin.BlockHasherValue);
@@ -120,6 +121,149 @@ public class BitcoinMinimumDifficultyTests : TestBase
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task MissedBlockAtAuthorize_AppliesCeilingOrApprovedStaticThenIssuesOneCleanJob(bool merged, bool useStatic)
+    {
+        var (config, manager, clock, bus) = Fixture(merged);
+        manager.Seed(merged, "1c0ffff0", "1c0ffff0"); // Difficulty 16.
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
+            canonical: !merged, merged: merged, difficulty: 8, varDiffTimeProvider: new ManualTimeProvider(),
+            varDiff: new VarDiffConfig { MinDiff = 0.25, TargetTime = 10, RetargetTime = 1 });
+        await Subscribe(wire, 8);
+        var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        var old = Assert.Single(worker.validJobs);
+        worker.EnqueueNewDifficulty(12);
+        manager.Seed(merged, "1d00ffff", "1d00ffff", nextBlock: true); // New ceiling 1.
+        await wire.AnnounceJobAsync(manager.GetJobForStratum().GetJobParams(true));
+        Assert.Equal(1, wire.JobsCreated);
+
+        await wire.SendRequestAsync("mining.authorize", "test.worker", useStatic ? "d=4" : "x");
+        Assert.True((await wire.ReadAsync())["result"].Value<bool>());
+        var expected = useStatic ? 4d : 1d;
+        var notify = await Assignment(wire, expected);
+        Assert.True(notify["params"][8].Value<bool>());
+        var job = worker.GetJob(notify["params"][0].Value<string>());
+        Assert.Same(manager.GetJobForStratum().BlockTemplate, job.BlockTemplate);
+        Assert.Equal(expected, worker.ValidateShareDifficulty(expected, false, job));
+        Assert.Equal(8d, worker.ValidateShareDifficulty(8, false, old));
+        Assert.Equal(useStatic, worker.VarDiff == null);
+        Assert.False(worker.HasPendingDifficulty);
+        await Fence(wire);
+        Assert.Equal(2, wire.JobsCreated);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    public async Task SubscribeFirst_AuthorizeRepliesBeforeGateAndCatchesUpOnlyMissingWork(bool merged, bool direct, bool refresh)
+    {
+        var (config, manager, clock, bus) = Fixture(merged, direct);
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
+            canonical: !merged, merged: merged, difficulty: 1);
+        var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        await wire.SendRequestAsync("mining.subscribe", "subscribe-first");
+        Assert.NotNull((await wire.ReadAsync())["result"]);
+        Assert.Equal("mining.set_difficulty", (await wire.ReadAsync())["method"].Value<string>());
+        if(!direct)
+            Assert.Equal("mining.notify", (await wire.ReadAsync())["method"].Value<string>());
+        await Fence(wire);
+
+        if(refresh)
+        {
+            manager.Seed(merged, "1c00ffff", auxiliaryOnly: merged);
+            await wire.AnnounceJobAsync(manager.GetJobForStratum().GetJobParams(true)).WaitAsync(Timeout);
+        }
+        var address = new KeyId(new byte[20]).GetAddress(Network.RegTest).ToString();
+        Assert.True(await worker.AssignmentGate.WaitAsync(Timeout));
+        try
+        {
+            await wire.SendRequestAsync("mining.authorize", address + ".worker", "x");
+            Assert.True((await wire.ReadAsync().WaitAsync(Timeout))["result"].Value<bool>());
+            Assert.False(worker.IsAuthorized);
+            Assert.Equal(direct ? 0 : 1, wire.JobsCreated);
+        }
+        finally { worker.AssignmentGate.Release(); }
+        if(direct || refresh)
+        {
+            var notify = await wire.ReadAsync();
+            Assert.Equal("mining.notify", notify["method"].Value<string>());
+            var job = worker.GetJob(notify["params"][0].Value<string>());
+            var current = manager.GetJobForStratum();
+            Assert.Same(current.BlockTemplate, job.BlockTemplate);
+            if(merged)
+                Assert.Same(((MergedMiningBitcoinJob) current).AuxiliaryBlockTemplate,
+                    Assert.IsType<MergedMiningBitcoinJob>(job).AuxiliaryBlockTemplate);
+            if(direct)
+                Assert.Equal(address, job.DirectPayoutAddress);
+        }
+        await Fence(wire); // An unchanged non-direct assignment must not produce another notify.
+        Assert.True(worker.IsAuthorized);
+        Assert.Equal(refresh && !direct ? 2 : 1, wire.JobsCreated);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task AuthorizedWorker_WaitsForSubscribeReplyThenReceivesCurrentTemplateAndSweeps(bool merged, bool direct)
+    {
+        var (config, manager, clock, bus) = Fixture(merged, direct);
+        var time = new ManualTimeProvider();
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
+            canonical: !merged, merged: merged, difficulty: 1, varDiffTimeProvider: time,
+            varDiff: new VarDiffConfig { MinDiff = 1, TargetTime = 10, RetargetTime = 1, VariancePercent = 1 });
+        var address = new KeyId(new byte[20]).GetAddress(Network.RegTest).ToString();
+        await wire.AuthorizeAsync(address + ".worker");
+        var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        Assert.True(worker.IsAuthorized);
+        var lookup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource<double?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        wire.NicehashLookup = _ =>
+        {
+            lookup.TrySetResult();
+            return resume.Task.WaitAsync(Timeout);
+        };
+        await wire.SendRequestAsync("mining.subscribe", "test");
+        try
+        {
+            await lookup.Task.WaitAsync(Timeout);
+            manager.Seed(merged, "1c00ffff", "1c00ffff");
+            time.AdvanceMonotonic(TimeSpan.FromSeconds(5));
+            await wire.AnnounceJobAsync(manager.GetJobForStratum().GetJobParams(true)).WaitAsync(Timeout);
+            await wire.RunIdleSweepAsync().WaitAsync(Timeout);
+            Assert.False(worker.IsSubscribed);
+            Assert.Null(worker.ExtraNonce1);
+            Assert.Null(worker.VarDiff.LastUpdate);
+            Assert.Empty(worker.validJobs);
+        }
+        finally { resume.TrySetResult(null); }
+
+        Assert.Equal(3, (await wire.ReadAsync())["id"].Value<int>()); // Subscription reply is first.
+        var initial = await Assignment(wire, 1);
+        Assert.Equal("1c00ffff", initial["params"][6].Value<string>());
+        if(direct)
+            Assert.Equal(address, worker.GetJob(initial["params"][0].Value<string>()).DirectPayoutAddress);
+        await Fence(wire);
+
+        await wire.RunIdleSweepAsync().WaitAsync(Timeout);
+        await Assignment(wire, 2);
+        manager.Seed(merged, "1b00ffff", "1b00ffff");
+        await wire.AnnounceJobAsync(manager.GetJobForStratum().GetJobParams(true)).WaitAsync(Timeout);
+        var later = await wire.ReadAsync();
+        Assert.Equal("mining.notify", later["method"].Value<string>());
+        Assert.Equal("1b00ffff", later["params"][6].Value<string>());
+        Assert.Equal(3, wire.JobsCreated);
+        await Fence(wire);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ChangedMinimum_PublishesOneCoherentUsableAssignmentAndClearsDeferredWork(bool merged)
@@ -150,6 +294,7 @@ public class BitcoinMinimumDifficultyTests : TestBase
         Assert.True((await wire.ReadAsync())["result"]["minimum-difficulty"].Value<bool>());
         await Fence(wire);
         Assert.Equal(2, wire.JobsCreated);
+        await wire.AuthorizeAsync();
         await wire.RetargetVarDiffAsync(false);
         await wire.RetargetVarDiffAsync(true);
         Assert.False(context.HasPendingDifficulty);

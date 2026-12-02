@@ -475,9 +475,9 @@ public partial class BitcoinBlake2bDifficultyBudgetTests : TestBase
         // Authentication without a static-difficulty request remains responsive.
         await first.SendRequestAsync("mining.authorize", "test.worker", "ordinary-password");
         Assert.True((await first.ReadAsync())["result"].Value<bool>());
+        await Fence(first);
         Assert.True(first.Connection.Context.IsAuthorized);
         Assert.Equal(1, manager.AddressValidations);
-        await Fence(first);
         await first.AnnounceJobAsync(manager.GetJobForStratum().GetJobParams(false));
         Assert.Equal("mining.notify", (await first.ReadAsync())["method"].Value<string>());
         await first.UpdateVarDiffAsync(3e-9);
@@ -554,7 +554,8 @@ public partial class BitcoinBlake2bDifficultyBudgetTests : TestBase
         Assert.NotNull(job);
     }
 
-    private (PoolConfig, FixtureManager, IMasterClock, IMessageBus) Fixture(string bits = "207fffff")
+    private (PoolConfig, FixtureManager, IMasterClock, IMessageBus) Fixture(string bits = "207fffff",
+        string jobId = "budget", bool nextBlock = false)
     {
         var coin = (BitcoinBlake2bTemplate) ModuleInitializer.CoinTemplates["bitcoin-blake2b"];
         var clock = Substitute.For<IMasterClock>();
@@ -568,11 +569,11 @@ public partial class BitcoinBlake2bDifficultyBudgetTests : TestBase
         var job = new BitcoinBlake2bJob();
         job.InitBlake2b(new BlockTemplate
         {
-            Height = 21, Version = 0xa0000000, CurTime = 1700000000, Bits = bits,
+            Height = nextBlock ? 22u : 21u, Version = 0xa0000000, CurTime = 1700000000, Bits = bits,
             Target = BitcoinBlake2bHeader.DecodeCompactTarget(Convert.ToUInt32(bits, 16)).ToString("x").PadLeft(64, '0'),
-            PreviousBlockhash = new string('0', 64), CoinbaseValue = 5000000000,
+            PreviousBlockhash = new string(nextBlock ? '3' : '0', 64), CoinbaseValue = 5000000000,
             Transactions = Array.Empty<BitcoinBlockTransaction>(), Rules = new[] { "!blake2b" },
-        }, "budget", config, new BitcoinPoolConfigExtra(), new ClusterConfig(), clock,
+        }, jobId, config, new BitcoinPoolConfigExtra(), new ClusterConfig(), clock,
             new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Network.RegTest), Network.RegTest,
             coin.ShareMultiplier, coin.CoinbaseHasherValue, coin.HeaderHasherValue, coin.BlockHasherValue);
         return (config, new FixtureManager(container, clock, bus, job), clock, bus);
@@ -587,6 +588,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests : TestBase
             return base.GetJobForStratum();
         }
         internal int AddressValidations { get; private set; }
+        internal bool AddressValid { get; set; } = true;
         internal Func<Task> BeforeValidation { get; set; }
         internal void SetCurrentJob(BitcoinBlake2bJob job) => currentJob = job;
         internal FixtureManager(IComponentContext ctx, IMasterClock clock, IMessageBus bus, BitcoinBlake2bJob job) :
@@ -600,7 +602,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests : TestBase
             AddressValidations++;
             if(BeforeValidation != null)
                 await BeforeValidation();
-            return true;
+            return AddressValid;
         }
     }
 }

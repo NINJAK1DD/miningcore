@@ -126,7 +126,10 @@ public class WarthogPool : PoolBase
         var requestParams = request.ParamsAs<string[]>();
 
         if(requestParams?.Length < 1)
+        {
+            await SetWorkerUnauthorizedAsync(connection, ct);
             throw new StratumException(StratumError.Other, "invalid params");
+        }
 
         var workerValue = requestParams?.Length > 0 ? requestParams[0] : null;
         var password = requestParams?.Length > 1 ? requestParams[1] : null;
@@ -138,29 +141,10 @@ public class WarthogPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that minerName is an address
-        context.IsAuthorized = await manager.ValidateAddressAsync(minerName, ct);
-        context.Miner = minerName;
-        context.Worker = workerName;
+        var validAddress = await manager.ValidateAddressAsync(minerName, ct);
 
-        if(context.IsAuthorized)
+        if(validAddress)
         {
-            // Nicehash's stupid validator insists on "error" property present
-            // in successful responses which is a violation of the JSON-RPC spec
-            // [Respect the goddamn standards Nicehack :(]
-            var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
-
-            if(context.IsNicehash || context.UserAgent.Contains(WarthogConstants.JanusMiner))
-            {
-                response.Extra = new Dictionary<string, object>();
-                response.Extra["error"] = null;
-            }
-
-            // respond
-            await connection.RespondAsync(response);
-
-            // log association
-            logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
 
@@ -169,6 +153,21 @@ public class WarthogPool : PoolBase
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
+                if(connection.IsDisconnectRequested)
+                    return;
+
+                context.AuthorizeIdentity(minerName, workerName);
+
+                var response = new JsonRpcResponse<object>(true, request.Id);
+
+                if(context.IsNicehash || context.UserAgent.Contains(WarthogConstants.JanusMiner))
+                {
+                    response.Extra = new Dictionary<string, object>();
+                    response.Extra["error"] = null;
+                }
+
+                await connection.RespondAsync(response);
+
                 // Static diff
                 if(staticDiff.HasValue &&
                    (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
@@ -180,11 +179,13 @@ public class WarthogPool : PoolBase
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
                 }
 
-                var minerJobParams = CreateWorkerJob(connection, context.IsAuthorized);
+                var minerJobParams = CreateWorkerJob(connection, cleanJob: true);
 
                 // send intial update
                 await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
                 await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+
+                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
             catch(Exception ex)
             {
@@ -196,7 +197,8 @@ public class WarthogPool : PoolBase
 
         else
         {
-            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, context.IsAuthorized);
+            await SetWorkerUnauthorizedAsync(connection, ct);
+            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
             if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
             {
@@ -433,7 +435,7 @@ public class WarthogPool : PoolBase
             }
         }
 
-        catch(StratumException ex)
+        catch(StratumException ex) when(!connection.IsDisconnectRequested)
         {
             await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
         }

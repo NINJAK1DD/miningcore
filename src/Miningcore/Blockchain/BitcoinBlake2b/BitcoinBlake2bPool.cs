@@ -292,17 +292,9 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
             try
             {
                 gate.Activate();
-                var context = connection.ContextAs<BitcoinWorkerContext>();
-                if(IsAdmissionClosed(connection) || !context.IsSubscribed)
+                if(IsAdmissionClosed(connection) || !CanPublishBackgroundAssignment(connection))
                     return;
-                EnforceChainDifficultyCeiling(connection);
-                // Keep pending VarDiff, its announcement and the immutable target
-                // snapshot in the same critical section as miner-driven changes.
-                if(context.ApplyPendingDifficulty())
-                    await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty,
-                        new object[] { context.Difficulty });
-                await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify,
-                    CreateWorkerJob(connection, (bool) ((object[]) jobParams)[^1]));
+                await PublishTemplateAssignmentAsync(connection, (bool) ((object[]) jobParams)[^1]);
             }
             catch(OperationCanceledException ex) when(ex is StratumConnectionClosedException or BitcoinJobRegistryClosedException)
             {
@@ -325,6 +317,7 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
     }
 
     protected override double MaximumVarDiff => Math.Min(CandidateDifficultyLimit, BitcoinBlake2bDifficulty.Maximum);
+    protected override bool ApplyBroadcastDifficulty(BitcoinWorkerContext context) => context.ApplyPendingDifficulty();
     protected override bool UsesSharedDifficultyRequestBudget => false;
 
     protected override async Task UpdateVarDiffAsync(StratumConnection connection, bool idle, CancellationToken ct)
@@ -422,9 +415,9 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
             return;
         }
 
-        // Authorization runs its address-validation RPC outside the gate; only
-        // ApplyStaticDifficultyAsync enters it. Share/RPC/accounting work never
-        // owns this gate either (its final VarDiff update acquires it separately).
+        // Authorization runs address validation outside the gate. Its static
+        // assignment and rejected-login drain acquire the gate separately.
+        // Share validation and accounting likewise run outside the VarDiff gate.
         // Any method that can accept a proof must continue through the base
         // dispatcher, which owns AcceptedProofSequence classification. Do not
         // add such a method to this gated set without preserving that boundary.
@@ -560,7 +553,7 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
         }
     }
 
-    private async Task CompleteAssignmentAsync(StratumConnection connection, double previousDifficulty, string method)
+    private async Task CompleteAssignmentAsync(StratumConnection connection, double previousDifficulty, string method, bool deferJob = false)
     {
         var context = connection.ContextAs<BitcoinWorkerContext>();
         if(context.Difficulty == previousDifficulty)
@@ -578,7 +571,7 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
             CloseAssignmentPublicationFailure(connection, ex);
             return;
         }
-        if(context.IsSubscribed && method != BitcoinStratumMethods.Subscribe)
+        if(!deferJob && context.IsSubscribed && method != BitcoinStratumMethods.Subscribe)
         {
             if(method == BitcoinStratumMethods.MiningConfigure)
                 await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
@@ -638,17 +631,14 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
         }
     }
 
-    protected override async Task ApplyStaticDifficultyAsync(StratumConnection connection, double? difficulty, CancellationToken ct)
+    protected override async Task RunAuthorizationAssignmentAsync(StratumConnection connection, Func<Task> assignment, CancellationToken ct)
     {
-        if(!difficulty.HasValue)
-            return;
         var gate = await EnterAssignmentAsync(connection, ct);
         try
         {
             gate.Activate();
             if(IsAdmissionClosed(connection))
                 return;
-            var previousDifficulty = connection.Context.Difficulty;
             try
             {
                 // Authorization already acknowledged success. Even cancellation
@@ -656,8 +646,7 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
                 // close here; unlike pre-request/pre-VarDiff cancellation, it
                 // cannot preserve the session. Host shutdown suppresses telemetry.
                 ct.ThrowIfCancellationRequested();
-                await ApplyStaticDifficultyCoreAsync(connection, difficulty, ct);
-                await CompleteAssignmentAsync(connection, previousDifficulty, BitcoinStratumMethods.Authorize);
+                await assignment();
             }
             catch(Exception ex)
             {
@@ -667,6 +656,13 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
             }
         }
         finally { gate.Release(); }
+    }
+
+    protected override async Task ApplyStaticDifficultyAsync(StratumConnection connection, double? difficulty, CancellationToken ct, bool deferJob)
+    {
+        var previousDifficulty = connection.Context.Difficulty;
+        await ApplyStaticDifficultyCoreAsync(connection, difficulty, ct, deferJob);
+        await CompleteAssignmentAsync(connection, previousDifficulty, BitcoinStratumMethods.Authorize, deferJob);
     }
 
     // CompleteAssignmentAsync owns publication and terminal cleanup for this family.

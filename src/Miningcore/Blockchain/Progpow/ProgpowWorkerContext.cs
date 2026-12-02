@@ -22,6 +22,9 @@ public class ProgpowWorkerContext : WorkerContextBase
     /// </summary>
     public string ExtraNonce1 { get; set; }
 
+    // Source ID, not the per-worker ID of a difficulty reissue. Assignment-gate owned.
+    internal string LastAssignedTemplateId { get; set; }
+
     /// <summary>
     /// Current N job(s) assigned to this worker
     /// </summary>

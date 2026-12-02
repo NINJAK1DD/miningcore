@@ -13,6 +13,13 @@ broadcasts and idle VarDiff passes skip starting and unauthorized workers. Pool
 shutdown can still close those sockets. Unexpected setup or broadcast errors
 remain errors; they are not classified as idle-worker evictions.
 
+For Bitcoin, including direct-SOLO, merged mining and Bitcoin BLAKE2b, authorization
+alone does not enable background assignments: the miner must also subscribe so it
+receives its extranonce before a job notification. A rejected repeat login closes eligibility
+for background work without assigning shares to the rejected identity. An
+already-owned assignment can finish before the rejection reply. These checks do
+not change the pool's handling of an already accepted proof.
+
 ## Policy and operator controls
 
 `pools[].connectionAdmission` is optional. Omitting it, or individual properties,

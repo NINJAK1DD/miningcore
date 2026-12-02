@@ -8,6 +8,7 @@ using System.Runtime.CompilerServices;
 using Autofac;
 using AutoMapper;
 using Microsoft.IO;
+using Miningcore.Blockchain.Bitcoin.MergedMining;
 using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.JsonRpc;
@@ -175,8 +176,6 @@ public class BitcoinPool : PoolBase
 
         await connection.RespondAsync(response);
 
-        // setup worker context
-        context.IsSubscribed = true;
         context.UserAgent = userAgent;
 
         // Nicehash support
@@ -190,7 +189,12 @@ public class BitcoinPool : PoolBase
             context.SetDifficulty(nicehashDiff.Value);
         }
 
-        // send initial update. Direct-SOLO work is withheld until the username
+        // Make an authorized worker visible to sweeps after its reply and setup.
+        // A broadcast skipped before this point is covered by CreateWorkerJob
+        // reading the current template below; later broadcasts wait on our gate.
+        context.IsSubscribed = true;
+
+        // Send initial update. Direct-SOLO work is withheld until the username
         // address has passed network-aware authorization.
         await NotifyAssignedDifficultyAsync(connection);
         if(!manager.DirectCoinbasePayoutEnabled || context.IsAuthorized)
@@ -234,15 +238,17 @@ public class BitcoinPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that minerName is an address
-        if(await ValidateWorkerAsync(context, minerName, password, ct))
+        var valid = await ValidateWorkerAsync(context, minerName, password, ct);
+        ct.ThrowIfCancellationRequested();
+        if(!CanCompleteAuthorization(connection))
+            return;
+
+        if(valid)
         {
-            context.Miner = minerName;
-            context.Worker = workerName;
-            context.IsAuthorized = true;
             // Nicehash's stupid validator insists on "error" property present
             // in successful responses which is a violation of the JSON-RPC spec
             // [Respect the goddamn standards Nicehack :(]
-            var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
+            var response = new JsonRpcResponse<object>(true, request.Id);
 
             if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
             {
@@ -250,39 +256,48 @@ public class BitcoinPool : PoolBase
                 response.Extra["error"] = null;
             }
 
-            // respond
+            // A held assignment must not delay the success reply. Conversely a
+            // first login must not become eligible before that enqueue succeeds.
             await connection.RespondAsync(response);
 
-            context.SessionId = WorkerSessionTracker.GetOrCreateSessionId(
-                poolConfig.Id,
-                context.Miner,
-                context.Worker,
-                connection.RemoteEndpoint?.Address?.ToString(),
-                DateTime.UtcNow);
-
-            // log association
-            logger.Info(() => manager.DirectCoinbasePayoutEnabled
-                ? $"[{connection.ConnectionId}] Authorized direct-SOLO worker (payout destination retained in immutable job audit state)"
-                : $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-
-            // extract control vars from password
-            await ApplyStaticDifficultyAsync(connection, staticDiff, ct);
-
-            if(manager.DirectCoinbasePayoutEnabled && context.IsSubscribed)
+            await RunAuthorizationAssignmentAsync(connection, async () =>
             {
-                await RunTerminalAssignmentAsync(connection, async () =>
+                if(!CanCompleteAuthorization(connection))
+                    return;
+                var newlyAuthorized = !context.IsAuthorized;
+                context.SessionId = WorkerSessionTracker.GetOrCreateSessionId(poolConfig.Id, minerName, workerName,
+                    connection.RemoteEndpoint?.Address?.ToString(), DateTime.UtcNow);
+                context.AuthorizeIdentity(minerName, workerName);
+                logger.Info(() => manager.DirectCoinbasePayoutEnabled
+                    ? $"[{connection.ConnectionId}] Authorized direct-SOLO worker (payout destination retained in immutable job audit state)"
+                    : $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
+
+                // Subscribe-first clients may have missed a template while unauthorized.
+                // Sample after publishing readiness, but before a static replacement
+                // could register the new template as if the worker already had it.
+                var catchUp = newlyAuthorized && context.IsSubscribed && !manager.DirectCoinbasePayoutEnabled &&
+                    !HasCurrentTemplate(context);
+                await ApplyStaticDifficultyAsync(connection, staticDiff, ct, deferJob: catchUp);
+
+                if(!CanCompleteAuthorization(connection))
+                    return;
+                if(catchUp)
+                    await PublishTemplateAssignmentAsync(connection, cleanJob: true);
+                else if(context.IsSubscribed && manager.DirectCoinbasePayoutEnabled)
                 {
                     var minerJobParams = CreateWorkerJob(connection, true);
-                    await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify,
-                        minerJobParams);
-                }, ct, responseAlreadyStarted: true);
-            }
+                    await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+                }
+            }, ct);
         }
 
         else
         {
-            context.IsAuthorized = false;
-            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, context.IsAuthorized);
+            await SetWorkerUnauthorizedAsync(connection, ct);
+            ct.ThrowIfCancellationRequested();
+            if(!CanCompleteAuthorization(connection))
+                return;
+            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
             if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
             {
@@ -302,14 +317,32 @@ public class BitcoinPool : PoolBase
         (context.VarDiff != null && difficulty.Value >= context.VarDiff.Config.MinDiff ||
             context.VarDiff == null && difficulty.Value > context.Difficulty);
 
-    // Address validation and identity updates finish before this assignment-only hook.
-    protected virtual Task ApplyStaticDifficultyAsync(StratumConnection connection,
-        double? staticDiff, CancellationToken ct) =>
-        RunTerminalAssignmentAsync(connection, () => ApplyStaticDifficultyCoreAsync(connection, staticDiff, ct), ct, responseAlreadyStarted: true);
+    private bool CanCompleteAuthorization(StratumConnection connection) =>
+        connection.IsAlive && !connection.IsDisconnectRequested && !connection.IsTransportStopping &&
+        IsConnectionAdmissionOpen && !DirectJobPipelineFailed;
 
-    // BLAKE2b invokes the same mutation inside its own gated failure boundary.
+    private bool HasCurrentTemplate(BitcoinWorkerContext context)
+    {
+        var current = manager.GetJobForStratum();
+        // Per-worker job IDs can change with difficulty. The issued job retains
+        // the exact source template(s), including an auxiliary-only refresh.
+        lock(context)
+            return current != null && context.validJobs.LastOrDefault() is { } issued &&
+                ReferenceEquals(issued.BlockTemplate, current.BlockTemplate) &&
+                ReferenceEquals((issued as MergedMiningBitcoinJob)?.AuxiliaryBlockTemplate,
+                    (current as MergedMiningBitcoinJob)?.AuxiliaryBlockTemplate);
+    }
+
+    protected virtual Task RunAuthorizationAssignmentAsync(StratumConnection connection, Func<Task> assignment, CancellationToken ct) =>
+        RunTerminalAssignmentAsync(connection, assignment, ct, responseAlreadyStarted: true);
+
+    // Called after the success reply, while the authorization assignment owns
+    // the gate. Overrides must not acquire it again.
+    protected virtual Task ApplyStaticDifficultyAsync(StratumConnection connection, double? staticDiff, CancellationToken ct, bool deferJob) =>
+        ApplyStaticDifficultyCoreAsync(connection, staticDiff, ct, deferJob);
+
     protected async Task ApplyStaticDifficultyCoreAsync(StratumConnection connection,
-        double? staticDiff, CancellationToken ct)
+        double? staticDiff, CancellationToken ct, bool deferJob)
     {
         var context = connection.ContextAs<BitcoinWorkerContext>();
         // Static diff
@@ -322,7 +355,7 @@ public class BitcoinPool : PoolBase
 
             await NotifyAssignedDifficultyAsync(connection);
             // Direct SOLO publishes after the payout authorization is committed.
-            if(!manager.DirectCoinbasePayoutEnabled)
+            if(!deferJob && !manager.DirectCoinbasePayoutEnabled)
                 await PublishReplacementAssignmentAsync(connection);
         }
     }
@@ -852,28 +885,33 @@ public class BitcoinPool : PoolBase
             double.IsFinite(difficulty) && difficulty > 0;
     }
 
+    protected override bool IsWorkerReadyForSweep(StratumConnection connection) =>
+        base.IsWorkerReadyForSweep(connection) && connection.Context.IsSubscribed;
+
+    // Both live broadcasts and authorization catch-up own the assignment gate.
+    // Bind work only after applying and announcing the effective difficulty.
+    protected async Task PublishTemplateAssignmentAsync(StratumConnection connection, bool cleanJob)
+    {
+        EnforceChainDifficultyCeiling(connection);
+        var context = connection.ContextAs<BitcoinWorkerContext>();
+        if(ApplyBroadcastDifficulty(context))
+            await NotifyAssignedDifficultyAsync(connection);
+        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, cleanJob));
+    }
+
+    protected virtual bool ApplyBroadcastDifficulty(BitcoinWorkerContext context) =>
+        context.ApplyPendingDifficulty() ||
+        context.AnnouncedDifficulty is { } announced && announced != context.Difficulty;
+
     protected virtual async Task OnNewJobAsync(object jobParams)
     {
         logger.Info(() => $"Broadcasting job {((object[]) jobParams)[0]}");
 
         async Task BroadcastAsync() => await ForEachMinerAssignmentAsync(async (connection, ct) =>
         {
-            if(connection.IsDisconnectRequested)
-                return;
-            var context = connection.ContextAs<BitcoinWorkerContext>();
-            if(manager.DirectCoinbasePayoutEnabled && !context.IsAuthorized)
-                return;
             try
             {
-                EnforceChainDifficultyCeiling(connection);
-                // varDiff: if the client has a pending difficulty change, apply it now
-                if(context.ApplyPendingDifficulty() ||
-                    context.AnnouncedDifficulty is { } announcedDifficulty && announcedDifficulty != context.Difficulty)
-                    await NotifyAssignedDifficultyAsync(connection);
-
-                var minerJobParams = CreateWorkerJob(connection, (bool) ((object[]) jobParams)[^1]);
-
-                await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+                await PublishTemplateAssignmentAsync(connection, (bool) ((object[]) jobParams)[^1]);
             }
             catch(OperationCanceledException ex) when(ex is StratumConnectionClosedException or BitcoinJobRegistryClosedException)
             {

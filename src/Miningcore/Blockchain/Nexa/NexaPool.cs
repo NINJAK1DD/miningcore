@@ -128,29 +128,10 @@ public class NexaPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that minerName is an address
-        context.IsAuthorized = await manager.ValidateAddressAsync(minerName, ct);
-        context.Miner = minerName;
-        context.Worker = workerName;
+        var validAddress = await manager.ValidateAddressAsync(minerName, ct);
 
-        if(context.IsAuthorized)
+        if(validAddress)
         {
-            // Nicehash's stupid validator insists on "error" property present
-            // in successful responses which is a violation of the JSON-RPC spec
-            // [Respect the goddamn standards Nicehack :(]
-            var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
-
-            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-            {
-                response.Extra = new Dictionary<string, object>();
-                response.Extra["error"] = null;
-            }
-
-            // respond
-            await connection.RespondAsync(response);
-
-            // log association
-            logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
 
@@ -159,10 +140,26 @@ public class NexaPool : PoolBase
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
+                if(connection.IsDisconnectRequested)
+                    return;
+
+                context.AuthorizeIdentity(minerName, workerName);
+
+                var response = new JsonRpcResponse<object>(true, request.Id);
+
+                if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+                {
+                    response.Extra = new Dictionary<string, object>();
+                    response.Extra["error"] = null;
+                }
+
+                await connection.RespondAsync(response);
+
                 // Static diff
-                if(staticDiff.HasValue &&
+                var changeDifficulty = staticDiff.HasValue &&
                    (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
-                       context.VarDiff == null && staticDiff.Value > context.Difficulty))
+                       context.VarDiff == null && staticDiff.Value > context.Difficulty);
+                if(changeDifficulty)
                 {
                     context.VarDiff = null; // disable vardiff
                     context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
@@ -170,9 +167,18 @@ public class NexaPool : PoolBase
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
 
                     await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-                    if(context.IsSubscribed)
-                        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, false));
                 }
+
+                if(context.IsSubscribed)
+                {
+                    // A broadcast between subscription and authorization may have skipped this worker.
+                    var template = manager.GetJobForStratum();
+                    var catchUp = context.LastAssignedTemplateId != template.JobId;
+                    if(changeDifficulty || catchUp)
+                        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, catchUp, template));
+                }
+
+                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
             catch(Exception ex)
             {
@@ -184,7 +190,8 @@ public class NexaPool : PoolBase
 
         else
         {
-            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, context.IsAuthorized);
+            await SetWorkerUnauthorizedAsync(connection, ct);
+            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
             if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
             {
@@ -197,16 +204,18 @@ public class NexaPool : PoolBase
         }
     }
 
-    private object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+    private object CreateWorkerJob(StratumConnection connection, bool cleanJob, NexaJob template = null)
     {
         WarnAboveCandidateTarget(connection);
         var context = connection.ContextAs<NexaWorkerContext>();
-        var job = (NexaJob) manager.GetJobForStratum().ForWorker(context, () => manager.NextWorkerJobId());
+        template ??= manager.GetJobForStratum();
+        var job = (NexaJob) template.ForWorker(context, () => manager.NextWorkerJobId());
 
         // update context
         lock(context)
         {
             context.AddJob(job, manager.maxActiveJobs);
+            context.LastAssignedTemplateId = template.JobId;
         }
 
         return job.GetJobParams();
@@ -466,7 +475,7 @@ public class NexaPool : PoolBase
             }
         }
 
-        catch(StratumException ex)
+        catch(StratumException ex) when(!connection.IsDisconnectRequested)
         {
             await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
         }

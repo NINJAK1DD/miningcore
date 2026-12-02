@@ -187,6 +187,8 @@ public abstract class PoolBase : StratumServer,
     protected async Task UpdateVarDiffCoreAsync(StratumConnection connection, bool idle, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if(idle && !CanPublishBackgroundAssignment(connection))
+            return;
         var context = connection.Context;
 
         if(context.VarDiff != null)
@@ -290,6 +292,26 @@ public abstract class PoolBase : StratumServer,
         finally { gate.Release(); }
     }
 
+    // Login requests are serial per socket, but a job or idle update may already own
+    // its assignment gate. Close eligibility first; drain that owner before replying
+    // to the rejected login. Callers already inside the gate clear the flag directly.
+    protected async Task SetWorkerUnauthorizedAsync(StratumConnection connection, CancellationToken ct)
+    {
+        var worker = connection.Context;
+        if(!worker.IsAuthorized)
+            return;
+        worker.IsAuthorized = false;
+        var gate = await EnterAssignmentAsync(connection, ct);
+        gate.Release();
+    }
+
+    protected virtual bool IsWorkerReadyForSweep(StratumConnection connection) =>
+        connection.Context?.IsAuthorized == true;
+
+    protected bool CanPublishBackgroundAssignment(StratumConnection connection) =>
+        connection.IsAlive && !connection.IsDisconnectRequested && !connection.IsTransportStopping &&
+        IsWorkerReadyForSweep(connection);
+
     // Invoked while still owning the assignment gate. No later producer or
     // buffered submission may reuse a partially published assignment.
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<StratumConnection, object> assignmentFailureReports = new();
@@ -382,7 +404,8 @@ public abstract class PoolBase : StratumServer,
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "PoolBase.NestedAssignmentBroadcast", failure: ex);
             throw;
         }
-        return ForEachMinerAsync((connection, ct) => RunAssignmentAsync(connection, () => func(connection, ct), ct));
+        return ForEachMinerAsync((connection, ct) => RunAssignmentAsync(connection,
+            () => CanPublishBackgroundAssignment(connection) ? func(connection, ct) : Task.CompletedTask, ct));
     }
 
     protected Task ForEachMinerAsync(Func<StratumConnection, CancellationToken, Task> func)
@@ -398,10 +421,10 @@ public abstract class PoolBase : StratumServer,
 
             try
             {
-                if(CanContinueSweep() && connection.Context?.IsAuthorized == true)
+                if(CanContinueSweep())
                 {
                     await SuspiciousMinerEffortCheck(connection, _ct);
-                    // The effort lookup may have yielded during cancellation or transport drain.
+                    // The effort lookup may have yielded across logout, cancellation or transport drain.
                     if(!CanContinueSweep())
                         return;
 
@@ -419,7 +442,10 @@ public abstract class PoolBase : StratumServer,
                         return;
                     }
 
-                    await func(connection, _ct);
+                    // Subscription can be a protocol-specific prerequisite for work, but
+                    // must not exempt an authorized, unsubscribed socket from idle eviction.
+                    if(IsWorkerReadyForSweep(connection))
+                        await func(connection, _ct);
                 }
             }
 
@@ -437,7 +463,7 @@ public abstract class PoolBase : StratumServer,
             }
 
             bool CanContinueSweep() => !_ct.IsCancellationRequested && connection.IsAlive &&
-                !connection.IsDisconnectRequested && !connection.IsTransportStopping;
+                !connection.IsDisconnectRequested && !connection.IsTransportStopping && connection.Context?.IsAuthorized == true;
         });
     }
 
@@ -455,10 +481,15 @@ public abstract class PoolBase : StratumServer,
     {
         if(poolConfig.Banning?.Enabled == true && poolConfig.Banning?.MinerEffortPercent.HasValue == true && poolConfig.Banning?.MinerEffortTime.HasValue == true)
         {
+            var worker = connection.Context;
+            var miner = worker.Miner;
             var lastBlockTime = await cf.Run(con => blocksRepo.GetLastPoolBlockTimeAsync(con, poolConfig.Id, ct));
-            DateTime dateStart = (lastBlockTime.HasValue) ? lastBlockTime.Value : connection.Context.Created;
-            var minerEffort = await cf.Run(con => shareRepo.GetMinerEffortBetweenCreatedAsync(con, poolConfig.Id, connection.Context.Miner, dateStart, clock.Now, ct));
-            if(minerEffort.HasValue)
+            var dateStart = lastBlockTime ?? worker.Created;
+            var minerEffort = await cf.Run(con => shareRepo.GetMinerEffortBetweenCreatedAsync(con, poolConfig.Id, miner, dateStart, clock.Now, ct));
+            // A completed lookup describes the sampled identity, not a later login.
+            if(minerEffort.HasValue && !ct.IsCancellationRequested && connection.IsAlive &&
+                !connection.IsDisconnectRequested && !connection.IsTransportStopping && worker.IsAuthorized &&
+                string.Equals(miner, worker.Miner, StringComparison.Ordinal))
             {
                 logger.Debug(() => $"[{connection.ConnectionId}] Checking effort for worker: {minerEffort.Value}%");
 

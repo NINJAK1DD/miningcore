@@ -60,9 +60,19 @@ public class WorkerContextBase
     }
     public DateTime Created { get; set; }
     public DateTime LastActivity { get; set; }
-    private volatile bool isAuthorized;
-    public bool IsAuthorized { get => isAuthorized; set => isAuthorized = value; }
-    public bool IsSubscribed { get; set; }
+    // Login/subscribe publish readiness before reading the initial job. Fence that
+    // subsequent snapshot as well as the earlier identity/nonce writes: a new job's
+    // fan-out must either see readiness or precede the initial snapshot.
+    private int isAuthorized, isSubscribed;
+    public bool IsAuthorized { get => Volatile.Read(ref isAuthorized) != 0; set => Interlocked.Exchange(ref isAuthorized, value ? 1 : 0); }
+    public bool IsSubscribed { get => Volatile.Read(ref isSubscribed) != 0; set => Interlocked.Exchange(ref isSubscribed, value ? 1 : 0); }
+
+    internal void AuthorizeIdentity(string miner, string worker)
+    {
+        Miner = miner;
+        Worker = worker;
+        IsAuthorized = true;
+    }
 
     /// <summary>
     /// Difficulty assigned to this worker, either static or updated through VarDiffManager

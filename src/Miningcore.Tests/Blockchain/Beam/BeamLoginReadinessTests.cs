@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.Http;
 using System.Reactive;
 using System.Threading;
@@ -15,6 +16,7 @@ using Miningcore.Blockchain.Beam.StratumResponses;
 using Miningcore.Configuration;
 using Miningcore.JsonRpc;
 using Miningcore.Messaging;
+using Miningcore.Mining;
 using Miningcore.Native;
 using Miningcore.Nicehash;
 using Miningcore.Persistence;
@@ -31,80 +33,190 @@ namespace Miningcore.Tests.Blockchain.Beam;
 
 public class BeamLoginReadinessTests
 {
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+    private const string Prefix = "1234";
+
     [Fact]
-    public async Task FirstLogin_QueuesLoginWhileUnauthorized_ThenPublishesInstalledJob()
+    public async Task FirstLogin_BroadcastAfterSnapshotQueuesNewTemplateBehindFirstJob()
     {
-        var pc = new PoolConfig { Id = "beam-first-login", Template = new BeamCoinTemplate() };
-        var cc = new ClusterConfig();
-
-        var builder = new ContainerBuilder();
-        builder.RegisterInstance(new JsonSerializerSettings());
-        builder.RegisterInstance(Substitute.For<IBlockRepository>());
-        builder.RegisterInstance(Substitute.For<IShareRepository>());
-        using var container = builder.Build();
-        var clients = Substitute.For<IHttpClientFactory>();
-        var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
-        var bus = Substitute.For<IMessageBus>();
-        const string prefix = "1234";
-        var nonce = Substitute.For<IExtraNonceProvider>();
-        nonce.Next().Returns(prefix);
-        var manager = new SeededManager(container, clock, clients, bus, nonce);
-        var job = new BeamJob();
-        job.Init(new BeamBlockTemplate { Height = 1, Input = new string('0', 64) }, "1", pc, cc, clock, new BeamHash());
-        manager.Seed(job);
-
-        using var cache = new MemoryCache(new MemoryCacheOptions());
-        var streams = new RecyclableMemoryStreamManager();
-        var pool = new LoginPool(container, clock, bus, streams, new NicehashService(clients, cache), manager);
-        pool.Configure(pc, cc);
-        // No transport sender: only this test drains the production outbound queue.
-        var connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, "first-login", false);
-        var worker = new ObservedWorker();
-        worker.Init(1, null, clock);
-        connection.SetContext(worker);
-        worker.AfterJobInstalled = () =>
+        using var f = new Fixture();
+        using var pause = new SnapshotPause(f.Manager);
+        var login = Task.Run(() => f.Login());
+        await f.Pool.Validating.Task.WaitAsync(Timeout);
+        Assert.False(f.Worker.IsAuthorized);
+        Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+        f.Pool.Validated.SetResult(true);
+        try
         {
-            Assert.False(worker.IsAuthorized);
-            Assert.Equal(0, worker.AssignmentGate.CurrentCount);
-            Assert.Equal(prefix, worker.ExtraNonce1);
-            Assert.True(connection.TryReceiveQueuedMessage(out var first));
-            var login = Assert.IsType<BeamLoginResponse>(first);
-            Assert.Equal(BeamConstants.BeamRpcLoginSuccess, login.Code);
-            Assert.Equal(prefix, login.Nonceprefix);
-        };
+            await pause.Entered.Task.WaitAsync(Timeout);
+            Assert.True(f.Worker.IsAuthorized);
+            Assert.Equal(0, f.Worker.AssignmentGate.CurrentCount);
+            Assert.Equal(Prefix, f.Worker.ExtraNonce1);
+            var reply = f.Read<BeamLoginResponse>();
+            Assert.Equal(BeamConstants.BeamRpcLoginSuccess, reply.Code);
+            Assert.Equal(Prefix, reply.Nonceprefix);
+            var newer = f.Seed("2", 2);
+            var broadcast = f.Pool.BroadcastAndObserveWait(newer, out var waiting);
+            Assert.Same(waiting, await Task.WhenAny(waiting, broadcast).WaitAsync(Timeout));
+            Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+            pause.Release.Set();
+            await Task.WhenAll(login, broadcast).WaitAsync(Timeout);
+        }
+        finally { pause.Release.Set(); }
 
-        var request = new JsonRpcRequest(BeamStratumMethods.Login, null, "login")
-            { Extra = new Dictionary<string, object> { ["api_key"] = "test-miner.rig" } };
-        var loginTask = pool.Request(connection, new Timestamped<JsonRpcRequest>(request, clock.Now), default);
-        Assert.False(worker.IsAuthorized);
-        Assert.False(connection.TryReceiveQueuedMessage(out _));
-        pool.Validated.SetResult(true);
-        await loginTask.WaitAsync(TimeSpan.FromSeconds(10));
-
-        Assert.True(worker.IsAuthorized);
-        Assert.True(worker.IsSubscribed);
-        Assert.True(connection.TryReceiveQueuedMessage(out var second));
-        var published = Assert.IsType<BeamJobResponse>(second);
-        Assert.Equal(job.JobId, published.Id);
-        Assert.NotNull(worker.GetJob(published.Id));
-        Assert.Equal(prefix, published.Nonceprefix);
-        Assert.False(connection.TryReceiveQueuedMessage(out _));
+        f.AssertJob("1", 1);
+        f.AssertJob("2", 2);
+        Assert.True(f.Worker.IsSubscribed);
+        Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
     }
 
-    private sealed class ObservedWorker : BeamWorkerContext
+    [Fact]
+    public async Task FailedRelogin_DrainsActiveBroadcastAndSuppressesWaitingBroadcast()
     {
-        public Action AfterJobInstalled { get; set; }
-        public override void AddJob(BeamJob job, int maxActiveJobs)
+        using var f = new Fixture();
+        f.Pool.Validated.SetResult(true);
+        await f.Login().WaitAsync(Timeout);
+        Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
+        f.AssertJob("1", 1);
+
+        using var pause = new SnapshotPause(f.Manager);
+        var active = f.Pool.Broadcast(f.Seed("2", 2));
+        try
         {
-            base.AddJob(job, maxActiveJobs);
-            AfterJobInstalled();
+            await pause.Entered.Task.WaitAsync(Timeout);
+            var waiting = f.Pool.BroadcastAndObserveWait(f.Seed("3", 3), out var atGate);
+            Assert.Same(atGate, await Task.WhenAny(atGate, waiting).WaitAsync(Timeout));
+            var rejected = f.Login("rejected.rig");
+            Assert.False(f.Worker.IsAuthorized);
+            Assert.False(rejected.IsCompleted);
+            Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+            pause.Release.Set();
+            await Task.WhenAll(active, waiting, rejected).WaitAsync(Timeout);
         }
+        finally { pause.Release.Set(); }
+
+        f.AssertJob("2", 2);
+        Assert.Equal(BeamConstants.BeamRpcLoginFailure, f.Read<BeamLoginResponse>().Code);
+        Assert.Null(f.Worker.GetJob("3"));
+        Assert.False(f.Worker.IsAuthorized);
+        Assert.Equal("test-miner", f.Worker.Miner);
+        Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+        Assert.False(f.Connection.IsDisconnectRequested);
+    }
+
+    [Fact]
+    public async Task FailedFirstJobPublication_ClearsReadinessBeforeReleasingGate()
+    {
+        using var f = new Fixture();
+        f.Manager.AfterSnapshot = f.Connection.CompleteSendQueue;
+        f.Pool.Validated.SetResult(true);
+        await Assert.ThrowsAsync<IOException>(() => f.Login().WaitAsync(Timeout));
+        Assert.True(f.Connection.IsDisconnectRequested);
+        Assert.False(f.Worker.IsAuthorized);
+        Assert.Equal(1, f.Worker.AssignmentGate.CurrentCount);
+        Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
+        Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+    }
+
+    private sealed class Fixture : IDisposable
+    {
+        private readonly PoolConfig config = new() { Id = "beam-first-login", Template = new BeamCoinTemplate() };
+        private readonly ClusterConfig cluster = new() { Banning = new ClusterBanningConfig { BanOnLoginFailure = false } };
+        private readonly IContainer container;
+        private readonly MemoryCache cache = new(new MemoryCacheOptions());
+        private readonly MockMasterClock clock = new() { CurrentTime = DateTime.UnixEpoch };
+        internal readonly SeededManager Manager;
+        internal readonly LoginPool Pool;
+        internal readonly StratumConnection Connection;
+        internal readonly BeamWorkerContext Worker = new();
+
+        internal Fixture()
+        {
+            var builder = new ContainerBuilder();
+            builder.RegisterInstance(new JsonSerializerSettings());
+            builder.RegisterInstance(Substitute.For<IBlockRepository>());
+            builder.RegisterInstance(Substitute.For<IShareRepository>());
+            container = builder.Build();
+            var clients = Substitute.For<IHttpClientFactory>();
+            var bus = Substitute.For<IMessageBus>();
+            var nonce = Substitute.For<IExtraNonceProvider>();
+            nonce.Next().Returns(Prefix);
+            Manager = new SeededManager(container, clock, clients, bus, nonce);
+            Seed("1", 1);
+            var streams = new RecyclableMemoryStreamManager();
+            Pool = new LoginPool(container, clock, bus, streams, new NicehashService(clients, cache), Manager);
+            Pool.Configure(config, cluster);
+            // No transport sender: only the test drains the actual outbound queue.
+            Connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, "first-login", false) { IsAlive = true };
+            Worker.Init(1, null, clock);
+            Connection.SetContext(Worker);
+            Pool.Register(Connection);
+        }
+
+        internal BeamJob Seed(string id, ulong height)
+        {
+            var job = new BeamJob();
+            job.Init(new BeamBlockTemplate { Height = height, Input = new string('0', 64) }, id, config, cluster, clock, new BeamHash());
+            Manager.Seed(job);
+            return job;
+        }
+
+        internal Task Login(string miner = "test-miner.rig")
+        {
+            var request = new JsonRpcRequest(BeamStratumMethods.Login, null, "login")
+                { Extra = new Dictionary<string, object> { ["api_key"] = miner } };
+            return Pool.Request(Connection, new Timestamped<JsonRpcRequest>(request, clock.Now));
+        }
+
+        internal T Read<T>()
+        {
+            Assert.True(Connection.TryReceiveQueuedMessage(out var message));
+            return Assert.IsType<T>(message);
+        }
+
+        internal void AssertJob(string id, ulong height)
+        {
+            var job = Read<BeamJobResponse>();
+            Assert.Equal(id, job.Id);
+            Assert.Equal(height, job.Height);
+            Assert.Equal(Prefix, job.Nonceprefix);
+            Assert.Equal(height, Worker.GetJob(id).BlockTemplate.Height);
+        }
+
+        public void Dispose()
+        {
+            cache.Dispose();
+            container.Dispose();
+        }
+    }
+
+    private sealed class SnapshotPause : IDisposable
+    {
+        internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly ManualResetEventSlim Release = new();
+
+        internal SnapshotPause(SeededManager manager) => manager.AfterSnapshot = () =>
+        {
+            Entered.SetResult();
+            if(!Release.Wait(Timeout))
+                throw new TimeoutException("Beam snapshot was not released");
+        };
+
+        public void Dispose() => Release.Dispose();
     }
 
     private sealed class SeededManager(IComponentContext ctx, IMasterClock clock, IHttpClientFactory clients,
         IMessageBus bus, IExtraNonceProvider nonce) : BeamJobManager(ctx, clock, clients, bus, nonce)
     {
+        internal Action AfterSnapshot;
         public void Seed(BeamJob job) => currentJob = job;
+
+        public override BeamJob GetJobForStratum()
+        {
+            var job = base.GetJobForStratum();
+            Interlocked.Exchange(ref AfterSnapshot, null)?.Invoke();
+            return job;
+        }
     }
 
     private sealed class LoginPool : BeamPool
@@ -114,14 +226,31 @@ public class BeamLoginReadinessTests
             Substitute.For<IConnectionFactory>(), Substitute.For<IStatsRepository>(), Substitute.For<IMapper>(),
             clock, bus, streams, nicehash) => manager = jobs;
 
-        public Task Request(StratumConnection connection, Timestamped<JsonRpcRequest> request, CancellationToken ct) =>
-            OnRequestAsync(connection, request, ct);
+        internal void Register(StratumConnection connection) => RegisterConnection(connection);
+        internal Task Broadcast(BeamJob job) => OnNewJobAsync(job.GetJobParamsForStratum());
+        internal Task Request(StratumConnection connection, Timestamped<JsonRpcRequest> request) => OnRequestAsync(connection, request, default);
+        private TaskCompletionSource gateWaiter;
+        internal Task BroadcastAndObserveWait(BeamJob job, out Task waiting)
+        {
+            gateWaiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            waiting = gateWaiter.Task;
+            return Broadcast(job);
+        }
 
+        internal override ValueTask<WorkerAssignmentLease> EnterAssignmentAsync(StratumConnection connection, CancellationToken ct, bool skipIfBusy = false)
+        {
+            var lease = base.EnterAssignmentAsync(connection, ct, skipIfBusy);
+            if(!lease.IsCompleted)
+                gateWaiter?.TrySetResult();
+            return lease;
+        }
+
+        internal TaskCompletionSource Validating { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource<bool> Validated { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal override Task<bool> ValidateLoginAddressAsync(string address, CancellationToken ct)
         {
-            Assert.Equal("test-miner", address);
-            return Validated.Task;
+            Validating.TrySetResult();
+            return address == "test-miner" ? Validated.Task : Task.FromResult(false);
         }
     }
 }
