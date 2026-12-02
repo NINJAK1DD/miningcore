@@ -441,7 +441,31 @@ public class BitcoinJob
         StratumConnection worker, string extraNonce2, uint nTime, uint nonce, uint? versionBits)
     {
         var context = worker.ContextAs<BitcoinWorkerContext>();
-        var extraNonce1 = context.ExtraNonce1;
+        return EvaluateHeader(context.ExtraNonce1, extraNonce2, nTime, nonce, context, versionBits, null, 0);
+    }
+
+    internal byte[] StandardMerkleRoot(string coinbaseNonce)
+    {
+        var hash = new byte[32];
+        coinbaseHasher.Digest(SerializeCoinbase(coinbaseNonce, string.Empty), hash);
+        return mt.WithFirst(hash);
+    }
+
+    internal (Share Share, string BlockHex) ProcessStandardShare(string coinbaseNonce, uint nTime, uint nonce,
+        uint version, uint256 target, double assignedDifficulty)
+    {
+        if(version != BlockTemplate.Version)
+            throw new StratumException(StratumError.Other, "version-rolling-not-allowed");
+        if(nTime < BlockTemplate.CurTime || nTime > ((DateTimeOffset) clock.Now).ToUnixTimeSeconds() + 7200)
+            throw new StratumException(StratumError.Other, "invalid-ntime");
+
+        return EvaluateHeader(coinbaseNonce, string.Empty, nTime, nonce, null, null, target, assignedDifficulty);
+    }
+
+    private (Share Share, string BlockHex) EvaluateHeader(string extraNonce1, string extraNonce2,
+        uint nTime, uint nonce, BitcoinWorkerContext context, uint? versionBits, uint256 standardTarget,
+        double assignedDifficulty)
+    {
 
         // build coinbase
         var coinbase = SerializeCoinbase(extraNonce1, extraNonce2);
@@ -449,7 +473,7 @@ public class BitcoinJob
         coinbaseHasher.Digest(coinbase, coinbaseHash);
 
         // hash block-header
-        var headerBytes = SerializeHeader(coinbaseHash, nTime, nonce, context.VersionRollingMask, versionBits);
+        var headerBytes = SerializeHeader(coinbaseHash, nTime, nonce, context?.VersionRollingMask, versionBits);
         Span<byte> headerHash = stackalloc byte[32];
         headerHasher.Digest(headerBytes, headerHash, (ulong) nTime, BlockTemplate, coin, networkParams);
         var headerValue = new uint256(headerHash);
@@ -460,7 +484,10 @@ public class BitcoinJob
         // check if the share meets the much harder block difficulty (block candidate)
         var isBlockCandidate = headerValue <= blockTargetValue;
 
-        var stratumDifficulty = context.ValidateShareDifficulty(shareDiff, isBlockCandidate, this);
+        if(standardTarget != null && headerValue > standardTarget && !isBlockCandidate)
+            throw new StratumException(StratumError.LowDifficultyShare, "difficulty-too-low");
+
+        var stratumDifficulty = context?.ValidateShareDifficulty(shareDiff, isBlockCandidate, this) ?? assignedDifficulty;
         if(isBlockCandidate)
             stratumDifficulty = BitcoinShareCredit.ForCandidate(stratumDifficulty, Difficulty * shareMultiplier);
 

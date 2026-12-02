@@ -1,4 +1,5 @@
 using Autofac;
+using System.Security.Cryptography;
 using Miningcore.Blockchain.Bitcoin.Configuration;
 using Miningcore.Blockchain.Bitcoin.DaemonResponses;
 using Miningcore.Configuration;
@@ -283,11 +284,7 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
         return job?.GetJobParams(isNew);
     }
 
-    public override BitcoinJob GetJobForStratum()
-    {
-        var job = currentJob;
-        return job;
-    }
+    public override BitcoinJob GetJobForStratum() => Volatile.Read(ref currentJob);
 
     // Read the current template directly, without constructing worker work or
     // using height-only stats (the aux target can change within a parent block).
@@ -571,6 +568,9 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
         return responseData;
     }
 
+    internal string AllocateStandardCoinbaseNonce() => extraNonceProvider.Next() +
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(BitcoinConstants.ExtranoncePlaceHolderLength - ExtranonceBytes));
+
     public virtual async ValueTask<Share> SubmitShareAsync(StratumConnection worker, object submission,
         CancellationToken ct)
     {
@@ -603,13 +603,18 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
         // validate & process
         var (share, blockHex) = job.ProcessShare(worker, extraNonce2, nTime, nonce, versionBits);
         context.MarkProofAccepted();
+        return await CompleteShareAsync(job, share, blockHex, worker.RemoteEndpoint.Address.ToString(),
+            context.Miner, context.Worker, context.UserAgent, ct);
+    }
 
-        // enrich share with common data
+    internal async ValueTask<Share> CompleteShareAsync(BitcoinJob job, Share share, string blockHex, string ip,
+        string miner, string workerName, string userAgent, CancellationToken ct)
+    {
         share.PoolId = poolConfig.Id;
-        share.IpAddress = worker.RemoteEndpoint.Address.ToString();
-        share.Miner = job.DirectPayoutAddress ?? context.Miner;
-        share.Worker = context.Worker;
-        share.UserAgent = context.UserAgent;
+        share.IpAddress = ip;
+        share.Miner = job.DirectPayoutAddress ?? miner;
+        share.Worker = workerName;
+        share.UserAgent = userAgent;
         share.Source = clusterConfig.ClusterName;
         share.Created = clock.Now;
 

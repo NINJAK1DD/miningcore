@@ -100,6 +100,7 @@ public abstract class StratumServer
     protected readonly IMasterClock clock;
     protected ClusterConfig clusterConfig;
     protected PoolConfig poolConfig;
+    private protected virtual Sv2Listener.SessionHandler StandardChannelHandler => null;
     protected IBanManager banManager;
     protected ILogger logger;
     internal TimeSpan ConnectionDrainTimeout { get; set; } =
@@ -162,7 +163,8 @@ public abstract class StratumServer
                 var failStop = ctx.ResolveOptional<IMiningFailStopCoordinator>();
                 tasks.Add(Sv2Listener.RunAsync(listener, sv2, ConnectionAdmission,
                     peer => IsConnectionAdmissionOpen && FindBannedAddress(peer, peer) == null,
-                    logger, failStop?.Token ?? default, ct));
+                    logger, failStop?.Token ?? default, ct,
+                    poolConfig.ExperimentalSv2?.StandardChannels == true ? StandardChannelHandler : null));
             }
             await Task.WhenAll(tasks);
         }

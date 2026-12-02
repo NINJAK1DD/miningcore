@@ -1521,6 +1521,7 @@ public class ClusterMemoryConfig
 public sealed class ExperimentalSv2Config
 {
     public bool Enabled { get; set; }
+    public bool StandardChannels { get; set; }
     public int Port { get; set; }
     public string ServerKeyFile { get; set; }
     public string CertificateFile { get; set; }

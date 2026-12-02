@@ -1,6 +1,6 @@
 # Miningcore SV2 transport
 
-Miningcore can start an experimental Noise listener on IPv4 loopback for a Linux Bitcoin SHA-256d regtest pool. The listener authenticates the server and returns an encrypted `SetupConnection.Error` with `unsupported-protocol` before closing. Mining channels, shares and payouts require later phases of issue #190.
+Miningcore can start an experimental Noise listener on IPv4 loopback for a Linux Bitcoin SHA-256d regtest pool. Enabling the listener alone authenticates the server and returns an encrypted `SetupConnection.Error`. A second opt-in enables standard mining channels for pool-issued work. Both switches default to false. Independent human security approval remains a production release gate.
 
 The [standalone identity crate](server-identity/README.md) records the exact upstream APIs, custody guarantees, licensing and tests. The [architecture and capability matrix](../../docs/stratum-v2-design.md) tracks the rest of issue #190.
 
@@ -72,6 +72,33 @@ bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/sv2-listener.py 
 ```
 
 The fixture starts the actual Miningcore application, a disposable Bitcoin Core 31.1 node with 101 regtest blocks, and an isolated PostgreSQL database. It tests default-disabled startup without the helper, collision and invalid-credential rollback, V1 subscription, wrong and correct authority verification, encrypted setup rejection, shutdown with a partial handshake, child reaping, same-port restart and continued V1 service after the helper exits.
+
+## Standard mining channels on regtest
+
+Set `standardChannels` to `true` inside the enabled `experimentalSv2` object. Configure PostgreSQL persistence, select PPLNS with pool payments disabled, disable cluster payments, and omit outbound share relay. These checks restrict this experiment to local share accounting. To return to listener-only testing, remove `standardChannels` and restart.
+
+The managed pool negotiates Mining Protocol version 2 with fixed block versions. A peer can request standard jobs and open channels with a Core-validated regtest address and an optional worker suffix of up to 64 ASCII letters, digits, hyphens or underscores. This address is a credit destination. The endpoint and device metadata convey no authority. The pool accepts empty descriptive metadata for compatibility with the pinned SRI device. Work selection, version rolling, extended channels, custom templates and payout processing are outside this phase.
+
+Each channel gets an extranonce prefix from the shared V1 allocator and a random server-owned suffix. Miningcore builds the coinbase, Merkle root and candidate block from its own Bitcoin job. It sends a future `NewMiningJob` followed by `SetNewPrevHash` to activate it. A refreshed template retires the previous assignment. Channel IDs are process-wide and job lookup is scoped to the connection and channel. Each connection permits eight active channels, 32 lifetime open requests and 64 rejected submissions. Each channel retains up to 4,096 accepted proof keys through job changes. Exhaustion of the proof budget closes the connection and a reconnect receives new coinbase space.
+
+The fixed channel target is `2^236 - 1` (about one share per million SHA-256d trials). The peer's maximum target must permit it. The pool checks the issued job, version, time, sequence and proof, and submits network-valid candidates through its existing Bitcoin Core path. Candidate credit uses the lower of the assigned and network difficulty. A positive response requires accounting admission. Each acknowledgement covers one accepted submission. The protocol's integer difficulty sum truncates sub-unit regtest work to zero, while the share recorder preserves fractional credit. An acknowledgement can precede a normal batched database flush. The fixture separately checks the recorded row.
+
+### Reproduce the SRI mining test
+
+Use the Ubuntu prerequisites above, a Rust toolchain compatible with the pinned application, and the Cap'n Proto compiler and development headers (`capnproto`, `libcapnp-dev` on Ubuntu). Build the unchanged upstream mining device from the application lockfile. Run these commands from the Miningcore checkout after building the helper and wire probe.
+
+```bash
+apps=$(mktemp -d)
+git clone https://github.com/stratum-mining/sv2-apps.git "$apps"
+git -C "$apps" checkout --detach b37785efcffb765beb7e41396291774bd2e9858f
+cargo build --locked --release --manifest-path "$apps/Cargo.toml" \
+  --target-dir "$apps/target" -p integration_tests_sv2 --bin mining_device
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/sv2-listener.py \
+  src/Miningcore/bin/Debug/net10.0 "$MININGCORE_TEST_SV2_TOOLS" \
+  --sri-device "$apps/target/release/mining_device"
+```
+
+The wire probe checks two channels, distinct Merkle roots, foreign job IDs, sequence reuse, fixed-version and time errors, and submission after channel closure. The independent SRI executable pins the newly issued authority, opens its own channel and mines across a tip change. The fixture requires two acknowledged submissions, a confirmed pool coinbase paying 50 regtest BTC, a matching persisted share and block for height 102, and zero recorded shares for the negative fixtures. Payout settlement, third-party firmware, long-running load and independent adversarial review remain open under issue #190.
 
 ## Live rotation and health
 
