@@ -355,6 +355,27 @@ public class BitcoinJobTests : TestBase
     }
 
     [Fact]
+    public void StandardJobUsesIssuedCoinbaseAndExactTarget()
+    {
+        var (job, worker) = CreateJob(1e-12);
+        var prefix = worker.ContextAs<BitcoinWorkerContext>().ExtraNonce1;
+        const string suffix = "01000000000000";
+        const uint nonce = 0x51036775;
+        var time = job.BlockTemplate.CurTime;
+        var version = job.BlockTemplate.Version;
+        var easiest = uint256.Parse(new string('f', 64));
+        var standard = job.ProcessStandardShare(prefix + suffix, time, nonce, version, easiest, 1e-12);
+        var v1 = job.ProcessShare(worker, suffix, time.ToString("x8"), nonce.ToString("x8"));
+        Assert.Equal(v1.Share.ActualDifficulty, standard.Share.ActualDifficulty);
+        Assert.Equal(v1.Share.Difficulty, standard.Share.Difficulty);
+        Assert.False(job.StandardMerkleRoot(prefix + suffix).SequenceEqual(job.StandardMerkleRoot(prefix + "00000000000000")));
+        Assert.Equal(StratumError.LowDifficultyShare, Assert.Throws<StratumException>(() =>
+            job.ProcessStandardShare(prefix + suffix, time, nonce, version, uint256.Zero, 1e-12)).Code);
+        Assert.Throws<StratumException>(() => job.ProcessStandardShare(prefix + suffix, time - 1, nonce, version, easiest, 1));
+        Assert.Throws<StratumException>(() => job.ProcessStandardShare(prefix + suffix, time, nonce, version ^ 1, easiest, 1));
+    }
+
+    [Fact]
     public void Process_Duplicate_Submission()
     {
         // Use the same low share difficulty as Process_Valid_Block so the first submit is accepted.

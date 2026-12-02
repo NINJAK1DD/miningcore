@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
+mod standard;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -26,7 +27,9 @@ fn connect(port: u16) -> Result<TcpStream> {
                 stream.set_nodelay(true)?;
                 return Ok(stream);
             }
-            Err(err) if err.kind() == io::ErrorKind::ConnectionRefused && Instant::now() < deadline => {
+            Err(err)
+                if err.kind() == io::ErrorKind::ConnectionRefused && Instant::now() < deadline =>
+            {
                 thread::sleep(Duration::from_millis(50));
             }
             Err(err) => return Err(err.into()),
@@ -34,7 +37,13 @@ fn connect(port: u16) -> Result<TcpStream> {
     }
 }
 
-fn probe(port: u16, authority: [u8; 32], expect_trust: bool, listener_only: bool) -> Result<()> {
+fn probe(
+    port: u16,
+    authority: [u8; 32],
+    expect_trust: bool,
+    listener_only: bool,
+    identities: Option<(&str, &str)>,
+) -> Result<()> {
     let mut stream = connect(port)?;
     let mut client = Initiator::from_raw_k(authority).map_err(|_| "invalid lab public key")?;
     stream.write_all(&client.step_0().map_err(|_| "initiator handshake failed")?)?;
@@ -51,33 +60,43 @@ fn probe(port: u16, authority: [u8; 32], expect_trust: bool, listener_only: bool
     body.extend_from_slice(&port.to_le_bytes());
     body.extend_from_slice(b"\x0aMiningcore\x04wire\x011\x00");
     for mut plaintext in [SETUP_HEADER.to_vec(), body] {
-        session.encrypt(&mut plaintext).map_err(|_| "encrypt failed")?;
+        session
+            .encrypt(&mut plaintext)
+            .map_err(|_| "encrypt failed")?;
         stream.write_all(&plaintext)?;
     }
     // Read exactly one fixed-size authenticated header and one bounded fixture payload.
     // The test never allocates from a network-supplied length.
     let response: [&[u8]; 2] = if listener_only {
         [&[0, 0, 2, 25, 0, 0], b"\0\0\0\0\x14unsupported-protocol"]
+    } else if identities.is_some() {
+        [&SUCCESS_HEADER, &[2, 0, 1, 0, 0, 0]]
     } else {
         [&SUCCESS_HEADER, &SUCCESS_BODY]
     };
     for expected in response {
         let mut ciphertext = vec![0; expected.len() + noise_sv2::AEAD_MAC_LEN];
         stream.read_exact(&mut ciphertext)?;
-        session.decrypt(&mut ciphertext).map_err(|_| "decrypt failed")?;
+        session
+            .decrypt(&mut ciphertext)
+            .map_err(|_| "decrypt failed")?;
         if ciphertext != expected {
             return Err("unexpected authenticated setup response".into());
         }
+    }
+    if let Some((first, second)) = identities {
+        standard::check(stream, session, first, second)?;
     }
     Ok(())
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (port, trusted, other, listener_only) = match args.as_slice() {
-        [port, trusted, other] => (port, trusted, other, false),
-        [port, trusted, other, mode] if mode == "--listener-only" => (port, trusted, other, true),
-        _ => return Err("expected loopback port, two public keys and optional --listener-only".into()),
+    let (port, trusted, other, listener_only, identities) = match args.as_slice() {
+        [port, trusted, other] => (port, trusted, other, false, None),
+        [port, trusted, other, mode] if mode == "--listener-only" => (port, trusted, other, true, None),
+        [port, trusted, other, mode, a, b] if mode == "--standard" => (port, trusted, other, false, Some((a.as_str(), b.as_str()))),
+        _ => return Err("expected port, two public keys and optional --listener-only or --standard ADDRESS ADDRESS".into()),
     };
     let port = port.parse()?;
     let key = |value: &str| -> Result<[u8; 32]> {
@@ -85,8 +104,8 @@ fn main() -> Result<()> {
         hex::decode_to_slice(value, &mut key)?;
         Ok(key)
     };
-    probe(port, key(other)?, false, listener_only)?;
-    probe(port, key(trusted)?, true, listener_only)?;
+    probe(port, key(other)?, false, listener_only, identities)?;
+    probe(port, key(trusted)?, true, listener_only, identities)?;
     println!("Pool authority rejection and authenticated Common setup fixtures passed");
     Ok(())
 }

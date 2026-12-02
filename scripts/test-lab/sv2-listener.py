@@ -87,7 +87,7 @@ def database():
         subprocess.run(["dropdb", name], env=env, check=True)
 
 
-def run(work, app, tools, pg):
+def run(work, app, tools, pg, sri_device=None):
     # Each file lives in a private temporary directory. The deployed helper path is
     # relative to the copied application, exactly as it is in normal pool startup.
     install = work / "app"
@@ -98,11 +98,11 @@ def run(work, app, tools, pg):
     data.mkdir()
     with ExitStack() as stack:
         ports = []
-        for _ in range(4):
+        for _ in range(5):
             sock = stack.enter_context(socket.socket())
             sock.bind(("127.0.0.1", 0))
             ports.append(sock.getsockname()[1])
-        rpc, v1, v2, standalone = ports
+        rpc, v1, v2, standalone, mining = ports
     with ExitStack() as stack:
         node = subprocess.Popen([CORE / "libexec/bitcoin-node", "-regtest", "-listen=0",
                                  "-connect=0", "-dnsseed=0", "-server", f"-datadir={data}",
@@ -219,14 +219,63 @@ def run(work, app, tools, pg):
             probe(standalone)
         assert refused(standalone)
 
+        if sri_device:
+            miner = cli("getnewaddress", "", "legacy")
+            pool["experimentalSv2"].update(port=mining, standardChannels=True)
+            with host("standard") as (proc, log):
+                online(proc, log)
+                subprocess.run([tools / "sv2-wire-check", str(mining), pin["Public key"], static["Public key"],
+                                "--standard", miner, cli("getnewaddress", "", "legacy")], check=True, timeout=30)
+                device_log = work / "sri.log"
+                with device_log.open("wb") as output:
+                    device = subprocess.Popen([sri_device, "--address-pool", f"127.0.0.1:{mining}",
+                                               "--pubkey-pool", pin["SV2 authority encoding"],
+                                               "--id-user", miner + ".sri", "--cores", "1"],
+                                              env=dict(os.environ, RUST_LOG="info"), stdout=output,
+                                              stderr=subprocess.STDOUT)
+                    try:
+                        def acknowledged():
+                            if device.poll() is not None:
+                                raise RuntimeError("SRI miner exited before acknowledgement")
+                            return device_log.read_text(errors="replace").count("Received SubmitSharesSuccess") >= 2
+                        wait_for(acknowledged, "SRI did not receive a share acknowledgement", seconds=90)
+                    finally:
+                        stop(device)
+                # Only this device can advance height 101. Check the actual chain,
+                # including payout ownership, separately from the pool database.
+                assert int(cli("getblockcount")) >= 103
+                block_hash = cli("getblockhash", "102")
+                coinbase = json.loads(cli("getblock", block_hash, "2"))["tx"][0]
+                assert any(v["value"] == 50 and v["scriptPubKey"].get("address") == payout
+                           for v in coinbase["vout"])
+                sql = """SELECT count(*) FROM shares s JOIN blocks b USING(poolid, blockheight)
+                    WHERE s.poolid='btc' AND s.worker='sri' AND s.useragent='SV2'
+                    AND s.miner=:'miner' AND b.miner=s.miner AND b.hash=:'hash'
+                    AND s.sessionid IS NOT NULL AND s.difficulty>0
+                    AND s.difficulty<=s.networkdifficulty AND s.actualdifficulty>=s.difficulty"""
+                env = dict(os.environ, PGHOST=pg["host"], PGPORT=str(pg["port"]), PGUSER=pg["user"],
+                           PGPASSWORD=pg["password"])
+                def recorded():
+                    result = subprocess.check_output(["psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+                                                      "-v", "miner=" + miner, "-v", "hash=" + block_hash,
+                                                      "-d", pg["database"]], env=env, input=sql, text=True)
+                    return result.strip() == "1"
+                wait_for(recorded, "Missing or duplicate SRI share/block accounting")
+                rejected_workers = subprocess.check_output(["psql", "-XAt", "-d", pg["database"], "-c",
+                    "SELECT count(*) FROM shares WHERE worker IN ('first', 'second')"], env=env, text=True)
+                assert rejected_workers.strip() == "0"
+                print("Authenticated SRI standard-channel share admitted and recorded; Core block 102", block_hash)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path, help="directory containing the built Miningcore.dll")
     parser.add_argument("tools", type=Path, help="directory containing the three locked SV2 lab binaries")
+    parser.add_argument("--sri-device", type=Path, help="also mine and verify accounting with the upstream mining_device")
     args = parser.parse_args()
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="miningcore-sv2-listener-") as workdir, database() as pg:
-        run(Path(workdir), args.app.resolve(), args.tools.resolve(), pg)
+        run(Path(workdir), args.app.resolve(), args.tools.resolve(), pg,
+            args.sri_device.resolve() if args.sri_device else None)
     print("Default, collision, credential rollback, V1/V2 coexistence, drain, restart and helper isolation passed")

@@ -6,6 +6,8 @@ namespace Miningcore.Stratum.V2;
 
 internal static class Sv2Listener
 {
+    internal delegate Task SessionHandler(Sv2Connection connection, Sv2Connection.Frame setup,
+        IPAddress peer, CancellationToken ct);
     private static readonly SemaphoreSlim clusterSlots = new(32, 32);
     private static readonly TimeSpan startupTimeout = TimeSpan.FromSeconds(5);
     private static readonly Sv2Connection.Frame unavailable = new(0, 2,
@@ -13,7 +15,7 @@ internal static class Sv2Listener
 
     internal static async Task RunAsync(StratumListenerReservation listener, Sv2TransportProcess worker,
         StratumConnectionAdmission admission, Func<IPAddress, bool> allow, ILogger logger,
-        CancellationToken failStop, CancellationToken shutdown)
+        CancellationToken failStop, CancellationToken shutdown, SessionHandler session = null)
     {
         ArgumentNullException.ThrowIfNull(worker);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(worker.Stopped, failStop, shutdown);
@@ -57,11 +59,15 @@ internal static class Sv2Listener
                             continue;
                         try
                         {
-                            await ServeAsync(socket, worker, ct);
+                            await ServeAsync(socket, worker, peer.Address, session, ct);
                         }
                         catch(Exception ex) when(ex is IOException or SocketException or InvalidDataException or OperationCanceledException)
                         {
                             // A timeout, disconnect or invalid frame retires only this peer.
+                        }
+                        catch(Exception ex)
+                        {
+                            logger.Error("Experimental SV2 session terminated ({0})", ex.GetType().Name);
                         }
                         finally
                         {
@@ -81,13 +87,18 @@ internal static class Sv2Listener
         }
     }
 
-    private static async Task ServeAsync(Socket socket, Sv2TransportProcess worker, CancellationToken ct)
+    private static async Task ServeAsync(Socket socket, Sv2TransportProcess worker, IPAddress peer,
+        SessionHandler session, CancellationToken ct)
     {
         await using var connection = await Sv2Connection.AcceptAsync(worker, socket, startupTimeout, ct);
         using var setupDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         setupDeadline.CancelAfter(startupTimeout);
         var setup = await connection.ReceiveAsync(startupTimeout, startupTimeout, setupDeadline.Token);
-        if(setup.Extension == 0 && setup.Message == 0)
+        if(setup.Extension != 0 || setup.Message != 0)
+            return;
+        if(session != null)
+            await session(connection, setup, peer, ct);
+        else
             await connection.SendAsync(unavailable, startupTimeout, setupDeadline.Token);
     }
 }

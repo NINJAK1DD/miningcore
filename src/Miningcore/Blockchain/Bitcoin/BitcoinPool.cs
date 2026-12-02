@@ -18,6 +18,7 @@ using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Stratum;
+using Miningcore.Stratum.V2;
 using Miningcore.Time;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -43,7 +44,26 @@ public class BitcoinPool : PoolBase
     }
 
     protected BitcoinJobManager manager;
-    protected override bool SupportsExperimentalSv2 => AllowsSv2Listener(manager.Network, poolConfig, coin);
+    protected override bool SupportsExperimentalSv2 => AllowsSv2Listener(manager.Network, poolConfig, coin) &&
+        (poolConfig.ExperimentalSv2?.StandardChannels != true ||
+            (poolConfig.PaymentProcessing is { Enabled: false, PayoutScheme: PayoutScheme.PPLNS } &&
+             clusterConfig.PaymentProcessing?.Enabled != true && clusterConfig.ShareRelay == null &&
+             clusterConfig.Persistence?.Postgres != null && !manager.DirectCoinbasePayoutEnabled));
+
+    private protected override Sv2Listener.SessionHandler StandardChannelHandler =>
+        (connection, setup, peer, ct) => new BitcoinSv2Session(manager, connection,
+            peer.ToString(), AdmitStandardShareAsync).RunAsync(setup, ct);
+
+    private Task AdmitStandardShareAsync(Share share, Func<Task> acknowledge)
+    {
+        share.SessionId = WorkerSessionTracker.GetOrCreateSessionId(poolConfig.Id, share.Miner,
+            share.Worker, share.IpAddress, clock.Now);
+        return PublishShareAndAcknowledgeAsync(share, acknowledge, onAdmitted: () =>
+        {
+            if(share.IsBlockCandidate)
+                poolStats.LastPoolBlockTime = clock.Now;
+        });
+    }
 
     internal static bool AllowsSv2Listener(NBitcoin.Network network, PoolConfig config, BitcoinTemplate template) =>
         network == NBitcoin.Network.RegTest && BitcoinJob.IsCanonicalBitcoin(config, template) &&

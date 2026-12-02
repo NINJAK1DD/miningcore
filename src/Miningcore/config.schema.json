@@ -401,6 +401,9 @@
             "string",
             "null"
           ]
+        },
+        "standardChannels": {
+          "type": "boolean"
         }
       }
     },
