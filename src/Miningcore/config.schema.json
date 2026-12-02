@@ -371,6 +371,39 @@
         }
       }
     },
+    "ExperimentalSv2Config": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "authorityPublicKey": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "certificateFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "port": {
+          "type": "integer"
+        },
+        "serverKeyFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
     "NicehashClusterConfig": {
       "type": [
         "object",
@@ -461,6 +494,9 @@
             "boolean",
             "null"
           ]
+        },
+        "experimentalSv2": {
+          "$ref": "#/definitions/ExperimentalSv2Config"
         },
         "id": {
           "type": "string"

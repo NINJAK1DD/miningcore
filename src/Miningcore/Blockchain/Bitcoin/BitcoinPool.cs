@@ -43,6 +43,13 @@ public class BitcoinPool : PoolBase
     }
 
     protected BitcoinJobManager manager;
+    protected override bool SupportsExperimentalSv2 => AllowsSv2Listener(manager.Network, poolConfig, coin);
+
+    internal static bool AllowsSv2Listener(NBitcoin.Network network, PoolConfig config, BitcoinTemplate template) =>
+        network == NBitcoin.Network.RegTest && BitcoinJob.IsCanonicalBitcoin(config, template) &&
+        Configuration.MergedMiningConfigLoader.GetNormalizedConfig(config)?.Enabled != true &&
+        template.HeaderHasherValue is Crypto.Hashing.Algorithms.Sha256D;
+
     private async Task NotifyAssignedDifficultyAsync(StratumConnection connection)
     {
         var context = connection.ContextAs<BitcoinWorkerContext>();

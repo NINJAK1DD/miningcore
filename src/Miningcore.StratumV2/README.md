@@ -1,6 +1,6 @@
 # Miningcore SV2 transport
 
-This experimental source preview contains the offline signing utility, authenticated frame codec, supervised worker and managed socket adapter for Bitcoin SHA-256d. The developer test explicitly opts in through an environment variable and uses loopback. The current qualified credential platform is Linux. The Miningcore pool does not yet expose these routines through a listener.
+Miningcore can start an experimental Noise listener on IPv4 loopback for a Linux Bitcoin SHA-256d regtest pool. The listener authenticates the server and returns an encrypted `SetupConnection.Error` with `unsupported-protocol` before closing. Mining channels, shares and payouts require later phases of issue #190.
 
 The [standalone identity crate](server-identity/README.md) records the exact upstream APIs, custody guarantees, licensing and tests. The [architecture and capability matrix](../../docs/stratum-v2-design.md) tracks the rest of issue #190.
 
@@ -44,7 +44,34 @@ The child exposes only inherited stdin/stdout. The host checks a fixed protocol 
 
 An open operation carries the 64-byte initiator act. Subsequent requests carry an encrypted 22-byte header, one payload chunk, an outbound frame, or a close. The child authenticates the header, applies per-message size and aggregate limits, then returns the exact size of the next authenticated chunk or a complete frame. A session is retired on authentication failure. The child caps sessions at 256, incomplete payload reservations at 16 MiB, and individual plaintext frames at 256 KiB. Parent socket reads have an idle deadline and an absolute in-progress frame deadline. Ciphertext writes are serialized per peer. The child has no wallet, database connection, channel-credit API or share-success policy.
 
-The managed test starts and owns a single process generation. Runtime listener reservation, production supervision and cluster-wide limits, channel authorization, mining jobs and settlement remain open. No installer or runtime image enables this experimental path. Independent human approval, fuzzing, sustained-load and multi-day soak qualification remain outstanding.
+The host reserves the SV2 socket in the same cluster-wide transaction as the V1 sockets. After the job manager identifies the network, it starts one private worker and verifies its readiness before activating the pool sockets and announcing the pool online. An invalid configuration rolls back startup. The listener applies the pool's address and rate limits and bans. Up to 16 peers per pool and 32 per process may perform the handshake and setup concurrently. Both stages have five-second deadlines. On helper loss, the owner closes the SV2 socket and drains its peers. V1 continues serving. Restart the host to create a fresh helper generation. Host shutdown closes both listeners and reaps the helper. Normal exclusive-bind retry policy applies during restart.
+
+## Enable the regtest listener
+
+Build the locked workspace on Linux as described above. Install only `miningcore-sv2-transport` beside `Miningcore.dll` in an application directory writable only by the deploying administrator. Give the service account read access to its separately provisioned credentials. Add the following object to the enabled Bitcoin pool in its private JSON config. Substitute your protected file paths, available port and offline authority's public pin.
+
+```json
+"experimentalSv2": {
+  "enabled": true,
+  "port": 3346,
+  "serverKeyFile": "/var/lib/miningcore/sv2/server.key",
+  "certificateFile": "/var/lib/miningcore/sv2/server.cert",
+  "authorityPublicKey": "REPLACE_WITH_BASE58CHECK_AUTHORITY_PUBLIC_KEY"
+}
+```
+
+Omitting the object or setting `enabled` to false requires no helper or credential files. Internal Stratum must be enabled. Existing V1 ports may coexist or the `ports` dictionary may be empty for an SV2-only lab. The listener binds to `127.0.0.1`. Its binary protocol has its own port. The canonical Bitcoin SHA-256d template, the node-reported regtest network and disabled merged mining are checked at startup. Remove the object and restart to disable it. Production rollout remains gated on mining and accounting qualification, independent human approval, fuzzing, load and multi-day soak evidence.
+
+### Reproduce the host lifecycle test
+
+Run from the [documented Ubuntu lab](../../scripts/test-lab/README.md) with its private .NET SDK on PATH. First run the build and managed interoperability commands above. Keep `MININGCORE_TEST_SV2_TOOLS` set to the absolute directory containing the locked tools.
+
+```bash
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/sv2-listener.py \
+  src/Miningcore/bin/Debug/net10.0 "$MININGCORE_TEST_SV2_TOOLS"
+```
+
+The fixture starts the actual Miningcore application, a disposable Bitcoin Core 31.1 node with 101 regtest blocks, and an isolated PostgreSQL database. It tests default-disabled startup without the helper, collision and invalid-credential rollback, V1 subscription, wrong and correct authority verification, encrypted setup rejection, shutdown with a partial handshake, child reaping, same-port restart and continued V1 service after the helper exits.
 
 ## Live rotation and health
 

@@ -18,6 +18,7 @@ using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Stratum;
+using Miningcore.Stratum.V2;
 using Miningcore.Time;
 using Miningcore.Util;
 using Miningcore.VarDiff;
@@ -79,6 +80,7 @@ public abstract class PoolBase : StratumServer,
     internal TimeProvider VarDiffTimeProvider { get; set; } = TimeProvider.System;
 
     protected abstract Task SetupJobManager(CancellationToken ct);
+    protected virtual bool SupportsExperimentalSv2 => false;
     protected virtual void NotifyPoolOnline()
     {
         LogPoolInfo();
@@ -544,14 +546,14 @@ public abstract class PoolBase : StratumServer,
     }
 
     private async Task RunStratum(CancellationToken ct,
-        StratumListenerReservation[] listeners)
+        StratumListenerReservation[] listeners, Sv2TransportProcess sv2)
     {
         var varDiffEnabled = listeners.Any(x =>
-            x.Endpoint.PoolEndpoint.VarDiff != null);
+            x.Endpoint.PoolEndpoint?.VarDiff != null);
 
         var tasks = new List<Task>
         {
-            base.RunAsync(ct, listeners)
+            RunListenersAsync(ct, sv2, listeners)
         };
 
         if(varDiffEnabled)
@@ -643,6 +645,9 @@ Pool Fee:               {(poolConfig.RewardRecipients?.Any() == true ? poolConfi
             await SetupJobManager(ct);
             await InitStatsAsync(ct);
 
+            await using var worker = await StartExperimentalSv2Async(listeners, ct);
+            using var stopWorker = worker == null ? default : ct.Register(worker.Stop);
+            ct.ThrowIfCancellationRequested();
             if(listeners != null)
             {
                 foreach(var listener in listeners)
@@ -652,7 +657,7 @@ Pool Fee:               {(poolConfig.RewardRecipients?.Any() == true ? poolConfi
             NotifyPoolOnline();
 
             if(poolConfig.EnableInternalStratum == true)
-                await RunStratum(ct, listeners);
+                await RunStratum(ct, listeners, worker);
             else
                 await WaitForShutdownAsync(ct);
         }
@@ -685,6 +690,24 @@ Pool Fee:               {(poolConfig.RewardRecipients?.Any() == true ? poolConfi
 
             disposables.Dispose();
             logger.Info(() => "Pool Offline");
+        }
+    }
+
+    private async Task<Sv2TransportProcess> StartExperimentalSv2Async(StratumListenerReservation[] listeners, CancellationToken ct)
+    {
+        if(poolConfig.ExperimentalSv2 is not { Enabled: true } config)
+            return null;
+        if(!OperatingSystem.IsLinux() || !SupportsExperimentalSv2 || listeners?.Count(x => x.Endpoint.IsSv2) != 1)
+            throw new TrustedPoolStartupException("Experimental SV2 requires a reserved Linux Bitcoin SHA-256d regtest listener", poolConfig.Id);
+        try
+        {
+            return await Sv2TransportProcess.StartAsync(Path.Combine(AppContext.BaseDirectory, "miningcore-sv2-transport"),
+                config.ServerKeyFile, config.CertificateFile, config.AuthorityPublicKey, ct);
+        }
+        catch(Exception ex) when(!ct.IsCancellationRequested && ex is IOException or OperationCanceledException or
+            InvalidDataException or System.ComponentModel.Win32Exception or UnauthorizedAccessException or ArgumentException)
+        {
+            throw new TrustedPoolStartupException("Experimental SV2 startup failed. Check the installed helper, protected key, certificate, authority pin and clock.", poolConfig.Id);
         }
     }
 

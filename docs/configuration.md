@@ -251,7 +251,10 @@ then follow the dedicated [share-relay guide](share-relays.md).
 ## Pool basics
 
 Every enabled pool needs a unique `id`, a matching entry from `coins.json`, a pool wallet `address`,
-one or more daemon RPC endpoints and at least one Stratum port in `ports`.
+one or more daemon RPC endpoints and a `ports` dictionary for V1 listeners. An internal
+Stratum pool normally requires at least one V1 port. A Linux Bitcoin regtest pool can
+also opt into a loopback-only SV2 transport listener or use it alone with an empty
+`ports` dictionary. See the [experimental SV2 listener guide](../src/Miningcore.StratumV2/README.md#enable-the-regtest-listener).
 
 For the newer Scrypt definitions, consult the
 [source and compatibility record](scrypt-coin-definitions.md). A definition records a reviewed

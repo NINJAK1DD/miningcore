@@ -3,6 +3,9 @@
 For the pinned Bitcoin Stratum V2 reference test, including the authenticated setup fixture,
 external CPU miner and regtest coinbase assertions, see the [SV2 design and lab commands](../../docs/stratum-v2-design.md).
 
+For the opt-in Miningcore listener, the [host lifecycle test](../../src/Miningcore.StratumV2/README.md#reproduce-the-host-lifecycle-test)
+starts the actual pool and checks rollback, coexistence with V1, helper loss and same-port restart.
+
 Keep these reproducibility tools in source control and source archives, not in production
 binary packages or runtime images. Release CI runs
 `scripts/release/verify-production-contents.py` against both Ubuntu archives and every

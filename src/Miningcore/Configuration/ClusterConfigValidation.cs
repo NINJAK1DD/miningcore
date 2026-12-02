@@ -224,6 +224,20 @@ public class PoolConfigValidator : AbstractValidator<PoolConfig>
             .SetValidator(new StratumAdmissionConfigValidator())
             .When(x => ShouldValidateStratumListeners(x) && x.ConnectionAdmission != null);
 
+        When(x => !recoveryMode && x.Enabled && x.ExperimentalSv2?.Enabled == true, () =>
+        {
+            RuleFor(x => x.EnableInternalStratum).Equal(true)
+                .WithMessage("Experimental SV2 requires internal Stratum");
+            RuleFor(x => x.Coin).Equal("bitcoin")
+                .WithMessage("Experimental SV2 requires Bitcoin regtest");
+            RuleFor(x => x.ExperimentalSv2.Port).InclusiveBetween(1, ushort.MaxValue);
+            RuleFor(x => x.ExperimentalSv2.ServerKeyFile).Must(path => !string.IsNullOrWhiteSpace(path) && Path.IsPathFullyQualified(path))
+                .WithMessage("Experimental SV2 requires an absolute server key path");
+            RuleFor(x => x.ExperimentalSv2.CertificateFile).Must(path => !string.IsNullOrWhiteSpace(path) && Path.IsPathFullyQualified(path))
+                .WithMessage("Experimental SV2 requires an absolute certificate path");
+            RuleFor(x => x.ExperimentalSv2.AuthorityPublicKey).NotEmpty().MaximumLength(64);
+        });
+
         RuleFor(j => j.Id)
             .NotNull()
             .NotEmpty()
@@ -240,7 +254,7 @@ public class PoolConfigValidator : AbstractValidator<PoolConfig>
 
         RuleFor(j => j.Ports)
             .NotNull()
-            .NotEmpty()
+            .Must((pool, ports) => pool.ExperimentalSv2?.Enabled == true || ports?.Count > 0)
             .When(ShouldValidateStratumListeners)
             .WithMessage("Pool: Stratum port config missing or empty");
 
@@ -500,10 +514,9 @@ public class ClusterConfigValidator : AbstractValidator<ClusterConfig>
         FindStratumListenerConflicts(
         IEnumerable<PoolConfig> pools)
     {
-        var bindings = (pools ?? Enumerable.Empty<PoolConfig>())
-            .Where(pool => pool != null && pool.Enabled &&
-                pool.EnableInternalStratum == true &&
-                pool.Ports?.Any() == true)
+        var selected = (pools ?? Enumerable.Empty<PoolConfig>())
+            .Where(pool => pool?.Enabled == true && pool.EnableInternalStratum == true).ToArray();
+        var bindings = selected.Where(pool => pool.Ports != null)
             .SelectMany(pool => pool.Ports.Select(entry =>
                 (Pool: pool, Port: entry.Key, Endpoint: entry.Value)))
             .Select(item =>
@@ -520,6 +533,8 @@ public class ClusterConfigValidator : AbstractValidator<ClusterConfig>
             // PoolConfigValidator. The conflict scan must never replace that
             // diagnostic with an exception or invent a default listener.
             .Where(binding => binding != null)
+            .Concat(selected.Where(pool => pool.ExperimentalSv2?.Enabled == true)
+                .Select(pool => new StratumListenerBinding(pool.Id, pool.ExperimentalSv2.Port, IPAddress.Loopback)))
             .ToArray();
         var conflicts = new List<StratumListenerConflict>();
 

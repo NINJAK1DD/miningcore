@@ -316,6 +316,13 @@ internal sealed class StratumListenerReservationCoordinator
                     new IPEndPoint(address, port), poolEndpoint));
             }
 
+            if(pool.ExperimentalSv2 is { Enabled: true } sv2)
+            {
+                if(sv2.Port is < 1 or > ushort.MaxValue)
+                    throw new PoolStartupException("Invalid experimental SV2 port", pool.Id);
+                endpoints.Add(new StratumEndpoint(new IPEndPoint(IPAddress.Loopback, sv2.Port), null) { IsSv2 = true });
+            }
+
             plans.Add(new PoolListenerPlan(pool.Id, endpoints.ToArray()));
         }
 
