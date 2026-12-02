@@ -19,7 +19,7 @@ on:
   push:
     branches: [ master, dev, ravencoin-rollback ]
   pull_request:
-    branches: [ master, dev, ravencoin-rollback ]
+    branches: [ master, dev, ravencoin-rollback, feat/stratum-v2, 'feat/stratum-v2-*' ]
 
 # Advance this published servicing SDK in all three workflows together.
 env:
