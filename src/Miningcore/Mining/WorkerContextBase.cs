@@ -60,7 +60,8 @@ public class WorkerContextBase
     }
     public DateTime Created { get; set; }
     public DateTime LastActivity { get; set; }
-    public bool IsAuthorized { get; set; }
+    private volatile bool isAuthorized;
+    public bool IsAuthorized { get => isAuthorized; set => isAuthorized = value; }
     public bool IsSubscribed { get; set; }
 
     /// <summary>

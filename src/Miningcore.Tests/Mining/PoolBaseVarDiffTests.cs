@@ -418,6 +418,94 @@ public class PoolBaseVarDiffTests
     }
 
     [Fact]
+    public async Task RegisteredSocket_IsInvisibleToWorkerPassesUntilInitializedAndAuthorized()
+    {
+        var established = Signal();
+        await using var worker = new Fixture(onRequest: _ => { established.TrySetResult(); return Task.CompletedTask; });
+        await worker.SendRequestAsync();
+        await established.Task.WaitAsync(Timeout);
+        var pool = worker.Pool;
+        worker.Connection.Context.IsAuthorized = true;
+        using var logs = new LogFactory();
+        var target = pool.CaptureSweepLogs(logs);
+        using var stop = new CancellationTokenSource();
+        using var resume = new ManualResetEventSlim();
+        var initializing = Signal();
+        var initialized = Signal();
+        var allowAuthorization = Signal();
+        var authorized = Signal();
+        pool.AtCandidateSetup = () =>
+        {
+            initializing.TrySetResult();
+            if(!resume.Wait(Timeout))
+                throw new TimeoutException("Test did not release worker initialization");
+            return true;
+        };
+        pool.RequestHandler = async c =>
+        {
+            initialized.TrySetResult();
+            await allowAuthorization.Task.WaitAsync(Timeout);
+            c.Context.IsAuthorized = true;
+            authorized.TrySetResult();
+        };
+        var socket = StratumServer.CreateBoundSocket(new IPEndPoint(IPAddress.Loopback, 0));
+        var endpoint = (IPEndPoint) socket.LocalEndPoint;
+        var port = pool.Config.Ports.Values.Single();
+        pool.Config.Ports.Add(endpoint.Port, port);
+        using var listener = new StratumListenerReservation(pool.Config.Id, new StratumEndpoint(endpoint, port), socket);
+        listener.Activate();
+        var lifetime = pool.RunAsync(stop.Token, listener);
+        using var peer = new TcpClient(AddressFamily.InterNetwork);
+        StratumConnection starting = null;
+        try
+        {
+            await peer.ConnectAsync(endpoint).WaitAsync(Timeout);
+            await initializing.Task.WaitAsync(Timeout);
+            starting = pool.OtherThan(worker.Connection);
+            Assert.Null(starting.Context); // Even the initial difficulty policies are not yet installed.
+            Assert.Equal(0, pool.TrackedConnectionTaskCount);
+            Assert.Equal((1, 1), pool.ConnectionAdmission.Snapshot);
+            var jobs = new ConcurrentBag<StratumConnection>();
+            var assignments = new ConcurrentBag<StratumConnection>();
+            pool.EnteringAssignment = assignments.Add;
+            await pool.Broadcast(c => { jobs.Add(c); return Task.CompletedTask; }).WaitAsync(Timeout);
+            Assert.Same(worker.Connection, Assert.Single(jobs));
+            assignments.Clear();
+            await pool.RunIdleVarDiffPassAsync(stop.Token).WaitAsync(Timeout);
+            Assert.Same(worker.Connection, Assert.Single(assignments));
+            Assert.False(starting.IsDisconnectRequested);
+            resume.Set();
+            await peer.GetStream().WriteAsync("{\"id\":1,\"method\":\"mining.authorize\",\"params\":[]}\n"u8.ToArray());
+            await initialized.Task.WaitAsync(Timeout);
+            Assert.False(starting.Context.IsAuthorized);
+            jobs.Clear();
+            await pool.Broadcast(c => { jobs.Add(c); return Task.CompletedTask; }).WaitAsync(Timeout);
+            Assert.Same(worker.Connection, Assert.Single(jobs));
+            assignments.Clear();
+            await pool.RunIdleVarDiffPassAsync(stop.Token).WaitAsync(Timeout);
+            Assert.Same(worker.Connection, Assert.Single(assignments));
+            Assert.False(starting.IsDisconnectRequested);
+            allowAuthorization.TrySetResult();
+            await authorized.Task.WaitAsync(Timeout);
+            jobs.Clear();
+            await pool.Broadcast(c => { jobs.Add(c); return Task.CompletedTask; }).WaitAsync(Timeout);
+            Assert.Contains(starting, jobs);
+            Assert.Contains(worker.Connection, jobs);
+        }
+        finally
+        {
+            resume.Set();
+            allowAuthorization.TrySetResult();
+            stop.Cancel();
+            await lifetime.WaitAsync(Timeout);
+        }
+        Assert.False(pool.IsRegistered(starting));
+        Assert.Equal(0, pool.TrackedConnectionTaskCount);
+        Assert.True(SpinWait.SpinUntil(() => pool.ConnectionAdmission.Snapshot == (0, 0), Timeout));
+        Assert.DoesNotContain(target.Logs, line => line.StartsWith("Error|", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task IdleJobBroadcasts_ClaimOneEvictionBeforeEnteringAssignment()
     {
         var now = Fixture.StartTime;
@@ -791,6 +879,10 @@ public class PoolBaseVarDiffTests
         private readonly bool deferred;
         internal Func<Task> BeforePublication;
         internal Action AssignmentWaiting;
+        internal Func<bool> AtCandidateSetup;
+        internal Func<StratumConnection, Task> RequestHandler;
+        internal StratumConnection OtherThan(StratumConnection established) => connections.Values.Single(c => c != established);
+        protected override bool UsesCandidateDifficultyPolicy => AtCandidateSetup?.Invoke() ?? false;
         internal List<double> Notifications { get; } = new();
 
         internal TestPool(IComponentContext ctx, IMasterClock clock, RecyclableMemoryStreamManager streams,
@@ -860,7 +952,7 @@ public class PoolBaseVarDiffTests
             (WorkerContextBase) Activator.CreateInstance(typeof(WorkerContextBase).Assembly.GetType(family));
         protected override Task SetupJobManager(CancellationToken ct) => Task.CompletedTask;
         protected override Task OnRequestAsync(StratumConnection connection, Timestamped<JsonRpcRequest> request,
-            CancellationToken ct) => Task.CompletedTask;
+            CancellationToken ct) => RequestHandler?.Invoke(connection) ?? Task.CompletedTask;
         public override double HashrateFromShares(double shares, double interval) => 0;
     }
 }

@@ -509,10 +509,11 @@ public partial class StratumDiagnosticTests
     }
 
     [Theory]
-    [InlineData(true, false)]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    public async Task Tcp_BitcoinAuthorization_UsesProductionHandlerWithoutLoggingIdentity(bool authorized, bool ban)
+    [InlineData(true, false, false)]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public async Task Tcp_BitcoinAuthorization_UsesProductionHandlerWithoutLoggingIdentity(bool authorized, bool ban, bool previouslyAuthorized)
     {
         using var logs = new Capture();
         var builder = new ContainerBuilder();
@@ -524,6 +525,12 @@ public partial class StratumDiagnosticTests
         var pool = new AuthorizationPool(container, logs.Logger, cache, authorized, ban);
         var worker = new BitcoinWorkerContext { UserAgent = Hostile };
         worker.Init(1, null, new StandardClock());
+        if(previouslyAuthorized)
+        {
+            worker.Miner = "previous-miner";
+            worker.Worker = "previous-worker";
+            worker.IsAuthorized = true;
+        }
         var authorization = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         var server = new DiagnosticServer(container, Substitute.For<IMessageBus>(), logs.Logger)
         {
@@ -564,8 +571,8 @@ public partial class StratumDiagnosticTests
             Assert.Equal(0, server.Errors);
             Assert.Equal(1, server.Completions);
         }
-        Assert.Equal(Secret, worker.Miner);
-        Assert.Equal(Hostile.Trim(), worker.Worker);
+        Assert.Equal(authorized ? Secret : previouslyAuthorized ? "previous-miner" : null, worker.Miner);
+        Assert.Equal(authorized ? Hostile.Trim() : previouslyAuthorized ? "previous-worker" : null, worker.Worker);
         Assert.Equal(Hostile, pool.Password);
         Assert.Equal(0, worker.Stats.ValidShares);
         Assert.Equal(0, worker.Stats.InvalidShares);

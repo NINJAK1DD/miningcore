@@ -115,15 +115,17 @@ public abstract class PoolBase : StratumServer,
         var varDiff = poolConfig.EnableInternalStratum == true ? poolEndpoint.VarDiff : null;
 
         context.Init(poolEndpoint.Difficulty, varDiff, clock, VarDiffTimeProvider, poolEndpoint.DifficultyGraceSeconds);
-        connection.SetContext(context);
         if(UsesCandidateDifficultyPolicy)
         {
-            context.BeforeApplyPendingDifficulty = () => EnforceCandidateDifficultyCeiling(connection);
-            context.AfterApplyPendingDifficulty = () => WarnAboveCandidateTarget(connection);
+            context.BeforeApplyPendingDifficulty = () => EnforceCandidateDifficultyCeiling(connection, context);
+            context.AfterApplyPendingDifficulty = () => WarnAboveCandidateTarget(connection, context, CandidateAssignmentLimit);
             // Establish the endpoint seed before exposing the connection. Bitcoin
             // and BLAKE2b retain their separate, existing assignment policies.
             context.ApplyPendingDifficulty();
         }
+
+        // The socket is already registered for shutdown. Publish worker state only after setup succeeds.
+        connection.SetContext(context);
 
         // StratumConnection bounds TLS, PROXY framing and the first complete request with
         // a relative startup deadline; partial bytes no longer defeat the silence check.
@@ -140,9 +142,8 @@ public abstract class PoolBase : StratumServer,
     private sealed class CandidateWarning { internal double? Difficulty; internal bool IncompatibleFloor; }
 
     // Runs under the existing assignment gate (or before OnConnect publication).
-    private void EnforceCandidateDifficultyCeiling(StratumConnection connection)
+    private void EnforceCandidateDifficultyCeiling(StratumConnection connection, WorkerContextBase context)
     {
-        var context = connection.Context;
         var limit = CandidateAssignmentLimit;
         var compatible = CandidateShareCredit.BoundAutomaticAssignment(context, limit);
         var state = candidateWarnings.GetValue(context, static _ => new());
@@ -155,15 +156,14 @@ public abstract class PoolBase : StratumServer,
             PublishTelemetry(TelemetryCategory.DifficultyAssignment, networkIncompatible ? "vardiff-floor-above-network" : "vardiff-floor-incompatible", TimeSpan.Zero);
         }
         state.IncompatibleFloor = !compatible;
-        WarnAboveCandidateTarget(connection, limit);
+        WarnAboveCandidateTarget(connection, context, limit);
     }
 
     protected void WarnAboveCandidateTarget(StratumConnection connection) =>
-        WarnAboveCandidateTarget(connection, CandidateAssignmentLimit);
+        WarnAboveCandidateTarget(connection, connection.Context, CandidateAssignmentLimit);
 
-    private void WarnAboveCandidateTarget(StratumConnection connection, double limit)
+    private void WarnAboveCandidateTarget(StratumConnection connection, WorkerContextBase context, double limit)
     {
-        var context = connection.Context;
         var state = candidateWarnings.GetValue(context, static _ => new());
         if(context.Difficulty <= limit || context.VarDiff != null && context.PendingDifficulty <= limit)
         {
@@ -218,10 +218,7 @@ public abstract class PoolBase : StratumServer,
             {
                 logger.Debug(() => "Vardiff Idle Update pass begins");
 
-                await Guard(() => ForEachMinerAsync(async (connection, _ct) =>
-                {
-                    await UpdateIdleVarDiffAsync(connection, _ct);
-                }, ct));
+                await Guard(() => RunIdleVarDiffPassAsync(ct));
 
                 logger.Debug(() => "Vardiff Idle Update pass ends");
             }
@@ -238,6 +235,9 @@ public abstract class PoolBase : StratumServer,
 
         return Task.CompletedTask;
     }
+
+    internal Task RunIdleVarDiffPassAsync(CancellationToken ct) =>
+        ForEachMinerAsync(UpdateIdleVarDiffAsync, ct);
 
     internal Task UpdateIdleVarDiffAsync(StratumConnection connection, CancellationToken ct) =>
         Guard(() => UpdateVarDiffAsync(connection, true, ct), ex =>
@@ -398,7 +398,7 @@ public abstract class PoolBase : StratumServer,
 
             try
             {
-                if(CanContinueSweep() && connection.Context.IsAuthorized)
+                if(CanContinueSweep() && connection.Context?.IsAuthorized == true)
                 {
                     await SuspiciousMinerEffortCheck(connection, _ct);
                     // The effort lookup may have yielded during cancellation or transport drain.

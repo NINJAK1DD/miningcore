@@ -7,6 +7,12 @@ work. Already admitted connections keep their jobs and submission/accounting pat
 This complements the [BLAKE2b difficulty budget](bitcoin-blake2b.md); it does not
 replace that per-connection negotiation limit.
 
+An admitted socket counts toward the connection limit while its worker context is
+being initialized. The connection count is not an authorized-worker count: job
+broadcasts and idle VarDiff passes skip starting and unauthorized workers. Pool
+shutdown can still close those sockets. Unexpected setup or broadcast errors
+remain errors; they are not classified as idle-worker evictions.
+
 ## Policy and operator controls
 
 `pools[].connectionAdmission` is optional. Omitting it, or individual properties,

@@ -487,6 +487,8 @@ public abstract class StratumServer
 
             RegisterConnection(connection);
             registered = true;
+            // Lifecycle visibility precedes OnConnect so pool shutdown can find this socket.
+            // Worker sweeps separately require a published, authorized context.
             OnConnect(connection, port.IPEndPoint);
 
             var dispatch = connection.DispatchAsync(socket, ct, port,
@@ -627,7 +629,16 @@ public abstract class StratumServer
                 $"Connection id {connection.ConnectionId} is already registered");
         }
 
-        PublishTelemetry(TelemetryCategory.Connections, TimeSpan.Zero, true, connections.Count);
+        try
+        {
+            PublishTelemetry(TelemetryCategory.Connections, TimeSpan.Zero, true, connections.Count);
+        }
+        catch
+        {
+            // AcceptConnection has not taken ownership of this registration until we return.
+            connections.TryRemove(new KeyValuePair<string, StratumConnection>(connection.ConnectionId, connection));
+            throw;
+        }
     }
 
     // Default behavior stays process-wide. A pool may override only when it has

@@ -47,6 +47,9 @@ public class BeamPool : PoolBase
     private BeamPoolConfigExtra extraPoolConfig;
     private BeamCoinTemplate coin;
     
+    internal virtual Task<bool> ValidateLoginAddressAsync(string address, CancellationToken ct) =>
+        manager.ValidateAddressAsync(address, ct);
+
     private async Task OnLoginAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         // Beam stratum API: https://github.com/BeamMW/beam/wiki/Beam-mining-protocol-API-(Stratum)
@@ -68,11 +71,7 @@ public class BeamPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that workerName is an address
-        context.IsAuthorized = await manager.ValidateAddressAsync(minerName, ct);
-        context.Miner = minerName;
-        context.Worker = workerName;
-
-        if(context.IsAuthorized)
+        if(await ValidateLoginAddressAsync(minerName, ct))
         {
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
@@ -98,6 +97,8 @@ public class BeamPool : PoolBase
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
+                context.Miner = minerName;
+                context.Worker = workerName;
                 // Static diff
                 if(staticDiff.HasValue &&
                    (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
@@ -141,6 +142,9 @@ public class BeamPool : PoolBase
 
                 // respond
                 await connection.NotifyAsync(jobResponse);
+                // Only expose the new session to sweeps after its nonce prefix, login
+                // reply and first job are installed/queued, under the same assignment gate.
+                context.IsAuthorized = true;
             }
             catch(Exception ex)
             {
@@ -151,7 +155,8 @@ public class BeamPool : PoolBase
         }
 
         else
-        {   
+        {
+            context.IsAuthorized = false;
             // response
             var loginFailureResponse = new BeamLoginResponse {
                 Code = BeamConstants.BeamRpcLoginFailure,

@@ -116,7 +116,7 @@ public class StratumConnection
     private readonly Pipe receivePipe;
     private readonly ConcurrentQueue<(long End, ShareReceipt Receipt)> receiveStamps = new();
     private readonly BufferBlock<object> sendQueue;
-    private WorkerContextBase context;
+    private volatile WorkerContextBase context;
     private long responseSequence;
     private int disconnectRequested;
     private int transportStopping;

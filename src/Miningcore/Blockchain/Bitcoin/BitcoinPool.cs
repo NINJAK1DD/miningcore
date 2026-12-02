@@ -234,12 +234,11 @@ public class BitcoinPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that minerName is an address
-        context.IsAuthorized = await ValidateWorkerAsync(context, minerName, password, ct);
-        context.Miner = minerName;
-        context.Worker = workerName;
-
-        if(context.IsAuthorized)
+        if(await ValidateWorkerAsync(context, minerName, password, ct))
         {
+            context.Miner = minerName;
+            context.Worker = workerName;
+            context.IsAuthorized = true;
             // Nicehash's stupid validator insists on "error" property present
             // in successful responses which is a violation of the JSON-RPC spec
             // [Respect the goddamn standards Nicehack :(]
@@ -282,6 +281,7 @@ public class BitcoinPool : PoolBase
 
         else
         {
+            context.IsAuthorized = false;
             await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, context.IsAuthorized);
 
             if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
@@ -917,7 +917,8 @@ public class BitcoinPool : PoolBase
             {
                 try
                 {
-                    connection.ContextAs<BitcoinWorkerContext>().CloseJobs();
+                    // Fail-stop includes registered sockets that do not yet have worker jobs.
+                    connection.ContextAs<BitcoinWorkerContext>()?.CloseJobs();
                 }
                 catch(Exception invalidateError)
                 {
