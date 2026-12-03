@@ -797,6 +797,46 @@ public class BitcoinMinimumDifficultyTests : TestBase
         await wire.CheckNicehashPasswordHandshakeAsync(authorizeFirst, 2, "miner.worker", hintInitiallyApplicable: false);
     }
 
+    [Theory]
+    [InlineData(false, "miner")]
+    [InlineData(false, "worker")]
+    [InlineData(false, "neither")]
+    [InlineData(false, "new-hint")]
+    [InlineData(true, "miner")]
+    [InlineData(true, "worker")]
+    [InlineData(true, "neither")]
+    [InlineData(true, "new-hint")]
+    public async Task PreSubscriptionPasswordBelongsOnlyToTheValidatedBitcoinIdentity(bool direct, string change)
+    {
+        var (config, manager, clock, bus) = Fixture(false, direct);
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
+            canonical: true, difficulty: 128);
+        wire.NicehashLookup = _ => Task.FromResult<double?>(16);
+        var first = new KeyId(new byte[20]).GetAddress(Network.RegTest).ToString();
+        var second = change == "miner"
+            ? new KeyId(Enumerable.Repeat((byte) 1, 20).ToArray()).GetAddress(Network.RegTest).ToString() : first;
+        var rig = change is "worker" or "new-hint" ? "second" : "first";
+        await wire.SendRequestAsync("mining.authorize", first + ".first", "d=64");
+        Assert.True((await wire.ReadAsync())["result"].Value<bool>());
+        await wire.SendRequestAsync("mining.authorize", second + "." + rig, change == "new-hint" ? "d=32" : "x");
+        Assert.True((await wire.ReadAsync())["result"].Value<bool>());
+        await wire.SendRequestAsync("mining.subscribe", "NiceHash/1.0");
+        Assert.IsType<JArray>((await wire.ReadAsync())["result"]);
+        var expected = change == "neither" ? 64d : change == "new-hint" ? 32d : 16d;
+        var notify = await Assignment(wire, expected);
+        var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        var job = worker.GetJob(notify["params"][0].Value<string>());
+        Assert.NotNull(job);
+        Assert.Equal(second, worker.Miner);
+        Assert.Equal(rig, worker.Worker);
+        if(direct) Assert.Equal(second, job.DirectPayoutAddress);
+        Assert.Equal(expected, worker.Difficulty);
+        Assert.Equal(1, wire.JobsCreated);
+        worker.SetDifficulty(128);
+        Assert.Equal(expected, worker.ValidateShareDifficulty(expected, false, job));
+        await Fence(wire);
+    }
+
     [Fact]
     public async Task NewerDeviceNegotiationSupersedesPasswordBeforeNicehashSubscription()
     {

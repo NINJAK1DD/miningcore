@@ -391,14 +391,27 @@ public class PoolFamilyAssignmentTests : TestBase
     {
         await using var fixture = await Fixture.Create(this, "Equihash");
         fixture.UseWire();
-        var worker = fixture.Connection.Context;
-        // Leave one token. A valid target consumes it and publishes mining.set_target.
+        var worker = fixture.Connection.ContextAs<EquihashWorkerContext>();
+        await fixture.Broadcast();
+        await fixture.Flush();
+        var firstId = fixture.Messages.Single(m => (string)m["method"] == BitcoinStratumMethods.MiningNotify)["params"][0].Value<string>();
+        var first = worker.GetJob(firstId);
+        Assert.NotNull(first);
+        var initial = worker.Difficulty;
+        var start = fixture.Messages.Count;
+        // Same template throughout: a suggestion must give the miner usable replacement work.
         var budget = worker.DifficultyRequests;
         for(var i = 1; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
             Assert.Equal(Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Admission.Allowed, budget.TryAcquire());
         await fixture.DeviceRequest(55, 10);
         Assert.Equal(55d, worker.Difficulty);
-        Assert.Single(fixture.Messages.Where(m => m["method"]?.Value<string>() == EquihashStratumMethods.SetTarget));
+        var pair = fixture.Messages.Skip(start).Where(m => (string)m["method"] != "test.assignment.fence").ToArray();
+        Assert.Equal(new[] { EquihashStratumMethods.SetTarget, BitcoinStratumMethods.MiningNotify }, pair.Select(m => (string)m["method"]));
+        Blockchain.WireTargetTests.AssertTarget(EquihashConstants.ZCashDiff1b, 55, (string)pair[0]["params"][0]);
+        var nextId = pair[1]["params"][0].Value<string>();
+        Assert.NotEqual(firstId, nextId);
+        var replacement = worker.GetJob(nextId);
+        Assert.NotNull(replacement);
         var before = fixture.Messages.Count;
 
         await worker.AssignmentGate.WaitAsync();
@@ -413,6 +426,9 @@ public class PoolFamilyAssignmentTests : TestBase
             Assert.False(fixture.Connection.IsDisconnectRequested);
         }
         finally { worker.AssignmentGate.Release(); }
+        fixture.Time.Timestamp += TimeSpan.FromMinutes(2).Ticks;
+        Assert.False(worker.TryValidateShareDifficulty(initial, false, first, out _));
+        Assert.Equal(55d, worker.ValidateShareDifficulty(55, false, replacement));
     }
 
     private async Task Race(string family, bool idleOwnsGate)
@@ -1408,8 +1424,10 @@ public class PoolFamilyAssignmentTests : TestBase
         if(family == "Progpow") return JobNotificationSnapshotTests.CreateProgpowJob("progpow");
         if(family is "Equihash" or "Xelis" or "Warthog" or "Ergo" or "Satoshicash")
         {
-            var job = JobNotificationSnapshotTests.CreateArrayJob(family.ToLowerInvariant()).Job;
+            var (_, wire, _, job) = JobNotificationSnapshotTests.CreateArrayJob(family.ToLowerInvariant());
             SetProperty(job, "JobId", "ready");
+            if(family == "Equihash")
+                wire[0] = "ready"; // Real templates initialize the cached notify and lookup ID together.
             return job;
         }
         if(family == "Ethereum") return new EthereumJob("ready", new EthereumBlockTemplate

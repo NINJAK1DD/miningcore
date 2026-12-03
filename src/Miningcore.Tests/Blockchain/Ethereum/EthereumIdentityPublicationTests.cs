@@ -33,6 +33,103 @@ namespace Miningcore.Tests.Blockchain.Ethereum;
 public class EthereumIdentityPublicationTests
 {
     [Theory]
+    [InlineData("eth")]
+    [InlineData("ctxc")]
+    public async Task DefaultConfigurationRefusesV1BeforeAdmissionOrWork(string prefix)
+    {
+        var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
+        using var ctx = CreateContainer();
+        var (pool, jobs, connection, worker) = CreateSession(ctx, Substitute.For<IMessageBus>(), clock, prefix, enableV1: false);
+        jobs.OnSnapshot = () => throw new InvalidOperationException("Disabled protocol selected work");
+        var address = "0x" + new string('A', 40);
+        var budget = worker.DifficultyRequests;
+        for(var i = 0; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
+            budget.TryAcquire();
+        foreach(var suffix in new[] { EthereumStratumMethods.SubmitLogin, EthereumStratumMethods.GetWork,
+                    EthereumStratumMethods.SubmitWork, EthereumStratumMethods.SubmitHashrate })
+        {
+            var method = prefix + suffix;
+            await pool.Request(connection, new Timestamped<JsonRpcRequest>(
+                new JsonRpcRequest(method, new[] { address + ".rig", "d=64" }, 7), clock.Now));
+            Assert.True(connection.TryReceiveQueuedMessage(out var reply));
+            var denial = Assert.IsType<JsonRpcResponse>(reply);
+            Assert.Equal(7, denial.Id);
+            Assert.Equal("Unsupported request " + method, denial.Error.Message);
+        }
+        await pool.Broadcast();
+        Assert.False(worker.IsAuthorized);
+        Assert.False(worker.IsSubscribed);
+        Assert.Equal(0, worker.ProtocolVersion);
+        Assert.Null(worker.ExtraNonce1);
+        Assert.Empty(worker.validJobs);
+        Assert.False(connection.TryReceiveQueuedMessage(out _));
+        Assert.False(connection.IsDisconnectRequested);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RejectedCrossProtocolLoginDoesNotRevokeEstablishedIdentity(bool v2)
+    {
+        var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
+        using var ctx = CreateContainer();
+        var (pool, _, connection, worker) = CreateSession(ctx, Substitute.For<IMessageBus>(), clock);
+        Task Request(string method, params string[] args) => pool.Request(connection,
+            new Timestamped<JsonRpcRequest>(new JsonRpcRequest(method, args, 1), clock.Now));
+        if(v2)
+            await Request(EthereumStratumMethods.Subscribe, "test-miner", EthereumConstants.EthereumStratumVersion);
+        var address = "0x" + new string('a', 40);
+        await Request(v2 ? EthereumStratumMethods.Authorize : "eth_submitLogin", address + ".rig");
+        Assert.True(worker.IsAuthorized && worker.IsSubscribed);
+        while(connection.TryReceiveQueuedMessage(out _)) { }
+        var nonce = worker.ExtraNonce1;
+        await Request(v2 ? "eth_submitLogin" : EthereumStratumMethods.Authorize, address + ".other");
+        Assert.True(connection.TryReceiveQueuedMessage(out var reply));
+        Assert.Equal("protocol mismatch", Assert.IsType<JsonRpcResponse>(reply).Error.Message);
+        Assert.False(connection.TryReceiveQueuedMessage(out _));
+        Assert.True(worker.IsAuthorized && worker.IsSubscribed);
+        Assert.Equal(v2 ? 2 : 1, worker.ProtocolVersion);
+        Assert.Equal("rig", worker.Worker);
+        Assert.Equal(nonce, worker.ExtraNonce1);
+        Assert.False(connection.IsDisconnectRequested);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RejectedV2SubscriptionPreservesV1PushAndPoll(bool wellFormed)
+    {
+        var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
+        using var ctx = CreateContainer();
+        var (pool, _, connection, worker) = CreateSession(ctx, Substitute.For<IMessageBus>(), clock);
+        Task Request(string method, int id, params string[] args) => pool.Request(connection,
+            new Timestamped<JsonRpcRequest>(new JsonRpcRequest(method, args, id), clock.Now));
+        await Request("eth_submitLogin", 1, "0x" + new string('A', 40) + ".rig");
+        Assert.True(connection.TryReceiveQueuedMessage(out var login));
+        Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(login).Result));
+        var nonce = worker.ExtraNonce1;
+        await Request(EthereumStratumMethods.Subscribe, 2, wellFormed
+            ? new[] { "other-agent", EthereumConstants.EthereumStratumVersion } : Array.Empty<string>());
+        Assert.True(connection.TryReceiveQueuedMessage(out var reply));
+        var error = Assert.IsType<JsonRpcResponse>(reply);
+        Assert.Equal(2, error.Id);
+        Assert.Equal((int) StratumError.MinusOne, error.Error.Code);
+        Assert.Equal(1, worker.ProtocolVersion);
+        Assert.True(worker.IsAuthorized && worker.IsSubscribed);
+        Assert.Equal(nonce, worker.ExtraNonce1);
+        await pool.Broadcast();
+        await Request("eth_getWork", 3);
+        Assert.True(connection.TryReceiveQueuedMessage(out var push));
+        Assert.True(connection.TryReceiveQueuedMessage(out var poll));
+        var pushed = Assert.IsType<JsonRpcResponse<object[]>>(push);
+        var polled = Assert.IsType<JsonRpcResponse<object[]>>(poll);
+        Assert.Equal(0, pushed.Id);
+        Assert.Equal(3, polled.Id);
+        Assert.True(JToken.DeepEquals(JToken.FromObject(pushed.Result), JToken.FromObject(polled.Result)));
+        Assert.False(connection.TryReceiveQueuedMessage(out _));
+    }
+
+    [Theory]
     [InlineData(1)]
     [InlineData(2)]
     public Task ValidatedIdentityPrecedesFirstWorkAndLoginKeepsItsProtocolShape(int version) =>
@@ -335,7 +432,8 @@ public class EthereumIdentityPublicationTests
     }
 
     private static (TestPool, TestManager, StratumConnection, EthereumWorkerContext) CreateSession(
-        IComponentContext ctx, IMessageBus bus, IMasterClock clock, string prefix = "eth", EthereumJob initialTemplate = null)
+        IComponentContext ctx, IMessageBus bus, IMasterClock clock, string prefix = "eth", EthereumJob initialTemplate = null,
+        bool enableV1 = true)
     {
         var streams = new RecyclableMemoryStreamManager();
         var nonce = Substitute.For<IExtraNonceProvider>();
@@ -347,7 +445,7 @@ public class EthereumIdentityPublicationTests
         coin.RpcMethodPrefix = prefix;
         coin.GetAlgorithmName().Returns("ethash");
         pool.Configure(new PoolConfig { Id = "ethereum-identity", Template = coin,
-            EnableAsicBoost = true, Extra = new Dictionary<string, object> { ["enableEthashStratumV1"] = true } },
+            EnableAsicBoost = true, Extra = enableV1 ? new Dictionary<string, object> { ["enableEthashStratumV1"] = true } : null },
             new ClusterConfig { Banning = new ClusterBanningConfig { BanOnLoginFailure = false } });
         var connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, "ethereum-identity", false);
         if(initialTemplate != null)

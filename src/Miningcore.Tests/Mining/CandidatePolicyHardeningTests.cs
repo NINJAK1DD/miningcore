@@ -36,6 +36,7 @@ public class CandidatePolicyHardeningTests
         worker.AuthorizeIdentity("miner", "second");
         worker.CompleteSubscriptionDifficulty(16);
         Assert.Equal(16d, worker.Difficulty);
+        Assert.True(worker.TryApplyPasswordDifficulty(64));
         worker.SetDifficulty(48, DifficultyOrigin.Device);
         Assert.False(worker.TryApplyPasswordDifficulty(24));
         worker.CompleteSubscriptionDifficulty(8);

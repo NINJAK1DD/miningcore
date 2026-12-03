@@ -485,10 +485,17 @@ public class EquihashPool : PoolBase
 
                     if(newDiff >= poolEndpoint.Difficulty)
                     {
+                        if(!CanCompleteWorkerRequest(connection))
+                            return;
                         context.EnqueueNewDifficulty(newDiff, DifficultyOrigin.Device);
-                        context.ApplyPendingDifficulty();
-
-                        await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
+                        // ZIP 301: set_target takes effect on the next job, not on outstanding work.
+                        if(context.IsAuthorized && context.IsSubscribed)
+                            await PublishJobAsync(connection, cleanJob: false, announceTarget: true);
+                        else
+                        {
+                            context.ApplyPendingDifficulty();
+                            await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
+                        }
                     }
 
                     else

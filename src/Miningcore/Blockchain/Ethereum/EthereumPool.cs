@@ -44,7 +44,7 @@ public class EthereumPool : PoolBase
 
     #region // Protocol V2 handlers - https://github.com/nicehash/Specifications/blob/master/EthereumStratum_NiceHash_v1.0.0.txt
 
-    private async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest)
+    private async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         var request = tsRequest.Value;
         var context = connection.ContextAs<EthereumWorkerContext>();
@@ -57,9 +57,20 @@ public class EthereumPool : PoolBase
         if(requestParams == null || requestParams.Length < 2 || requestParams.Any(string.IsNullOrEmpty))
             throw new StratumException(StratumError.MinusOne, "invalid request");
 
+        // Requests are serial per socket. Reject a protocol switch without touching the
+        // established session; commit a valid subscription atomically with respect to broadcasts.
+        if(context.ProtocolVersion == 1)
+            throw new StratumException(StratumError.MinusOne, "protocol mismatch");
+        await RunAssignmentAsync(connection, () => CommitSubscriptionAsync(connection, context, request, requestParams[0]), ct);
+    }
+
+    private async Task CommitSubscriptionAsync(StratumConnection connection, EthereumWorkerContext context, JsonRpcRequest request, string agent)
+    {
+        if(!CanCompleteWorkerRequest(connection))
+            return;
         manager.PrepareWorker(connection);
 
-        context.UserAgent = requestParams.FirstOrDefault()?.Trim();
+        context.UserAgent = agent.Trim();
 
         var data = new object[]
         {
@@ -86,6 +97,7 @@ public class EthereumPool : PoolBase
         await connection.RespondAsync(response);
 
         // setup worker context
+        context.ProtocolVersion = 2;
         context.IsSubscribed = true;
     }
 
@@ -487,11 +499,20 @@ public class EthereumPool : PoolBase
     protected override async Task OnRequestAsync(StratumConnection connection,
         Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
-        if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
+        var request = tsRequest.Value;
+        var prefix = coin?.RpcMethodPrefix ?? string.Empty;
+        if(extraPoolConfig?.EnableEthashStratumV1 != true && request.Method?.StartsWith(prefix, StringComparison.Ordinal) == true &&
+            request.Method.AsSpan(prefix.Length) is EthereumStratumMethods.SubmitLogin or EthereumStratumMethods.GetWork or
+                EthereumStratumMethods.SubmitWork or EthereumStratumMethods.SubmitHashrate)
+        {
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Info, "EthereumPool.OnRequestAsync");
+            await connection.RespondErrorAsync(StratumError.Other, $"Unsupported request {request.Method}", request.Id);
+            return;
+        }
+        if(!await AdmitDifficultyRequestAsync(connection, request))
             return;
 
         var responseSequence = connection.ResponseSequence;
-        var request = tsRequest.Value;
         var context = connection.ContextAs<EthereumWorkerContext>();
         var loginAttempt = false;
 
@@ -501,14 +522,12 @@ public class EthereumPool : PoolBase
             {
                 // V2/Nicehash Stratum Methods
                 case EthereumStratumMethods.Subscribe:
-                    context.ProtocolVersion = 2;    // lock in protocol version
-
-                    await OnSubscribeAsync(connection, tsRequest);
+                    await OnSubscribeAsync(connection, tsRequest, ct);
                     break;
 
                 case EthereumStratumMethods.Authorize:
-                    loginAttempt = true;
                     EnsureProtocolVersion(context, 2);
+                    loginAttempt = true;
 
                     await OnAuthorizeAsync(connection, tsRequest, ct);
                     break;
@@ -545,40 +564,22 @@ public class EthereumPool : PoolBase
                 // https://github.com/AndreaLanfranchi/EthereumStratum-2.0.0/issues/10#issuecomment-595053258
                 // Based on that critical fact, mining pool should be cautious of the risks of using a such deprecated and broken stratum protocol. Used it at your own risks.
                 case var _ when request.Method == coin.RpcMethodPrefix + EthereumStratumMethods.SubmitLogin:
+                    if(context.ProtocolVersion == 2)
+                        throw new StratumException(StratumError.MinusOne, "protocol mismatch");
                     loginAttempt = true;
                     await OnSubmitLoginAsync(connection, tsRequest, ct);
                     break;
 
                 case var _ when request.Method == coin.RpcMethodPrefix + EthereumStratumMethods.GetWork:
-                    if(!extraPoolConfig.EnableEthashStratumV1)
-                    {
-                        RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Info, "EthereumPool.OnRequestAsync");
-
-                        await connection.RespondErrorAsync(StratumError.Other, $"Unsupported request {request.Method}", request.Id);
-                    }
-                    else
-                    {
-                        EnsureProtocolVersion(context, 1);
-                        
-                        logger.Warn(() => $"Use of Ethash Stratum V1 method: {StratumDiagnostics.Method(request.Method)}");
-                        await OnGetWorkAsync(connection, tsRequest, ct);
-                    }
+                    EnsureProtocolVersion(context, 1);
+                    logger.Warn(() => $"Use of Ethash Stratum V1 method: {StratumDiagnostics.Method(request.Method)}");
+                    await OnGetWorkAsync(connection, tsRequest, ct);
                     break;
 
                 case var _ when request.Method == coin.RpcMethodPrefix + EthereumStratumMethods.SubmitWork:
-                    if(!extraPoolConfig.EnableEthashStratumV1)
-                    {
-                        RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Info, "EthereumPool.OnRequestAsync");
-
-                        await connection.RespondErrorAsync(StratumError.Other, $"Unsupported request {request.Method}", request.Id);
-                    }
-                    else
-                    {
-                        EnsureProtocolVersion(context, 1);
-                        
-                        logger.Warn(() => $"Use of Ethash Stratum V1 method: {StratumDiagnostics.Method(request.Method)}");
-                        await OnSubmitAsync(connection, tsRequest, ct, true);
-                    }
+                    EnsureProtocolVersion(context, 1);
+                    logger.Warn(() => $"Use of Ethash Stratum V1 method: {StratumDiagnostics.Method(request.Method)}");
+                    await OnSubmitAsync(connection, tsRequest, ct, true);
                     break;
 
                 case var _ when request.Method == coin.RpcMethodPrefix + EthereumStratumMethods.SubmitHashrate:

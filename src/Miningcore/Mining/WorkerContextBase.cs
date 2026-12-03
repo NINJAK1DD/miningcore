@@ -267,7 +267,10 @@ public class WorkerContextBase
             {
                 ExplicitDifficultyFloor = difficulty;
                 if(origin == DifficultyOrigin.Device)
+                {
+                    identityPasswordDifficulty = null;
                     deviceDifficultyFloor = difficulty;
+                }
             }
             if(difficulty == Difficulty)
                 return;

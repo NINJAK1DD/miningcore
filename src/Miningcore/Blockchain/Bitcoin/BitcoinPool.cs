@@ -266,7 +266,7 @@ public class BitcoinPool : PoolBase
                 if(!CanCompleteAuthorization(connection))
                     return;
                 var newlyAuthorized = !context.IsAuthorized;
-                if(newlyAuthorized)
+                if(newlyAuthorized || context.Miner != minerName || context.Worker != workerName)
                     context.PreSubscriptionPasswordDifficulty = null;
                 context.SessionId = WorkerSessionTracker.GetOrCreateSessionId(poolConfig.Id, minerName, workerName,
                     connection.RemoteEndpoint?.Address?.ToString(), DateTime.UtcNow);

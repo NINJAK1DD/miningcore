@@ -47,6 +47,14 @@ Handshake, Nexa, ProgPoW and Satoshicash keep an authorized worker's password
 difficulty when subscription republishes work. A lower NiceHash minimum can
 make a password below the port's VarDiff minimum applicable in either handshake order.
 Xelis applies the difficulty-request limit to the password, not the worker name.
+A Bitcoin password difficulty offered before subscription belongs to the validated
+miner and worker, including on direct-SOLO ports. Changing either identity drops
+the old hint; retrying the same identity preserves it. A newer device difficulty
+supersedes an older password hint when subscription negotiates a provider minimum.
+Equihash sends an accepted target change to an active miner immediately before
+replacement work at that target, without waiting for a daemon template refresh.
+Ethash V1 login and work require `enableEthashStratumV1`; reconnect to change
+protocol versions rather than switching an established connection in place.
 Beam sends unsigned packed difficulty; its minimum is 1. Check Beam port and
 VarDiff bounds before upgrading, especially if you configured values below 1.
 If the Beam port starts below its VarDiff minimum, the first job uses at least
