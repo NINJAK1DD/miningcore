@@ -127,7 +127,7 @@ public class JobNotificationSnapshotTests : TestBase
         }
     }
 
-    internal static ProgpowJob CreateProgpowJob(string family)
+    internal static ProgpowJob CreateProgpowJob(string family, uint height = 101, char parent = '0', string id = "progpow-snapshot")
     {
         ProgpowJob job = family switch
         {
@@ -141,17 +141,17 @@ public class JobNotificationSnapshotTests : TestBase
         var block = new BlockTemplate
         {
             Version = 0x20000000,
-            PreviousBlockhash = new string('0', 64),
+            PreviousBlockhash = new string(parent, 64),
             CoinbaseValue = 5_000_000_000,
             Target = "7" + new string('f', 63),
             CurTime = 1_700_000_000,
             Bits = "207fffff",
-            Height = 101,
+            Height = height,
             Transactions = Array.Empty<BitcoinBlockTransaction>(),
         };
         var hasher = Substitute.For<IProgpowCache>();
         hasher.SeedHash.Returns(new byte[32]);
-        job.Init(block, "progpow-snapshot", new PoolConfig
+        job.Init(block, id, new PoolConfig
         {
             Coin = "snapshot",
             Template = ModuleInitializer.CoinTemplates["ravencoin"],
@@ -338,6 +338,69 @@ public class JobNotificationSnapshotTests : TestBase
         Assert.NotSame(snapshot, updated);
         Assert.Equal(initialJson, JsonConvert.SerializeObject(snapshot));
         Assert.False(connection.TryReceiveQueuedMessage(out _));
+    }
+
+    [Fact]
+    public async Task ProgpowQueuedBroadcast_CleansNewHeightAndSameHeightReorgButNotSameTipRefresh()
+    {
+        var clock = MockMasterClock.FromTicks(DateTime.UtcNow.Ticks);
+        var streams = container.Resolve<RecyclableMemoryStreamManager>();
+        using var scope = container.BeginLifetimeScope(builder =>
+        {
+            builder.RegisterInstance(Substitute.For<Miningcore.Persistence.Repositories.IBlockRepository>());
+            builder.RegisterInstance(Substitute.For<IShareRepository>());
+        });
+        var manager = new ProgpowJobManager(scope, clock, Substitute.For<IMessageBus>(), Substitute.For<IExtraNonceProvider>());
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var pool = CreatePool("progpow", scope, clock, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), cache));
+        FindField(typeof(ProgpowPool), "manager").SetValue(pool, manager);
+        FindField(typeof(ProgpowPool), "coin").SetValue(pool, ModuleInitializer.CoinTemplates["ravencoin"]);
+        FindField(typeof(PoolBase), "poolConfig").SetValue(pool, new PoolConfig());
+        var worker = new ProgpowWorkerContext();
+        worker.Init(1, null, clock);
+        worker.ExtraNonce1 = "00000001";
+        worker.IsSubscribed = worker.IsAuthorized = true;
+        var connection = new StratumConnection(NLog.LogManager.GetCurrentClassLogger(), streams, clock, "queued-progpow", false) { IsAlive = true };
+        connection.SetContext(worker);
+        FindMethod(typeof(StratumServer), "RegisterConnection", typeof(StratumConnection)).Invoke(pool, new object[] { connection });
+
+        var current = FindField(typeof(ProgpowJobManager), "currentJob");
+        var fanout = FindMethod(typeof(ProgpowPool), "OnNewJobAsync", typeof(object));
+        var timeout = TimeSpan.FromSeconds(5);
+        var a = CreateProgpowJob("progpow");
+        var b = CreateProgpowJob("progpow", 102, '1', "new");
+        var refresh = CreateProgpowJob("progpow", 102, '1', "refresh");
+        var reorg = CreateProgpowJob("progpow", 102, '2', "reorg");
+        current.SetValue(manager, a);
+        await Issue(a.GetJobParams(true), a, true);
+        await Issue(a.GetJobParams(false), b, true);
+        await Issue(b.GetJobParams(true), refresh, false);
+        await Issue(refresh.GetJobParams(false), reorg, true);
+
+        async Task Issue(object notice, ProgpowJob selected, bool clean)
+        {
+            Assert.True(await worker.AssignmentGate.WaitAsync(timeout));
+            Task queued;
+            try
+            {
+                queued = (Task) fanout.Invoke(pool, new[] { notice });
+                Assert.False(queued.IsCompleted);
+                current.SetValue(manager, selected);
+            }
+            finally { worker.AssignmentGate.Release(); }
+            await queued.WaitAsync(timeout);
+            Assert.True(connection.TryReceiveQueuedMessage(out var message));
+            var notify = Assert.IsType<JsonRpcRequest<object>>(message);
+            Assert.Equal(ProgpowStratumMethods.MiningNotify, notify.Method);
+            var args = Assert.IsType<object[]>(notify.Params);
+            var issued = worker.GetJob(Assert.IsType<string>(args[0]));
+            Assert.Same(selected, issued.Job);
+            selected.PrepareWorkerJob(new ProgpowWorkerJob(issued.Id, worker.ExtraNonce1), out var header);
+            Assert.Equal(header, args[1]);
+            Assert.Equal(clean, args[4]);
+            Assert.Equal(selected.BlockTemplate.Height, args[5]);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+        }
     }
 
     private PoolBase CreatePool(string family, IComponentContext scope, IMasterClock clock,

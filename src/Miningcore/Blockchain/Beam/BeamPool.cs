@@ -176,13 +176,15 @@ public class BeamPool : PoolBase
         }
     }
 
-    private object[] CreateWorkerJob(StratumConnection connection)
+    private object[] CreateWorkerJob(StratumConnection connection, bool onlyIfDifficultyChanged = false)
     {
         var context = connection.ContextAs<BeamWorkerContext>();
-        context.ApplyPendingDifficulty();
-        WarnAboveCandidateTarget(connection);
+        var template = manager.GetJobForStratum();
+        if(!context.ApplyPendingDifficultyForJob(template) && onlyIfDifficultyChanged)
+            return null;
+
         var maxActiveJobs = extraPoolConfig?.MaxActiveJobs ?? 4;
-        var job = (BeamJob) manager.GetJobForStratum().ForWorker(context);
+        var job = template.ForWorker(context);
 
         // update context
         lock(context)
@@ -202,8 +204,11 @@ public class BeamPool : PoolBase
 
         try
         {
-            if(request?.Id == null)
-                throw new StratumException(StratumError.MinusOne, "missing id");
+            if(string.IsNullOrEmpty(request?.Id))
+            {
+                await RejectNativeAsync(BeamConstants.BeamRpcInvalidShare, "missing id", StratumError.Other);
+                return;
+            }
 
             // check age of submission (aged submissions are usually caused by high server load)
             var requestAge = clock.Now - tsRequest.Timestamp.UtcDateTime;
@@ -229,12 +234,24 @@ public class BeamPool : PoolBase
                 return;
             }
 
-            var (share, code) = manager.SubmitShare(connection, request.Id, request.Nonce, request.Output, ct);
+            if(string.IsNullOrEmpty(request.Nonce))
+            {
+                await RejectNativeAsync(BeamConstants.BeamRpcShareBadNonce, "missing nonce", StratumError.Other);
+                return;
+            }
+
+            if(string.IsNullOrEmpty(request.Output))
+            {
+                await RejectNativeAsync(BeamConstants.BeamRpcShareBadSolution, "missing output", StratumError.Other);
+                return;
+            }
+
+            var (share, code) = manager.SubmitShare(connection, request.Id, request.Nonce, request.Output, ct, out var rejection);
             if(code != BeamConstants.BeamRpcShareAccepted)
             {
                 var description = code switch
                 {
-                    // JobNotFound and InvalidShare share the same native code and wire description.
+                    BeamConstants.BeamRpcJobNotFound when rejection == StratumError.JobNotFound => "job not found",
                     BeamConstants.BeamRpcInvalidShare => "Invalid Share",
                     BeamConstants.BeamRpcLowDifficultyShare => $"low difficulty share ({share.Difficulty})",
                     BeamConstants.BeamRpcShareBadNonce => $"incorrect size of nonce ({request.Nonce?.Length}), expected: {BeamConstants.NonceSize}",
@@ -242,7 +259,7 @@ public class BeamPool : PoolBase
                     BeamConstants.BeamRpcDuplicateShare => "duplicate share",
                     _ => throw new InvalidOperationException("Unexpected Beam share status")
                 };
-                await RejectNativeAsync(code, description, StratumError.Other);
+                await RejectNativeAsync(code, description, rejection);
                 return;
             }
 
@@ -264,7 +281,7 @@ public class BeamPool : PoolBase
 
         async Task RejectNativeAsync(short code, string description, StratumError error)
         {
-            await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request.Id, Code = code, Description = description });
+            await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request?.Id, Code = code, Description = description });
             RecordInvalidShare(new StratumException(error, description));
         }
 
@@ -402,10 +419,9 @@ public class BeamPool : PoolBase
 
         var context = connection.ContextAs<BeamWorkerContext>();
 
-        if(context.ApplyPendingDifficulty())
+        var minerJobParams = CreateWorkerJob(connection, onlyIfDifficultyChanged: true);
+        if(minerJobParams != null)
         {
-            var minerJobParams = CreateWorkerJob(connection);
-
             // response
             var jobResponse = new BeamJobResponse {
                 Id = (string) minerJobParams[0],

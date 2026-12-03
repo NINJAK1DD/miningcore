@@ -334,12 +334,17 @@ public class SatoshicashPool : PoolBase
             {
                 var previousDifficulty = context.Difficulty;
                 context.SetDifficulty(requestedDiff, DifficultyOrigin.Device);
-                WarnAboveCandidateTarget(connection);
+                var issueJob = context.IsSubscribed && context.Difficulty != previousDifficulty;
+                var source = issueJob ? manager.GetJobForStratum() : null;
+                if(issueJob)
+                    WarnAboveCandidateTarget(connection, source);
+                else
+                    WarnAboveCandidateTarget(connection);
                 if(context.Difficulty != previousDifficulty)
                 {
                     await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-                    if(context.IsSubscribed)
-                        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, false, manager.GetJobForStratum()));
+                    if(issueJob)
+                        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, false, source));
                 }
             }
         }, ct);

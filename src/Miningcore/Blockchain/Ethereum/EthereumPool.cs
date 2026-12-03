@@ -214,11 +214,7 @@ public class EthereumPool : PoolBase
             }
 
             if(!isV1)
-            {
-                var ethereumJob = CreateWorkerJob(connection);
-                await connection.NotifyAsync(EthereumStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-                await connection.NotifyAsync(EthereumStratumMethods.MiningNotify, ethereumJob.GetJobParamsForStratum());
-            }
+                await SendJob(context, connection, announceInitialDifficulty: true);
 
             logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
         }
@@ -230,11 +226,11 @@ public class EthereumPool : PoolBase
         finally { assignmentGate.Release(); }
     }
 
-    private EthereumJob CreateWorkerJob(StratumConnection connection)
+    private EthereumJob CreateWorkerJob(EthereumWorkerContext context, out bool difficultyChanged)
     {
-        WarnAboveCandidateTarget(connection);
-        var context = connection.ContextAs<EthereumWorkerContext>();
-        var job = (EthereumJob) manager.GetJobForStratum().ForWorker(context, () => manager.NextWorkerJobId("x8"));
+        var template = manager.GetJobForStratum();
+        difficultyChanged = context.ApplyPendingDifficultyForJob(template);
+        var job = template.ForWorker(context, () => manager.NextWorkerJobId("x8"));
 
         // update context
         lock(context)
@@ -333,13 +329,11 @@ public class EthereumPool : PoolBase
         }
     }
 
-    private async Task SendJob(EthereumWorkerContext context, StratumConnection connection)
+    private async Task SendJob(EthereumWorkerContext context, StratumConnection connection, bool announceInitialDifficulty = false)
     {
-        // varDiff: if the client has a pending difficulty change, apply it now
-        if(context.ApplyPendingDifficulty())
+        var ethereumJob = CreateWorkerJob(context, out var difficultyChanged);
+        if(difficultyChanged || announceInitialDifficulty)
             await connection.NotifyAsync(EthereumStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-
-        var ethereumJob = CreateWorkerJob(connection);
 
         // send job
         await connection.NotifyAsync(EthereumStratumMethods.MiningNotify, ethereumJob.GetJobParamsForStratum());
@@ -369,7 +363,7 @@ public class EthereumPool : PoolBase
                 throw new StratumException(StratumError.UnauthorizedWorker, "unauthorized worker");
 
             issuingWork = true;
-            await connection.RespondAsync(CreateWorkResponse(context, connection, request.Id));
+            await connection.RespondAsync(CreateWorkResponse(context, request.Id));
         }
         catch(Exception ex) when(issuingWork || ex is not StratumException)
         {
@@ -379,11 +373,10 @@ public class EthereumPool : PoolBase
         finally { assignmentGate.Release(); }
     }
 
-    private JsonRpcResponse<object[]> CreateWorkResponse(EthereumWorkerContext context, StratumConnection connection, object requestId)
+    private JsonRpcResponse<object[]> CreateWorkResponse(EthereumWorkerContext context, object requestId)
     {
         // V1 carries its target in every work response, including polling.
-        context.ApplyPendingDifficulty();
-        var ethereumJob = CreateWorkerJob(connection);
+        var ethereumJob = CreateWorkerJob(context, out _);
         var parameters = ethereumJob.GetWorkParamsForStratum(context);
 
         // Nicehash's stupid validator insists on "error" property present
@@ -466,9 +459,7 @@ public class EthereumPool : PoolBase
 
     protected virtual async Task OnNewJobAsync()
     {
-        var currentJobParams = manager.GetJobParamsForStratum();
-
-        logger.Info(() => $"Broadcasting job {currentJobParams[0]}");
+        logger.Info("Broadcasting jobs");
 
         await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
         {
@@ -477,7 +468,7 @@ public class EthereumPool : PoolBase
             switch(context.ProtocolVersion)
             {
                 case 1:
-                    await connection.PushV1WorkAsync(CreateWorkResponse(context, connection, 0));
+                    await connection.PushV1WorkAsync(CreateWorkResponse(context, 0));
                     break;
 
                 case 2:
@@ -642,9 +633,7 @@ public class EthereumPool : PoolBase
             switch(context.ProtocolVersion)
             {
                 case 1:
-                    context.ApplyPendingDifficulty();
-
-                    await connection.PushV1WorkAsync(CreateWorkResponse(context, connection, 0));
+                    await connection.PushV1WorkAsync(CreateWorkResponse(context, 0));
                     break;
 
                 case 2:

@@ -317,7 +317,7 @@ public class BitcoinPool : PoolBase
         // Per-worker job IDs can change with difficulty. The issued job retains
         // the exact source template(s), including an auxiliary-only refresh.
         lock(context)
-            return current != null && context.validJobs.LastOrDefault() is { } issued &&
+            return current != null && context.LastAssignedJob is { } issued &&
                 ReferenceEquals(issued.BlockTemplate, current.BlockTemplate) &&
                 ReferenceEquals((issued as MergedMiningBitcoinJob)?.AuxiliaryBlockTemplate,
                     (current as MergedMiningBitcoinJob)?.AuxiliaryBlockTemplate);
@@ -412,9 +412,8 @@ public class BitcoinPool : PoolBase
                     source, authorization.Address, authorization.Destination,
                     authorization.Generation).ForWorker(context, () => manager.NextWorkerJobId());
 
-                if(context.TryAddDirectJob(directJob,
-                       manager.maxActiveJobs))
-                    return directJob.GetJobParams(cleanJob);
+                if(context.TryAddDirectJob(directJob, manager.maxActiveJobs, out var changed))
+                    return directJob.GetJobParams(cleanJob || changed);
             }
 
             throw new StratumException(StratumError.JobNotFound,
@@ -422,8 +421,7 @@ public class BitcoinPool : PoolBase
         }
 
         var job = source.ForWorker(context, () => manager.NextWorkerJobId());
-        context.AddJob(job, manager.maxActiveJobs);
-        return job.GetJobParams(cleanJob);
+        return job.GetJobParams(context.AddJobAndGetCleanFlag(job, manager.maxActiveJobs, cleanJob));
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -908,7 +906,7 @@ public class BitcoinPool : PoolBase
         {
             try
             {
-                await PublishTemplateAssignmentAsync(connection, (bool) ((object[]) jobParams)[^1]);
+                await PublishTemplateAssignmentAsync(connection, cleanJob: false);
             }
             catch(OperationCanceledException ex) when(ex is StratumConnectionClosedException or BitcoinJobRegistryClosedException)
             {

@@ -180,11 +180,7 @@ public class WarthogPool : PoolBase
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
                 }
 
-                var minerJobParams = CreateWorkerJob(connection, cleanJob: true);
-
-                // send intial update
-                await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-                await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+                await PublishJobAsync(connection, cleanJob: true, announceInitialDifficulty: true);
 
                 logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
@@ -213,12 +209,18 @@ public class WarthogPool : PoolBase
         }
     }
 
-    private object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+    // Called with the assignment gate held. A later manager update cannot change
+    // the ceiling between this selection and registration of the worker job.
+    private async Task PublishJobAsync(StratumConnection connection, bool cleanJob,
+        bool announceInitialDifficulty = false, bool onlyIfDifficultyChanged = false)
     {
-        WarnAboveCandidateTarget(connection);
         var context = connection.ContextAs<WarthogWorkerContext>();
+        var source = manager.GetJobForStratum();
+        var changed = context.ApplyPendingDifficultyForJob(source);
+        if(onlyIfDifficultyChanged && !changed)
+            return;
         var maxActiveJobs = extraPoolConfig?.MaxActiveJobs ?? 4;
-        var job = (WarthogJob) manager.GetJobForStratum().ForWorker(context, () => manager.NextWorkerJobId());
+        var job = source.ForWorker(context, () => manager.NextWorkerJobId());
 
         // update context
         lock(context)
@@ -226,7 +228,10 @@ public class WarthogPool : PoolBase
             context.AddJob(job, maxActiveJobs);
         }
 
-        return job.GetJobParams(cleanJob);
+        var jobParams = job.GetJobParams(cleanJob);
+        if(changed || announceInitialDifficulty)
+            await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, jobParams);
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -319,18 +324,8 @@ public class WarthogPool : PoolBase
     {
         logger.Info(() => $"Broadcasting job {((object[]) jobParams)[0]}");
 
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
-        {
-            var context = connection.ContextAs<WarthogWorkerContext>();
-            // varDiff: if the client has a pending difficulty change, apply it now
-            if(context.ApplyPendingDifficulty())
-                await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-
-            var minerJobParams = CreateWorkerJob(connection, (bool) ((object[]) jobParams)[^1]);
-
-            // send job
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
-        }));
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
+            PublishJobAsync(connection, (bool) ((object[]) jobParams)[^1])));
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -444,14 +439,7 @@ public class WarthogPool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        if(connection.Context.ApplyPendingDifficulty())
-        {
-            // A difficulty change preserves work from the current block.
-            var minerJobParams = CreateWorkerJob(connection, false);
-
-            await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { connection.Context.Difficulty });
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
-        }
+        await PublishJobAsync(connection, cleanJob: false, onlyIfDifficultyChanged: true);
     }
 
     #endregion // Overrides

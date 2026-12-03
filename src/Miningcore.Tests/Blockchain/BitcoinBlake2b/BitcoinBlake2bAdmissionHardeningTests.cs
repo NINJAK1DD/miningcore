@@ -213,6 +213,27 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
     }
 
     [Fact]
+    public async Task QueuedBroadcast_Blake2bUsesActualParentNotTheMaskedWireHashOrOldFlag()
+    {
+        var (config, manager, clock, bus) = Fixture();
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus);
+        await wire.AuthorizeAsync();
+        await Subscribe(wire);
+        BitcoinJob Advance(string id, char parent)
+        {
+            var (_, next, _, _) = Fixture(jobId: id, nextBlock: true, parentHash: parent);
+            var source = (BitcoinBlake2bJob) next.GetJobForStratum();
+            manager.SetCurrentJob(source);
+            return source;
+        }
+        var a = manager.GetJobForStratum();
+        var b = await wire.CheckQueuedCleanFlagAsync(a.GetJobParams(false), () => Advance("new", '3'), true);
+        var refresh = await wire.CheckQueuedCleanFlagAsync(b.GetJobParams(true), () => Advance("refresh", '3'), false);
+        await wire.CheckQueuedCleanFlagAsync(refresh.GetJobParams(false), () => Advance("reorg", '4'), true);
+        await Fence(wire);
+    }
+
+    [Fact]
     public async Task AuthorizeFirstBlake2b_SubscriptionAnnouncesAndBindsFirstJobAtFallingCeiling()
     {
         var (config, manager, clock, bus) = Fixture("1c0ffff0");

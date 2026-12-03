@@ -26,12 +26,17 @@ An already-owned assignment can finish before the rejection reply. If teardown
 has already claimed the connection, the pool does not need to send that reply.
 These checks do not change the handling of an already accepted proof.
 
-Handshake, Nexa, ProgPoW and Satoshicash also wait for both authorization and
-subscription before broadcasting to a worker. If a miner authorizes first,
-it can still time out while waiting to subscribe. Its first job uses the template
-selected at subscription, not the difficulty ceiling in effect when it connected.
-An Ethereum V1 miner whose login was rejected must successfully log in again
-before polling for work.
+Handshake, Nexa, ProgPoW, Satoshicash, Equihash and Ergo also wait for both
+authorization and subscription before broadcasting to a worker. An authorize-first
+miner can still time out while waiting to subscribe. On Equihash and Ergo it gets
+the authorization reply first, then its subscription reply with the extranonce,
+then its first work.
+
+On Kaspa, Ethereum V2, Equihash, Warthog and Xelis, the first job's automatic
+difficulty is bounded against the selected template, not the chain difficulty
+at socket connection. Explicit static assignments and configured minimums still
+apply. An Ethereum V1 miner whose login was rejected must successfully log in
+again before polling for work.
 
 ## Policy and operator controls
 

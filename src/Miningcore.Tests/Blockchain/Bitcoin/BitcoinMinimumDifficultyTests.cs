@@ -54,7 +54,7 @@ public class BitcoinMinimumDifficultyTests : TestBase
         internal Action BeforeJob;
         private int templates;
         internal void Seed(bool merged, string parentBits = "207fffff", string auxiliaryBits = "207fffff",
-            bool auxiliaryOnly = false, bool nextBlock = false)
+            bool auxiliaryOnly = false, bool nextBlock = false, char? parentHash = null)
         {
             network = Network.RegTest;
             var jobId = $"template-{++templates}";
@@ -62,7 +62,7 @@ public class BitcoinMinimumDifficultyTests : TestBase
             var template = auxiliaryOnly ? currentJob.BlockTemplate : new BlockTemplate
             {
                 Height = nextBlock ? 102u : 101u, Version = 0x20000000, CurTime = 1_700_000_000,
-                PreviousBlockhash = new string(nextBlock ? '3' : '0', 64), CoinbaseValue = 5_000_000_000,
+                PreviousBlockhash = new string(parentHash ?? (nextBlock ? '3' : '0'), 64), CoinbaseValue = 5_000_000_000,
                 Bits = parentBits, Target = new Target(Convert.ToUInt32(parentBits, 16)).ToUInt256().ToString(),
                 Transactions = Array.Empty<BitcoinBlockTransaction>(),
             };
@@ -215,6 +215,33 @@ public class BitcoinMinimumDifficultyTests : TestBase
         worker.SetDifficulty(8);
         Assert.Equal(4d, worker.ValidateShareDifficulty(4, false, a));
         Assert.Equal(1d, worker.ValidateShareDifficulty(1, false, b));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task QueuedBroadcast_CleansOnlyForTheIssuedParentOrAuxiliaryTransition(bool merged, bool direct)
+    {
+        var (config, manager, clock, bus) = Fixture(merged, direct);
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
+            canonical: !merged, merged: merged, difficulty: 1);
+        var address = new KeyId(new byte[20]).GetAddress(Network.RegTest).ToString();
+        await wire.AuthorizeAsync(address + ".worker");
+        await Subscribe(wire);
+
+        BitcoinJob Advance(char parent, bool auxiliaryOnly = false)
+        {
+            manager.Seed(merged, nextBlock: true, parentHash: parent, auxiliaryOnly: auxiliaryOnly);
+            return manager.GetJobForStratum();
+        }
+        var a = manager.GetJobForStratum();
+        var b = await wire.CheckQueuedCleanFlagAsync(a.GetJobParams(false), () => Advance('3'), true);
+        var refresh = await wire.CheckQueuedCleanFlagAsync(b.GetJobParams(true), () => Advance('3'), false);
+        var reorg = await wire.CheckQueuedCleanFlagAsync(refresh.GetJobParams(false), () => Advance('4'), true);
+        if(merged)
+            await wire.CheckQueuedCleanFlagAsync(reorg.GetJobParams(false), () => Advance('4', auxiliaryOnly: true), true);
+        await Fence(wire);
     }
 
     [Theory]

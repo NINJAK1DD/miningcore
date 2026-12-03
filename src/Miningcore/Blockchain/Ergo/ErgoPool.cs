@@ -45,13 +45,30 @@ public class ErgoPool : PoolBase
     private ErgoPoolConfigExtra extraPoolConfig;
     private ErgoCoinTemplate coin;
 
+    private async Task SubscribeAndPublishAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
+    {
+        if(tsRequest.Value.Id == null)
+            throw new StratumException(StratumError.MinusOne, "missing request id");
+
+        await RunAssignmentAsync(connection, async () =>
+        {
+            if(connection.IsTransportStopping)
+                return;
+
+            var context = connection.Context;
+            var wasSubscribed = context.IsSubscribed;
+            await OnSubscribeAsync(connection, tsRequest);
+            ct.ThrowIfCancellationRequested();
+            if(!wasSubscribed && context.IsSubscribed && context.IsAuthorized &&
+                !connection.IsDisconnectRequested && !connection.IsTransportStopping)
+                await PublishJobAsync(connection, cleanJob: true);
+        }, ct);
+    }
+
+    // The dispatcher owns the assignment gate across this subscription hook and first publication.
     protected virtual async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest)
     {
         var request = tsRequest.Value;
-
-        if(request.Id == null)
-            throw new StratumException(StratumError.MinusOne, "missing request id");
-
         var context = connection.ContextAs<ErgoWorkerContext>();
         var requestParams = request.ParamsAs<string[]>();
 
@@ -79,9 +96,8 @@ public class ErgoPool : PoolBase
 
         await connection.RespondAsync(response);
 
-        // setup worker context
-        context.IsSubscribed = true;
         context.UserAgent = requestParams.FirstOrDefault()?.Trim();
+        context.IsSubscribed = true;
     }
 
     protected virtual async Task OnAuthorizeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -178,10 +194,8 @@ public class ErgoPool : PoolBase
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
                 }
 
-                var minerJobParams = CreateWorkerJob(connection, cleanJob: true);
-
-                // send intial update
-                await SendJob(connection, context, minerJobParams);
+                if(context.IsSubscribed)
+                    await PublishJobAsync(connection, cleanJob: true);
 
                 logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
@@ -210,13 +224,15 @@ public class ErgoPool : PoolBase
         }
     }
 
-    private object[] CreateWorkerJob(StratumConnection connection, bool cleanJob)
+    private async Task PublishJobAsync(StratumConnection connection, bool cleanJob, bool onlyIfDifficultyChanged = false)
     {
         var context = connection.ContextAs<ErgoWorkerContext>();
-        context.ApplyPendingDifficulty();
-        WarnAboveCandidateTarget(connection);
+        var source = manager.GetJobForStratum();
+        if(!context.ApplyPendingDifficultyForJob(source) && onlyIfDifficultyChanged)
+            return;
+
         var maxActiveJobs = extraPoolConfig?.MaxActiveJobs ?? 4;
-        var job = (ErgoJob) manager.GetJobForStratum().ForWorker(context, () => manager.NextWorkerJobId());
+        var job = source.ForWorker(context, () => manager.NextWorkerJobId());
 
         // update context
         lock(context)
@@ -224,7 +240,7 @@ public class ErgoPool : PoolBase
             context.AddJob(job, maxActiveJobs);
         }
 
-        return job.GetJobParams(cleanJob);
+        await SendJob(connection, context, job.GetJobParams(cleanJob));
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -309,18 +325,13 @@ public class ErgoPool : PoolBase
     {
         logger.Info(() => $"Broadcasting job {jobParams[0]}");
 
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
-        {
-            var context = connection.ContextAs<ErgoWorkerContext>();
-            var minerJobParams = CreateWorkerJob(connection, (bool) jobParams[^1]);
-
-            await SendJob(connection, context, minerJobParams);
-        }));
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
+            PublishJobAsync(connection, (bool) jobParams[^1])));
     }
 
     private async Task SendJob(StratumConnection connection, ErgoWorkerContext context, object[] jobParams)
     {
-        // CreateWorkerJob gives this connection its own snapshot. Fill its target
+        // GetJobParams gives this connection its own snapshot. Fill its target
         // before queueing; neither another worker nor the job cache shares it.
         var target = new BigRational(BitcoinConstants.Diff1 * (BigInteger) (1 / context.Difficulty * 0x10000), 0x10000).GetWholePart();
         jobParams[6] = target.ToString();
@@ -347,6 +358,8 @@ public class ErgoPool : PoolBase
     }
 
     protected override bool UsesCandidateDifficultyPolicy => true;
+    protected override bool IsWorkerReadyForSweep(StratumConnection connection) =>
+        base.IsWorkerReadyForSweep(connection) && connection.Context.IsSubscribed;
     protected override double CandidateAssignmentLimit => manager?.CandidateDifficultyLimit ?? double.MaxValue;
 
     public override double ShareMultiplier => ErgoConstants.ShareMultiplier;
@@ -421,7 +434,7 @@ public class ErgoPool : PoolBase
             switch(request.Method)
             {
                 case BitcoinStratumMethods.Subscribe:
-                    await OnSubscribeAsync(connection, tsRequest);
+                    await SubscribeAndPublishAsync(connection, tsRequest, ct);
                     break;
 
                 case BitcoinStratumMethods.Authorize:
@@ -461,15 +474,7 @@ public class ErgoPool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        var context = connection.ContextAs<ErgoWorkerContext>();
-
-        if(context.ApplyPendingDifficulty())
-        {
-            // A difficulty change preserves work from the current block.
-            var minerJobParams = CreateWorkerJob(connection, false);
-
-            await SendJob(connection, context, minerJobParams);
-        }
+        await PublishJobAsync(connection, cleanJob: false, onlyIfDifficultyChanged: true);
     }
 
     #endregion // Overrides

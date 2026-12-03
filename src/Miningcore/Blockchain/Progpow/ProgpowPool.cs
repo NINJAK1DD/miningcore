@@ -196,7 +196,7 @@ public class ProgpowPool : PoolBase
                 {
                     // A broadcast between subscription and authorization may have skipped this worker.
                     var template = manager.GetJobForStratum();
-                    var catchUp = context.LastAssignedTemplateId != template.JobId;
+                    var catchUp = context.LastAssignedTemplate?.JobId != template.JobId;
                     if(changeDifficulty || catchUp)
                         await PublishJobUpdateAsync(connection, catchUp, template);
                 }
@@ -243,7 +243,7 @@ public class ProgpowPool : PoolBase
              headerHash,
              job.SeedHash,
              createEncodeTarget(context.Difficulty),
-             update,
+             update || template.RequiresCleanJobsAfter(context.LastAssignedTemplate),
              job.Height,
              job.Bits
         };
@@ -252,7 +252,7 @@ public class ProgpowPool : PoolBase
         lock(context)
         {
             context.AddJob(job, manager.maxActiveJobs);
-            context.LastAssignedTemplateId = template.JobId;
+            context.LastAssignedTemplate = template;
         }
 
         return result;
@@ -343,12 +343,8 @@ public class ProgpowPool : PoolBase
     {
         logger.Info(() => $"Broadcasting jobs");
 
-        var notification = (ProgpowJobParams) job;
-        // Bind this broadcast to its own flag while miner callbacks are running.
-        var cleanJobs = notification.CleanJobs;
-
         await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
-            PublishJobUpdateAsync(connection, cleanJobs)));
+            PublishJobUpdateAsync(connection, cleanJob: false)));
     }
 
     // Select once under the assignment gate: policy, wire target and retained job share this source.

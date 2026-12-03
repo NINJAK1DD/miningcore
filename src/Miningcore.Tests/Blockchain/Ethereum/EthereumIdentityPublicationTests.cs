@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Net;
 using System.Net.Http;
 using System.Reactive;
 using System.Reflection;
@@ -14,6 +15,7 @@ using Miningcore.Blockchain.Ethereum;
 using Miningcore.Configuration;
 using Miningcore.JsonRpc;
 using Miningcore.Messaging;
+using Miningcore.Mining;
 using Miningcore.Nicehash;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Repositories;
@@ -239,6 +241,91 @@ public class EthereumIdentityPublicationTests
         }
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task FallingTemplateBindsFirstWorkBroadcastAndRetarget(int version)
+    {
+        var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
+        using var ctx = CreateContainer();
+        var high = Template('a', 128);
+        var (pool, jobs, connection, worker) = CreateSession(ctx, Substitute.For<IMessageBus>(), clock, initialTemplate: high);
+        Assert.Equal(32d, worker.Difficulty);
+        if(version == 2)
+        {
+            await Request(EthereumStratumMethods.Subscribe, "test-miner", EthereumConstants.EthereumStratumVersion);
+            Assert.IsType<JsonRpcResponse<object[]>>(Read());
+        }
+
+        var reads = 0;
+        jobs.OnSnapshot = () => { reads++; jobs.Current = high; }; // Manager advances immediately after selection.
+        var first = jobs.Current = Template('b', 8);
+        await pool.Broadcast();
+        Assert.Equal(0, reads);
+        Assert.False(connection.TryReceiveQueuedMessage(out _));
+        await Request(version == 1 ? "eth_submitLogin" : EthereumStratumMethods.Authorize, "0x" + new string('A', 40));
+        Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(Read()).Result));
+        if(version == 1)
+        {
+            Assert.Equal(0, reads); // V1 login itself owns no job.
+            await Request("eth_getWork");
+        }
+        CheckWork(first, 8, 1, 37);
+        var second = jobs.Current = Template('c', 4);
+        await pool.Broadcast();
+        CheckWork(second, 4, 2, 0);
+        var third = jobs.Current = Template('d', 2);
+        await pool.Retarget(connection, 64);
+        CheckWork(third, 2, 3, 0);
+
+        Task Request(string method, params string[] args) => pool.Request(connection,
+            new Timestamped<JsonRpcRequest>(new JsonRpcRequest(method, args, 37), clock.Now));
+        object Read()
+        {
+            Assert.True(connection.TryReceiveQueuedMessage(out var item));
+            return item;
+        }
+        void CheckWork(EthereumJob source, double expected, int expectedReads, int v1Id)
+        {
+            Assert.Equal(expectedReads, reads);
+            Assert.Equal(expected, worker.Difficulty);
+            if(version == 1)
+            {
+                var work = Assert.IsType<JsonRpcResponse<object[]>>(Read());
+                Assert.Equal(v1Id, work.Id);
+                var payload = work.ResultAs<object[]>();
+                Assert.Equal(source.BlockTemplate.Header, payload[0]);
+                Assert.Equal(source.BlockTemplate.Seed, payload[1]);
+                var target = Assert.IsType<string>(payload[2]);
+                Assert.StartsWith("0x", target);
+                Assert.Equal(EthereumConstants.BigMaxValue / (EthereumConstants.BigPow2x32 * (int) expected),
+                    System.Numerics.BigInteger.Parse("0" + target[2..], System.Globalization.NumberStyles.HexNumber));
+            }
+            else
+            {
+                var diff = Assert.IsType<JsonRpcRequest<object[]>>(Read());
+                Assert.Equal(EthereumStratumMethods.SetDifficulty, diff.Method);
+                Assert.Equal(expected, Assert.IsType<double>(Assert.Single(diff.ParamsAs<object[]>())));
+                var notice = Assert.IsType<JsonRpcRequest<object[]>>(Read());
+                Assert.Equal(EthereumStratumMethods.MiningNotify, notice.Method);
+                Assert.Equal(source.GetJobParamsForStratum(), notice.ParamsAs<object[]>());
+            }
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+            var issued = worker.GetJob(source.Id);
+            Assert.Same(source, issued);
+            var receipt = worker.CaptureShareReceipt();
+            worker.SetDifficulty(128); // A live fallback cannot credit this proof.
+            using(worker.UseShareReceipt(receipt))
+                Assert.Equal(expected, worker.ValidateShareDifficulty(expected, false, issued));
+            worker.SetDifficulty(expected);
+        }
+        static EthereumJob Template(char id, int limit) => new(id.ToString(), new EthereumBlockTemplate
+        {
+            Header = "0x" + new string(id, 64), Seed = "0x" + new string('0', 64), Height = 1,
+            Target = (EthereumConstants.BigMaxValue / (EthereumConstants.BigPow2x32 * limit)).ToString("x64"),
+        }, LogManager.GetCurrentClassLogger(), null);
+    }
+
     private static IContainer CreateContainer()
     {
         var builder = new ContainerBuilder();
@@ -248,7 +335,7 @@ public class EthereumIdentityPublicationTests
     }
 
     private static (TestPool, TestManager, StratumConnection, EthereumWorkerContext) CreateSession(
-        IComponentContext ctx, IMessageBus bus, IMasterClock clock, string prefix = "eth")
+        IComponentContext ctx, IMessageBus bus, IMasterClock clock, string prefix = "eth", EthereumJob initialTemplate = null)
     {
         var streams = new RecyclableMemoryStreamManager();
         var nonce = Substitute.For<IExtraNonceProvider>();
@@ -263,12 +350,20 @@ public class EthereumIdentityPublicationTests
             EnableAsicBoost = true, Extra = new Dictionary<string, object> { ["enableEthashStratumV1"] = true } },
             new ClusterConfig { Banning = new ClusterBanningConfig { BanOnLoginFailure = false } });
         var connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, "ethereum-identity", false);
-        var worker = new EthereumWorkerContext();
-        worker.Init(1, null, clock);
-        connection.SetContext(worker);
+        if(initialTemplate != null)
+        {
+            jobs.Current = initialTemplate;
+            pool.ConnectVarDiff(connection);
+        }
+        else
+        {
+            var worker = new EthereumWorkerContext();
+            worker.Init(1, null, clock);
+            connection.SetContext(worker);
+        }
         connection.IsAlive = true;
         pool.Register(connection);
-        return (pool, jobs, connection, worker);
+        return (pool, jobs, connection, connection.ContextAs<EthereumWorkerContext>());
     }
 
     private sealed class TestPool(IComponentContext ctx, IMessageBus bus, IMasterClock clock,
@@ -278,8 +373,14 @@ public class EthereumIdentityPublicationTests
     {
         public void Register(StratumConnection connection) => RegisterConnection(connection);
         public Task Broadcast() => OnNewJobAsync();
-        public Task Retarget(StratumConnection connection) =>
-            RunAssignmentAsync(connection, () => OnVarDiffUpdateAsync(connection, 2, default));
+        public Task Retarget(StratumConnection connection, double difficulty = 2) =>
+            RunAssignmentAsync(connection, () => OnVarDiffUpdateAsync(connection, difficulty, default));
+        public void ConnectVarDiff(StratumConnection connection)
+        {
+            poolConfig.EnableInternalStratum = true;
+            poolConfig.Ports = new() { [3333] = new() { Difficulty = 32, VarDiff = new() { MinDiff = 1 } } };
+            OnConnect(connection, new IPEndPoint(IPAddress.Loopback, 3333));
+        }
         public Task Request(StratumConnection connection, Timestamped<JsonRpcRequest> request) =>
             OnRequestAsync(connection, request, default);
     }
@@ -295,10 +396,12 @@ public class EthereumIdentityPublicationTests
         }
 
         public Action OnSnapshot { get; set; }
+        public EthereumJob Current { set => currentJob = value; }
         public override EthereumJob GetJobForStratum()
         {
+            var selected = base.GetJobForStratum();
             OnSnapshot?.Invoke();
-            return base.GetJobForStratum();
+            return selected;
         }
     }
 }

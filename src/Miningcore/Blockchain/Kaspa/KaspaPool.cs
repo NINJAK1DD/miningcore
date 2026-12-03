@@ -201,23 +201,19 @@ public class KaspaPool : PoolBase
                 {
                     // There are several reports of IDIOTS mining with ridiculous amount of hashrate and maliciously using a very low staticDiff in order to attack mining pools.
                     // StaticDiff is now disabled by default for the KASPA family. Use it at your own risks.
-                    if(extraPoolConfig.EnableStaticDifficulty)
+                    var staticEnabled = extraPoolConfig?.EnableStaticDifficulty == true;
+                    if(staticEnabled)
                         context.VarDiff = null; // disable vardiff
 
-                    context.SetDifficulty(staticDiff.Value, extraPoolConfig.EnableStaticDifficulty ? DifficultyOrigin.Static : DifficultyOrigin.Automatic);
-                    context.ApplyPendingDifficulty();
+                    context.SetDifficulty(staticDiff.Value, staticEnabled ? DifficultyOrigin.Static : DifficultyOrigin.Automatic);
 
-                    if(extraPoolConfig.EnableStaticDifficulty)
+                    if(staticEnabled)
                         logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
                     else
                         logger.Warn(() => $"[{connection.ConnectionId}] Requesting static difficulty of {staticDiff.Value} (Request has been ignored and instead used as 'initial difficulty' for varDiff)");
                 }
 
-                var minerJobParams = CreateWorkerJob(connection);
-
-                // send intial update
-                await connection.NotifyAsync(KaspaStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-                await SendJob(connection, context, minerJobParams);
+                await PublishJobAsync(connection, announceInitialDifficulty: true);
 
                 logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
@@ -247,12 +243,17 @@ public class KaspaPool : PoolBase
         }
     }
 
-    private object[] CreateWorkerJob(StratumConnection connection)
+    private async Task PublishJobAsync(StratumConnection connection, bool announceInitialDifficulty = false,
+        bool onlyIfDifficultyChanged = false)
     {
-        WarnAboveCandidateTarget(connection);
         var context = connection.ContextAs<KaspaWorkerContext>();
+        var template = manager.GetJobForStratum();
+        var difficultyChanged = context.ApplyPendingDifficultyForJob(template);
+        if(onlyIfDifficultyChanged && !difficultyChanged)
+            return;
+
         var maxActiveJobs = extraPoolConfig?.MaxActiveJobs ?? 8;
-        var job = (KaspaJob) manager.GetJobForStratum().ForWorker(context, () => manager.NextWorkerJobId("D"));
+        var job = template.ForWorker(context, () => manager.NextWorkerJobId("D"));
 
         // update context
         lock(context)
@@ -260,7 +261,9 @@ public class KaspaPool : PoolBase
             context.AddJob(job, maxActiveJobs);
         }
 
-        return job.GetJobParams();
+        if(difficultyChanged || announceInitialDifficulty)
+            await connection.NotifyAsync(KaspaStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+        await SendJob(connection, context, job.GetJobParams());
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -345,18 +348,7 @@ public class KaspaPool : PoolBase
     {
         logger.Info(() => $"Broadcasting job {jobParams[0]}");
 
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
-        {
-            var context = connection.ContextAs<KaspaWorkerContext>();
-
-            // varDiff: if the client has a pending difficulty change, apply it now
-            if(context.ApplyPendingDifficulty())
-                await connection.NotifyAsync(KaspaStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-
-            var minerJobParams = CreateWorkerJob(connection);
-
-            await SendJob(connection, context, minerJobParams);
-        }));
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) => PublishJobAsync(connection)));
     }
 
     private async Task SendJob(StratumConnection connection, KaspaWorkerContext context, object[] jobParams)
@@ -516,17 +508,7 @@ public class KaspaPool : PoolBase
     protected override async Task OnVarDiffUpdateAsync(StratumConnection connection, double newDiff, CancellationToken ct)
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
-
-        var context = connection.ContextAs<KaspaWorkerContext>();
-
-        if(context.ApplyPendingDifficulty())
-        {
-            var minerJobParams = CreateWorkerJob(connection);
-
-            // send varDiff update
-            await connection.NotifyAsync(KaspaStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-            await SendJob(connection, context, minerJobParams);
-        }
+        await PublishJobAsync(connection, onlyIfDifficultyChanged: true);
     }
 
     #endregion // Overrides

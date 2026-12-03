@@ -495,7 +495,11 @@ public class BeamJobManager : JobManagerBase<BeamJob>
     }
 
     public (Share share, short stratumError) SubmitShare(StratumConnection worker,
-        string JobId, string nonce, string solution, CancellationToken ct)
+        string JobId, string nonce, string solution, CancellationToken ct) =>
+        SubmitShare(worker, JobId, nonce, solution, ct, out _);
+
+    internal (Share share, short stratumError) SubmitShare(StratumConnection worker,
+        string JobId, string nonce, string solution, CancellationToken ct, out StratumError rejection)
     {
         Contract.RequiresNonNull(worker);
         Contract.RequiresNonNull(JobId);
@@ -511,10 +515,15 @@ public class BeamJobManager : JobManagerBase<BeamJob>
             job = context.GetJob(JobId);
         }
 
+        // Beam uses -32008 for both a missing job and an invalid proof.
         if(job == null)
+        {
+            rejection = StratumError.JobNotFound;
             return (new Share {}, BeamConstants.BeamRpcJobNotFound);
+        }
 
         // validate & process
+        rejection = StratumError.Other;
         var (share, blockHex, stratumError) = job.ProcessShare(worker, nonce, solution);
         
         if (stratumError != BeamConstants.BeamRpcShareAccepted)

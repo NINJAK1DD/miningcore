@@ -112,14 +112,31 @@ public class EquihashPool : PoolBase
         blockchainStats = manager.BlockchainStats;
     }
 
+    private async Task SubscribeAndPublishAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
+    {
+        if(tsRequest.Value.Id == null)
+            throw new StratumException(StratumError.MinusOne, "missing request id");
+
+        await RunAssignmentAsync(connection, async () =>
+        {
+            if(connection.IsTransportStopping)
+                return;
+
+            var context = connection.Context;
+            var wasSubscribed = context.IsSubscribed;
+            await OnSubscribeAsync(connection, tsRequest);
+            ct.ThrowIfCancellationRequested();
+            if(!wasSubscribed && context.IsSubscribed && context.IsAuthorized &&
+                !connection.IsDisconnectRequested && !connection.IsTransportStopping)
+                await PublishJobAsync(connection, cleanJob: true, announceTarget: true);
+        }, ct);
+    }
+
+    // The dispatcher owns the assignment gate across this subscription hook and first publication.
     protected async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest)
     {
         var request = tsRequest.Value;
         var context = connection.ContextAs<EquihashWorkerContext>();
-
-        if(request.Id == null)
-            throw new StratumException(StratumError.MinusOne, "missing request id");
-
         var requestParams = request.ParamsAs<string[]>();
         context.UserAgent = requestParams.FirstOrDefault()?.Trim();
 
@@ -143,7 +160,6 @@ public class EquihashPool : PoolBase
 
         await connection.RespondAsync(response);
 
-        // setup worker context
         context.IsSubscribed = true;
     }
 
@@ -240,14 +256,11 @@ public class EquihashPool : PoolBase
 
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
 
-                    await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+                    context.AnnounceStaticDifficulty = true;
                 }
 
-                var minerJobParams = CreateWorkerJob(connection, cleanJob: true);
-
-                // send intial update
-                await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
-                await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+                if(context.IsSubscribed)
+                    await PublishJobAsync(connection, cleanJob: true, announceTarget: true);
 
                 logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
@@ -276,11 +289,16 @@ public class EquihashPool : PoolBase
         }
     }
 
-    private object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+    private async Task PublishJobAsync(StratumConnection connection, bool cleanJob, bool announceTarget = false,
+        bool onlyIfDifficultyChanged = false)
     {
-        WarnAboveCandidateTarget(connection);
         var context = connection.ContextAs<EquihashWorkerContext>();
-        var job = (EquihashJob) manager.GetJobForStratum().ForWorker(context, () => manager.NextWorkerJobId());
+        var source = manager.GetJobForStratum();
+        var changed = context.ApplyPendingDifficultyForJob(source);
+        if(!changed && onlyIfDifficultyChanged)
+            return;
+
+        var job = source.ForWorker(context, () => manager.NextWorkerJobId());
 
         // update context
         lock(context)
@@ -288,7 +306,14 @@ public class EquihashPool : PoolBase
             context.AddJob(job, manager.maxActiveJobs);
         }
 
-        return job.GetJobParams(cleanJob);
+        if(context.AnnounceStaticDifficulty)
+        {
+            await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+            context.AnnounceStaticDifficulty = false;
+        }
+        if(changed || announceTarget)
+            await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
+        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, job.GetJobParams(cleanJob));
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -433,7 +458,7 @@ public class EquihashPool : PoolBase
             switch(request.Method)
             {
                 case BitcoinStratumMethods.Subscribe:
-                    await OnSubscribeAsync(connection, tsRequest);
+                    await SubscribeAndPublishAsync(connection, tsRequest, ct);
                     break;
 
                 case BitcoinStratumMethods.Authorize:
@@ -483,18 +508,7 @@ public class EquihashPool : PoolBase
                 break;
         }
 
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
-        {
-            var context = connection.ContextAs<EquihashWorkerContext>();
-            // varDiff: if the client has a pending difficulty change, apply it now
-            if(context.ApplyPendingDifficulty())
-                await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
-
-            var minerJobParams = CreateWorkerJob(connection, cleanJob);
-
-            // send job
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
-        }));
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) => PublishJobAsync(connection, cleanJob)));
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -507,6 +521,8 @@ public class EquihashPool : PoolBase
     }
 
     protected override bool UsesCandidateDifficultyPolicy => true;
+    protected override bool IsWorkerReadyForSweep(StratumConnection connection) =>
+        base.IsWorkerReadyForSweep(connection) && connection.Context.IsSubscribed;
     protected override double CandidateAssignmentLimit => manager?.CandidateDifficultyLimit ?? double.MaxValue;
 
     public override double ShareMultiplier => 1;
@@ -515,14 +531,7 @@ public class EquihashPool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        if(connection.Context.ApplyPendingDifficulty())
-        {
-            // A difficulty change preserves work from the current block.
-            var minerJobParams = CreateWorkerJob(connection, false);
-
-            await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(connection.Context.Difficulty) });
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
-        }
+        await PublishJobAsync(connection, cleanJob: false, onlyIfDifficultyChanged: true);
     }
 
     protected override WorkerContextBase CreateWorkerContext()

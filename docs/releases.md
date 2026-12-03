@@ -10,6 +10,20 @@ workers on one connection should retry authorization after validation is availab
 and resume work only after a successful reply. A first login already required
 successful validation. Previously accepted shares are unaffected.
 
+## Unreleased (after v0.4.0-rc.3): Custom Bitcoin pools
+
+Downstream `BitcoinPool` subclasses that override the two-argument
+`CreateWorkerJob` must migrate to
+`protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob, BitcoinJob source)`.
+Build the worker job from the supplied `source` (or pass it to the base
+implementation). Do not ask the job manager for the current template again:
+it can change after the pool has selected the difficulty for this assignment.
+If the override registers its own non-direct work, use the worker context's
+`AddJobAndGetCleanFlag(job, maxActiveJobs, cleanJob)` and send the returned flag;
+the incoming flag alone does not detect a change of tip. For direct-SOLO work,
+keep the base implementation's payout-generation checks.
+This is a source change for custom pool developers, not a configuration change.
+
 ## v0.4.0-rc.3 highlights
 
 RC.3 makes idle-worker disconnects distinguishable from broadcast failures, bounds

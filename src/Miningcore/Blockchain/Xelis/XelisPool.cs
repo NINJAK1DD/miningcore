@@ -263,8 +263,13 @@ public class XelisPool : PoolBase
         }
     }
 
-    private object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+    private object CreateWorkerJob(StratumConnection connection, bool cleanJob) =>
+        PrepareWorkerJob(connection, cleanJob, onlyIfDifficultyChanged: false, out _);
+
+    private object PrepareWorkerJob(StratumConnection connection, bool cleanJob, bool onlyIfDifficultyChanged,
+        out bool difficultyChanged)
     {
+        difficultyChanged = false;
         var source = manager.GetJobForStratum();
         if(source == null)
         {
@@ -273,8 +278,11 @@ public class XelisPool : PoolBase
         }
         try
         {
-            WarnAboveCandidateTarget(connection);
             var context = connection.ContextAs<XelisWorkerContext>();
+            source.EnsureActive();
+            difficultyChanged = context.ApplyPendingDifficultyForJob(source);
+            if(onlyIfDifficultyChanged && !difficultyChanged)
+                return null;
             var maxActiveJobs = extraPoolConfig?.MaxActiveJobs ?? 8;
             var job = source.ForWorker(context, () => manager.NextWorkerJobId());
 
@@ -386,19 +394,18 @@ public class XelisPool : PoolBase
     {
         logger.Info(() => $"Broadcasting job {((object[]) jobParams)[0]}");
 
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
-        {
-            var context = connection.ContextAs<XelisWorkerContext>();
-            // varDiff: if the client has a pending difficulty change, apply it now
-            if(context.ApplyPendingDifficulty())
-                await connection.NotifyAsync(XelisStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
+            PublishJobUpdateAsync(connection, (bool) ((object[]) jobParams)[^1])));
+    }
 
-            var minerJobParams = CreateWorkerJob(connection, (bool) ((object[]) jobParams)[^1]);
-            if(minerJobParams == null) return;
-
-            // send job
-            await connection.NotifyAsync(XelisStratumMethods.MiningNotify, minerJobParams);
-        }));
+    private async Task PublishJobUpdateAsync(StratumConnection connection, bool cleanJob, bool onlyIfDifficultyChanged = false)
+    {
+        var jobParams = PrepareWorkerJob(connection, cleanJob, onlyIfDifficultyChanged, out var changed);
+        if(jobParams == null)
+            return;
+        if(changed)
+            await connection.NotifyAsync(XelisStratumMethods.SetDifficulty, new object[] { connection.Context.Difficulty });
+        await connection.NotifyAsync(XelisStratumMethods.MiningNotify, jobParams);
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -529,16 +536,7 @@ public class XelisPool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        if(connection.Context.ApplyPendingDifficulty())
-        {
-            // A difficulty change preserves work from the current block.
-            var minerJobParams = CreateWorkerJob(connection, false);
-
-            // send varDiff update
-            await connection.NotifyAsync(XelisStratumMethods.SetDifficulty, new object[] { connection.Context.Difficulty });
-            if(minerJobParams == null) return;
-            await connection.NotifyAsync(XelisStratumMethods.MiningNotify, minerJobParams);
-        }
+        await PublishJobUpdateAsync(connection, cleanJob: false, onlyIfDifficultyChanged: true);
     }
 
     #endregion // Overrides

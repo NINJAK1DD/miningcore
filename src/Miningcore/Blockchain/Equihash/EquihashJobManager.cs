@@ -226,8 +226,8 @@ public class EquihashJobManager : BitcoinJobManagerBase<EquihashJob>
 
         var context = worker.ContextAs<EquihashWorkerContext>();
 
-        // assign unique ExtraNonce1 to worker (miner)
-        context.ExtraNonce1 = extraNonceProvider.Next();
+        // A repeated subscription must still describe the nonce used by outstanding jobs.
+        context.ExtraNonce1 ??= extraNonceProvider.Next();
 
         // setup response data
         var responseData = new object[]

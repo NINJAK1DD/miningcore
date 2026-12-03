@@ -163,6 +163,9 @@ public abstract class PoolBase : StratumServer,
     protected void WarnAboveCandidateTarget(StratumConnection connection) =>
         WarnAboveCandidateTarget(connection, connection.Context, CandidateAssignmentLimit);
 
+    protected void WarnAboveCandidateTarget(StratumConnection connection, object template) =>
+        WarnAboveCandidateTarget(connection, connection.Context, CandidateShareCredit.Limit(template));
+
     private void WarnAboveCandidateTarget(StratumConnection connection, WorkerContextBase context, double limit)
     {
         var state = candidateWarnings.GetValue(context, static _ => new());

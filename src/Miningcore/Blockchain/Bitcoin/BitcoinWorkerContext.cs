@@ -106,6 +106,7 @@ public class BitcoinWorkerContext : WorkerContextBase
         {
             jobsClosed = true;
             validJobs.Clear();
+            LastAssignedJob = null;
         }
     }
 
@@ -159,6 +160,7 @@ public class BitcoinWorkerContext : WorkerContextBase
         {
             directPayoutGeneration = checked(directPayoutGeneration + 1);
             validJobs.Clear();
+            LastAssignedJob = null;
             directPayoutAuthorization = new(address, destination,
                 directPayoutGeneration);
             return directPayoutAuthorization;
@@ -191,6 +193,22 @@ public class BitcoinWorkerContext : WorkerContextBase
     /// </summary>
     public Queue<BitcoinJob> validJobs { get; private set; } = new();
 
+    // Protected by the registry lock. A reissue can reuse an existing queue entry,
+    // so the last insertion is not necessarily the last assignment.
+    internal BitcoinJob LastAssignedJob { get; private set; }
+
+    /// <summary>Registers non-direct work and returns its wire clean flag relative to the last job issued to this miner.</summary>
+    public bool AddJobAndGetCleanFlag(BitcoinJob job, int maxActiveJobs, bool forceClean)
+    {
+        ArgumentNullException.ThrowIfNull(job);
+        lock(this)
+        {
+            var clean = forceClean || job.RequiresCleanJobsAfter(LastAssignedJob);
+            AddJob(job, maxActiveJobs);
+            return clean;
+        }
+    }
+
     /// <summary>Adds work to an open worker registry.</summary>
     /// <exception cref="BitcoinJobRegistryClosedException">
     /// The registry is permanently closed; stop assigning work to this worker.
@@ -212,9 +230,13 @@ public class BitcoinWorkerContext : WorkerContextBase
     /// The registry is permanently closed. This takes precedence over an
     /// authorization mismatch and must not trigger a rebuild.
     /// </exception>
-    internal bool TryAddDirectJob(BitcoinJob job, int maxActiveJobs)
+    internal bool TryAddDirectJob(BitcoinJob job, int maxActiveJobs) =>
+        TryAddDirectJob(job, maxActiveJobs, out _);
+
+    internal bool TryAddDirectJob(BitcoinJob job, int maxActiveJobs, out bool clean)
     {
         ArgumentNullException.ThrowIfNull(job);
+        clean = false;
 
         lock(this)
         {
@@ -228,6 +250,7 @@ public class BitcoinWorkerContext : WorkerContextBase
                directPayoutAuthorization.Generation)
                 return false;
 
+            clean = job.RequiresCleanJobsAfter(LastAssignedJob);
             AddJobCore(job, maxActiveJobs);
             return true;
         }
@@ -243,6 +266,7 @@ public class BitcoinWorkerContext : WorkerContextBase
 
         while(validJobs.Count > maxActiveJobs)
             validJobs.Dequeue();
+        LastAssignedJob = job;
     }
 
     public BitcoinJob GetJob(string jobId)
@@ -269,6 +293,9 @@ public class BitcoinWorkerContext : WorkerContextBase
     public void ClearJobs()
     {
         lock(this)
+        {
             validJobs.Clear();
+            LastAssignedJob = null;
+        }
     }
 }

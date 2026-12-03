@@ -43,7 +43,7 @@ public class KaspaIdentityPublicationTests : IDisposable
     private readonly TestPool pool;
     private readonly TestManager manager;
     private readonly StratumConnection connection;
-    private readonly KaspaWorkerContext worker = new();
+    private readonly KaspaWorkerContext worker;
 
     public KaspaIdentityPublicationTests()
     {
@@ -62,10 +62,59 @@ public class KaspaIdentityPublicationTests : IDisposable
             new ClusterConfig { Banning = new ClusterBanningConfig { BanOnLoginFailure = false },
                 Nicehash = new NicehashClusterConfig { EnableAutoDiff = true } });
         connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, "kaspa-identity", false);
-        worker.Init(1, null, clock);
-        connection.SetContext(worker);
+        worker = pool.ConnectVarDiff(connection);
         connection.IsAlive = true;
         pool.Register(connection);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FallingTemplateBindsFirstWorkBroadcastAndRetarget(bool requestedInitialDifficulty)
+    {
+        await Subscribe();
+        Assert.Equal(32d, worker.Difficulty);
+        var high = manager.Current;
+        var reads = 0;
+        manager.OnSnapshot = () => { reads++; manager.Current = high; };
+        var first = manager.Current = new Template(new Sha256D(), "2", 8);
+        await pool.Broadcast(); // A subscribed but unauthorized miner missed the new template.
+        Assert.False(connection.TryReceiveQueuedMessage(out _));
+        Assert.Equal(0, reads);
+        await Request(KaspaStratumMethods.Authorize, Address + ".rig", requestedInitialDifficulty ? "d=64" : "x");
+        Assert.True(connection.TryReceiveQueuedMessage(out var reply));
+        Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(reply).Result));
+        CheckWork(first, 8, 1);
+        var second = manager.Current = new Template(new Sha256D(), "3", 4);
+        await pool.Broadcast();
+        CheckWork(second, 4, 2);
+        var third = manager.Current = new Template(new Sha256D(), "4", 2);
+        await pool.Retarget(connection, 64);
+        CheckWork(third, 2, 3);
+
+        void CheckWork(KaspaJob source, double expected, int expectedReads)
+        {
+            Assert.Equal(expectedReads, reads);
+            Assert.Equal(expected, worker.Difficulty);
+            Assert.True(connection.TryReceiveQueuedMessage(out var target));
+            var diff = Assert.IsType<JsonRpcRequest<object[]>>(target);
+            Assert.Equal(KaspaStratumMethods.SetDifficulty, diff.Method);
+            Assert.Equal(expected, Assert.IsType<double>(Assert.Single(diff.ParamsAs<object[]>())));
+            Assert.True(connection.TryReceiveQueuedMessage(out var work));
+            var job = Assert.IsType<JsonRpcRequest<object[]>>(work);
+            Assert.Equal(KaspaStratumMethods.MiningNotify, job.Method);
+            var payload = job.ParamsAs<object[]>();
+            var issued = worker.GetJob(Assert.IsType<string>(payload[0]));
+            Assert.Same(source, issued);
+            Assert.Same(source.GetJobParams()[2], payload[1]);
+            Assert.Equal(source.GetJobParams()[3], payload[2]);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+            var receipt = worker.CaptureShareReceipt();
+            worker.SetDifficulty(128); // A live fallback cannot credit this proof.
+            using(worker.UseShareReceipt(receipt))
+                Assert.Equal(expected, worker.ValidateShareDifficulty(expected, false, issued));
+            worker.SetDifficulty(expected);
+        }
     }
 
     [Fact]
@@ -281,6 +330,16 @@ public class KaspaIdentityPublicationTests : IDisposable
         clock, bus, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), Substitute.For<IMemoryCache>()))
     {
         public void Register(StratumConnection connection) => RegisterConnection(connection);
+        public KaspaWorkerContext ConnectVarDiff(StratumConnection connection)
+        {
+            manager = jobs;
+            poolConfig.EnableInternalStratum = true;
+            poolConfig.Ports = new() { [3333] = new() { Difficulty = 32, VarDiff = new() { MinDiff = 1 } } };
+            OnConnect(connection, new IPEndPoint(IPAddress.Loopback, 3333));
+            return connection.ContextAs<KaspaWorkerContext>();
+        }
+        public Task Retarget(StratumConnection connection, double difficulty) =>
+            RunAssignmentAsync(connection, () => OnVarDiffUpdateAsync(connection, difficulty, default));
         public bool ClaimLoginFailureDisconnect(StratumConnection connection, CancellationToken ct = default) =>
             TryClaimLoginFailureDisconnect(connection, ct);
         public void EnableLoginBans(IBanManager bans)
@@ -311,20 +370,22 @@ public class KaspaIdentityPublicationTests : IDisposable
         }
 
         public Action OnSnapshot { get; set; }
+        public KaspaJob Current { get => currentJob; set => currentJob = value; }
         public override KaspaJob GetJobForStratum()
         {
+            var selected = base.GetJobForStratum();
             OnSnapshot?.Invoke();
-            return base.GetJobForStratum();
+            return selected;
         }
     }
 
     private sealed class Template : KaspaJob
     {
-        public Template(IHashAlgorithm hash) : base(hash, hash, hash)
+        public Template(IHashAlgorithm hash, string id = "1", int limit = 128) : base(hash, hash, hash)
         {
-            JobId = "1";
+            JobId = id;
             jobParams = new object[] { JobId, "header", new ulong[4], 1L };
-            blockTargetValue = uint256.One;
+            blockTargetValue = uint256.Parse((KaspaConstants.Diff1b / limit).ToString("x64"));
             shareMultiplier = 1;
         }
     }

@@ -294,7 +294,7 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
                 gate.Activate();
                 if(IsAdmissionClosed(connection) || !CanPublishBackgroundAssignment(connection))
                     return;
-                await PublishTemplateAssignmentAsync(connection, (bool) ((object[]) jobParams)[^1]);
+                await PublishTemplateAssignmentAsync(connection, cleanJob: false);
             }
             catch(OperationCanceledException ex) when(ex is StratumConnectionClosedException or BitcoinJobRegistryClosedException)
             {
@@ -780,7 +780,6 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
         {
             throw new StratumException(StratumError.Other, ex.Message);
         }
-        context.AddJob(workerJob, manager.maxActiveJobs);
-        return workerJob.GetJobParams(cleanJob);
+        return workerJob.GetJobParams(context.AddJobAndGetCleanFlag(workerJob, manager.maxActiveJobs, cleanJob));
     }
 }

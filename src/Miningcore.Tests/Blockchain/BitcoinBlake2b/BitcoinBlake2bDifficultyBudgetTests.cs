@@ -556,7 +556,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests : TestBase
     }
 
     private (PoolConfig, FixtureManager, IMasterClock, IMessageBus) Fixture(string bits = "207fffff",
-        string jobId = "budget", bool nextBlock = false)
+        string jobId = "budget", bool nextBlock = false, char? parentHash = null)
     {
         var coin = (BitcoinBlake2bTemplate) ModuleInitializer.CoinTemplates["bitcoin-blake2b"];
         var clock = Substitute.For<IMasterClock>();
@@ -572,7 +572,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests : TestBase
         {
             Height = nextBlock ? 22u : 21u, Version = 0xa0000000, CurTime = 1700000000, Bits = bits,
             Target = BitcoinBlake2bHeader.DecodeCompactTarget(Convert.ToUInt32(bits, 16)).ToString("x").PadLeft(64, '0'),
-            PreviousBlockhash = new string(nextBlock ? '3' : '0', 64), CoinbaseValue = 5000000000,
+            PreviousBlockhash = new string(parentHash ?? (nextBlock ? '3' : '0'), 64), CoinbaseValue = 5000000000,
             Transactions = Array.Empty<BitcoinBlockTransaction>(), Rules = new[] { "!blake2b" },
         }, jobId, config, new BitcoinPoolConfigExtra(), new ClusterConfig(), clock,
             new Key().PubKey.GetAddress(ScriptPubKeyType.Segwit, Network.RegTest), Network.RegTest,

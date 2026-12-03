@@ -77,6 +77,31 @@ public class BeamLoginReadinessTests
     }
 
     [Fact]
+    public async Task LoginBoundsDifficultyAgainstTheTemplateItActuallyIssues()
+    {
+        using var f = new Fixture(varDiff: new VarDiffConfig { MinDiff = 1 });
+        f.Pool.Validated.SetResult(true);
+        f.Seed("2", 2, 32);
+        f.Worker.EnqueueNewDifficulty(32);
+        // The manager's current job is harder on either side of the snapshot.
+        f.Manager.BeforeSnapshot = () => f.Seed("3", 3, 4);
+        f.Manager.AfterSnapshot = () => f.Seed("4", 4, 16);
+        await f.Login().WaitAsync(Timeout);
+
+        Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
+        var wire = f.Read<BeamJobResponse>();
+        Assert.Equal("3", wire.Id);
+        Assert.Equal(BeamUtils.PackedDifficulty(4), wire.Difficulty);
+        var issued = f.Worker.GetJob(wire.Id);
+        Assert.NotNull(issued);
+        Assert.Equal(4d, issued.Difficulty);
+        var receipt = f.Worker.CaptureShareReceipt();
+        f.Worker.SetDifficulty(32);
+        using(f.Worker.UseShareReceipt(receipt))
+            Assert.Equal(4d, f.Worker.ValidateShareDifficulty(4, false, issued));
+    }
+
+    [Fact]
     public async Task FailedRelogin_DrainsActiveBroadcastAndSuppressesWaitingBroadcast()
     {
         using var f = new Fixture();
@@ -115,12 +140,17 @@ public class BeamLoginReadinessTests
     [InlineData(true)]
     public async Task Tcp_SolutionDenialsAreNativeAndCountOnce_ConnectionWorksUntilBanThreshold(bool faultAfterFinalReply)
     {
-        using var f = new Fixture();
+        using var logs = new LogFactory();
+        var target = new NLog.Targets.MemoryTarget { Layout = "${level}|${message}" };
+        var config = new NLog.Config.LoggingConfiguration();
+        config.AddRule(LogLevel.Info, LogLevel.Fatal, target);
+        logs.Configuration = config;
+        using var f = new Fixture(log: logs.GetLogger("beam-denials"));
         var bans = Substitute.For<IBanManager>();
         var banFault = new StratumException(StratumError.Other, "fixture: ban bookkeeping failed");
         if(faultAfterFinalReply)
             bans.When(x => x.Ban(IPAddress.Loopback, TimeSpan.FromSeconds(30))).Do(_ => throw banFault);
-        f.Pool.EnableShareBans(bans, threshold: 4);
+        f.Pool.EnableShareBans(bans, threshold: 7);
         f.Pool.Validated.SetResult(true);
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -145,26 +175,37 @@ public class BeamLoginReadinessTests
             Assert.Equal(1, f.Worker.Stats.InvalidShares);
             Assert.Equal(2, f.Connection.ResponseSequence); // Job pushes do not own replies.
             await Solution("missing-template");
-            await AssertDenial("missing-template", BeamConstants.BeamRpcJobNotFound);
+            await AssertDenial("missing-template", -32008, "job not found");
             await Solution("1");
             await AssertDenial("1", BeamConstants.BeamRpcShareBadNonce);
             await Solution("1", new string('0', BeamConstants.NonceSize));
             await AssertDenial("1", BeamConstants.BeamRpcShareBadSolution);
-            await LoginAndReadJob(); // Fence after the fourth rejection's accounting.
-            Assert.Equal(4, f.Worker.Stats.InvalidShares);
+            await Send(new { method = "solution", nonce = "00", output = "00" });
+            await AssertDenial(null, BeamConstants.BeamRpcInvalidShare, "missing id");
+            await Send(new { method = "solution", id = "1", output = "00" });
+            await AssertDenial("1", BeamConstants.BeamRpcShareBadNonce, "missing nonce");
+            await Send(new { method = "solution", id = "1", nonce = "00" });
+            await AssertDenial("1", BeamConstants.BeamRpcShareBadSolution, "missing output");
+            await LoginAndReadJob(); // Fence after every below-threshold denial.
+            Assert.Equal(7, f.Worker.Stats.InvalidShares);
             Assert.Equal(0, f.Worker.Stats.ValidShares);
-            Assert.Equal(6, f.Connection.ResponseSequence);
+            Assert.Equal(9, f.Connection.ResponseSequence);
             Assert.False(f.Connection.IsDisconnectRequested);
+            Assert.Null(terminal);
             bans.DidNotReceiveWithAnyArgs().Ban(default, default);
 
             // An abortive ban can beat transport delivery of its final queued reply.
-            await Solution("1");
+            await Send(new { method = "solution", id = "1", nonce = "00" });
             await dispatch.WaitAsync(Timeout);
-            Assert.Equal(faultAfterFinalReply ? 6 : 7, processed);
+            Assert.Equal(faultAfterFinalReply ? 9 : 10, processed);
             if(faultAfterFinalReply)
                 Assert.Same(banFault, terminal);
-            Assert.Equal(7, f.Connection.ResponseSequence);
-            Assert.Equal(5, f.Worker.Stats.InvalidShares);
+            else
+                Assert.DoesNotContain(target.Logs, line => line.StartsWith("Error|"));
+            Assert.Single(target.Logs, line => line.StartsWith("Info|") && line.Contains("\"failure\":\"job-not-found\""));
+            Assert.DoesNotContain(target.Logs, line => line.Contains("missing-template"));
+            Assert.Equal(10, f.Connection.ResponseSequence);
+            Assert.Equal(8, f.Worker.Stats.InvalidShares);
             Assert.True(f.Connection.IsDisconnectRequested);
             bans.Received(1).Ban(IPAddress.Loopback, TimeSpan.FromSeconds(30));
         }
@@ -186,12 +227,14 @@ public class BeamLoginReadinessTests
             Assert.Equal(keys.OrderBy(k => k), frame.Properties().Select(p => p.Name).OrderBy(k => k));
             return frame;
         }
-        async Task AssertDenial(string id, short code)
+        async Task AssertDenial(string id, short code, string description = null)
         {
             var frame = await Read("id", "method", "code", "description");
             Assert.Equal(id, frame.Value<string>("id"));
             Assert.Equal("result", frame.Value<string>("method"));
             Assert.Equal(code, frame.Value<short>("code"));
+            if(description != null)
+                Assert.Equal(description, frame.Value<string>("description"));
         }
         async Task LoginAndReadJob()
         {
@@ -244,9 +287,9 @@ public class BeamLoginReadinessTests
         internal readonly SeededManager Manager;
         internal readonly LoginPool Pool;
         internal readonly StratumConnection Connection;
-        internal readonly BeamWorkerContext Worker = new();
+        internal readonly BeamWorkerContext Worker;
 
-        internal Fixture()
+        internal Fixture(VarDiffConfig varDiff = null, ILogger log = null)
         {
             var builder = new ContainerBuilder();
             builder.RegisterInstance(new JsonSerializerSettings());
@@ -263,16 +306,20 @@ public class BeamLoginReadinessTests
             Pool = new LoginPool(container, clock, bus, streams, new NicehashService(clients, cache), Manager);
             Pool.Configure(config, cluster);
             // Only the TCP test starts a transport sender.
-            Connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, "first-login", false) { IsAlive = true };
-            Worker.Init(1, null, clock);
-            Connection.SetContext(Worker);
+            Connection = new StratumConnection(log ?? LogManager.GetCurrentClassLogger(), streams, clock, "first-login", false) { IsAlive = true };
+            const int port = 1234;
+            config.EnableInternalStratum = true;
+            config.Ports = new() { [port] = new PoolEndpoint { Difficulty = 1, VarDiff = varDiff } };
+            Pool.Connect(Connection, new IPEndPoint(IPAddress.Loopback, port), log);
+            Worker = Connection.ContextAs<BeamWorkerContext>();
             Pool.Register(Connection);
         }
 
-        internal BeamJob Seed(string id, ulong height)
+        internal BeamJob Seed(string id, ulong height, double difficulty = 1)
         {
             var job = new BeamJob();
-            job.Init(new BeamBlockTemplate { Height = height, Input = new string('0', 64) }, id, config, cluster, clock, new BeamHash());
+            job.Init(new BeamBlockTemplate { Height = height, Input = new string('0', 64), PackedDifficulty = BeamUtils.PackedDifficulty(difficulty) },
+                id, config, cluster, clock, new BeamHash());
             Manager.Seed(job);
             return job;
         }
@@ -324,11 +371,12 @@ public class BeamLoginReadinessTests
     private sealed class SeededManager(IComponentContext ctx, IMasterClock clock, IHttpClientFactory clients,
         IMessageBus bus, IExtraNonceProvider nonce) : BeamJobManager(ctx, clock, clients, bus, nonce)
     {
-        internal Action AfterSnapshot;
+        internal Action BeforeSnapshot, AfterSnapshot;
         public void Seed(BeamJob job) => currentJob = job;
 
         public override BeamJob GetJobForStratum()
         {
+            Interlocked.Exchange(ref BeforeSnapshot, null)?.Invoke();
             var job = base.GetJobForStratum();
             Interlocked.Exchange(ref AfterSnapshot, null)?.Invoke();
             return job;
@@ -343,6 +391,12 @@ public class BeamLoginReadinessTests
             clock, bus, streams, nicehash) => manager = jobs;
 
         internal void Register(StratumConnection connection) => RegisterConnection(connection);
+        internal void Connect(StratumConnection connection, IPEndPoint endpoint, ILogger log)
+        {
+            if(log != null)
+                logger = log;
+            OnConnect(connection, endpoint);
+        }
         internal Task Broadcast(BeamJob job) => OnNewJobAsync(job.GetJobParamsForStratum());
         internal Task Request(StratumConnection connection, Timestamped<JsonRpcRequest> request) => OnRequestAsync(connection, request, default);
         internal Task WireRequest(StratumConnection connection, JsonRpcRequest request, CancellationToken ct) =>

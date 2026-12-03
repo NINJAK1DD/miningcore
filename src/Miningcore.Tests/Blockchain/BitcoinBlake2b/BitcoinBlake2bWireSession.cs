@@ -213,6 +213,35 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
 
     internal Task AnnounceJobAsync(object jobParams) => pool.Announce(jobParams);
 
+    // Queue an actual fanout for the old event. Its per-worker source cannot
+    // be selected until the new manager template is installed and the gate opens.
+    internal async Task<BitcoinJob> CheckQueuedCleanFlagAsync(object oldNotice, Func<BitcoinJob> advance, bool clean)
+    {
+        var worker = Connection.ContextAs<BitcoinWorkerContext>();
+        var timeout = TimeSpan.FromSeconds(10);
+        Assert.True(await worker.AssignmentGate.WaitAsync(timeout));
+        Task broadcast;
+        BitcoinJob source;
+        try
+        {
+            broadcast = AnnounceJobAsync(oldNotice);
+            Assert.False(broadcast.IsCompleted);
+            source = advance();
+        }
+        finally { worker.AssignmentGate.Release(); }
+        await broadcast.WaitAsync(timeout);
+        var frame = await ReadAsync();
+        Assert.Equal("mining.notify", frame["method"].Value<string>());
+        var args = (JArray) frame["params"];
+        var issued = worker.GetJob(args[0].Value<string>());
+        Assert.NotNull(issued);
+        Assert.Same(source.BlockTemplate, issued.BlockTemplate);
+        if(source is MergedMiningBitcoinJob merged)
+            Assert.Same(merged.AuxiliaryBlockTemplate, Assert.IsType<MergedMiningBitcoinJob>(issued).AuxiliaryBlockTemplate);
+        Assert.True(JToken.DeepEquals(args, JArray.FromObject(issued.GetJobParams(clean))));
+        return source;
+    }
+
     // Stop the real subscribe handler after its difficulty decision but before it
     // builds the job. The manager advances and completes fanout while auth is absent.
     internal async Task SubscribeAcrossSkippedFanoutAsync(Func<BitcoinJob> installNext)

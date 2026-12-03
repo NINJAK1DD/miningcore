@@ -21,6 +21,7 @@ using Miningcore.JsonRpc;
 using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Nicehash;
+using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Stratum;
@@ -71,7 +72,14 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         _ => throw new ArgumentOutOfRangeException(nameof(family))
     };
 
-    private async Task Check<TPool, TManager, TJob, TWorker>(string coin, bool varDiff, bool authorizeFirst, bool failLookup = false)
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public Task DeviceSuggestionWarnsAgainstIssuedTemplateWithoutWeakeningIt(bool nexa) => nexa
+        ? Check<NexaPool, NexaJobManager, NexaJob, NexaWorkerContext>("nexa", true, false, suggest: true)
+        : Check<SatoshicashPool, SatoshicashJobManager, SatoshicashJob, SatoshicashWorkerContext>("satoshicash", true, false, suggest: true);
+
+    private async Task Check<TPool, TManager, TJob, TWorker>(string coin, bool varDiff, bool authorizeFirst, bool failLookup = false, bool suggest = false)
         where TPool : PoolBase where TManager : BitcoinJobManagerBase<TJob>
         where TJob : class, new() where TWorker : WorkerContextBase
     {
@@ -193,6 +201,26 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         var first = ReadJob();
         Assert.False(connection.TryReceiveQueuedMessage(out _));
 
+        if(suggest)
+        {
+            await Authorize();
+            var selected = InstallTemplate("D", 8);
+            // Policy read from the manager would see the easy-to-meet ceiling of A.
+            Set(manager, "currentJob", sourceA);
+            Set(connection, "LocalEndpoint", endpoint);
+            manager.ClearReceivedCalls();
+            await Dispatch(new JsonRpcRequest(BitcoinStratumMethods.SuggestDifficulty, new object[] { 64 }, 2));
+            Assert.True(connection.TryReceiveQueuedMessage(out var ack));
+            Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(ack).Result));
+            CheckTarget(64);
+            CheckIssued(selected, ReadJob(), 64, null);
+            manager.Received(1).GetJobForStratum();
+            bus.Received(1).SendMessage(Arg.Is<TelemetryEvent>(e => e.Category == TelemetryCategory.DifficultyAssignment &&
+                e.Info == "assignment-above-network"), Arg.Any<string>());
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+            return;
+        }
+
         if(varDiff)
             worker.EnqueueNewDifficulty(64);
         var template = InstallTemplate("B", 8, liveAfterSelection: sourceA);
@@ -312,10 +340,12 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
             return Assert.IsType<string>(Assert.IsType<JsonRpcResponse<object[]>>(ack).ResultAs<object[]>()[1]);
         }
 
-        Task Request(string method, string arg) => (Task) typeof(TPool).GetMethod("OnRequestAsync", flags,
+        Task Request(string method, string arg) => Dispatch(new JsonRpcRequest(method, new[] { arg }, 1));
+
+        Task Dispatch(JsonRpcRequest request) => (Task) typeof(TPool).GetMethod("OnRequestAsync", flags,
             null, new[] { typeof(StratumConnection), typeof(Timestamped<JsonRpcRequest>), typeof(CancellationToken) }, null)
             .Invoke(pool, new object[] { connection,
-                new Timestamped<JsonRpcRequest>(new JsonRpcRequest(method, new[] { arg }, 1), clock.Now), CancellationToken.None });
+                new Timestamped<JsonRpcRequest>(request, clock.Now), CancellationToken.None });
 
         object[] ReadJob()
         {
