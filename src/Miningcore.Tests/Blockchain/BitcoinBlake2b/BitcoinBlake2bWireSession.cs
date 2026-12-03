@@ -326,8 +326,10 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
         try
         {
             await SendRequestAsync("mining.subscribe", "snapshot-worker");
-            Assert.NotNull((await ReadAsync())["result"]);
             await decided.Task.WaitAsync(timeout);
+            // The ACK has been queued. Do not require the independent socket writer
+            // to flush it while the synchronous request hook is deliberately parked.
+            Assert.Equal(1, Connection.ResponseSequence);
             Assert.False(worker.IsAuthorized);
             Assert.True(worker.IsSubscribed);
             await AnnounceJobAsync(installNext().GetJobParams(true)).WaitAsync(timeout);
@@ -338,6 +340,9 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
             worker.AfterApplyPendingDifficulty = null;
             resume.TrySetResult();
         }
+        var ack = await ReadAsync();
+        Assert.Equal(requestId, ack["id"].Value<int>());
+        Assert.NotNull(ack["result"]);
     }
 
     internal Task RunIdleSweepAsync() => ((PoolBase) pool).RunIdleVarDiffPassAsync(stop.Token);
