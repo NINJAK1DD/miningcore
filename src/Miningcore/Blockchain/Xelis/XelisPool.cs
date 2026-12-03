@@ -480,6 +480,7 @@ public class XelisPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
 
         try
@@ -519,8 +520,8 @@ public class XelisPool : PoolBase
 
         catch(StratumException ex)
         {
-            if(connection.IsDisconnectRequested) return;
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex,
+                revokeAuthorization: request.Method == XelisStratumMethods.Authorize, ct: ct);
         }
     }
 

@@ -354,6 +354,7 @@ public class EthereumPool : PoolBase
 
     private async Task OnGetWorkAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
+        var issuingWork = false;
         var assignmentGate = await EnterAssignmentAsync(connection, ct);
         try
         {
@@ -362,9 +363,15 @@ public class EthereumPool : PoolBase
             var request = tsRequest.Value;
             var context = connection.ContextAs<EthereumWorkerContext>();
 
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                return;
+            if(!context.IsAuthorized)
+                throw new StratumException(StratumError.UnauthorizedWorker, "unauthorized worker");
+
+            issuingWork = true;
             await connection.RespondAsync(CreateWorkResponse(context, connection, request.Id));
         }
-        catch(Exception ex)
+        catch(Exception ex) when(issuingWork || ex is not StratumException)
         {
             FailAssignmentPublication(connection, ex, ct);
             throw;
@@ -495,6 +502,7 @@ public class EthereumPool : PoolBase
         var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
         var context = connection.ContextAs<EthereumWorkerContext>();
+        var loginAttempt = false;
 
         try
         {
@@ -508,6 +516,7 @@ public class EthereumPool : PoolBase
                     break;
 
                 case EthereumStratumMethods.Authorize:
+                    loginAttempt = true;
                     EnsureProtocolVersion(context, 2);
 
                     await OnAuthorizeAsync(connection, tsRequest, ct);
@@ -545,6 +554,7 @@ public class EthereumPool : PoolBase
                 // https://github.com/AndreaLanfranchi/EthereumStratum-2.0.0/issues/10#issuecomment-595053258
                 // Based on that critical fact, mining pool should be cautious of the risks of using a such deprecated and broken stratum protocol. Used it at your own risks.
                 case var _ when request.Method == coin.RpcMethodPrefix + EthereumStratumMethods.SubmitLogin:
+                    loginAttempt = true;
                     await OnSubmitLoginAsync(connection, tsRequest, ct);
                     break;
 
@@ -605,7 +615,8 @@ public class EthereumPool : PoolBase
 
         catch(StratumException ex)
         {
-            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex,
+                revokeAuthorization: loginAttempt, ct: ct);
         }
     }
 

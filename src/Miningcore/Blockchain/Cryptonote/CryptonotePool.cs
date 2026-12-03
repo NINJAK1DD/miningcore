@@ -174,6 +174,7 @@ public class CryptonotePool : PoolBase
 
     private async Task OnGetJobAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
+        var issuingWork = false;
         var assignmentGate = await EnterAssignmentAsync(connection, ct);
         try
         {
@@ -191,6 +192,7 @@ public class CryptonotePool : PoolBase
             if(connection.ConnectionId != getJobRequest?.WorkerId || !context.IsAuthorized)
                 throw new StratumException(StratumError.MinusOne, "unauthorized");
 
+            issuingWork = true;
             var job = CreateWorkerJob(connection);
 
             // Nicehash's stupid validator insists on "error" property present
@@ -207,7 +209,7 @@ public class CryptonotePool : PoolBase
             // respond
             await connection.RespondAsync(response);
         }
-        catch(Exception ex)
+        catch(Exception ex) when(issuingWork || ex is not StratumException)
         {
             FailAssignmentPublication(connection, ex, ct);
             throw;
@@ -423,6 +425,7 @@ public class CryptonotePool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
         var context = connection.ContextAs<CryptonoteWorkerContext>();
 
@@ -474,10 +477,8 @@ public class CryptonotePool : PoolBase
 
         catch(StratumException ex)
         {
-            if(request.Method == CryptonoteStratumMethods.Login &&
-                !await SetWorkerUnauthorizedAsync(connection, ct))
-                return;
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex,
+                revokeAuthorization: request.Method == CryptonoteStratumMethods.Login, ct: ct);
         }
     }
 

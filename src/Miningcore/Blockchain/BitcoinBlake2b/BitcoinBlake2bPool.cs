@@ -316,7 +316,7 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
         await Guard(BroadcastAsync);
     }
 
-    protected override double MaximumVarDiff => Math.Min(CandidateDifficultyLimit, BitcoinBlake2bDifficulty.Maximum);
+    protected override double ProtocolDifficultyLimit => BitcoinBlake2bDifficulty.Maximum;
     protected override bool ApplyBroadcastDifficulty(BitcoinWorkerContext context) => context.ApplyPendingDifficulty();
     protected override bool UsesSharedDifficultyRequestBudget => false;
 
@@ -759,15 +759,14 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
         return connection.RespondAsync(response);
     }
 
-    protected override object CreateWorkerJob(StratumConnection connection,
-        bool cleanJob)
+    protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob, BitcoinJob source)
     {
         if(operations.IsClosed)
             throw new StratumException(StratumError.JobNotFound,
                 "Bitcoin BLAKE2b work has been invalidated");
         var context = connection.ContextAs<BitcoinWorkerContext>();
-        WarnAboveCandidateDifficulty(connection);
-        if(manager.GetJobForStratum() is not BitcoinBlake2bJob job)
+        WarnAboveCandidateDifficulty(connection, CandidateLimitFor(BitcoinJobManager.EasiestDifficultyOf(source)));
+        if(source is not BitcoinBlake2bJob job)
             throw new StratumException(StratumError.JobNotFound,
                 "Bitcoin BLAKE2b job is unavailable");
 

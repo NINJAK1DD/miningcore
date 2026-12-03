@@ -123,6 +123,45 @@ public class TemplateLoginReadinessTests
         await AssertDeniedRelogin(f, method, "", "previous-miner", "previous-worker");
     }
 
+    [Theory]
+    [InlineData("Cryptonote")]
+    [InlineData("Conceal")]
+    [InlineData("Zano")]
+    public async Task MissingLoginFollowedByUnauthorizedPoll_ReturnsOneDenialPerId(string family)
+    {
+        using var f = new Fixture(family);
+        var worker = f.Connection.Context;
+        worker.AuthorizeIdentity("previous-miner", "previous-worker");
+        if(worker is ZanoWorkerContext zano)
+            zano.ProtocolVersion = 1;
+        await f.Request(new JsonRpcRequest("getjob", new JObject(), null));
+        AssertDenial(null, "missing request id");
+        Assert.True(worker.IsAuthorized); // An invalid poll is not a rejected login.
+
+        await f.Request(new JsonRpcRequest("login", new JObject(), 11));
+        AssertDenial(11, "missing login");
+        Assert.False(worker.IsAuthorized);
+        Assert.Equal("previous-miner", worker.Miner);
+
+        worker.EnqueueNewDifficulty(2);
+        await f.Request(new JsonRpcRequest("getjob", new JObject { ["id"] = f.Connection.ConnectionId }, 12));
+        AssertDenial(12, "unauthorized");
+        Assert.Equal(2d, worker.PendingDifficulty);
+        Assert.Equal(1d, worker.Difficulty);
+        Assert.Equal(3, f.Connection.ResponseSequence);
+
+        void AssertDenial(object id, string message)
+        {
+            var denied = f.Read<JsonRpcResponse>();
+            Assert.Equal(id, denied.Id);
+            Assert.Equal((int) StratumError.MinusOne, denied.Error.Code);
+            Assert.Equal(message, denied.Error.Message);
+            Assert.False(((JToken) denied.Result).Value<bool>());
+            Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+            Assert.False(f.Connection.IsDisconnectRequested);
+        }
+    }
+
     private static async Task AssertDeniedRelogin(Fixture f, string method, string rejectedAddress, string miner, string workerName)
     {
         var worker = f.Connection.Context;
@@ -250,13 +289,13 @@ public class TemplateLoginReadinessTests
             return Assert.IsType<T>(message);
         }
 
-        internal Task Login(string method, string address, int id = 1)
-        {
-            var request = new JsonRpcRequest(method, method == "login" ?
-                JObject.FromObject(new { login = address, pass = "x" }) : new JArray(address, "x"), id);
-            return (Task) pool.GetType().GetMethod("OnRequestAsync", Instance | BindingFlags.DeclaredOnly).Invoke(pool,
+        internal Task Login(string method, string address, int id = 1) =>
+            Request(new JsonRpcRequest(method, method == "login" ?
+                JObject.FromObject(new { login = address, pass = "x" }) : new JArray(address, "x"), id));
+
+        internal Task Request(JsonRpcRequest request) =>
+            (Task) pool.GetType().GetMethod("OnRequestAsync", Instance | BindingFlags.DeclaredOnly).Invoke(pool,
                 new object[] { Connection, new Timestamped<JsonRpcRequest>(request, clock.Now), CancellationToken.None });
-        }
 
         public void Dispose()
         {

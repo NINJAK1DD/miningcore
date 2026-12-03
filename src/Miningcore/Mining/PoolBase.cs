@@ -118,7 +118,8 @@ public abstract class PoolBase : StratumServer,
         if(UsesCandidateDifficultyPolicy)
         {
             context.BeforeApplyPendingDifficulty = () => EnforceCandidateDifficultyCeiling(connection, context);
-            context.AfterApplyPendingDifficulty = () => WarnAboveCandidateTarget(connection, context, CandidateAssignmentLimit);
+            context.AfterApplyPendingDifficulty = () => WarnAboveCandidateTarget(connection, context,
+                context.SelectedCandidateLimit ?? CandidateAssignmentLimit);
             // Establish the endpoint seed before exposing the connection. Bitcoin
             // and BLAKE2b retain their separate, existing assignment policies.
             context.ApplyPendingDifficulty();
@@ -144,7 +145,7 @@ public abstract class PoolBase : StratumServer,
     // Runs under the existing assignment gate (or before OnConnect publication).
     private void EnforceCandidateDifficultyCeiling(StratumConnection connection, WorkerContextBase context)
     {
-        var limit = CandidateAssignmentLimit;
+        var limit = context.SelectedCandidateLimit ?? CandidateAssignmentLimit;
         var compatible = CandidateShareCredit.BoundAutomaticAssignment(context, limit);
         var state = candidateWarnings.GetValue(context, static _ => new());
         if(!compatible && !state.IncompatibleFloor)
@@ -356,14 +357,17 @@ public abstract class PoolBase : StratumServer,
         return true;
     }
 
-    private protected static Task HandleRequestDenialAsync(StratumConnection connection, long responseSequence,
-        object requestId, StratumException failure)
+    private protected async Task HandleRequestDenialAsync(StratumConnection connection, long responseSequence,
+        object requestId, StratumException failure, bool revokeAuthorization = false, CancellationToken ct = default)
     {
         if(CloseAfterStartedResponse(connection, responseSequence))
-            return Task.FromException(failure);
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
 
-        return connection.IsDisconnectRequested || connection.IsTransportStopping ? Task.CompletedTask :
-            connection.RespondErrorAsync(failure.Code, failure.Message, requestId, false);
+        if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+            return;
+        if(revokeAuthorization && !await SetWorkerUnauthorizedAsync(connection, ct))
+            return;
+        await connection.RespondErrorAsync(failure.Code, failure.Message, requestId, false);
     }
 
     protected Task<bool> AdmitDifficultyRequestAsync(StratumConnection connection, Miningcore.JsonRpc.JsonRpcRequest request) =>
@@ -541,11 +545,19 @@ public abstract class PoolBase : StratumServer,
                     }
                     finally { gate.Release(); }
 
-                    var banned = BanClient(connection, TimeSpan.FromSeconds(poolConfig.Banning.MinerEffortTime.Value));
-                    if(banned)
-                        logger.Info(() => $"[{connection.ConnectionId}] Banning worker for suspicious effort for {poolConfig.Banning.MinerEffortTime.Value} sec");
-
-                    throw new Exception($"Detected suspicious over-sharing-worker: Current effort over {poolConfig.Banning.MinerEffortPercent.Value}%; automatic ban applied: {banned}");
+                    try
+                    {
+                        if(BanClient(connection, TimeSpan.FromSeconds(poolConfig.Banning.MinerEffortTime.Value)))
+                            logger.Info(() => $"[{connection.ConnectionId}] Banning worker for suspicious effort for {poolConfig.Banning.MinerEffortTime.Value} sec");
+                        else
+                            logger.Info(() => $"[{connection.ConnectionId}] Worker disconnected: suspicious effort threshold reached; no address ban applied");
+                    }
+                    finally
+                    {
+                        // This sweep owns the disconnect, including when policy suppresses
+                        // an address ban. Only a genuine failure belongs in the error path.
+                        Disconnect(connection);
+                    }
                 }
             }
         }

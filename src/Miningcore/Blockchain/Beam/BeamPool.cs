@@ -123,7 +123,7 @@ public class BeamPool : PoolBase
                 };
 
                 // respond
-                await connection.NotifyAsync(loginResponse);
+                await connection.RespondNativeAsync(loginResponse);
 
                 // A sweep that skips this worker precedes our template snapshot;
                 // a later sweep queues behind the login and first job.
@@ -163,7 +163,7 @@ public class BeamPool : PoolBase
             };
             
             // respond
-            await connection.NotifyAsync(loginFailureResponse);
+            await connection.RespondNativeAsync(loginFailureResponse);
 
             if(TryClaimLoginFailureDisconnect(connection, ct))
             {
@@ -198,6 +198,7 @@ public class BeamPool : PoolBase
         // Beam stratum API: https://github.com/BeamMW/beam/wiki/Beam-mining-protocol-API-(Stratum)
         var request = JsonConvert.DeserializeObject<BeamSubmitRequest>(JsonConvert.SerializeObject(tsRequest.Value));
         var context = connection.ContextAs<BeamWorkerContext>();
+        var responseSequence = connection.ResponseSequence;
 
         try
         {
@@ -216,166 +217,63 @@ public class BeamPool : PoolBase
             // check worker state
             context.LastActivity = clock.Now;
 
-            // validate worker
             if(!context.IsAuthorized)
             {
-                // response
-                var submitIsAuthorizedResponse = new BeamSubmitResponse {
-                    Id = request?.Id,
-                    Code = BeamConstants.BeamRpcUnauthorizedWorker,
-                    Description = "Unauthorized worker, please login first",
-                };
-
-                // respond
-                await connection.NotifyAsync(submitIsAuthorizedResponse);
-                throw new StratumException(StratumError.UnauthorizedWorker, "Unauthorized worker, please login first");
+                await RejectNativeAsync(BeamConstants.BeamRpcUnauthorizedWorker, "Unauthorized worker, please login first", StratumError.UnauthorizedWorker);
+                return;
             }
-            
-            else if(!context.IsSubscribed)
+
+            if(!context.IsSubscribed)
             {
-                // response
-                var submitIsSubscribedResponse = new BeamSubmitResponse {
-                    Id = request?.Id,
-                    Code = BeamConstants.BeamRpcNotSubscribed,
-                    Description = "Worker not subscribed"
-                };
-
-                // respond
-                await connection.NotifyAsync(submitIsSubscribedResponse);
-                throw new StratumException(StratumError.NotSubscribed, "Worker not subscribed");
+                await RejectNativeAsync(BeamConstants.BeamRpcNotSubscribed, "Worker not subscribed", StratumError.NotSubscribed);
+                return;
             }
-            
-            else
+
+            var (share, code) = manager.SubmitShare(connection, request.Id, request.Nonce, request.Output, ct);
+            if(code != BeamConstants.BeamRpcShareAccepted)
             {
-                // submit
-                var (share, stratumError) = manager.SubmitShare(connection, request?.Id, request?.Nonce, request?.Output, ct);
-                
-                if (stratumError == BeamConstants.BeamRpcInvalidShare)
+                var description = code switch
                 {
-                    // response
-                    var submitInvalidShareResponse = new BeamSubmitResponse {
-                        Id = request?.Id,
-                        Code = BeamConstants.BeamRpcInvalidShare,
-                        Description = "Invalid Share"
-                    };
-
-                    // respond
-                    await connection.NotifyAsync(submitInvalidShareResponse);
-                    throw new StratumException(StratumError.Other, "Invalid Share");
-                }
-                
-                else if (stratumError == BeamConstants.BeamRpcLowDifficultyShare)
-                {
-                    // response
-                    var submitLowDifficultyShareResponse = new BeamSubmitResponse {
-                        Id = request?.Id,
-                        Code = BeamConstants.BeamRpcLowDifficultyShare,
-                        Description = $"low difficulty share ({share.Difficulty})"
-                    };
-
-                    // respond
-                    await connection.NotifyAsync(submitLowDifficultyShareResponse);
-                    throw new StratumException(StratumError.Other, $"low difficulty share ({share.Difficulty})");
-                }
-                
-                else if (stratumError == BeamConstants.BeamRpcShareBadNonce)
-                {
-                    // response
-                    var submitShareBadNonceResponse = new BeamSubmitResponse {
-                        Id = request?.Id,
-                        Code = BeamConstants.BeamRpcShareBadNonce,
-                        Description = $"incorrect size of nonce ({request?.Nonce.Length}), expected: {BeamConstants.NonceSize}"
-                    };
-
-                    // respond
-                    await connection.NotifyAsync(submitShareBadNonceResponse);
-                    throw new StratumException(StratumError.Other, $"incorrect size of nonce ({request?.Nonce.Length}), expected: {BeamConstants.NonceSize}");
-                }
-                
-                else if (stratumError == BeamConstants.BeamRpcShareBadSolution)
-                {
-                    // response
-                    var submitShareBadSolutionResponse = new BeamSubmitResponse {
-                        Id = request?.Id,
-                        Code = BeamConstants.BeamRpcShareBadSolution,
-                        Description = $"incorrect size of solution ({request?.Output.Length}), expected: {BeamConstants.SolutionSize}"
-                    };
-
-                    // respond
-                    await connection.NotifyAsync(submitShareBadSolutionResponse);
-                    throw new StratumException(StratumError.Other, $"incorrect size of solution ({request?.Output.Length}), expected: {BeamConstants.SolutionSize}");
-                }
-                
-                else if (stratumError == BeamConstants.BeamRpcDuplicateShare)
-                {
-                    // response
-                    var submitDuplicateShareResponse = new BeamSubmitResponse {
-                        Id = request?.Id,
-                        Code = BeamConstants.BeamRpcDuplicateShare,
-                        Description = "duplicate share"
-                    };
-
-                    // respond
-                    await connection.NotifyAsync(submitDuplicateShareResponse);
-                    throw new StratumException(StratumError.Other, "duplicate share");
-                }
-                
-                else if (stratumError == BeamConstants.BeamRpcJobNotFound)
-                {
-                    // response
-                    var submitJobNotFoundResponse = new BeamSubmitResponse {
-                        Id = request?.Id,
-                        Code = BeamConstants.BeamRpcJobNotFound,
-                        Description = "job not found"
-                    };
-
-                    // respond
-                    await connection.NotifyAsync(submitJobNotFoundResponse);
-                    throw new StratumException(StratumError.Other, "job not found");
-                }
-                
-                else
-                {
-                    // response
-                    var shareAcceptedResponse = new BeamSubmitResponse {
-                        Id = request?.Id,
-                        Code = BeamConstants.BeamRpcShareAccepted,
-                        Description = "accepted"
-                    };
-
-                    await PublishShareAndAcknowledgeAsync(share,
-                        () => connection.NotifyAsync(shareAcceptedResponse));
-
-                    // telemetry
-                    PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, true);
-
-                    logger.Info(() => $"[{connection.ConnectionId}] Share accepted: D={Math.Round(share.Difficulty, 3)}");
-
-                    // update pool stats
-                    if(share.IsBlockCandidate)
-                        poolStats.LastPoolBlockTime = clock.Now;
-
-                    // update client stats
-                    context.Stats.ValidShares++;
-
-                    await UpdateVarDiffAsync(connection, false, ct);
-                }
+                    // JobNotFound and InvalidShare share the same native code and wire description.
+                    BeamConstants.BeamRpcInvalidShare => "Invalid Share",
+                    BeamConstants.BeamRpcLowDifficultyShare => $"low difficulty share ({share.Difficulty})",
+                    BeamConstants.BeamRpcShareBadNonce => $"incorrect size of nonce ({request.Nonce?.Length}), expected: {BeamConstants.NonceSize}",
+                    BeamConstants.BeamRpcShareBadSolution => $"incorrect size of solution ({request.Output?.Length}), expected: {BeamConstants.SolutionSize}",
+                    BeamConstants.BeamRpcDuplicateShare => "duplicate share",
+                    _ => throw new InvalidOperationException("Unexpected Beam share status")
+                };
+                await RejectNativeAsync(code, description, StratumError.Other);
+                return;
             }
+
+            var accepted = new BeamSubmitResponse { Id = request.Id, Code = code, Description = "accepted" };
+            await PublishShareAndAcknowledgeAsync(share, () => connection.RespondNativeAsync(accepted));
+
+            PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, true);
+            logger.Info(() => $"[{connection.ConnectionId}] Share accepted: D={Math.Round(share.Difficulty, 3)}");
+            if(share.IsBlockCandidate)
+                poolStats.LastPoolBlockTime = clock.Now;
+            context.Stats.ValidShares++;
+            await UpdateVarDiffAsync(connection, false, ct);
+        }
+        catch(StratumException ex) when(connection.ResponseSequence == responseSequence)
+        {
+            RecordInvalidShare(ex);
+            throw;
         }
 
-        catch(StratumException ex)
+        async Task RejectNativeAsync(short code, string description, StratumError error)
         {
-            // telemetry
+            await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request.Id, Code = code, Description = description });
+            RecordInvalidShare(new StratumException(error, description));
+        }
+
+        void RecordInvalidShare(StratumException failure)
+        {
             PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, false);
-
-            // update client stats
             context.Stats.InvalidShares++;
-            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Info, "BeamPool.OnSubmitAsync", failure: ex, connectionId: connection.ConnectionId);
-
-            // banning
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Info, "BeamPool.OnSubmitAsync", failure: failure, connectionId: connection.ConnectionId);
             ConsiderBan(connection, context, poolConfig.Banning);
-
-            throw;
         }
     }
 
@@ -457,6 +355,7 @@ public class BeamPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
 
         try
@@ -481,10 +380,8 @@ public class BeamPool : PoolBase
 
         catch(StratumException ex)
         {
-            if(request.Method == BeamStratumMethods.Login &&
-                !await SetWorkerUnauthorizedAsync(connection, ct))
-                return;
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex,
+                revokeAuthorization: request.Method == BeamStratumMethods.Login, ct: ct);
         }
     }
 

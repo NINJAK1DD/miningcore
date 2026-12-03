@@ -212,6 +212,37 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
         writer.WriteLineAsync(JsonConvert.SerializeObject(new { id = ++requestId, method, @params = parameters }));
 
     internal Task AnnounceJobAsync(object jobParams) => pool.Announce(jobParams);
+
+    // Stop the real subscribe handler after its difficulty decision but before it
+    // builds the job. The manager advances and completes fanout while auth is absent.
+    internal async Task SubscribeAcrossSkippedFanoutAsync(Func<BitcoinJob> installNext)
+    {
+        var worker = Connection.ContextAs<BitcoinWorkerContext>();
+        var timeout = TimeSpan.FromSeconds(10);
+        var decided = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        worker.AfterApplyPendingDifficulty = () =>
+        {
+            decided.TrySetResult();
+            resume.Task.WaitAsync(timeout).GetAwaiter().GetResult();
+        };
+        try
+        {
+            await SendRequestAsync("mining.subscribe", "snapshot-worker");
+            Assert.NotNull((await ReadAsync())["result"]);
+            await decided.Task.WaitAsync(timeout);
+            Assert.False(worker.IsAuthorized);
+            Assert.True(worker.IsSubscribed);
+            await AnnounceJobAsync(installNext().GetJobParams(true)).WaitAsync(timeout);
+            Assert.Empty(worker.validJobs);
+        }
+        finally
+        {
+            worker.AfterApplyPendingDifficulty = null;
+            resume.TrySetResult();
+        }
+    }
+
     internal Task RunIdleSweepAsync() => ((PoolBase) pool).RunIdleVarDiffPassAsync(stop.Token);
     internal async Task AuthorizeAsync(string miner = "test.worker")
     {
@@ -327,10 +358,10 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
         public Task Reject(StratumConnection connection, StratumException error, CancellationToken ct) =>
             OnRequestErrorAsync(connection, new JsonRpcRequest { Id = 1 }, error, false, ct);
         public void SetLogger(NLog.ILogger value) => logger = value;
-        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob, BitcoinJob source)
         {
             BeforeCreateJob?.Invoke();
-            var result = base.CreateWorkerJob(connection, cleanJob);
+            var result = base.CreateWorkerJob(connection, cleanJob, source);
             Interlocked.Increment(ref jobsCreated);
             return result;
         }
@@ -391,10 +422,10 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
 
         public int JobsCreated { get; private set; }
         public void SetLogger(NLog.ILogger value) => logger = value;
-        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob, BitcoinJob source)
         {
             BeforeCreateJob?.Invoke();
-            var result = base.CreateWorkerJob(connection, cleanJob);
+            var result = base.CreateWorkerJob(connection, cleanJob, source);
             JobsCreated++;
             return result;
         }
@@ -467,9 +498,9 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
                         new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions()))) { }
 
         public int JobsCreated { get; private set; }
-        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob, BitcoinJob source)
         {
-            var result = base.CreateWorkerJob(connection, cleanJob);
+            var result = base.CreateWorkerJob(connection, cleanJob, source);
             JobsCreated++;
             return result;
         }

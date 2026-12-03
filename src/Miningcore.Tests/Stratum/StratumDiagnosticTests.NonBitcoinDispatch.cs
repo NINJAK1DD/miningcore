@@ -10,6 +10,7 @@ using AutoMapper;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.IO;
 using Miningcore.Banning;
+using Miningcore.Blockchain;
 using Miningcore.Blockchain.Alephium;
 using Miningcore.Blockchain.Equihash;
 using Miningcore.Blockchain.Ergo;
@@ -20,6 +21,7 @@ using Miningcore.Blockchain.Nexa;
 using Miningcore.Blockchain.Progpow;
 using Miningcore.Blockchain.Satoshicash;
 using Miningcore.Blockchain.Warthog;
+using Miningcore.Blockchain.Xelis;
 using Miningcore.Configuration;
 using Miningcore.JsonRpc;
 using Miningcore.Messaging;
@@ -38,6 +40,49 @@ namespace Miningcore.Tests.Stratum;
 
 public partial class StratumDiagnosticTests
 {
+    [Fact]
+    public async Task Xelis_SubscribeFailureAfterAck_PropagatesWithoutSecondReply()
+    {
+        using var logs = new Capture();
+        var builder = new ContainerBuilder();
+        builder.RegisterInstance(Substitute.For<IBlockRepository>());
+        builder.RegisterInstance(Substitute.For<IShareRepository>());
+        using var container = builder.Build();
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var clock = new StandardClock();
+        var bus = Substitute.For<IMessageBus>();
+        var streams = new RecyclableMemoryStreamManager();
+        var pool = new XelisPool(container, new JsonSerializerSettings(), Substitute.For<IConnectionFactory>(),
+            Substitute.For<IStatsRepository>(), Substitute.For<IMapper>(), clock, bus, streams,
+            new NicehashService(Substitute.For<IHttpClientFactory>(), cache));
+        var coin = Substitute.For<XelisCoinTemplate>();
+        var failure = new StratumException(StratumError.Other, "difficulty lookup unavailable");
+        coin.GetAlgorithmName().Returns(_ => throw failure);
+        pool.Configure(new PoolConfig { Id = "xelis-dispatch", Template = coin }, new ClusterConfig());
+        var nonce = Substitute.For<IExtraNonceProvider>();
+        nonce.Next().Returns("1234");
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        typeof(XelisPool).GetField("manager", flags).SetValue(pool, new XelisJobManager(container, clock, bus, nonce));
+        var dispatch = typeof(XelisPool).GetMethod("OnRequestAsync", flags | BindingFlags.DeclaredOnly)
+            .CreateDelegate<Func<StratumConnection, Timestamped<JsonRpcRequest>, CancellationToken, Task>>(pool);
+        var worker = new XelisWorkerContext();
+        worker.Init(1, null, clock);
+        var connection = new StratumConnection(logs.Logger, streams, clock, "xelis-worker", false) { IsAlive = true };
+        connection.SetContext(worker);
+
+        var error = await Assert.ThrowsAsync<StratumException>(() => dispatch(connection,
+            new Timestamped<JsonRpcRequest>(new JsonRpcRequest(XelisStratumMethods.Subscribe, new[] { "miner" }, 31), clock.Now),
+            CancellationToken.None));
+        Assert.Same(failure, error);
+        Assert.True(connection.IsDisconnectRequested);
+        Assert.Equal(1, connection.ResponseSequence);
+        Assert.True(connection.TryReceiveQueuedMessage(out var ack));
+        var reply = Assert.IsType<JsonRpcResponse<object[]>>(ack);
+        Assert.Equal(31, reply.Id);
+        Assert.Null(reply.Error);
+        Assert.False(connection.TryReceiveQueuedMessage(out _));
+    }
+
     [Theory]
     [InlineData(typeof(AlephiumPool), typeof(AlephiumCoinTemplate))]
     [InlineData(typeof(EquihashPool), typeof(EquihashCoinTemplate))]

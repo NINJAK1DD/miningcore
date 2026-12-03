@@ -1,14 +1,19 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Reactive;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Autofac;
 using AutoMapper;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.IO;
+using Miningcore.Banning;
 using Miningcore.Blockchain;
 using Miningcore.Blockchain.Beam;
 using Miningcore.Blockchain.Beam.DaemonResponses;
@@ -25,6 +30,7 @@ using Miningcore.Stratum;
 using Miningcore.Tests.Util;
 using Miningcore.Time;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using NLog;
 using NSubstitute;
 using Xunit;
@@ -104,6 +110,116 @@ public class BeamLoginReadinessTests
         Assert.False(f.Connection.IsDisconnectRequested);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Tcp_SolutionDenialsAreNativeAndCountOnce_ConnectionWorksUntilBanThreshold(bool faultAfterFinalReply)
+    {
+        using var f = new Fixture();
+        var bans = Substitute.For<IBanManager>();
+        var banFault = new StratumException(StratumError.Other, "fixture: ban bookkeeping failed");
+        if(faultAfterFinalReply)
+            bans.When(x => x.Ban(IPAddress.Loopback, TimeSpan.FromSeconds(30))).Do(_ => throw banFault);
+        f.Pool.EnableShareBans(bans, threshold: 4);
+        f.Pool.Validated.SetResult(true);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var endpoint = new StratumEndpoint((IPEndPoint) listener.LocalEndpoint, new PoolEndpoint());
+        using var client = new TcpClient(AddressFamily.InterNetwork);
+        await client.ConnectAsync(endpoint.IPEndPoint).WaitAsync(Timeout);
+        using var socket = await listener.AcceptSocketAsync().WaitAsync(Timeout);
+        using var stop = new CancellationTokenSource();
+        using var reader = new StreamReader(client.GetStream(), Encoding.UTF8, false, 1024, true);
+        var processed = 0;
+        Exception terminal = null;
+        var dispatch = f.Connection.DispatchAsync(socket, stop.Token, endpoint, (IPEndPoint) socket.RemoteEndPoint, null,
+            async (c, req, ct) => { await f.Pool.WireRequest(c, req, ct); Interlocked.Increment(ref processed); },
+            _ => { }, (_, ex) => terminal = ex);
+        try
+        {
+            await Solution("before-login");
+            await AssertDenial("before-login", BeamConstants.BeamRpcUnauthorizedWorker);
+
+            // A second frame for the first request (or a silent disconnect) would break this login.
+            await LoginAndReadJob();
+            Assert.Equal(1, f.Worker.Stats.InvalidShares);
+            Assert.Equal(2, f.Connection.ResponseSequence); // Job pushes do not own replies.
+            await Solution("missing-template");
+            await AssertDenial("missing-template", BeamConstants.BeamRpcJobNotFound);
+            await Solution("1");
+            await AssertDenial("1", BeamConstants.BeamRpcShareBadNonce);
+            await Solution("1", new string('0', BeamConstants.NonceSize));
+            await AssertDenial("1", BeamConstants.BeamRpcShareBadSolution);
+            await LoginAndReadJob(); // Fence after the fourth rejection's accounting.
+            Assert.Equal(4, f.Worker.Stats.InvalidShares);
+            Assert.Equal(0, f.Worker.Stats.ValidShares);
+            Assert.Equal(6, f.Connection.ResponseSequence);
+            Assert.False(f.Connection.IsDisconnectRequested);
+            bans.DidNotReceiveWithAnyArgs().Ban(default, default);
+
+            // An abortive ban can beat transport delivery of its final queued reply.
+            await Solution("1");
+            await dispatch.WaitAsync(Timeout);
+            Assert.Equal(faultAfterFinalReply ? 6 : 7, processed);
+            if(faultAfterFinalReply)
+                Assert.Same(banFault, terminal);
+            Assert.Equal(7, f.Connection.ResponseSequence);
+            Assert.Equal(5, f.Worker.Stats.InvalidShares);
+            Assert.True(f.Connection.IsDisconnectRequested);
+            bans.Received(1).Ban(IPAddress.Loopback, TimeSpan.FromSeconds(30));
+        }
+        finally
+        {
+            stop.Cancel();
+            await dispatch.WaitAsync(Timeout);
+        }
+
+        Task Send(object frame) => client.GetStream().WriteAsync(
+            Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(frame) + "\n")).AsTask().WaitAsync(Timeout);
+        Task Solution(string id, string nonce = "00") => Send(new { method = "solution", id, nonce, output = "00" });
+
+        async Task<JObject> Read(params string[] keys)
+        {
+            var line = await reader.ReadLineAsync().WaitAsync(Timeout);
+            Assert.NotNull(line);
+            var frame = JObject.Parse(line);
+            Assert.Equal(keys.OrderBy(k => k), frame.Properties().Select(p => p.Name).OrderBy(k => k));
+            return frame;
+        }
+        async Task AssertDenial(string id, short code)
+        {
+            var frame = await Read("id", "method", "code", "description");
+            Assert.Equal(id, frame.Value<string>("id"));
+            Assert.Equal("result", frame.Value<string>("method"));
+            Assert.Equal(code, frame.Value<short>("code"));
+        }
+        async Task LoginAndReadJob()
+        {
+            await Send(new { method = "login", id = "login", api_key = "test-miner.rig" });
+            var reply = await Read("id", "method", "code", "description", "nonceprefix");
+            Assert.Equal("login", reply.Value<string>("id"));
+            Assert.Equal(BeamConstants.BeamRpcLoginSuccess, reply.Value<short>("code"));
+            var job = await Read("id", "method", "height", "difficulty", "input", "nonceprefix");
+            Assert.Equal("job", job.Value<string>("method"));
+            Assert.Equal("1", job.Value<string>("id"));
+        }
+    }
+
+    [Fact]
+    public async Task ProtocolFaultAfterNativeLoginReply_ClosesWithoutReplacementDenial()
+    {
+        using var f = new Fixture();
+        var fault = new StratumException(StratumError.JobNotFound, "fixture: template unavailable");
+        f.Manager.AfterSnapshot = () => throw fault;
+        f.Pool.Validated.SetResult(true);
+        Assert.Same(fault, await Assert.ThrowsAsync<StratumException>(() => f.Login().WaitAsync(Timeout)));
+        Assert.True(f.Connection.IsDisconnectRequested);
+        Assert.False(f.Worker.IsAuthorized);
+        Assert.Equal(1, f.Connection.ResponseSequence);
+        Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
+        Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+    }
+
     [Fact]
     public async Task FailedFirstJobPublication_ClearsReadinessBeforeReleasingGate()
     {
@@ -146,7 +262,7 @@ public class BeamLoginReadinessTests
             var streams = new RecyclableMemoryStreamManager();
             Pool = new LoginPool(container, clock, bus, streams, new NicehashService(clients, cache), Manager);
             Pool.Configure(config, cluster);
-            // No transport sender: only the test drains the actual outbound queue.
+            // Only the TCP test starts a transport sender.
             Connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, "first-login", false) { IsAlive = true };
             Worker.Init(1, null, clock);
             Connection.SetContext(Worker);
@@ -229,6 +345,14 @@ public class BeamLoginReadinessTests
         internal void Register(StratumConnection connection) => RegisterConnection(connection);
         internal Task Broadcast(BeamJob job) => OnNewJobAsync(job.GetJobParamsForStratum());
         internal Task Request(StratumConnection connection, Timestamped<JsonRpcRequest> request) => OnRequestAsync(connection, request, default);
+        internal Task WireRequest(StratumConnection connection, JsonRpcRequest request, CancellationToken ct) =>
+            OnRequestAsync(connection, request, ct);
+        internal void EnableShareBans(IBanManager bans, int threshold)
+        {
+            banManager = bans;
+            poolConfig.Banning = new PoolShareBasedBanningConfig { Enabled = true, CheckThreshold = threshold, InvalidPercent = 50, Time = 30 };
+            clusterConfig.Banning.BanOnInvalidShares = true;
+        }
         private TaskCompletionSource gateWaiter;
         internal Task BroadcastAndObserveWait(BeamJob job, out Task waiting)
         {

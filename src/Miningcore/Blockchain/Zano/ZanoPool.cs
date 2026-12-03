@@ -558,6 +558,7 @@ public class ZanoPool : PoolBase
 
     private async Task OnGetJobAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
+        var issuingWork = false;
         var assignmentGate = await EnterAssignmentAsync(connection, ct);
         try
         {
@@ -573,6 +574,7 @@ public class ZanoPool : PoolBase
             if(!context.IsAuthorized)
                 throw new StratumException(StratumError.MinusOne, "unauthorized");
 
+            issuingWork = true;
             var job = CreateWorkerJob(connection, out var changedDifficulty);
             if(changedDifficulty && context.ProtocolVersion == 2)
                 await connection.NotifyAsync(ZanoStratumMethods.SetDifficulty, new object[] { context.Difficulty });
@@ -591,7 +593,7 @@ public class ZanoPool : PoolBase
             // respond
             await connection.RespondAsync(response);
         }
-        catch(Exception ex)
+        catch(Exception ex) when(issuingWork || ex is not StratumException)
         {
             FailAssignmentPublication(connection, ex, ct);
             throw;
@@ -864,6 +866,7 @@ public class ZanoPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
         var context = connection.ContextAs<ZanoWorkerContext>();
 
@@ -983,10 +986,8 @@ public class ZanoPool : PoolBase
 
         catch(StratumException ex)
         {
-            if((request.Method is ZanoStratumMethods.Login or ZanoStratumMethods.SubmitLogin or ZanoStratumMethods.Authorize) &&
-                !await SetWorkerUnauthorizedAsync(connection, ct))
-                return;
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex,
+                revokeAuthorization: request.Method is ZanoStratumMethods.Login or ZanoStratumMethods.SubmitLogin or ZanoStratumMethods.Authorize, ct: ct);
         }
     }
 

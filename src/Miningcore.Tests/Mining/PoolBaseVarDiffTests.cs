@@ -739,6 +739,38 @@ public class PoolBaseVarDiffTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task EffortPolicyDisconnect_ReportsOnlyUnexpectedBanFailureAsSweepError(bool failBan)
+    {
+        await using var fixture = new Fixture();
+        var pool = fixture.Pool;
+        using var logs = new LogFactory();
+        var target = pool.CaptureSweepLogs(logs);
+        fixture.Connection.Context.AuthorizeIdentity("test-miner", "rig");
+        pool.Config.Banning = new PoolShareBasedBanningConfig { Enabled = true, MinerEffortPercent = 100, MinerEffortTime = 60 };
+        var bans = Substitute.For<IBanManager>();
+        pool.SetBanManager(bans);
+        if(failBan)
+            bans.When(x => x.Ban(Arg.Any<IPAddress>(), Arg.Any<TimeSpan>()))
+                .Do(_ => throw new InvalidOperationException("test-only ban provider detail"));
+        pool.Database.OpenConnectionAsync().Returns(Task.FromResult(Substitute.For<System.Data.IDbConnection>()));
+        pool.Shares.GetMinerEffortBetweenCreatedAsync(default, default, default, default, default, default)
+            .ReturnsForAnyArgs(Task.FromResult<double?>(200));
+
+        var delivered = 0;
+        await pool.Sweep(_ => { delivered++; return Task.CompletedTask; }).WaitAsync(Timeout);
+        await fixture.Completion.WaitAsync(Timeout);
+        bans.Received(1).Ban(IPAddress.Loopback, TimeSpan.FromSeconds(60));
+        Assert.Equal(0, delivered);
+        Assert.True(fixture.Connection.IsDisconnectRequested);
+        Assert.False(pool.IsRegistered(fixture.Connection));
+        Assert.Equal(failBan ? 1 : 0, target.Logs.Count(line => line.StartsWith("Error|") &&
+            line.Contains("PoolBase.ForEachMinerAsync")));
+        Assert.DoesNotContain(target.Logs, line => line.Contains("test-only ban provider detail"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task RevocationDrainsOwnedBackgroundAssignment_WithoutPublishingOrRetargeting(bool idle)
     {
         await using var fixture = new Fixture();

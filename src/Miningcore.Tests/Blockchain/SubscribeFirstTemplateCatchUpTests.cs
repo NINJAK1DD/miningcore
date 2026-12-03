@@ -25,6 +25,7 @@ using Miningcore.Persistence;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Stratum;
 using Miningcore.Tests.Util;
+using Miningcore.Time;
 using NLog;
 using NSubstitute;
 using Xunit;
@@ -48,16 +49,29 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
     [InlineData("Satoshicash")]
     public Task CatchUpPublishesBoundVarDiffBeforeWorkAndBindsItToTheIssuedJob(string family) => CheckFamily(family, true);
 
-    private Task CheckFamily(string family, bool varDiff) => family switch
+    [Theory]
+    [InlineData("Handshake")]
+    [InlineData("Nexa")]
+    [InlineData("Progpow")]
+    [InlineData("Satoshicash")]
+    public Task AuthorizeFirstWaitsForSubscriptionThenPublishesSelectedCeilings(string family) =>
+        CheckFamily(family, varDiff: true, authorizeFirst: true);
+
+    [Fact]
+    public Task ProgpowSubscriptionLookupFailureClosesAfterAckWithOriginalError() =>
+        Check<ProgpowPool, ProgpowJobManager, ProgpowJob, ProgpowWorkerContext>("ravencoin",
+            varDiff: true, authorizeFirst: true, failLookup: true);
+
+    private Task CheckFamily(string family, bool varDiff, bool authorizeFirst = false) => family switch
     {
-        "Handshake" => Check<HandshakePool, HandshakeJobManager, HandshakeJob, HandshakeWorkerContext>("handshake", varDiff),
-        "Nexa" => Check<NexaPool, NexaJobManager, NexaJob, NexaWorkerContext>("nexa", varDiff),
-        "Progpow" => Check<ProgpowPool, ProgpowJobManager, ProgpowJob, ProgpowWorkerContext>("ravencoin", varDiff),
-        "Satoshicash" => Check<SatoshicashPool, SatoshicashJobManager, SatoshicashJob, SatoshicashWorkerContext>("satoshicash", varDiff),
+        "Handshake" => Check<HandshakePool, HandshakeJobManager, HandshakeJob, HandshakeWorkerContext>("handshake", varDiff, authorizeFirst),
+        "Nexa" => Check<NexaPool, NexaJobManager, NexaJob, NexaWorkerContext>("nexa", varDiff, authorizeFirst),
+        "Progpow" => Check<ProgpowPool, ProgpowJobManager, ProgpowJob, ProgpowWorkerContext>("ravencoin", varDiff, authorizeFirst),
+        "Satoshicash" => Check<SatoshicashPool, SatoshicashJobManager, SatoshicashJob, SatoshicashWorkerContext>("satoshicash", varDiff, authorizeFirst),
         _ => throw new ArgumentOutOfRangeException(nameof(family))
     };
 
-    private async Task Check<TPool, TManager, TJob, TWorker>(string coin, bool varDiff)
+    private async Task Check<TPool, TManager, TJob, TWorker>(string coin, bool varDiff, bool authorizeFirst, bool failLookup = false)
         where TPool : PoolBase where TManager : BitcoinJobManagerBase<TJob>
         where TJob : class, new() where TWorker : WorkerContextBase
     {
@@ -73,8 +87,9 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         var streams = new RecyclableMemoryStreamManager();
         var manager = Substitute.For<TManager>(scope, clock, bus, nonce);
         manager.ValidateAddressAsync("miner", Arg.Any<CancellationToken>()).Returns(true);
-        InstallTemplate("A", 1024);
-        var pool = (TPool) Activator.CreateInstance(typeof(TPool), scope, jsonSerializerSettings,
+        var sourceA = InstallTemplate("A", 1024);
+        var poolType = authorizeFirst && typeof(TPool) == typeof(ProgpowPool) ? typeof(PausedProgpowPool) : typeof(TPool);
+        var pool = (TPool) Activator.CreateInstance(poolType, scope, jsonSerializerSettings,
             Substitute.For<IConnectionFactory>(), Substitute.For<IStatsRepository>(), Substitute.For<IMapper>(),
             clock, bus, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), Substitute.For<IMemoryCache>()));
         var endpoint = new IPEndPoint(IPAddress.Loopback, 10101);
@@ -90,7 +105,82 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         // Use the real endpoint setup, including its candidate-ceiling callbacks.
         typeof(PoolBase).GetMethod("OnConnect", flags).Invoke(pool, new object[] { connection, endpoint });
         var worker = connection.ContextAs<TWorker>();
+        Assert.NotNull(worker.BeforeApplyPendingDifficulty);
+        Assert.NotNull(worker.AfterApplyPendingDifficulty);
         typeof(StratumServer).GetMethod("RegisterConnection", flags).Invoke(pool, new object[] { connection });
+
+        if(authorizeFirst)
+        {
+            await Authorize();
+            var sourceB = InstallTemplate("B", 8, liveAfterSelection: sourceA);
+            manager.ClearReceivedCalls();
+            await Broadcast(sourceB);
+            await IdleUpdate();
+            manager.DidNotReceive().GetJobForStratum();
+            Assert.False(worker.IsSubscribed);
+            Assert.Equal(32d, worker.Difficulty);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+
+            string announcedNonce;
+            var subscribe = Request(BitcoinStratumMethods.Subscribe, "test-miner");
+            if(pool is PausedProgpowPool paused)
+            {
+                try
+                {
+                    await paused.AfterReply.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    announcedNonce = ReadAnnouncedNonce();
+                    Assert.False(worker.IsSubscribed);
+                    Assert.True(worker.AssignmentGate.Wait(0), "NiceHash lookup retained the assignment gate");
+                    worker.AssignmentGate.Release();
+                    await Broadcast(sourceB).WaitAsync(TimeSpan.FromSeconds(5));
+                    await IdleUpdate().WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Empty(connection.ContextAs<ProgpowWorkerContext>().validJobs);
+                    Assert.Equal(32d, worker.Difficulty);
+                    manager.DidNotReceive().GetJobForStratum();
+                    Assert.False(connection.TryReceiveQueuedMessage(out _));
+
+                    if(failLookup)
+                    {
+                        var sequence = connection.ResponseSequence;
+                        var failure = new StratumException(StratumError.Other, "subscription setup failed");
+                        paused.Resume.SetException(failure);
+                        var observed = await Assert.ThrowsAsync<StratumException>(() => subscribe.WaitAsync(TimeSpan.FromSeconds(5)));
+                        Assert.Same(failure, observed);
+                        Assert.False(worker.IsSubscribed);
+                        Assert.True(connection.IsDisconnectRequested);
+                        Assert.Equal(sequence, connection.ResponseSequence);
+                        Assert.False(connection.TryReceiveQueuedMessage(out _));
+                        manager.DidNotReceive().GetJobForStratum();
+                        return;
+                    }
+                }
+                finally { paused.Resume.TrySetResult(); }
+            }
+            else
+            {
+                await subscribe;
+                announcedNonce = ReadAnnouncedNonce();
+            }
+            await subscribe;
+            manager.Received(1).GetJobForStratum();
+            Assert.True(worker.IsSubscribed);
+            var boundB = CandidateShareCredit.Limit(sourceB);
+            CheckTarget(boundB); // Mandatory first announcement even without a queued retarget.
+            var firstWork = ReadJob();
+            CheckIssued(sourceB, firstWork, boundB, announcedNonce);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+
+            var sourceC = InstallTemplate("C", 4, liveAfterSelection: sourceA);
+            manager.ClearReceivedCalls();
+            await Broadcast(sourceC);
+            manager.Received(1).GetJobForStratum();
+            var boundC = CandidateShareCredit.Limit(sourceC);
+            CheckTarget(boundC);
+            CheckIssued(sourceC, ReadJob(), boundC, announcedNonce);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+            Assert.False(connection.IsDisconnectRequested);
+            return;
+        }
 
         await Request(BitcoinStratumMethods.Subscribe, "test-miner");
         Assert.True(worker.IsSubscribed);
@@ -105,32 +195,21 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
 
         if(varDiff)
             worker.EnqueueNewDifficulty(64);
-        var template = InstallTemplate("B", 8);
-        var notice = template is ProgpowJob progpow ? progpow.GetJobParams(true) : new object[] { "B", true };
-        await (Task) typeof(TPool).GetMethod("OnNewJobAsync", flags).Invoke(pool, new[] { notice });
+        var template = InstallTemplate("B", 8, liveAfterSelection: sourceA);
+        await Broadcast(template);
         Assert.False(connection.TryReceiveQueuedMessage(out _));
         Assert.Equal(32d, worker.Difficulty);
         Assert.Equal(varDiff, worker.HasPendingDifficulty);
+        manager.ClearReceivedCalls();
         await Authorize();
+        manager.Received(1).GetJobForStratum();
         var bound = CandidateShareCredit.Limit(template);
         if(varDiff)
         {
             Assert.InRange(bound, 7.99, 8.01);
             Assert.False(worker.HasPendingDifficulty);
             Assert.Equal(bound, worker.Difficulty);
-            Assert.True(connection.TryReceiveQueuedMessage(out var targetMessage));
-            var target = Assert.IsType<JsonRpcRequest<object[]>>(targetMessage);
-            var value = Assert.Single(Assert.IsType<object[]>(target.Params));
-            if(worker is ProgpowWorkerContext)
-            {
-                Assert.Equal(ProgpowStratumMethods.SetDifficulty, target.Method);
-                Assert.Equal(ProgpowUtils.RavencoinEncodeTarget(bound), Assert.IsType<string>(value));
-            }
-            else
-            {
-                Assert.Equal(BitcoinStratumMethods.SetDifficulty, target.Method);
-                Assert.Equal(bound, Assert.IsType<double>(value));
-            }
+            CheckTarget(bound);
         }
         var replacement = ReadJob();
         Assert.NotEqual(first[0], replacement[0]);
@@ -175,6 +254,64 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
             Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(ack).Result));
         }
 
+        Task Broadcast(TJob job)
+        {
+            var notice = job is ProgpowJob progpow ? progpow.GetJobParams(true) : new object[] { "template", true };
+            return (Task) typeof(TPool).GetMethod("OnNewJobAsync", flags).Invoke(pool, new[] { notice });
+        }
+
+        Task IdleUpdate() => (Task) typeof(PoolBase).GetMethod("UpdateVarDiffAsync", flags)
+            .Invoke(pool, new object[] { connection, true, CancellationToken.None });
+
+        void CheckTarget(double expected)
+        {
+            Assert.Equal(expected, worker.Difficulty);
+            Assert.True(connection.TryReceiveQueuedMessage(out var message));
+            var target = Assert.IsType<JsonRpcRequest<object[]>>(message);
+            var value = Assert.Single(Assert.IsType<object[]>(target.Params));
+            if(worker is ProgpowWorkerContext)
+            {
+                Assert.Equal(ProgpowStratumMethods.SetDifficulty, target.Method);
+                Assert.Equal(ProgpowUtils.RavencoinEncodeTarget(expected), Assert.IsType<string>(value));
+            }
+            else
+            {
+                Assert.Equal(BitcoinStratumMethods.SetDifficulty, target.Method);
+                Assert.Equal(expected, Assert.IsType<double>(value));
+            }
+        }
+
+        void CheckIssued(TJob source, object[] wire, double expected, string nonceOnWire)
+        {
+            var id = Assert.IsType<string>(wire[0]);
+            object issued = worker switch
+            {
+                HandshakeWorkerContext h => h.GetJob(id),
+                NexaWorkerContext n => n.GetJob(id),
+                ProgpowWorkerContext p => p.GetJob(id).Job,
+                SatoshicashWorkerContext s => s.GetJob(id),
+                _ => throw new InvalidOperationException()
+            };
+            Assert.Same(source, issued); // First issuance of this template for this worker.
+            if(worker is ProgpowWorkerContext pp && source is ProgpowJob templateJob)
+            {
+                Assert.Equal(nonceOnWire, pp.GetJob(id).ExtraNonce1);
+                templateJob.PrepareWorkerJob(new ProgpowWorkerJob(id, nonceOnWire), out var expectedHeader);
+                Assert.Equal(expectedHeader, wire[1]);
+                Assert.Equal(ProgpowUtils.RavencoinEncodeTarget(expected), wire[3]);
+            }
+            var receipt = worker.CaptureShareReceipt();
+            worker.SetDifficulty(128);
+            using(worker.UseShareReceipt(receipt))
+                Assert.Equal(expected, worker.ValidateShareDifficulty(expected, false, issued));
+        }
+
+        string ReadAnnouncedNonce()
+        {
+            Assert.True(connection.TryReceiveQueuedMessage(out var ack));
+            return Assert.IsType<string>(Assert.IsType<JsonRpcResponse<object[]>>(ack).ResultAs<object[]>()[1]);
+        }
+
         Task Request(string method, string arg) => (Task) typeof(TPool).GetMethod("OnRequestAsync", flags,
             null, new[] { typeof(StratumConnection), typeof(Timestamped<JsonRpcRequest>), typeof(CancellationToken) }, null)
             .Invoke(pool, new object[] { connection,
@@ -188,7 +325,7 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
             return Assert.IsType<object[]>(job.Params);
         }
 
-        TJob InstallTemplate(string id, double ceiling)
+        TJob InstallTemplate(string id, double ceiling, TJob liveAfterSelection = null)
         {
             var job = typeof(TJob) == typeof(ProgpowJob) ?
                 (TJob) (object) JobNotificationSnapshotTests.CreateProgpowJob("progpow") : new TJob();
@@ -197,8 +334,31 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
                 Set(job, "jobParams", new object[] { id, false });
             ConfigurePolicy(job, ceiling);
             Set(manager, "currentJob", job);
-            manager.GetJobForStratum().Returns(job);
+            manager.GetJobForStratum().Returns(_ =>
+            {
+                // A concurrent manager advance after selection must not supply this job's ceiling.
+                if(liveAfterSelection != null)
+                    Set(manager, "currentJob", liveAfterSelection);
+                return job;
+            });
             return job;
+        }
+    }
+
+    private sealed class PausedProgpowPool(IComponentContext ctx, Newtonsoft.Json.JsonSerializerSettings settings,
+        IConnectionFactory cf, IStatsRepository stats, IMapper mapper, IMasterClock clock, IMessageBus bus,
+        RecyclableMemoryStreamManager streams, NicehashService nicehash)
+        : ProgpowPool(ctx, settings, cf, stats, mapper, clock, bus, streams, nicehash)
+    {
+        internal readonly TaskCompletionSource AfterReply = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<double?> GetNicehashStaticMinDiff(WorkerContextBase context, string coinName,
+            string algoName, CancellationToken ct)
+        {
+            AfterReply.TrySetResult();
+            await Resume.Task.WaitAsync(ct);
+            return null;
         }
     }
 }

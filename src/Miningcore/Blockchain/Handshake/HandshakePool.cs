@@ -160,45 +160,57 @@ public class HandshakePool : PoolBase
         if(requestParams?.Length < 1)
             throw new StratumException(StratumError.Other, "invalid params");
 
-        // The following is weird but for some unknown reason all the other pools do the same in order to carry all these Goldshell miners with their own vision of JSON-RPC
-        var subscriberData = manager.GetSubscriberData(connection);
-
-        var data = new object[]
-        {
-            new object[]
-            {
-                new object[] { BitcoinStratumMethods.MiningNotify, subscriberData[0] },
-                new object[] { BitcoinStratumMethods.SetDifficulty, subscriberData[0] }
-            }
-        }
-        .Concat(subscriberData)
-        .ToArray();
-
-        // Nicehash's stupid validator insists on "error" property present
-        // in successful responses which is a violation of the JSON-RPC spec
-        // [We miss you Oliver <3 We miss you so much <3 Respect the goddamn standards Nicehash :(]
-        var response = new JsonRpcResponse<object[]>(data, request.Id);
-
-        if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-        {
-            response.Extra = new Dictionary<string, object>();
-            response.Extra["error"] = null;
-        }
-
-        await connection.RespondAsync(response);
-
-        // setup worker context
-        context.IsSubscribed = true;
-        context.UserAgent = requestParams.FirstOrDefault()?.Trim();
-
-        // Nicehash support
-        var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
-
         var assignmentGate = await EnterAssignmentAsync(connection, ct);
         try
         {
             assignmentGate.Activate();
             ct.ThrowIfCancellationRequested();
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                return;
+
+            // A repeated subscription replaces the extranonce of the prior session.
+            context.IsSubscribed = false;
+            // The following is weird but for some unknown reason all the other pools do the same in order to carry all these Goldshell miners with their own vision of JSON-RPC
+            var subscriberData = manager.GetSubscriberData(connection);
+
+            var data = new object[]
+            {
+                new object[]
+                {
+                    new object[] { BitcoinStratumMethods.MiningNotify, subscriberData[0] },
+                    new object[] { BitcoinStratumMethods.SetDifficulty, subscriberData[0] }
+                }
+            }
+            .Concat(subscriberData)
+            .ToArray();
+
+            // Nicehash's stupid validator insists on "error" property present
+            // in successful responses which is a violation of the JSON-RPC spec
+            // [We miss you Oliver <3 We miss you so much <3 Respect the goddamn standards Nicehash :(]
+            var response = new JsonRpcResponse<object[]>(data, request.Id);
+
+            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+            {
+                response.Extra = new Dictionary<string, object>();
+                response.Extra["error"] = null;
+            }
+
+            await connection.RespondAsync(response);
+
+            // setup worker context
+            context.UserAgent = requestParams.FirstOrDefault()?.Trim();
+
+            // Socket requests are serial. Sweeps may run during the lookup, but
+            // this worker is ineligible until the first assignment is ready.
+            assignmentGate.Release();
+            assignmentGate = null;
+            var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+            assignmentGate = await EnterAssignmentAsync(connection, ct);
+            assignmentGate.Activate();
+            ct.ThrowIfCancellationRequested();
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                return;
+
             if(nicehashDiff.HasValue)
             {
                 logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
@@ -207,25 +219,21 @@ public class HandshakePool : PoolBase
                 context.SetDifficulty(nicehashDiff.Value, DifficultyOrigin.Static);
             }
 
-            var minerJobParams = CreateWorkerJob(connection, context.IsSubscribed);
-
-            // send intial update
-            await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+            context.IsSubscribed = true;
+            await PublishJobUpdateAsync(connection, true, announceInitialDifficulty: true);
         }
         catch(Exception ex)
         {
+            context.IsSubscribed = false;
             FailAssignmentPublication(connection, ex, ct);
             throw;
         }
-        finally { assignmentGate.Release(); }
+        finally { assignmentGate?.Release(); }
     }
 
-    private object CreateWorkerJob(StratumConnection connection, bool cleanJob, HandshakeJob template = null)
+    private object CreateWorkerJob(StratumConnection connection, bool cleanJob, HandshakeJob template)
     {
-        WarnAboveCandidateTarget(connection);
         var context = connection.ContextAs<HandshakeWorkerContext>();
-        template ??= manager.GetJobForStratum();
         var job = (HandshakeJob) template.ForWorker(context, () => manager.NextWorkerJobId());
 
         // update context
@@ -370,12 +378,13 @@ public class HandshakePool : PoolBase
             PublishJobUpdateAsync(connection, true)));
     }
 
-    // Both callers own the assignment gate. Apply the pending adjustment and announce
-    // the effective target before binding the replacement job to its difficulty.
-    private async Task PublishJobUpdateAsync(StratumConnection connection, bool cleanJob, HandshakeJob template = null)
+    // Select once under the assignment gate: policy, wire target and retained job share this source.
+    private async Task PublishJobUpdateAsync(StratumConnection connection, bool cleanJob, HandshakeJob template = null,
+        bool announceInitialDifficulty = false)
     {
         var context = connection.ContextAs<HandshakeWorkerContext>();
-        if(context.ApplyPendingDifficulty())
+        template ??= manager.GetJobForStratum();
+        if(context.ApplyPendingDifficultyForJob(template) || announceInitialDifficulty)
             await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
 
         await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, cleanJob, template));
@@ -391,6 +400,9 @@ public class HandshakePool : PoolBase
 
         return result;
     }
+
+    protected override bool IsWorkerReadyForSweep(StratumConnection connection) =>
+        base.IsWorkerReadyForSweep(connection) && connection.Context.IsSubscribed;
 
     protected override bool UsesCandidateDifficultyPolicy => true;
     protected override double CandidateAssignmentLimit => manager?.CandidateDifficultyLimit ?? double.MaxValue;
@@ -497,9 +509,10 @@ public class HandshakePool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        if(connection.Context.ApplyPendingDifficulty())
+        var template = manager.GetJobForStratum();
+        if(connection.Context.ApplyPendingDifficultyForJob(template))
         {
-            var minerJobParams = CreateWorkerJob(connection, false);
+            var minerJobParams = CreateWorkerJob(connection, false, template);
 
             await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { connection.Context.Difficulty });
             await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);

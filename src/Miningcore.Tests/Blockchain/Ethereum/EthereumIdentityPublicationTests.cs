@@ -33,12 +33,22 @@ public class EthereumIdentityPublicationTests
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
-    public async Task ValidatedIdentityPrecedesFirstWorkAndLoginKeepsItsProtocolShape(int version)
+    public Task ValidatedIdentityPrecedesFirstWorkAndLoginKeepsItsProtocolShape(int version) =>
+        CheckRejectedReloginAsync(version, missingId: false);
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public Task MissingIdReloginRevokesAuthorizationButOrdinaryRequestDenialDoesNot(int version) =>
+        CheckRejectedReloginAsync(version, missingId: true);
+
+    private static async Task CheckRejectedReloginAsync(int version, bool missingId)
     {
         var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
         var bus = Substitute.For<IMessageBus>();
         using var ctx = CreateContainer();
-        var (pool, jobs, connection, worker) = CreateSession(ctx, bus, clock);
+        var prefix = missingId ? "ctxc" : "eth";
+        var (pool, jobs, connection, worker) = CreateSession(ctx, bus, clock, prefix);
         if(version == 2)
         {
             await Request(EthereumStratumMethods.Subscribe, "test-miner", EthereumConstants.EthereumStratumVersion);
@@ -59,7 +69,9 @@ public class EthereumIdentityPublicationTests
             Assert.Equal(address.ToLowerInvariant(), worker.Miner);
             Assert.Equal("rig", worker.Worker);
         };
-        var login = version == 1 ? "eth_submitLogin" : EthereumStratumMethods.Authorize;
+        var login = version == 1 ? prefix + EthereumStratumMethods.SubmitLogin : EthereumStratumMethods.Authorize;
+        var poll = prefix + EthereumStratumMethods.GetWork;
+        var submit = version == 1 ? prefix + EthereumStratumMethods.SubmitWork : EthereumStratumMethods.SubmitShare;
         await Request(login, address + ".rig");
         Assert.True(worker.IsAuthorized);
         Assert.Equal(version, worker.ProtocolVersion);
@@ -70,7 +82,7 @@ public class EthereumIdentityPublicationTests
             Assert.Equal(0, snapshots);
             Assert.False(connection.TryReceiveQueuedMessage(out _));
             Assert.Equal("1234", worker.ExtraNonce1);
-            await Request("eth_getWork");
+            await Request(poll);
             Assert.True(connection.TryReceiveQueuedMessage(out var work));
             Assert.IsType<JsonRpcResponse<object[]>>(work);
         }
@@ -84,16 +96,48 @@ public class EthereumIdentityPublicationTests
 
         Assert.Equal(1, snapshots);
         var previousJob = Assert.Single(worker.validJobs);
-        await Request(login, "not-an-address.other");
+        if(missingId)
+        {
+            // Same pre-reply failure, different methods: only the login revokes the existing identity.
+            await RequestWithoutId(submit);
+            AssertMissingIdDenial(StratumError.MinusOne);
+            Assert.True(worker.IsAuthorized);
+            await RequestWithoutId(login, address + ".other");
+            AssertMissingIdDenial(version == 1 ? StratumError.Other : StratumError.MinusOne);
+        }
+        else
+        {
+            await Request(login, "not-an-address.other");
+            AssertReply(false);
+        }
         Assert.False(worker.IsAuthorized);
         Assert.Equal(address.ToLowerInvariant(), worker.Miner);
         Assert.Equal("rig", worker.Worker);
-        AssertReply(false);
         await pool.Broadcast();
         Assert.False(connection.TryReceiveQueuedMessage(out _));
         Assert.Same(previousJob, Assert.Single(worker.validJobs));
         Assert.Equal(1, snapshots);
-        await Request(version == 1 ? "eth_submitWork" : EthereumStratumMethods.SubmitShare);
+        if(version == 1)
+        {
+            var difficulty = worker.Difficulty;
+            worker.EnqueueNewDifficulty(difficulty * 2);
+            var sequence = connection.ResponseSequence;
+            await pool.Request(connection, new Timestamped<JsonRpcRequest>(
+                new JsonRpcRequest(poll, Array.Empty<string>(), 47), clock.Now));
+            Assert.True(connection.TryReceiveQueuedMessage(out var reply));
+            var denial = Assert.IsType<JsonRpcResponse>(reply);
+            Assert.Equal(47, denial.Id);
+            Assert.Equal((int) StratumError.UnauthorizedWorker, denial.Error.Code);
+            Assert.False(((JToken) denial.Result).Value<bool>());
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+            Assert.Equal(sequence + 1, connection.ResponseSequence);
+            Assert.Equal(difficulty, worker.Difficulty);
+            Assert.Equal(difficulty * 2, worker.PendingDifficulty);
+            Assert.Same(previousJob, Assert.Single(worker.validJobs));
+            Assert.Equal(1, snapshots);
+            Assert.False(connection.IsDisconnectRequested);
+        }
+        await Request(submit);
         Assert.True(connection.TryReceiveQueuedMessage(out var denied));
         var error = Assert.IsType<JsonRpcResponse>(denied);
         Assert.Equal((int) StratumError.UnauthorizedWorker, error.Error.Code);
@@ -105,6 +149,20 @@ public class EthereumIdentityPublicationTests
 
         Task Request(string method, params string[] args) => pool.Request(connection,
             new Timestamped<JsonRpcRequest>(new JsonRpcRequest(method, args, 1), clock.Now));
+
+        Task RequestWithoutId(string method, params string[] args) => pool.Request(connection,
+            new Timestamped<JsonRpcRequest>(new JsonRpcRequest(method, args, null), clock.Now));
+
+        void AssertMissingIdDenial(StratumError code)
+        {
+            Assert.True(connection.TryReceiveQueuedMessage(out var message));
+            var denial = Assert.IsType<JsonRpcResponse>(message);
+            Assert.Null(denial.Id);
+            Assert.Equal((int) code, denial.Error.Code);
+            Assert.Equal("missing request id", denial.Error.Message);
+            Assert.False(((JToken) denial.Result).Value<bool>());
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+        }
 
         void AssertReply(bool expected)
         {
@@ -190,7 +248,7 @@ public class EthereumIdentityPublicationTests
     }
 
     private static (TestPool, TestManager, StratumConnection, EthereumWorkerContext) CreateSession(
-        IComponentContext ctx, IMessageBus bus, IMasterClock clock)
+        IComponentContext ctx, IMessageBus bus, IMasterClock clock, string prefix = "eth")
     {
         var streams = new RecyclableMemoryStreamManager();
         var nonce = Substitute.For<IExtraNonceProvider>();
@@ -199,6 +257,7 @@ public class EthereumIdentityPublicationTests
         var pool = new TestPool(ctx, bus, clock, streams);
         typeof(EthereumPool).GetField("manager", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(pool, jobs);
         var coin = Substitute.For<EthereumCoinTemplate>();
+        coin.RpcMethodPrefix = prefix;
         coin.GetAlgorithmName().Returns("ethash");
         pool.Configure(new PoolConfig { Id = "ethereum-identity", Template = coin,
             EnableAsicBoost = true, Extra = new Dictionary<string, object> { ["enableEthashStratumV1"] = true } },

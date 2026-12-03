@@ -1,5 +1,15 @@
 # Installing a prebuilt Miningcore release
 
+## Unreleased (after v0.4.0-rc.3): Merged-mining reauthorization
+
+On an LTC/DOGE merged-mining port, if the DOGE daemon cannot validate the
+auxiliary address during a repeat `mining.authorize`, the pool stops broadcasting
+jobs to that connection and rejects share submissions under its previous identity.
+This pauses LTC mining on that connection too. A proxy that reauthorizes multiple
+workers on one connection should retry authorization after validation is available
+and resume work only after a successful reply. A first login already required
+successful validation. Previously accepted shares are unaffected.
+
 ## v0.4.0-rc.3 highlights
 
 RC.3 makes idle-worker disconnects distinguishable from broadcast failures, bounds

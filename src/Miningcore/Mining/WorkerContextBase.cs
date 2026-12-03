@@ -170,6 +170,24 @@ public class WorkerContextBase
     internal Action BeforeApplyPendingDifficulty { get; set; }
     internal Action AfterApplyPendingDifficulty { get; set; }
 
+    // Scoped to the synchronous policy callbacks under the worker's assignment gate.
+    // Never retain the template, or carry its ceiling into the next assignment.
+    internal double? SelectedCandidateLimit { get; private set; }
+
+    internal bool ApplyPendingDifficultyForJob(object template)
+    {
+        var limit = CandidateShareCredit.Limit(template);
+        var previous = SelectedCandidateLimit;
+        try
+        {
+            SelectedCandidateLimit = limit;
+            if(BeforeApplyPendingDifficulty == null)
+                CandidateShareCredit.BoundAutomaticAssignment(this, limit);
+            return ApplyPendingDifficulty();
+        }
+        finally { SelectedCandidateLimit = previous; }
+    }
+
     public virtual bool ApplyPendingDifficulty()
     {
         BeforeApplyPendingDifficulty?.Invoke();

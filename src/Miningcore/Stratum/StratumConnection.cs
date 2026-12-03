@@ -488,10 +488,13 @@ public class StratumConnection
         return RespondAsync(new JsonRpcResponse(new JsonRpcError((int) code, message, null), id, result));
     }
 
-    public Task RespondAsync<T>(JsonRpcResponse<T> response)
+    public Task RespondAsync<T>(JsonRpcResponse<T> response) => RespondNativeAsync(response);
+
+    // Both JSON-RPC and protocol-native replies own one attempt before enqueue.
+    internal Task RespondNativeAsync(object nativeFrame)
     {
         Interlocked.Increment(ref responseSequence);
-        return SendAsync(response);
+        return SendAsync(nativeFrame);
     }
 
     // V1 work pushes use a response envelope but do not acknowledge an inbound request.
@@ -512,7 +515,7 @@ public class StratumConnection
     // Beam stratum API: https://github.com/BeamMW/beam/wiki/Beam-mining-protocol-API-(Stratum)
     public Task NotifyAsync(object request)
     {
-        // Raw Beam notifications only; response payloads must use RespondAsync.
+        // Raw Beam work pushes only; native replies use RespondNativeAsync.
         return SendAsync(request);
     }
 
@@ -533,8 +536,7 @@ public class StratumConnection
 
     private Task SendAsync<T>(T payload)
     {
-        // RespondAsync owns response-attempt tracking (one Interlocked increment
-        // per response across pool families); notifications bypass that counter.
+        // Reply entry points count attempts before enqueue; notifications bypass that counter.
         Contract.RequiresNonNull(payload);
 
         if(IsTransportStopping)

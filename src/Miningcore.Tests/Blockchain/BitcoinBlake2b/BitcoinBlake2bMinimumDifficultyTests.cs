@@ -43,7 +43,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
     [Fact]
     public async Task PortEqualMinimum_RetainsVarDiffWithoutRepublishingClampedNoOp()
     {
-        var (config, manager, clock, bus) = Fixture();
+        var (config, manager, clock, bus) = Fixture("1d00ffff"); // Both requested retargets fit the real chain ceiling.
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
             varDiff: new VarDiffConfig { MinDiff = 1e-9, TargetTime = 10, RetargetTime = 1 });
         await Subscribe(wire);

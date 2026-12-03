@@ -177,6 +177,47 @@ public class BitcoinMinimumDifficultyTests : TestBase
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SubscribeDuringRefresh_IssuesCapturedTemplateThenAuthCatchesUpWithoutAnotherFanout(bool merged)
+    {
+        var (config, manager, clock, bus) = Fixture(merged);
+        manager.Seed(merged, merged ? "1c0ffff0" : "1c3fffc0", "1c3fffc0"); // Easiest chain A: 4.
+        var first = manager.GetJobForStratum();
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
+            canonical: !merged, merged: merged, difficulty: 8, varDiffTimeProvider: new ManualTimeProvider(),
+            varDiff: new VarDiffConfig { MinDiff = 0.25, TargetTime = 10, RetargetTime = 1 });
+        await wire.SubscribeAcrossSkippedFanoutAsync(() =>
+        {
+            manager.Seed(merged, "1d00ffff", "1d00ffff", auxiliaryOnly: merged, nextBlock: !merged);
+            return manager.GetJobForStratum();
+        });
+        var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        async Task<BitcoinJob> ReadJob(BitcoinJob source, double difficulty)
+        {
+            var frame = await Assignment(wire, difficulty);
+            Assert.True(frame["params"][8].Value<bool>());
+            var issued = worker.GetJob(frame["params"][0].Value<string>());
+            Assert.Same(source.BlockTemplate, issued.BlockTemplate);
+            if(merged)
+                Assert.Same(((MergedMiningBitcoinJob) source).AuxiliaryBlockTemplate,
+                    Assert.IsType<MergedMiningBitcoinJob>(issued).AuxiliaryBlockTemplate);
+            Assert.Equal(difficulty, worker.Difficulty);
+            return issued;
+        }
+        var a = await ReadJob(first, 4);
+        await wire.SendRequestAsync("mining.authorize", "test.worker", "x");
+        Assert.True((await wire.ReadAsync())["result"].Value<bool>());
+        var b = await ReadJob(manager.GetJobForStratum(), 1);
+        Assert.NotEqual(a.JobId, b.JobId);
+        await Fence(wire);
+        Assert.Equal(2, wire.JobsCreated);
+        worker.SetDifficulty(8);
+        Assert.Equal(4d, worker.ValidateShareDifficulty(4, false, a));
+        Assert.Equal(1d, worker.ValidateShareDifficulty(1, false, b));
+    }
+
+    [Theory]
     [InlineData(false, 0.25, 1)]
     [InlineData(true, 0.25, 1)]
     [InlineData(false, 8, 8)]
@@ -202,6 +243,51 @@ public class BitcoinMinimumDifficultyTests : TestBase
     }
 
     [Theory]
+    [InlineData(0.25)]
+    [InlineData(4)]
+    public async Task VarDiffPublication_BoundsProposalToItsCapturedTemplate(double floor)
+    {
+        var (config, manager, clock, bus) = Fixture(false);
+        manager.Seed(false, "1c0ffff0"); // A permits the retarget from 4 to 8.
+        var time = new ManualTimeProvider();
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
+            canonical: true, difficulty: 4, varDiffTimeProvider: time,
+            varDiff: new VarDiffConfig { MinDiff = floor, TargetTime = 10, RetargetTime = 1, VariancePercent = 1 });
+        await Subscribe(wire, 4);
+        await wire.AuthorizeAsync();
+        var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        await wire.RetargetVarDiffAsync(false);
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(5));
+        BitcoinJob b = null;
+        wire.Canonical.BeforeVarDiffPublication = () =>
+        {
+            manager.Seed(false, "1d00ffff", nextBlock: true); // B caps the proposal at 1.
+            b = manager.GetJobForStratum();
+            worker.AfterApplyPendingDifficulty = () => manager.Seed(false, "1d01fffe"); // C arrives before construction.
+            return Task.CompletedTask;
+        };
+        await wire.RetargetVarDiffAsync(false);
+        Assert.NotNull(b);
+        if(floor > 1)
+        {
+            await Fence(wire);
+            Assert.Equal(4d, worker.Difficulty);
+            Assert.False(worker.HasPendingDifficulty);
+            Assert.Equal(1, wire.JobsCreated);
+            return;
+        }
+        var notify = await Assignment(wire, 1);
+        var job = worker.GetJob(notify["params"][0].Value<string>());
+        Assert.Same(b.BlockTemplate, job.BlockTemplate);
+        Assert.NotSame(manager.GetJobForStratum().BlockTemplate, job.BlockTemplate);
+        Assert.Equal(1d, worker.Difficulty);
+        worker.SetDifficulty(4);
+        Assert.Equal(1d, worker.ValidateShareDifficulty(1, false, job));
+        await Fence(wire);
+        Assert.Equal(2, wire.JobsCreated);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task DirectReauthorization_BindsNewGenerationAndOnlyAnnouncesChangedDifficulty(bool fallingCeiling)
@@ -213,12 +299,15 @@ public class BitcoinMinimumDifficultyTests : TestBase
             varDiff: new VarDiffConfig { MinDiff = 0.25, TargetTime = 10, RetargetTime = 1 });
         var address = new KeyId(new byte[20]).GetAddress(Network.RegTest).ToString();
         await wire.AuthorizeAsync(address + ".first");
-        var original = await Subscribe(wire, 8);
         var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
-        var old = worker.GetJob(original["params"][0].Value<string>());
-        var oldGeneration = old.DirectPayoutGeneration.Value;
+        var first = manager.GetJobForStratum();
         if(fallingCeiling)
-            manager.Seed(false, "1d00ffff", nextBlock: true); // Current template changed before its broadcast.
+            worker.AfterApplyPendingDifficulty = () => manager.Seed(false, "1d00ffff", nextBlock: true);
+        var original = await Subscribe(wire, 8);
+        worker.AfterApplyPendingDifficulty = null;
+        var old = worker.GetJob(original["params"][0].Value<string>());
+        Assert.Same(first.BlockTemplate, old.BlockTemplate);
+        var oldGeneration = old.DirectPayoutGeneration.Value;
 
         var nextAddress = new KeyId(Enumerable.Repeat((byte) 1, 20).ToArray()).GetAddress(Network.RegTest).ToString();
         await wire.SendRequestAsync("mining.authorize", nextAddress + ".second", "x");

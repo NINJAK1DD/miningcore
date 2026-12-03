@@ -541,7 +541,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests : TestBase
         await Assignment(wire, difficulty);
     }
 
-    private static async Task Assignment(BitcoinBlake2bWireSession wire, double difficulty)
+    private static async Task<JObject> Assignment(BitcoinBlake2bWireSession wire, double difficulty)
     {
         var set = await wire.ReadAsync();
         Assert.Equal("mining.set_difficulty", set["method"].Value<string>());
@@ -552,6 +552,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests : TestBase
             BitcoinBlake2bHeader.TargetForDifficulty(difficulty)).ToString("x8"), notify["params"][6].Value<string>());
         var job = wire.Connection.ContextAs<BitcoinWorkerContext>().GetJob(notify["params"][0].Value<string>());
         Assert.NotNull(job);
+        return notify;
     }
 
     private (PoolConfig, FixtureManager, IMasterClock, IMessageBus) Fixture(string bits = "207fffff",
@@ -581,12 +582,6 @@ public partial class BitcoinBlake2bDifficultyBudgetTests : TestBase
 
     private sealed class FixtureManager : BitcoinBlake2bJobManager
     {
-        internal Action BeforeGetJob;
-        public override BitcoinJob GetJobForStratum()
-        {
-            BeforeGetJob?.Invoke();
-            return base.GetJobForStratum();
-        }
         internal int AddressValidations { get; private set; }
         internal bool AddressValid { get; set; } = true;
         internal Func<Task> BeforeValidation { get; set; }

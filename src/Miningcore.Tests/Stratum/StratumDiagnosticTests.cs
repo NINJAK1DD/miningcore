@@ -897,17 +897,13 @@ public partial class StratumDiagnosticTests
         worker.Stats.InvalidShares = 5;
         if(effort)
             worker.AuthorizeIdentity("effort-fixture", "rig");
-        Exception effortFailure = null;
         var server = new DiagnosticServer(container, Substitute.For<IMessageBus>(), logs.Logger)
         {
             Initialize = connection => connection.SetContext(worker),
             Handler = async (connection, _, ct) =>
             {
                 if(effort)
-                {
-                    try { await pool.RejectEffort(connection, ct); }
-                    catch(Exception ex) { effortFailure = ex; throw; }
-                }
+                    await pool.RejectEffort(connection, ct);
                 else pool.RejectInvalidShares(connection);
             },
         };
@@ -926,13 +922,11 @@ public partial class StratumDiagnosticTests
         else if(!effort) Assert.Contains(logs.Messages, x => x.Contains("Banning worker for 30 sec", StringComparison.Ordinal));
         if(effort)
         {
-            Assert.NotNull(effortFailure);
-            Assert.DoesNotContain("Banning worker", effortFailure.Message);
-            Assert.Contains($"automatic ban applied: {banned}", effortFailure.Message);
+            logs.AssertNoErrors();
             if(banned)
                 Assert.Contains(logs.Messages, x => x.Contains("Banning worker for suspicious effort for 30 sec", StringComparison.Ordinal));
             else
-                Assert.DoesNotContain(logs.Messages, x => x.Contains("Banning worker for suspicious effort", StringComparison.Ordinal));
+                Assert.Contains(logs.Messages, x => x.Contains("suspicious effort threshold reached; no address ban applied", StringComparison.Ordinal));
         }
         Assert.Equal(1, server.Requests);
         logs.AssertSafe();

@@ -16,12 +16,22 @@ remain errors; they are not classified as idle-worker evictions.
 For Bitcoin, including direct-SOLO, merged mining and Bitcoin BLAKE2b, authorization
 alone does not enable background assignments: the miner must also subscribe so it
 receives its extranonce before a job notification. The first usable job uses the
-same automatic difficulty limits as a subsequent broadcast. A rejected repeat
+same automatic difficulty limits as a subsequent broadcast. Miningcore derives
+the Bitcoin job and its chain ceiling from the same template, including the
+auxiliary target for merged mining. This does not override an explicit miner
+difficulty or an incompatible configured floor. A rejected repeat
 address validation, including an unavailable auxiliary-address validator, closes
 eligibility for background work without assigning shares to the rejected identity.
 An already-owned assignment can finish before the rejection reply. If teardown
 has already claimed the connection, the pool does not need to send that reply.
 These checks do not change the handling of an already accepted proof.
+
+Handshake, Nexa, ProgPoW and Satoshicash also wait for both authorization and
+subscription before broadcasting to a worker. If a miner authorizes first,
+it can still time out while waiting to subscribe. Its first job uses the template
+selected at subscription, not the difficulty ceiling in effect when it connected.
+An Ethereum V1 miner whose login was rejected must successfully log in again
+before polling for work.
 
 ## Policy and operator controls
 
