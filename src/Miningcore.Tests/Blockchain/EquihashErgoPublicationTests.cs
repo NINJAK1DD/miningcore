@@ -130,7 +130,8 @@ public class EquihashErgoPublicationTests : TestBase
             Ports = new Dictionary<int, PoolEndpoint> { [endpoint.Port] = new()
                 { Difficulty = 32, VarDiff = new VarDiffConfig { MinDiff = floor } } }
         };
-        pool.Configure(config, new ClusterConfig { Nicehash = new NicehashClusterConfig { EnableAutoDiff = nicehash } });
+        var providerConfig = new NicehashClusterConfig { EnableAutoDiff = nicehash };
+        pool.Configure(config, new ClusterConfig { Nicehash = providerConfig });
         if(nicehash)
         {
             // Use the real service cache and Ergo's provider-unit conversion, without a network or timer.
@@ -269,12 +270,16 @@ public class EquihashErgoPublicationTests : TestBase
         Assert.True(worker.IsAuthorized && worker.IsSubscribed);
         await CheckJob("B", true);
         Assert.Equal(nicehash ? 1 : 0, lookups);
-        if(nicehash || staticHint || floor > 1)
+        if(floor > 1)
             return;
 
         Install("C", 4);
+        if(nicehash || staticHint)
+            worker.EnqueueNewDifficulty(worker.Difficulty); // Require a target announcement for the replacement work too.
         await Broadcast("C");
         await CheckJob("C", false);
+        if(nicehash || staticHint)
+            return;
 
         Install("D", 2);
         await worker.AssignmentGate.WaitAsync();
@@ -317,10 +322,10 @@ public class EquihashErgoPublicationTests : TestBase
         Task Broadcast(string id) => (Task) poolType.GetMethod("OnNewJobAsync", flags)
             .Invoke(pool, new object[] { new object[] { id, false } });
 
-        Task Request(bool authorize)
+        Task Request(bool authorize, string agent = null)
         {
             var request = new JsonRpcRequest(authorize ? BitcoinStratumMethods.Authorize : BitcoinStratumMethods.Subscribe,
-                authorize ? new[] { "miner.rig", staticHint ? $"d={passwordDifficulty}" : "x" } : new[] { nicehash ? "NiceHash/1.0" : "test-miner" }, authorize ? 2 : 1);
+                authorize ? new[] { "miner.rig", staticHint ? $"d={passwordDifficulty}" : "x" } : new[] { agent ?? (nicehash ? "NiceHash/1.0" : "test-miner") }, authorize ? 2 : 1);
             return (Task) poolType.GetMethod("OnRequestAsync", flags, null,
                 new[] { typeof(StratumConnection), typeof(Timestamped<JsonRpcRequest>), typeof(CancellationToken) }, null)
                 .Invoke(pool, new object[] { connection, new Timestamped<JsonRpcRequest>(request, clock.Now), requestCancellation.Token });
@@ -356,7 +361,7 @@ public class EquihashErgoPublicationTests : TestBase
             Assert.Equal((double?) ceiling, Assert.Single(applied));
             applied.Clear();
             Assert.Equal(bound, worker.Difficulty);
-            if(eq && (staticHint || nicehash))
+            if(eq && clean && (staticHint || nicehash))
             {
                 Assert.True(connection.TryReceiveQueuedMessage(out var negotiated));
                 var legacy = Assert.IsType<JsonRpcRequest<object[]>>(negotiated);
@@ -392,8 +397,20 @@ public class EquihashErgoPublicationTests : TestBase
             Assert.Same(selected, issued);
             if(clean)
             {
-                await Request(false); // Same nonce, no replacement job or unsolicited difficulty.
+                var previousAgent = worker.UserAgent;
+                var previousLookups = lookups;
+                providerConfig.EnableAutoDiff = true;
+                ((ILookupProbe) pool).BeforeLookup = _ =>
+                {
+                    Interlocked.Increment(ref lookups);
+                    throw new InvalidOperationException("Duplicate subscribe must not query the provider");
+                };
+                await Request(false, nicehash ? "ordinary-retry" : "NiceHash/retry");
                 ReadAck(false);
+                Assert.Equal(previousLookups, lookups);
+                Assert.Equal(previousAgent, worker.UserAgent);
+                Assert.Equal(nicehash, worker.IsNicehash);
+                Assert.Equal(bound, worker.Difficulty);
                 nonce.Received(1).Next();
                 if(pool is OverridingErgoPool overridingPool)
                     Assert.Equal(2, overridingPool.SubscribeCalls);
@@ -402,7 +419,8 @@ public class EquihashErgoPublicationTests : TestBase
                 Assert.False(connection.TryReceiveQueuedMessage(out _));
             }
             var receipt = worker.CaptureShareReceipt();
-            worker.SetDifficulty(bound * 2); // Distinguish the job's binding from a fallback to current difficulty.
+            if(!clean || !nicehash && !staticHint)
+                worker.SetDifficulty(bound * 2); // Distinguish the job's binding from a fallback to current difficulty.
             using(worker.UseShareReceipt(receipt))
                 Assert.Equal(bound, worker.ValidateShareDifficulty(bound, false, issued));
             Assert.False(connection.TryReceiveQueuedMessage(out _));

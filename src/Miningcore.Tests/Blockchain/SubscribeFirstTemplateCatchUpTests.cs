@@ -71,6 +71,10 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         {
             yield return new object[] { family, authorizeFirst, true, 64d, 16d, null, 64d };
             yield return new object[] { family, authorizeFirst, true, 64d, 96d, null, 96d };
+            // Both the hint and the provider are below the starting VarDiff floor of 32.
+            yield return new object[] { family, authorizeFirst, true, 24d, 16d, null, 24d };
+            yield return new object[] { family, authorizeFirst, true, 16d, 8d, null, 16d };
+            yield return new object[] { family, authorizeFirst, true, 24d, null, null, 32d };
             // Fixed port starts at 32. Only a provider minimum changes the baseline.
             yield return new object[] { family, authorizeFirst, false, 16d, 8d, null, 16d };
             yield return new object[] { family, authorizeFirst, false, 16d, null, null, 32d };
@@ -138,7 +142,7 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         {
             Id = coin, Template = coinTemplate, EnableInternalStratum = true,
             Ports = new Dictionary<int, PoolEndpoint> { [endpoint.Port] = new()
-                { Difficulty = 32, VarDiff = varDiff ? new VarDiffConfig { MinDiff = 1 } : null } }
+                { Difficulty = 32, VarDiff = varDiff ? new VarDiffConfig { MinDiff = login == null ? 1 : 32 } : null } }
         }, new ClusterConfig { Nicehash = new NicehashClusterConfig { EnableAutoDiff = provider.HasValue } });
         Set(pool, "manager", manager);
         var connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, coin, false) { IsAlive = true };
@@ -187,10 +191,16 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
             }
 
             Assert.True(worker.IsSubscribed && worker.IsAuthorized);
-            Assert.Null(worker.VarDiff);
+            Assert.Equal(varDiff && provider == null && login.Password < 32, worker.VarDiff != null);
             Assert.Equal(login.Expected, worker.Difficulty);
             Assert.False(connection.TryReceiveQueuedMessage(out _));
-            CheckIssued(sourceA, work, login.Expected, announcedNonce, reissued);
+            CheckIssued(sourceA, work, login.Expected, announcedNonce, reissued, changeCurrentDifficulty: false);
+            var nextSource = InstallTemplate("repeat", 1024);
+            await Request(BitcoinStratumMethods.Subscribe, "NiceHash/test");
+            var repeatNonce = ReadAnnouncedNonce();
+            CheckTarget(login.Expected);
+            CheckIssued(nextSource, ReadJob(), login.Expected, repeatNonce);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
             return;
         }
 
@@ -394,7 +404,8 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
             }
         }
 
-        void CheckIssued(TJob source, object[] wire, double expected, string nonceOnWire, bool reissued = false)
+        void CheckIssued(TJob source, object[] wire, double expected, string nonceOnWire, bool reissued = false,
+            bool changeCurrentDifficulty = true)
         {
             var id = Assert.IsType<string>(wire[0]);
             object issued = worker switch
@@ -418,7 +429,8 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
                 WireTargetTests.AssertTarget(RavencoinConstants.Diff1B, expected, Assert.IsType<string>(wire[3]));
             }
             var receipt = worker.CaptureShareReceipt();
-            worker.SetDifficulty(128);
+            if(changeCurrentDifficulty)
+                worker.SetDifficulty(128);
             using(worker.UseShareReceipt(receipt))
                 Assert.Equal(expected, worker.ValidateShareDifficulty(expected, false, issued));
         }

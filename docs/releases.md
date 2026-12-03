@@ -41,8 +41,16 @@ Ergo, Equihash and ProgPoW reject port and VarDiff bounds that would require a
 zero target at startup, rather than failing each incoming connection.
 On Warthog and Xelis, subscribe once per connection. A duplicate subscription
 does not rotate the extranonce or renegotiate the difficulty of outstanding work.
+Equihash and Ergo treat a repeat subscription as a retry: the original agent
+mode and extranonce remain in effect. Reconnect to change NiceHash mode.
+Handshake, Nexa, ProgPoW and Satoshicash keep an authorized worker's password
+difficulty when subscription republishes work. A lower NiceHash minimum can
+make a password below the port's VarDiff minimum applicable in either handshake order.
+Xelis applies the difficulty-request limit to the password, not the worker name.
 Beam sends unsigned packed difficulty; its minimum is 1. Check Beam port and
 VarDiff bounds before upgrading, especially if you configured values below 1.
+If the Beam port starts below its VarDiff minimum, the first job uses at least
+the smallest packed difficulty that meets that minimum.
 These changes require no database migration. During soak, check first jobs,
 retargets and same-height tip changes, not just successful logins.
 

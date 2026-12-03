@@ -355,6 +355,38 @@ public class PoolFamilyAssignmentTests : TestBase
     }
 
     [Fact]
+    public async Task XelisAuthorizationChargesPasswordNotWorkerBeforeDaemonOrAssignment()
+    {
+        await using var fixture = await Fixture.Create(this, "Xelis");
+        fixture.UseWire();
+        var worker = fixture.Connection.Context;
+        var budget = worker.DifficultyRequests;
+        for(var i = 1; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
+            Assert.Equal(Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Admission.Allowed, budget.TryAcquire());
+        await fixture.XelisLogin("d=42", "x", 10);
+        fixture.AssertOneSuccess(10);
+        await fixture.XelisLogin("rig", "d=55", 11);
+        fixture.AssertOneSuccess(11);
+        Assert.Equal(55d, worker.Difficulty);
+        var calls = fixture.DaemonCalls;
+        Assert.True(calls > 0);
+        var before = fixture.Messages.Count;
+        await worker.AssignmentGate.WaitAsync();
+        try
+        {
+            await fixture.XelisLogin("other", "d=99", 12).WaitAsync(Timeout);
+            fixture.AssertError(12, StratumError.Other, "Too many difficulty requests; retry later");
+            Assert.Single(fixture.Messages.Skip(before).Where(m => m["method"]?.Value<string>() != "test.assignment.fence"));
+            Assert.Equal(calls, fixture.DaemonCalls);
+            Assert.Equal("rig", worker.Worker);
+            Assert.Equal(55d, worker.Difficulty);
+            Assert.False(worker.HasPendingDifficulty);
+            Assert.True(worker.IsAuthorized);
+        }
+        finally { worker.AssignmentGate.Release(); }
+    }
+
+    [Fact]
     public async Task EquihashTargetSuggestionUsesSharedBudgetBeforeAssignmentGate()
     {
         await using var fixture = await Fixture.Create(this, "Equihash");
@@ -1242,6 +1274,8 @@ public class PoolFamilyAssignmentTests : TestBase
         }
 
         internal Task SubmitProgpow(object parameters, int id) => DispatchRequest(new JsonRpcRequest(ProgpowStratumMethods.SubmitShare, parameters, id));
+        internal Task XelisLogin(string worker, string password, int id) => DispatchRequest(new JsonRpcRequest(
+            BitcoinStratumMethods.Authorize, new[] { "fixture", worker, password }, id));
         internal Task SubmitXelis(string jobId, int id) => DispatchRequest(new JsonRpcRequest(XelisStratumMethods.SubmitShare,
             new[] { "fixture", jobId, "0000000000000001" }, id));
         internal Task SubmitXelisParameters(object parameters, int id) =>

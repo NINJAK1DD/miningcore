@@ -160,6 +160,34 @@ public class BeamLoginReadinessTests
     }
 
     [Fact]
+    public void VarDiffFloorDoesNotRepairAnInvalidStartingValue()
+    {
+        var worker = new BeamWorkerContext();
+        foreach(var seed in new[] { double.NaN, double.PositiveInfinity, 0d, 0.75 })
+            Assert.Throws<ArgumentOutOfRangeException>(() => worker.Init(seed,
+                new VarDiffConfig { MinDiff = 2, MaxDiff = 4 }, new MockMasterClock()));
+    }
+
+    [Fact]
+    public async Task StartingBelowVarDiffFloorBindsFirstJobToRaisedWireDifficulty()
+    {
+        using var f = new Fixture(varDiff: new VarDiffConfig { MinDiff = 2, MaxDiff = 4 }, difficulty: 1);
+        f.Seed("floor", 2, 0x02000000); // Network difficulty 4.
+        f.Pool.Validated.SetResult(true);
+        await f.Login().WaitAsync(Timeout);
+        Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
+        var wire = f.Read<BeamJobResponse>();
+        Assert.Equal(0x01000000L, wire.Difficulty);
+        Assert.Equal(2d, f.Worker.Difficulty);
+        var job = f.Worker.GetJob(wire.Id);
+        Assert.Equal(4d, job.Difficulty); // The template's network difficulty is not the worker's retained credit.
+        var receipt = f.Worker.CaptureShareReceipt();
+        f.Worker.SetDifficulty(4);
+        using(f.Worker.UseShareReceipt(receipt))
+            Assert.Equal(2d, f.Worker.ValidateShareDifficulty(2, false, job));
+    }
+
+    [Fact]
     public async Task FractionalVarDiffMinimumRemainsAFloorOnTheFirstJob()
     {
         using var f = new Fixture(varDiff: new VarDiffConfig { MinDiff = 1.50000001, MaxDiff = 2 }, difficulty: 1.50000001);

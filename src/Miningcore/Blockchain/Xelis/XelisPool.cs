@@ -152,6 +152,9 @@ public class XelisPool : PoolBase
         finally { assignmentGate.Release(); }
     }
     
+    // Xelis sends [address, worker, password]; admission and authorization must inspect the same field.
+    protected override int AuthorizationPasswordIndex => 2;
+
     protected virtual async Task OnAuthorizeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         if(manager.IsWorkSuspended) { Disconnect(connection); return; }
@@ -175,7 +178,7 @@ public class XelisPool : PoolBase
 
         var workerValue = requestParams?.Length > 0 ? requestParams[0] : null;
         var workerName = requestParams?.Length > 1 ? requestParams[1] : string.Empty;
-        var password = requestParams?.Length > 2 ? requestParams[2] : null;
+        var password = requestParams?.ElementAtOrDefault(AuthorizationPasswordIndex);
         var passParts = password?.Split(PasswordControlVarsSeparator);
 
         // extract worker/miner

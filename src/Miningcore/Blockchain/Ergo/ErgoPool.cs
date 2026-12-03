@@ -149,7 +149,7 @@ public class ErgoPool : PoolBase
         .ToArray();
 
         // NiceHash and ASICBoost clients require an explicit null error on success.
-        var userAgent = requestParams.FirstOrDefault()?.Trim();
+        var userAgent = context.IsSubscribed ? context.UserAgent : requestParams.FirstOrDefault()?.Trim();
         var response = new JsonRpcResponse<object[]>(data, request.Id);
 
         if(WorkerContextBase.IsNicehashAgent(userAgent) || poolConfig.EnableAsicBoost == true)

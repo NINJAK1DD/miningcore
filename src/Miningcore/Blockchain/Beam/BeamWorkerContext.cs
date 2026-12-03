@@ -18,7 +18,8 @@ public class BeamWorkerContext : WorkerContextBase
     public override void Init(double difficulty, VarDiffConfig varDiffConfig, IMasterClock clock, TimeProvider timeProvider = null,
         int difficultyGraceSeconds = 30)
     {
-        if(varDiffConfig != null && difficulty >= varDiffConfig.MinDiff)
+        // Raise a valid seed, never turn an invalid wire value into a valid assignment.
+        if(varDiffConfig != null && BeamUtils.IsInRange(difficulty))
             difficulty = Math.Max(difficulty, BeamUtils.CeilingDifficulty(varDiffConfig.MinDiff));
         base.Init(difficulty, varDiffConfig, clock, timeProvider, difficultyGraceSeconds);
     }

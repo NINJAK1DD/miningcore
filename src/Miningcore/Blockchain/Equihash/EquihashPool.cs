@@ -205,7 +205,8 @@ public class EquihashPool : PoolBase
         var request = tsRequest.Value;
         var context = connection.ContextAs<EquihashWorkerContext>();
         var requestParams = request.ParamsAs<string[]>();
-        context.UserAgent = requestParams.FirstOrDefault()?.Trim();
+        if(!context.IsSubscribed)
+            context.UserAgent = requestParams.FirstOrDefault()?.Trim();
 
         var data = new object[]
         {

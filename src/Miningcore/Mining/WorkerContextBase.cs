@@ -22,8 +22,8 @@ public class WorkerContextBase
     internal double MinimumVarDiffDifficulty => Math.Max(MinimumDifficulty, ExplicitDifficultyFloor ?? 0);
 
     private double? pendingDifficulty;
-    // A valid password below a fixed port's starting difficulty can still raise a lower provider minimum.
-    private double? passwordDifficultyBeforeSubscribe;
+    // Keep the identity's hint separate from the provider's baseline: subscription can be repeated.
+    private double? identityPasswordDifficulty;
     private double? deviceDifficultyFloor;
     private string userAgent;
     private VarDiffContext varDiff;
@@ -73,8 +73,8 @@ public class WorkerContextBase
 
     internal void AuthorizeIdentity(string miner, string worker)
     {
-        if(passwordDifficultyBeforeSubscribe.HasValue && (!IsAuthorized || Miner != miner || Worker != worker))
-            passwordDifficultyBeforeSubscribe = null;
+        if(!IsAuthorized || Miner != miner || Worker != worker)
+            identityPasswordDifficulty = null;
         Miner = miner;
         Worker = worker;
         IsAuthorized = true;
@@ -153,7 +153,7 @@ public class WorkerContextBase
         pendingDifficulty = null;
         this.difficulty = difficulty;
         ExplicitDifficultyFloor = null;
-        passwordDifficultyBeforeSubscribe = null;
+        identityPasswordDifficulty = null;
         deviceDifficultyFloor = null;
         PendingDifficultyOrigin = DifficultyOrigin.Automatic;
         LastActivity = clock.Now;
@@ -224,38 +224,33 @@ public class WorkerContextBase
     internal bool TryApplyPasswordDifficulty(double? requested)
     {
         if(requested is not { } value || !double.IsFinite(value) || value <= 0 ||
-            value < MinimumVarDiffDifficulty || value > MaximumDifficulty ||
+            value < Math.Max(MinimumDifficulty, deviceDifficultyFloor ?? 0) || value > MaximumDifficulty ||
             (RequiresIntegerDifficulty && value != Math.Truncate(value)))
             return false;
 
-        if(VarDiff != null && value < VarDiff.Config.MinDiff)
+        // A later subscription can replace either the port baseline or the provider's
+        // minimum. Keep the identity's input independently, without lowering today's floor.
+        identityPasswordDifficulty = Math.Max(value, identityPasswordDifficulty ?? 0);
+        if(value < MinimumVarDiffDifficulty || VarDiff != null && value < VarDiff.Config.MinDiff)
             return false;
 
         if(VarDiff == null && value <= Difficulty)
-        {
-            if(!IsSubscribed)
-                passwordDifficultyBeforeSubscribe = Math.Max(value, passwordDifficultyBeforeSubscribe ?? 0);
             return false; // No wire or assignment change against the current baseline.
-        }
 
         VarDiff = null;
         SetDifficulty(value, DifficultyOrigin.Static);
-        if(!IsSubscribed)
-            passwordDifficultyBeforeSubscribe = Difficulty;
         return true;
     }
 
     // Both halves of this negotiation run under the assignment gate; the provider lookup does not.
     internal void CompleteSubscriptionDifficulty(double? providerMinimum)
     {
-        var password = passwordDifficultyBeforeSubscribe;
-        passwordDifficultyBeforeSubscribe = null;
         if(providerMinimum is not { } minimum)
             return;
 
         minimum = Math.Max(ValidateAssignment(minimum), deviceDifficultyFloor ?? 0);
         VarDiff = null;
-        SetDifficulty(IsAuthorized && password.HasValue ? Math.Max(minimum, password.Value) : minimum, DifficultyOrigin.Static);
+        SetDifficulty(IsAuthorized && identityPasswordDifficulty is { } password ? Math.Max(minimum, password) : minimum, DifficultyOrigin.Static);
     }
 
     internal void SetDifficulty(double difficulty, DifficultyOrigin origin)
@@ -270,7 +265,6 @@ public class WorkerContextBase
             pendingDifficulty = null;
             if(origin is DifficultyOrigin.Static or DifficultyOrigin.Device)
             {
-                passwordDifficultyBeforeSubscribe = null;
                 ExplicitDifficultyFloor = difficulty;
                 if(origin == DifficultyOrigin.Device)
                     deviceDifficultyFloor = difficulty;

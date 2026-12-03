@@ -351,6 +351,7 @@ public abstract class PoolBase : StratumServer,
     }
 
     protected virtual bool UsesSharedDifficultyRequestBudget => true;
+    protected virtual int AuthorizationPasswordIndex => 1;
 
     // A reply already attempted by this request cannot be replaced with a denial.
     // In contrast, a pre-reply rejection that triggered an auto-ban is a normal close.
@@ -397,7 +398,7 @@ public abstract class PoolBase : StratumServer,
         {
             // Authorization itself is not a difficulty producer. Inspect only
             // protocol hint fields, including Beam's top-level login fields.
-            var password = parameters is Newtonsoft.Json.Linq.JArray array ? array.ElementAtOrDefault(1) :
+            var password = parameters is Newtonsoft.Json.Linq.JArray array ? array.ElementAtOrDefault(AuthorizationPasswordIndex) :
                 (parameters as Newtonsoft.Json.Linq.JObject)?["pass"];
             var agent = (parameters as Newtonsoft.Json.Linq.JObject)?["agent"];
             if(request.Extra != null)
