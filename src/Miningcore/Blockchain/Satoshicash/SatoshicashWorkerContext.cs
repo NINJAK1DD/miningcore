@@ -22,8 +22,8 @@ public class SatoshicashWorkerContext : WorkerContextBase
     /// </summary>
     public string ExtraNonce1 { get; set; }
 
-    // Source ID, not the per-worker ID of a difficulty reissue. Assignment-gate owned.
-    internal string LastAssignedTemplateId { get; set; }
+    // Source of the last queued mining.notify, owned by the assignment gate.
+    internal SatoshicashJob LastPublishedTemplate { get; set; }
 
     /// <summary>
     /// Current N job(s) assigned to this worker

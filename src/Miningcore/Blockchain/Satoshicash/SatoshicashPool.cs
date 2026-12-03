@@ -184,9 +184,9 @@ public class SatoshicashPool : PoolBase
                 {
                     // A broadcast between subscription and authorization may have skipped this worker.
                     var template = manager.GetJobForStratum();
-                    var catchUp = context.LastAssignedTemplateId != template.JobId;
+                    var catchUp = context.LastPublishedTemplate?.JobId != template.JobId;
                     if(changeDifficulty || catchUp)
-                        await PublishJobUpdateAsync(connection, catchUp, template);
+                        await PublishJobUpdateAsync(connection, false, template);
                 }
 
                 logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
@@ -216,7 +216,8 @@ public class SatoshicashPool : PoolBase
         }
     }
 
-    private object CreateWorkerJob(StratumConnection connection, bool cleanJob, SatoshicashJob template)
+    private async Task PublishWorkerJobAsync(StratumConnection connection, bool cleanJob, SatoshicashJob template,
+        bool announceDifficulty)
     {
         var context = connection.ContextAs<SatoshicashWorkerContext>();
         var job = (SatoshicashJob) template.ForWorker(context, () => manager.NextWorkerJobId());
@@ -225,10 +226,13 @@ public class SatoshicashPool : PoolBase
         lock(context)
         {
             context.AddJob(job, manager.maxActiveJobs);
-            context.LastAssignedTemplateId = template.JobId;
         }
 
-        return job.GetJobParams(cleanJob);
+        var jobParams = job.GetJobParams(cleanJob || template.RequiresCleanJobsAfter(context.LastPublishedTemplate));
+        if(announceDifficulty)
+            await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, jobParams);
+        context.LastPublishedTemplate = template;
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -342,9 +346,10 @@ public class SatoshicashPool : PoolBase
                     WarnAboveCandidateTarget(connection);
                 if(context.Difficulty != previousDifficulty)
                 {
-                    await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
                     if(issueJob)
-                        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, false, source));
+                        await PublishWorkerJobAsync(connection, false, source, announceDifficulty: true);
+                    else
+                        await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
                 }
             }
         }, ct);
@@ -355,7 +360,7 @@ public class SatoshicashPool : PoolBase
         logger.Info(() => $"Broadcasting job {((object[]) jobParams)[0]}");
 
         await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
-            PublishJobUpdateAsync(connection, (bool) ((object[]) jobParams)[^1])));
+            PublishJobUpdateAsync(connection, cleanJob: false)));
     }
 
     // Select once under the assignment gate: policy, wire target and retained job share this source.
@@ -364,10 +369,8 @@ public class SatoshicashPool : PoolBase
     {
         var context = connection.ContextAs<SatoshicashWorkerContext>();
         template ??= manager.GetJobForStratum();
-        if(context.ApplyPendingDifficultyForJob(template) || announceInitialDifficulty)
-            await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-
-        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, cleanJob, template));
+        var changed = context.ApplyPendingDifficultyForJob(template);
+        await PublishWorkerJobAsync(connection, cleanJob, template, changed || announceInitialDifficulty);
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -508,13 +511,7 @@ public class SatoshicashPool : PoolBase
 
         var template = manager.GetJobForStratum();
         if(connection.Context.ApplyPendingDifficultyForJob(template))
-        {
-            // A difficulty change preserves work from the current block.
-            var minerJobParams = CreateWorkerJob(connection, false, template);
-
-            await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { connection.Context.Difficulty });
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
-        }
+            await PublishWorkerJobAsync(connection, false, template, announceDifficulty: true);
     }
 
     #endregion // Overrides

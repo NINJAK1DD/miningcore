@@ -37,9 +37,10 @@ public class WarthogFirstLoginCandidateCeilingTests : FirstLoginCandidateCeiling
     private WarthogJob Template(string id, int difficulty)
     {
         var job = new WarthogJob();
+        var parent = new string(char.ToLowerInvariant(id[0]), 64);
         job.Init(new WarthogBlockTemplate { Data = new WarthogBlockTemplateData {
-            Difficulty = difficulty, Height = 1, Header = new string('0', 160), MerklePrefix = "00"
-        } }, id, Clock, WarthogNetworkType.Testnet, true, new string('0', 64));
+            Difficulty = difficulty, Height = 1, Header = parent + new string('0', 96), MerklePrefix = "00"
+        } }, id, Clock, WarthogNetworkType.Testnet, true, parent);
         return job;
     }
 }

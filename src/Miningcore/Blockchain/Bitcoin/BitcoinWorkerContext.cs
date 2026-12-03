@@ -24,6 +24,9 @@ public class BitcoinWorkerContext : WorkerContextBase
     internal double? AnnouncedDifficulty { get; set; }
     internal double? CandidateCreditWarning { get; set; }
     internal double? NegotiatedMinimumDifficulty { get; private set; }
+    // Handshake-only input, not a negotiated floor. A later explicit difficulty
+    // negotiation supersedes it and subscription consumes it exactly once.
+    internal double? PreSubscriptionPasswordDifficulty { get; set; }
     private double shareMultiplier = 1;
     private Func<double, double> difficultyValidator;
     internal override double MinimumDifficulty => NegotiatedMinimumDifficulty ?? 0;
@@ -66,6 +69,7 @@ public class BitcoinWorkerContext : WorkerContextBase
     {
         value = ValidateRequestedDifficulty(value);
         NegotiatedMinimumDifficulty = value;
+        PreSubscriptionPasswordDifficulty = null;
         if(VarDiff != null && value <= Difficulty)
             SetDifficulty(Difficulty); // Keep dynamic retargeting; discard stale pending work.
         else
@@ -85,6 +89,7 @@ public class BitcoinWorkerContext : WorkerContextBase
         TimeProvider timeProvider = null, int difficultyGraceSeconds = 30)
     {
         NegotiatedMinimumDifficulty = null;
+        PreSubscriptionPasswordDifficulty = null;
         AnnouncedDifficulty = null;
         CandidateCreditWarning = null;
         base.Init(difficulty, varDiffConfig, clock, timeProvider, difficultyGraceSeconds);

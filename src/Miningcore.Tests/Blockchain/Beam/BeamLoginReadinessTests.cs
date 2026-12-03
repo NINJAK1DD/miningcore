@@ -81,24 +81,94 @@ public class BeamLoginReadinessTests
     {
         using var f = new Fixture(varDiff: new VarDiffConfig { MinDiff = 1 });
         f.Pool.Validated.SetResult(true);
-        f.Seed("2", 2, 32);
+        f.Seed("2", 2, 0x05000000);
         f.Worker.EnqueueNewDifficulty(32);
         // The manager's current job is harder on either side of the snapshot.
-        f.Manager.BeforeSnapshot = () => f.Seed("3", 3, 4);
-        f.Manager.AfterSnapshot = () => f.Seed("4", 4, 16);
+        f.Manager.BeforeSnapshot = () => f.Seed("3", 3, 0x00800000); // chain difficulty 1.5
+        f.Manager.AfterSnapshot = () => f.Seed("4", 4, 0x04000000);
         await f.Login().WaitAsync(Timeout);
 
         Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
         var wire = f.Read<BeamJobResponse>();
         Assert.Equal("3", wire.Id);
-        Assert.Equal(BeamUtils.PackedDifficulty(4), wire.Difficulty);
+        Assert.Equal(0x00800000L, wire.Difficulty);
         var issued = f.Worker.GetJob(wire.Id);
         Assert.NotNull(issued);
-        Assert.Equal(4d, issued.Difficulty);
+        Assert.Equal(1.5, issued.Difficulty);
         var receipt = f.Worker.CaptureShareReceipt();
         f.Worker.SetDifficulty(32);
         using(f.Worker.UseShareReceipt(receipt))
-            Assert.Equal(4d, f.Worker.ValidateShareDifficulty(4, false, issued));
+            Assert.Equal(1.5, f.Worker.ValidateShareDifficulty(1.5, false, issued));
+    }
+
+    [Theory]
+    [InlineData("d=1.50000001", 0x00800001L, 1.500000059604644775390625, true)]
+    [InlineData("d=0.25", 0L, 1d, false)]
+    public async Task LoginHintsLeaveWireAndIssuedCreditInAgreement(string hint, long word, double credit, bool applied)
+    {
+        using var f = new Fixture(varDiff: new VarDiffConfig { MinDiff = 1 });
+        f.Pool.Validated.SetResult(true);
+        await f.Login(password: hint).WaitAsync(Timeout);
+        Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
+        var wire = f.Read<BeamJobResponse>();
+        Assert.Equal(word, wire.Difficulty);
+        Assert.Equal(applied, f.Worker.VarDiff == null);
+        Assert.Equal(credit, f.Worker.Difficulty);
+        Assert.Equal(credit, f.Worker.ValidateShareDifficulty(credit, false, f.Worker.GetJob(wire.Id)));
+        Assert.False(f.Connection.IsDisconnectRequested);
+    }
+
+    [Theory]
+    [InlineData("d=1e70")]
+    [InlineData("d=1e309")]
+    [InlineData("d=NaN")]
+    public async Task ImpossibleStaticMinimumDeclinesReloginWithoutSuccessJobOrSharePenalty(string hint)
+    {
+        using var f = new Fixture();
+        f.Pool.Validated.SetResult(true);
+        await f.Login().WaitAsync(Timeout);
+        Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
+        f.AssertJob("1", 1);
+        var sequence = f.Connection.ResponseSequence;
+        await f.Login(password: hint).WaitAsync(Timeout);
+        var denial = f.Read<BeamLoginResponse>();
+        Assert.Equal(BeamConstants.BeamRpcLoginFailure, denial.Code);
+        Assert.Equal("Difficulty outside Beam protocol range", denial.Description);
+        Assert.False(f.Worker.IsAuthorized);
+        Assert.Equal(0, f.Worker.Stats.InvalidShares);
+        Assert.Equal(sequence + 1, f.Connection.ResponseSequence);
+        Assert.False(f.Connection.IsDisconnectRequested);
+        Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+    }
+
+    [Fact]
+    public void ConfigureRejectsUnsupportedEndpointAndUnusableVarDiffBounds()
+    {
+        using var f = new Fixture();
+        foreach(var (seed, lower, upper) in new[]
+        {
+            (0.75, 1d, 2d), (double.PositiveInfinity, 1d, 2d), (1d, 0.5, 2d),
+            (1d, 1d, 1e70), (1.5, 1.50000001, 1.50000002)
+        })
+        {
+            var pc = new PoolConfig { Id = "beam-config", Template = new BeamCoinTemplate(),
+                Ports = new() { [1234] = new PoolEndpoint { Difficulty = seed,
+                    VarDiff = new VarDiffConfig { MinDiff = lower, MaxDiff = upper } } } };
+            var failure = Assert.Throws<PoolStartupException>(() => f.Pool.Configure(pc, new ClusterConfig()));
+            Assert.Equal(pc.Id, failure.PoolId);
+        }
+    }
+
+    [Fact]
+    public async Task FractionalVarDiffMinimumRemainsAFloorOnTheFirstJob()
+    {
+        using var f = new Fixture(varDiff: new VarDiffConfig { MinDiff = 1.50000001, MaxDiff = 2 }, difficulty: 1.50000001);
+        f.Pool.Validated.SetResult(true);
+        await f.Login().WaitAsync(Timeout);
+        Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
+        var wire = f.Read<BeamJobResponse>();
+        Assert.Equal(0x00800001L, wire.Difficulty);
+        Assert.Equal(1.500000059604644775390625, f.Worker.Difficulty);
     }
 
     [Fact]
@@ -145,7 +215,7 @@ public class BeamLoginReadinessTests
         var config = new NLog.Config.LoggingConfiguration();
         config.AddRule(LogLevel.Info, LogLevel.Fatal, target);
         logs.Configuration = config;
-        using var f = new Fixture(log: logs.GetLogger("beam-denials"));
+        using var f = new Fixture(log: logs.GetLogger("beam-denials"), difficulty: 1.5);
         var bans = Substitute.For<IBanManager>();
         var banFault = new StratumException(StratumError.Other, "fixture: ban bookkeeping failed");
         if(faultAfterFinalReply)
@@ -245,6 +315,8 @@ public class BeamLoginReadinessTests
             var job = await Read("id", "method", "height", "difficulty", "input", "nonceprefix");
             Assert.Equal("job", job.Value<string>("method"));
             Assert.Equal("1", job.Value<string>("id"));
+            Assert.Equal(JTokenType.Integer, job["difficulty"].Type);
+            Assert.Equal(0x00800000L, job.Value<long>("difficulty"));
         }
     }
 
@@ -289,7 +361,7 @@ public class BeamLoginReadinessTests
         internal readonly StratumConnection Connection;
         internal readonly BeamWorkerContext Worker;
 
-        internal Fixture(VarDiffConfig varDiff = null, ILogger log = null)
+        internal Fixture(VarDiffConfig varDiff = null, ILogger log = null, double difficulty = 1)
         {
             var builder = new ContainerBuilder();
             builder.RegisterInstance(new JsonSerializerSettings());
@@ -304,30 +376,32 @@ public class BeamLoginReadinessTests
             Seed("1", 1);
             var streams = new RecyclableMemoryStreamManager();
             Pool = new LoginPool(container, clock, bus, streams, new NicehashService(clients, cache), Manager);
-            Pool.Configure(config, cluster);
             // Only the TCP test starts a transport sender.
             Connection = new StratumConnection(log ?? LogManager.GetCurrentClassLogger(), streams, clock, "first-login", false) { IsAlive = true };
             const int port = 1234;
             config.EnableInternalStratum = true;
-            config.Ports = new() { [port] = new PoolEndpoint { Difficulty = 1, VarDiff = varDiff } };
+            config.Ports = new() { [port] = new PoolEndpoint { Difficulty = difficulty, VarDiff = varDiff } };
+            Pool.Configure(config, cluster);
             Pool.Connect(Connection, new IPEndPoint(IPAddress.Loopback, port), log);
             Worker = Connection.ContextAs<BeamWorkerContext>();
             Pool.Register(Connection);
         }
 
-        internal BeamJob Seed(string id, ulong height, double difficulty = 1)
+        internal BeamJob Seed(string id, ulong height, long packedDifficulty = 0)
         {
             var job = new BeamJob();
-            job.Init(new BeamBlockTemplate { Height = height, Input = new string('0', 64), PackedDifficulty = BeamUtils.PackedDifficulty(difficulty) },
+            job.Init(new BeamBlockTemplate { Height = height, Input = new string('0', 64), PackedDifficulty = packedDifficulty },
                 id, config, cluster, clock, new BeamHash());
             Manager.Seed(job);
             return job;
         }
 
-        internal Task Login(string miner = "test-miner.rig")
+        internal Task Login(string miner = "test-miner.rig", string password = null)
         {
             var request = new JsonRpcRequest(BeamStratumMethods.Login, null, "login")
                 { Extra = new Dictionary<string, object> { ["api_key"] = miner } };
+            if(password != null)
+                request.Extra["pass"] = password;
             return Pool.Request(Connection, new Timestamped<JsonRpcRequest>(request, clock.Now));
         }
 

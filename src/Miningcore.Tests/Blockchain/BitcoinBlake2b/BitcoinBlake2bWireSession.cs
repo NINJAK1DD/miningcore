@@ -213,6 +213,74 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
 
     internal Task AnnounceJobAsync(object jobParams) => pool.Announce(jobParams);
 
+    internal async Task<BitcoinJob> CheckNicehashPasswordHandshakeAsync(bool authorizeFirst, int provider,
+        string miner, bool direct = false, bool hintInitiallyApplicable = true)
+    {
+        const int password = 4;
+        var worker = Connection.ContextAs<BitcoinWorkerContext>();
+        var lookups = 0;
+        NicehashLookup = lookup =>
+        {
+            Assert.True(lookup.IsNicehash);
+            lookups++;
+            return Task.FromResult<double?>(provider);
+        };
+        async Task Authorize()
+        {
+            await SendRequestAsync("mining.authorize", miner, "d=4");
+            Assert.True((await ReadAsync())["result"].Value<bool>());
+        }
+        async Task ReadDifficulty(int expected)
+        {
+            var frame = await ReadAsync();
+            Assert.Equal("mining.set_difficulty", frame["method"].Value<string>());
+            Assert.Equal((double) expected, frame["params"][0].Value<double>());
+        }
+        async Task<BitcoinJob> ReadJob()
+        {
+            var notify = await ReadAsync();
+            Assert.Equal("mining.notify", notify["method"].Value<string>());
+            var args = (JArray) notify["params"];
+            var job = worker.GetJob(args[0].Value<string>());
+            Assert.NotNull(job);
+            Assert.True(JToken.DeepEquals(args, JArray.FromObject(job.GetJobParams(args[8].Value<bool>()))));
+            return job;
+        }
+
+        if(authorizeFirst)
+        {
+            await Authorize();
+            if(hintInitiallyApplicable)
+                await ReadDifficulty(password);
+            Assert.Empty(worker.validJobs);
+        }
+        await SendRequestAsync("mining.subscribe", "NiceHash/1.0");
+        Assert.IsType<JArray>((await ReadAsync())["result"]);
+        var final = Math.Max(password, provider);
+        await ReadDifficulty(authorizeFirst ? final : provider);
+        var issued = authorizeFirst || !direct ? await ReadJob() : null;
+        if(!authorizeFirst)
+        {
+            await Authorize();
+            if(password > provider)
+                await ReadDifficulty(password);
+            if(direct || password > provider)
+                issued = await ReadJob();
+        }
+
+        // FIFO fence: the final notify must not be followed by extra work.
+        await SendRequestAsync("mining.extranonce.subscribe");
+        Assert.True((await ReadAsync())["result"].Value<bool>());
+        Assert.Equal(1, lookups);
+        Assert.True(worker.IsSubscribed && worker.IsAuthorized);
+        Assert.Null(worker.VarDiff);
+        Assert.Equal((double) final, worker.Difficulty);
+        Assert.Equal((double) final, worker.AnnouncedDifficulty.Value);
+        Assert.Same(issued, worker.LastAssignedJob);
+        Assert.Equal(!authorizeFirst && !direct && password > provider ? 2 : 1, JobsCreated);
+        return issued;
+    }
+
     // Queue an actual fanout for the old event. Its per-worker source cannot
     // be selected until the new manager template is installed and the gate opens.
     internal async Task<BitcoinJob> CheckQueuedCleanFlagAsync(object oldNotice, Func<BitcoinJob> advance, bool clean)

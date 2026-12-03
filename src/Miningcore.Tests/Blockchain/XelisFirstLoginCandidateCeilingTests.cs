@@ -16,6 +16,7 @@ namespace Miningcore.Tests.Blockchain;
 
 public class XelisFirstLoginCandidateCeilingTests : FirstLoginCandidateCeilingScenario
 {
+    private readonly XelisWorkEpoch epoch = new();
     [Theory]
     [InlineData(1, false)]
     [InlineData(16, false)]
@@ -46,11 +47,33 @@ public class XelisFirstLoginCandidateCeilingTests : FirstLoginCandidateCeilingSc
 
     private XelisJob Template(string id, int difficulty)
     {
+        // C -> D changes only difficulty; D -> E changes only algorithm.
+        // Both would escape a comparison of height and work hash alone.
+        var hash = new string(id is "D" or "E" ? 'c' : char.ToLowerInvariant(id[0]), 64);
+        return Template(id, difficulty, hash, id == "E" ? "xel/v2" : "xel/v1", epoch);
+    }
+
+    [Fact]
+    public void CleanIdentityUsesWorkHashExactDifficultyAlgorithmAndEpochButNotWorkerId()
+    {
+        var hash = new string('a', 64);
+        var previous = Template("old", 4, hash, "xel/v1", epoch);
+        Assert.True(Template("reissue", 4, hash, "xel/v1", epoch).HasSameWorkAs(previous));
+        Assert.False(Template("reorg", 4, new string('b', 64), "xel/v1", epoch).HasSameWorkAs(previous));
+        Assert.False(Template("difficulty", 8, hash, "xel/v1", epoch).HasSameWorkAs(previous));
+        Assert.False(Template("algorithm", 4, hash, "xel/v2", epoch).HasSameWorkAs(previous));
+        epoch.Retire();
+        Assert.False(Template("recovered", 4, hash, "xel/v1", new XelisWorkEpoch()).HasSameWorkAs(previous));
+    }
+
+    private XelisJob Template(string id, int difficulty, string hash, string algorithm, XelisWorkEpoch workEpoch)
+    {
         var job = new XelisJob();
         job.Init(new GetBlockHeaderResponse { Template = new string('0', 256), TopoHeight = 1,
-            Difficulty = difficulty, Algorithm = "xel/v1" },
-            new GetBlockTemplateResponse { Template = new string('0', 224), Difficulty = difficulty, Algorithm = "xel/v1" },
-            id, Clock, "stagenet", 1, new string('0', 64));
+            Difficulty = difficulty, Algorithm = algorithm },
+            new GetBlockTemplateResponse { Template = hash + new string('0', 160), Difficulty = difficulty, Algorithm = algorithm },
+            id, Clock, "stagenet", 1, hash);
+        job.BindEpoch(workEpoch);
         return job;
     }
 }

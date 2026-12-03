@@ -1282,15 +1282,15 @@ public class PoolFamilyAssignmentTests : TestBase
             Assert.True(lastAssignment >= 0, $"{family} did not announce its assignment");
             var assigned = Messages[lastAssignment]["params"][0];
             if(family == "Equihash")
-                Assert.Equal(EquihashUtils.EncodeTarget(55, ((EquihashCoinTemplate) Coin(family)).GetNetwork(NBitcoin.ChainName.Mainnet)),
-                    assigned.Value<string>());
+                Blockchain.WireTargetTests.AssertTarget(((EquihashCoinTemplate) Coin(family)).GetNetwork(NBitcoin.ChainName.Mainnet).Diff1BValue,
+                    55, assigned.Value<string>());
             else if(family == "Progpow")
-                Assert.Equal(ProgpowUtils.RavencoinEncodeTarget(55), assigned.Value<string>());
+                Blockchain.WireTargetTests.AssertTarget(RavencoinConstants.Diff1B, 55, assigned.Value<string>());
             else if(family == "Ergo")
             {
                 Assert.Equal(1, assigned.Value<double>()); // Normal Ergo miners receive the effective target in the job.
                 var lastJob = Messages.Last(m => m["method"]?.Value<string>() == "mining.notify");
-                var expected = BitcoinConstants.Diff1 * 1191 / 65536; // floor(65536 / 55), protocol precision.
+                var expected = BitcoinConstants.Diff1 / 55;
                 Assert.Equal(expected.ToString(), lastJob["params"][6].Value<string>());
             }
             else

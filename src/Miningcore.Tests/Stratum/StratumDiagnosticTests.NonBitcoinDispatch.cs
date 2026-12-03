@@ -124,6 +124,13 @@ public partial class StratumDiagnosticTests
         }, new ClusterConfig { Banning = new ClusterBanningConfig { BanOnInvalidShares = true } });
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
         var bans = Substitute.For<IBanManager>();
+        if(pool is EquihashPool)
+        {
+            var manager = new EquihashJobManager(container, clock, bus, Substitute.For<IExtraNonceProvider>());
+            typeof(EquihashJobManager).GetProperty(nameof(EquihashJobManager.ChainConfig))
+                .SetValue(manager, new EquihashCoinTemplate.EquihashNetworkParams { Diff1 = "ff" });
+            typeof(EquihashPool).GetField("manager", flags).SetValue(pool, manager);
+        }
         typeof(StratumServer).GetField("logger", flags).SetValue(pool, logs.Logger);
         typeof(StratumServer).GetField("banManager", flags).SetValue(pool, bans);
         var dispatch = poolType.GetMethod("OnRequestAsync", flags, null,

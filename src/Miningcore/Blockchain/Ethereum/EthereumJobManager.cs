@@ -323,6 +323,9 @@ public class EthereumJobManager : JobManagerBase<EthereumJob>
         return job?.GetWorkParamsForStratum(context) ?? Array.Empty<object>();
     }
 
+    // Locally generated ID for fanout diagnostics; never selects or binds worker work.
+    internal string CurrentJobId => Volatile.Read(ref currentJob)?.Id;
+
     public override EthereumJob GetJobForStratum()
     {
         var job = currentJob;

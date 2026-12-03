@@ -117,22 +117,89 @@ public class EquihashPool : PoolBase
         if(tsRequest.Value.Id == null)
             throw new StratumException(StratumError.MinusOne, "missing request id");
 
-        await RunAssignmentAsync(connection, async () =>
+        var context = connection.ContextAs<EquihashWorkerContext>();
+        var gate = await EnterAssignmentAsync(connection, ct);
+        try
         {
-            if(connection.IsTransportStopping)
+            gate.Activate();
+            ct.ThrowIfCancellationRequested();
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
                 return;
 
-            var context = connection.Context;
             var wasSubscribed = context.IsSubscribed;
+            // The legacy hook may publish IsSubscribed before it returns. Keep the two
+            // flags from opening background admission until the provider decision is final.
+            var authorizeFirst = !wasSubscribed && context.IsAuthorized && clusterConfig.Nicehash?.EnableAutoDiff == true;
+            if(authorizeFirst)
+                context.IsAuthorized = false;
+
             await OnSubscribeAsync(connection, tsRequest);
             ct.ThrowIfCancellationRequested();
-            if(!wasSubscribed && context.IsSubscribed && context.IsAuthorized &&
-                !connection.IsDisconnectRequested && !connection.IsTransportStopping)
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                return;
+
+            if(authorizeFirst)
+            {
+                if(context.IsSubscribed && context.IsNicehash)
+                {
+                    // Keep the validated identity visible during remote I/O, but leave
+                    // subscription unready so broadcasts and idle retargets skip it.
+                    context.IsSubscribed = false;
+                    context.IsAuthorized = true;
+                    gate.Release();
+                    gate = null;
+                    var minimum = await GetProviderMinimumAsync(context, ct);
+                    gate = await EnterAssignmentAsync(connection, ct);
+                    gate.Activate();
+                    ct.ThrowIfCancellationRequested();
+                    if(!context.IsAuthorized || connection.IsDisconnectRequested || connection.IsTransportStopping)
+                        return;
+
+                    // An accepted password already disabled VarDiff. A provider minimum
+                    // may raise that assignment, never replace it with a lower value.
+                    ApplyStaticDifficulty(connection, context, minimum);
+                    context.IsSubscribed = true;
+                }
+                else
+                    context.IsAuthorized = true;
+            }
+
+            if(!wasSubscribed && context.IsSubscribed && context.IsAuthorized)
                 await PublishJobAsync(connection, cleanJob: true, announceTarget: true);
-        }, ct);
+        }
+        catch(Exception ex)
+        {
+            FailAssignmentPublication(connection, ex, ct);
+            throw;
+        }
+        finally { gate?.Release(); }
     }
 
-    // The dispatcher owns the assignment gate across this subscription hook and first publication.
+    private async Task<double?> GetProviderMinimumAsync(EquihashWorkerContext context, CancellationToken ct)
+    {
+        var minimum = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+        ct.ThrowIfCancellationRequested();
+        if(minimum is { } value && (!double.IsFinite(value) || value <= 0 || value > context.WireTargetMaximumDifficulty))
+            throw new StratumException(StratumError.Other, "NiceHash difficulty outside supported range");
+        return minimum;
+    }
+
+    private void ApplyStaticDifficulty(StratumConnection connection, EquihashWorkerContext context, double? staticDiff)
+    {
+        if(staticDiff.HasValue &&
+           (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
+               context.VarDiff == null && staticDiff.Value > context.Difficulty))
+        {
+            context.VarDiff = null; // disable vardiff
+            context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
+
+            logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
+
+            context.AnnounceStaticDifficulty = true;
+        }
+    }
+
+    // The dispatcher owns the assignment gate while running this two-argument hook.
     protected async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest)
     {
         var request = tsRequest.Value;
@@ -188,6 +255,8 @@ public class EquihashPool : PoolBase
         {
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
+            if(await RejectUnrepresentableLoginDifficultyAsync(connection, request.Id, staticDiff, ct))
+                return;
 
             var response = new JsonRpcResponse<object>(true, request.Id);
             if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
@@ -203,13 +272,13 @@ public class EquihashPool : PoolBase
                     if(!await SetWorkerUnauthorizedAsync(connection, ct))
                         return;
                     ct.ThrowIfCancellationRequested();
-                    if(connection.IsDisconnectRequested)
+                    if(connection.IsDisconnectRequested || connection.IsTransportStopping)
                         return;
                     await connection.RespondAsync(response);
                 }
 
                 // Nicehash support
-                var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+                var nicehashDiff = ackBeforeLookup ? await GetProviderMinimumAsync(context, ct) : null;
 
                 if(nicehashDiff.HasValue)
                 {
@@ -238,7 +307,7 @@ public class EquihashPool : PoolBase
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
-                if(connection.IsDisconnectRequested)
+                if(connection.IsDisconnectRequested || connection.IsTransportStopping)
                     return;
 
                 context.AuthorizeIdentity(minerName, workerName);
@@ -246,18 +315,7 @@ public class EquihashPool : PoolBase
                 if(!ackBeforeLookup)
                     await connection.RespondAsync(response);
 
-                // Static diff
-                if(staticDiff.HasValue &&
-                   (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
-                       context.VarDiff == null && staticDiff.Value > context.Difficulty))
-                {
-                    context.VarDiff = null; // disable vardiff
-                    context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
-
-                    logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
-
-                    context.AnnounceStaticDifficulty = true;
-                }
+                ApplyStaticDifficulty(connection, context, staticDiff);
 
                 if(context.IsSubscribed)
                     await PublishJobAsync(connection, cleanJob: true, announceTarget: true);
@@ -313,7 +371,11 @@ public class EquihashPool : PoolBase
         }
         if(changed || announceTarget)
             await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
+        var previous = context.LastPublishedTemplate;
+        cleanJob |= previous == null || source.BlockTemplate?.PreviousBlockhash != previous.BlockTemplate?.PreviousBlockhash ||
+            source.BlockTemplate?.Height > previous.BlockTemplate?.Height;
         await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, job.GetJobParams(cleanJob));
+        context.LastPublishedTemplate = source;
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -412,9 +474,12 @@ public class EquihashPool : PoolBase
 
             if(!string.IsNullOrEmpty(target))
             {
-                if(System.Numerics.BigInteger.TryParse(target, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var targetBig))
+                if(target.Length <= 64 && target.All(char.IsAsciiHexDigit) &&
+                    System.Numerics.BigInteger.TryParse("0" + target, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var targetBig) &&
+                    targetBig.Sign > 0)
                 {
-                    var newDiff = (double) new BigRational(manager.ChainConfig.Diff1BValue, targetBig);
+                    var newDiff = Math.Min(context.WireTargetMaximumDifficulty,
+                        (double) new BigRational(manager.ChainConfig.Diff1BValue, targetBig));
                     var poolEndpoint = poolConfig.Ports[connection.LocalEndpoint.Port];
 
                     if(newDiff >= poolEndpoint.Difficulty)
@@ -495,20 +560,7 @@ public class EquihashPool : PoolBase
     {
         logger.Info(() => $"Broadcasting job {((object[]) jobParams)[0]}");
 
-        bool cleanJob;
-        switch(coin.Symbol)
-        {
-            case "VRSC":
-
-                cleanJob = (bool) ((object[]) jobParams)[^2];
-                break;
-            default:
-
-                cleanJob = (bool) ((object[]) jobParams)[^1];
-                break;
-        }
-
-        await Guard(() => ForEachMinerAssignmentAsync((connection, _) => PublishJobAsync(connection, cleanJob)));
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) => PublishJobAsync(connection, cleanJob: false)));
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -536,7 +588,10 @@ public class EquihashPool : PoolBase
 
     protected override WorkerContextBase CreateWorkerContext()
     {
-        return new EquihashWorkerContext();
+        return new EquihashWorkerContext
+        {
+            WireTargetMaximumDifficulty = UInt256ShareTarget.MaximumDifficulty(manager.ChainConfig.Diff1BValue)
+        };
     }
 
     private string EncodeTarget(double difficulty)

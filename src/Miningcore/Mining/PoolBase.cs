@@ -652,6 +652,18 @@ public abstract class PoolBase : StratumServer,
         await Task.WhenAll(tasks);
     }
 
+    // Validate a miner-supplied difficulty before acknowledging its login. A
+    // provider failure after the required NiceHash early ACK is terminal instead.
+    protected async Task<bool> RejectUnrepresentableLoginDifficultyAsync(StratumConnection connection, object requestId,
+        double? difficulty, CancellationToken ct)
+    {
+        if(!(difficulty > connection.Context.WireTargetMaximumDifficulty))
+            return false;
+        if(await SetWorkerUnauthorizedAsync(connection, ct))
+            await connection.RespondErrorAsync(StratumError.Other, "Difficulty exceeds the protocol target range", requestId, false);
+        return true;
+    }
+
     protected virtual async Task<double?> GetNicehashStaticMinDiff(WorkerContextBase context, string coinName, string algoName,
         CancellationToken ct)
     {

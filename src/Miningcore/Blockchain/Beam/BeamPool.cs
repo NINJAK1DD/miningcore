@@ -50,6 +50,20 @@ public class BeamPool : PoolBase
     internal virtual Task<bool> ValidateLoginAddressAsync(string address, CancellationToken ct) =>
         manager.ValidateAddressAsync(address, ct);
 
+    private static double? ReadDifficultyHint(string[] parts)
+    {
+        if(parts == null)
+            return null;
+        foreach(var part in parts)
+        {
+            var token = part.AsSpan().Trim();
+            if(token.StartsWith("d=", StringComparison.Ordinal) &&
+                double.TryParse(token[2..], NumberStyles.Float, CultureInfo.InvariantCulture, out var value))
+                return value; // Check the whole number, not just the prefix before an exponent.
+        }
+        return null;
+    }
+
     private async Task OnLoginAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         // Beam stratum API: https://github.com/BeamMW/beam/wiki/Beam-mining-protocol-API-(Stratum)
@@ -73,10 +87,27 @@ public class BeamPool : PoolBase
         {
             context.UserAgent = request.UserAgent;
             // extract control vars from password
-            var staticDiff = GetStaticDiffFromPassparts(passParts);
+            var staticDiff = ReadDifficultyHint(passParts);
 
             // Nicehash support
             var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+
+            // A lower hint can be satisfied by the endpoint's minimum. An impossible
+            // minimum cannot: revoke even on re-login and decline before the success ACK.
+            static bool ImpossibleMinimum(double? hint) =>
+                hint is double value && (!double.IsFinite(value) || value > BeamUtils.MaximumDifficulty);
+            if(ImpossibleMinimum(staticDiff) || ImpossibleMinimum(nicehashDiff))
+            {
+                if(await SetWorkerUnauthorizedAsync(connection, ct))
+                {
+                    await connection.RespondNativeAsync(new BeamLoginResponse
+                    {
+                        Code = BeamConstants.BeamRpcLoginFailure, Description = "Difficulty outside Beam protocol range"
+                    });
+                    logger.Info(() => $"[{connection.ConnectionId}] Login difficulty outside Beam protocol range");
+                }
+                return;
+            }
 
             if(nicehashDiff.HasValue)
             {
@@ -104,10 +135,10 @@ public class BeamPool : PoolBase
                    (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
                        context.VarDiff == null && staticDiff.Value > context.Difficulty))
                 {
-                    context.VarDiff = null; // disable vardiff
-                    context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
+                    context.SetDifficulty(BeamUtils.CeilingDifficulty(staticDiff.Value), DifficultyOrigin.Static);
+                    context.VarDiff = null; // disable vardiff only after accepting the assignment
 
-                    logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
+                    logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {context.Difficulty}");
                 }
 
                 // setup worker context
@@ -321,6 +352,19 @@ public class BeamPool : PoolBase
     
     public override void Configure(PoolConfig pc, ClusterConfig cc)
     {
+        if(pc.Ports != null)
+        {
+            foreach(var (port, endpoint) in pc.Ports)
+            {
+                if(!BeamUtils.IsInRange(endpoint.Difficulty))
+                    throw new PoolStartupException($"Beam port {port}: difficulty is outside the packed range", pc.Id);
+                if(endpoint.VarDiff is { } vd &&
+                    (!BeamUtils.IsInRange(vd.MinDiff) || !BeamUtils.IsInRange(vd.MaxDiff ?? BeamUtils.MaximumDifficulty) ||
+                     BeamUtils.CeilingDifficulty(vd.MinDiff) > (vd.MaxDiff ?? BeamUtils.MaximumDifficulty)))
+                    throw new PoolStartupException($"Beam port {port}: VarDiff bounds must be in the packed range and contain a representable difficulty", pc.Id);
+            }
+        }
+
         coin = pc.Template.As<BeamCoinTemplate>();
         extraPoolConfig = pc.Extra.SafeExtensionDataAs<BeamPoolConfigExtra>();
 

@@ -219,13 +219,13 @@ public class BeamJobManager : JobManagerBase<BeamJob>
 
             if(isNew)
             {
-                messageBus.NotifyChainHeight(poolConfig.Id, blockTemplate.Height, poolConfig.Template);
-
                 // init job
                 job = new BeamJob();
 
                 job.Init(blockTemplate, blockTemplate.JobId, poolConfig, clusterConfig, clock, solver);
 
+                // Invalid daemon work (including reserved difficulty words) must not advertise a new height.
+                messageBus.NotifyChainHeight(poolConfig.Id, blockTemplate.Height, poolConfig.Template);
                 currentJob = job;
 
                 if(via != null)

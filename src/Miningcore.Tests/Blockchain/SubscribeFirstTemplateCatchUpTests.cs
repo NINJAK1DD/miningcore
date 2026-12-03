@@ -213,7 +213,10 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
             Assert.True(connection.TryReceiveQueuedMessage(out var ack));
             Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(ack).Result));
             CheckTarget(64);
-            CheckIssued(selected, ReadJob(), 64, null);
+            var suggestedJob = ReadJob();
+            if(worker is SatoshicashWorkerContext)
+                Assert.True(Assert.IsType<bool>(suggestedJob[^1])); // First assignment for D's new parent.
+            CheckIssued(selected, suggestedJob, 64, null);
             manager.Received(1).GetJobForStratum();
             bus.Received(1).SendMessage(Arg.Is<TelemetryEvent>(e => e.Category == TelemetryCategory.DifficultyAssignment &&
                 e.Info == "assignment-above-network"), Arg.Any<string>());
@@ -246,10 +249,12 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
             Assert.Equal("B", pp.GetJob((string) replacement[0]).Job.JobId);
             Assert.True((bool) replacement[4]);
             if(varDiff)
-                Assert.Equal(ProgpowUtils.RavencoinEncodeTarget(bound), Assert.IsType<string>(replacement[3]));
+                WireTargetTests.AssertTarget(RavencoinConstants.Diff1B, bound, Assert.IsType<string>(replacement[3]));
         }
         else
             Assert.Equal("B", replacement[0]);
+        if(worker is SatoshicashWorkerContext)
+            Assert.False(Assert.IsType<bool>(replacement[^1])); // Different source ID, same parent as A.
         Assert.False(connection.TryReceiveQueuedMessage(out _));
         await Authorize(); // Same template and assignment: no duplicate notify.
         Assert.False(connection.TryReceiveQueuedMessage(out _));
@@ -300,7 +305,7 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
             if(worker is ProgpowWorkerContext)
             {
                 Assert.Equal(ProgpowStratumMethods.SetDifficulty, target.Method);
-                Assert.Equal(ProgpowUtils.RavencoinEncodeTarget(expected), Assert.IsType<string>(value));
+                WireTargetTests.AssertTarget(RavencoinConstants.Diff1B, expected, Assert.IsType<string>(value));
             }
             else
             {
@@ -326,7 +331,7 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
                 Assert.Equal(nonceOnWire, pp.GetJob(id).ExtraNonce1);
                 templateJob.PrepareWorkerJob(new ProgpowWorkerJob(id, nonceOnWire), out var expectedHeader);
                 Assert.Equal(expectedHeader, wire[1]);
-                Assert.Equal(ProgpowUtils.RavencoinEncodeTarget(expected), wire[3]);
+                WireTargetTests.AssertTarget(RavencoinConstants.Diff1B, expected, Assert.IsType<string>(wire[3]));
             }
             var receipt = worker.CaptureShareReceipt();
             worker.SetDifficulty(128);
@@ -360,6 +365,12 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
             var job = typeof(TJob) == typeof(ProgpowJob) ?
                 (TJob) (object) JobNotificationSnapshotTests.CreateProgpowJob("progpow") : new TJob();
             Set(job, "JobId", id);
+            if(job is SatoshicashJob)
+                Set(job, "BlockTemplate", new Miningcore.Blockchain.Bitcoin.DaemonResponses.BlockTemplate
+                {
+                    Height = 101,
+                    PreviousBlockhash = new string(id == "D" ? 'd' : 'a', 64),
+                });
             if(job is not ProgpowJob)
                 Set(job, "jobParams", new object[] { id, false });
             ConfigurePolicy(job, ceiling);

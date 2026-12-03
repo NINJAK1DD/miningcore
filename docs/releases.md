@@ -24,6 +24,19 @@ the incoming flag alone does not detect a change of tip. For direct-SOLO work,
 keep the base implementation's payout-generation checks.
 This is a source change for custom pool developers, not a configuration change.
 
+## Unreleased (after v0.4.0-rc.3): Miner targets and first work
+
+On Bitcoin-family, Equihash and Ergo ports using NiceHash autodifficulty,
+check the first usable job in either handshake order: an accepted password
+difficulty must not be reduced by a lower provider minimum.
+Ergo, Equihash and ProgPoW now divide the full difficulty-one target before
+rounding. High Ergo and ProgPoW difficulties therefore no longer produce zero
+work targets, and fractional Equihash difficulties below 1/255 are supported.
+Beam sends unsigned packed difficulty; its minimum is 1. Check Beam port and
+VarDiff bounds before upgrading, especially if you configured values below 1.
+These changes require no database migration. During soak, check first jobs,
+retargets and same-height tip changes, not just successful logins.
+
 ## v0.4.0-rc.3 highlights
 
 RC.3 makes idle-worker disconnects distinguishable from broadcast failures, bounds

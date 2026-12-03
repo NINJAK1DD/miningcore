@@ -2,7 +2,7 @@ using Miningcore.Rpc;
 using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Threading.Tasks;
-using System.Numerics;
+using System.Globalization;
 using Autofac;
 using AutoMapper;
 using Microsoft.IO;
@@ -50,22 +50,87 @@ public class ErgoPool : PoolBase
         if(tsRequest.Value.Id == null)
             throw new StratumException(StratumError.MinusOne, "missing request id");
 
-        await RunAssignmentAsync(connection, async () =>
+        var context = connection.ContextAs<ErgoWorkerContext>();
+        var gate = await EnterAssignmentAsync(connection, ct);
+        try
         {
-            if(connection.IsTransportStopping)
+            gate.Activate();
+            ct.ThrowIfCancellationRequested();
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
                 return;
 
-            var context = connection.Context;
             var wasSubscribed = context.IsSubscribed;
+            // The legacy hook may publish IsSubscribed before it returns. Keep the two
+            // flags from opening background admission until the provider decision is final.
+            var authorizeFirst = !wasSubscribed && context.IsAuthorized && clusterConfig.Nicehash?.EnableAutoDiff == true;
+            if(authorizeFirst)
+                context.IsAuthorized = false;
+
             await OnSubscribeAsync(connection, tsRequest);
             ct.ThrowIfCancellationRequested();
-            if(!wasSubscribed && context.IsSubscribed && context.IsAuthorized &&
-                !connection.IsDisconnectRequested && !connection.IsTransportStopping)
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                return;
+
+            if(authorizeFirst)
+            {
+                if(context.IsSubscribed && context.IsNicehash)
+                {
+                    // Keep the validated identity visible during remote I/O, but leave
+                    // subscription unready so broadcasts and idle retargets skip it.
+                    context.IsSubscribed = false;
+                    context.IsAuthorized = true;
+                    gate.Release();
+                    gate = null;
+                    var minimum = await GetProviderMinimumAsync(context, ct);
+                    gate = await EnterAssignmentAsync(connection, ct);
+                    gate.Activate();
+                    ct.ThrowIfCancellationRequested();
+                    if(!context.IsAuthorized || connection.IsDisconnectRequested || connection.IsTransportStopping)
+                        return;
+
+                    // An accepted password already disabled VarDiff. A provider minimum
+                    // may raise that assignment, never replace it with a lower value.
+                    ApplyStaticDifficulty(connection, context, minimum);
+                    context.IsSubscribed = true;
+                }
+                else
+                    context.IsAuthorized = true;
+            }
+
+            if(!wasSubscribed && context.IsSubscribed && context.IsAuthorized)
                 await PublishJobAsync(connection, cleanJob: true);
-        }, ct);
+        }
+        catch(Exception ex)
+        {
+            FailAssignmentPublication(connection, ex, ct);
+            throw;
+        }
+        finally { gate?.Release(); }
     }
 
-    // The dispatcher owns the assignment gate across this subscription hook and first publication.
+    private async Task<double?> GetProviderMinimumAsync(ErgoWorkerContext context, CancellationToken ct)
+    {
+        var minimum = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+        ct.ThrowIfCancellationRequested();
+        if(minimum is { } value && (!double.IsFinite(value) || value <= 0 || value > context.WireTargetMaximumDifficulty))
+            throw new StratumException(StratumError.Other, "NiceHash difficulty outside supported range");
+        return minimum;
+    }
+
+    private void ApplyStaticDifficulty(StratumConnection connection, ErgoWorkerContext context, double? staticDiff)
+    {
+        if(staticDiff.HasValue &&
+           (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
+               context.VarDiff == null && staticDiff.Value > context.Difficulty))
+        {
+            context.VarDiff = null; // disable vardiff
+            context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
+
+            logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
+        }
+    }
+
+    // The dispatcher owns the assignment gate while running this two-argument hook.
     protected virtual async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest)
     {
         var request = tsRequest.Value;
@@ -125,6 +190,8 @@ public class ErgoPool : PoolBase
         {
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
+            if(await RejectUnrepresentableLoginDifficultyAsync(connection, request.Id, staticDiff, ct))
+                return;
 
             var response = new JsonRpcResponse<object>(true, request.Id);
             if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
@@ -140,13 +207,13 @@ public class ErgoPool : PoolBase
                     if(!await SetWorkerUnauthorizedAsync(connection, ct))
                         return;
                     ct.ThrowIfCancellationRequested();
-                    if(connection.IsDisconnectRequested)
+                    if(connection.IsDisconnectRequested || connection.IsTransportStopping)
                         return;
                     await connection.RespondAsync(response);
                 }
 
                 // Nicehash support
-                var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+                var nicehashDiff = ackBeforeLookup ? await GetProviderMinimumAsync(context, ct) : null;
 
                 if(nicehashDiff.HasValue)
                 {
@@ -175,7 +242,7 @@ public class ErgoPool : PoolBase
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
-                if(connection.IsDisconnectRequested)
+                if(connection.IsDisconnectRequested || connection.IsTransportStopping)
                     return;
 
                 context.AuthorizeIdentity(minerName, workerName);
@@ -183,16 +250,7 @@ public class ErgoPool : PoolBase
                 if(!ackBeforeLookup)
                     await connection.RespondAsync(response);
 
-                // Static diff
-                if(staticDiff.HasValue &&
-                   (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
-                       context.VarDiff == null && staticDiff.Value > context.Difficulty))
-                {
-                    context.VarDiff = null; // disable vardiff
-                    context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
-
-                    logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
-                }
+                ApplyStaticDifficulty(connection, context, staticDiff);
 
                 if(context.IsSubscribed)
                     await PublishJobAsync(connection, cleanJob: true);
@@ -240,7 +298,12 @@ public class ErgoPool : PoolBase
             context.AddJob(job, maxActiveJobs);
         }
 
+        // ErgoJobManager treats a changed candidate message (even at the same height) as new work.
+        var previous = context.LastPublishedTemplate;
+        cleanJob |= previous == null || source.BlockTemplate?.Msg != previous.BlockTemplate?.Msg ||
+            source.BlockTemplate?.Height > previous.BlockTemplate?.Height;
         await SendJob(connection, context, job.GetJobParams(cleanJob));
+        context.LastPublishedTemplate = source;
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -326,15 +389,15 @@ public class ErgoPool : PoolBase
         logger.Info(() => $"Broadcasting job {jobParams[0]}");
 
         await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
-            PublishJobAsync(connection, (bool) jobParams[^1])));
+            PublishJobAsync(connection, cleanJob: false)));
     }
 
     private async Task SendJob(StratumConnection connection, ErgoWorkerContext context, object[] jobParams)
     {
         // GetJobParams gives this connection its own snapshot. Fill its target
         // before queueing; neither another worker nor the job cache shares it.
-        var target = new BigRational(BitcoinConstants.Diff1 * (BigInteger) (1 / context.Difficulty * 0x10000), 0x10000).GetWholePart();
-        jobParams[6] = target.ToString();
+        var target = UInt256ShareTarget.ForDifficulty(BitcoinConstants.Diff1, context.Difficulty);
+        jobParams[6] = target.ToString(CultureInfo.InvariantCulture);
 
         var notifyArgs = !context.IsNicehash ?
             new object[] { 1 } :  // send static diff of 1 since actual diff gets pre-multiplied to target
@@ -417,7 +480,10 @@ public class ErgoPool : PoolBase
 
     protected override WorkerContextBase CreateWorkerContext()
     {
-        return new ErgoWorkerContext();
+        return new ErgoWorkerContext
+        {
+            WireTargetMaximumDifficulty = UInt256ShareTarget.MaximumDifficulty(BitcoinConstants.Diff1)
+        };
     }
 
     protected override async Task OnRequestAsync(StratumConnection connection,

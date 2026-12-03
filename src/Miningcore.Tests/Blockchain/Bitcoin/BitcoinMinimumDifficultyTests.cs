@@ -735,6 +735,69 @@ public class BitcoinMinimumDifficultyTests : TestBase
         Assert.Equal(8, wire.Connection.Context.Difficulty);
     }
 
+    public static IEnumerable<object[]> NicehashHandshakeCases()
+    {
+        foreach(var (merged, direct) in new[] { (false, false), (true, false), (false, true) })
+        foreach(var authorizeFirst in new[] { true, false })
+        foreach(var provider in new[] { 2, 8 })
+            yield return new object[] { merged, direct, authorizeFirst, provider };
+    }
+
+    [Theory]
+    [MemberData(nameof(NicehashHandshakeCases))]
+    public async Task NicehashAndPassword_FirstAuthorizedAssignmentUsesHigherHint(bool merged, bool direct, bool authorizeFirst, int provider)
+    {
+        var (config, manager, clock, bus) = Fixture(merged, direct);
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
+            canonical: !merged, merged: merged, difficulty: 1, varDiffTimeProvider: new ManualTimeProvider(),
+            varDiff: new VarDiffConfig { MinDiff = 1, TargetTime = 10, RetargetTime = 1 });
+        var address = new KeyId(new byte[20]).GetAddress(Network.RegTest).ToString();
+        var job = await wire.CheckNicehashPasswordHandshakeAsync(authorizeFirst, provider, address + ".worker", direct);
+        var source = manager.GetJobForStratum();
+        Assert.Same(source.BlockTemplate, job.BlockTemplate);
+        if(direct)
+            Assert.Equal(address, job.DirectPayoutAddress);
+        if(merged)
+            Assert.Same(((MergedMiningBitcoinJob) source).AuxiliaryBlockTemplate,
+                Assert.IsType<MergedMiningBitcoinJob>(job).AuxiliaryBlockTemplate);
+        var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        worker.SetDifficulty(16);
+        var expected = (double) Math.Max(4, provider);
+        Assert.Equal(expected, worker.ValidateShareDifficulty(expected, false, job));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LowerNicehashBaseline_MakesPasswordBelowStartingPortApplicableInEitherOrder(bool authorizeFirst)
+    {
+        var (config, manager, clock, bus) = Fixture(false);
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus, canonical: true, difficulty: 8);
+        await wire.CheckNicehashPasswordHandshakeAsync(authorizeFirst, 2, "miner.worker", hintInitiallyApplicable: false);
+    }
+
+    [Fact]
+    public async Task NewerDeviceNegotiationSupersedesPasswordBeforeNicehashSubscription()
+    {
+        var (config, manager, clock, bus) = Fixture(false);
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus, canonical: true, difficulty: 1);
+        wire.NicehashLookup = _ => Task.FromResult<double?>(2);
+        await wire.SendRequestAsync("mining.authorize", "miner.worker", "d=8");
+        Assert.True((await wire.ReadAsync())["result"].Value<bool>());
+        var set = await wire.ReadAsync();
+        Assert.Equal("mining.set_difficulty", set["method"].Value<string>());
+        Assert.Equal(8d, set["params"][0].Value<double>());
+        await wire.SendRequestAsync("mining.configure", Minimum(3));
+        Assert.True((await wire.ReadAsync())["result"]["minimum-difficulty"].Value<bool>());
+
+        await wire.SendRequestAsync("mining.subscribe", "NiceHash/1.0");
+        Assert.IsType<JArray>((await wire.ReadAsync())["result"]);
+        await Assignment(wire, 3);
+        await Fence(wire);
+        Assert.Equal(3d, wire.Connection.ContextAs<BitcoinWorkerContext>().NegotiatedMinimumDifficulty.Value);
+        Assert.Equal(1, wire.JobsCreated);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -19,6 +19,7 @@ using Miningcore.JsonRpc;
 using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Nicehash;
+using Miningcore.Nicehash.API;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Stratum;
@@ -33,6 +34,8 @@ namespace Miningcore.Tests.Blockchain;
 
 public class EquihashErgoPublicationTests : TestBase
 {
+    private const double OversizedMinimum = 1e100;
+
     [Theory]
     [InlineData("zcash", true, false, 1)]
     [InlineData("ergo", true, false, 1)]
@@ -46,6 +49,12 @@ public class EquihashErgoPublicationTests : TestBase
         bool staticHint, int floor) => Check(coin, authorizeFirst, staticHint, floor);
 
     [Theory]
+    [InlineData(40000)]
+    [InlineData(65537)]
+    public Task ErgoHighDifficultyFirstJobContainsFullDecimalTarget(int difficulty) =>
+        Check("ergo", true, true, 1, passwordDifficulty: difficulty);
+
+    [Theory]
     [InlineData("zcash", true)]
     [InlineData("ergo", true)]
     [InlineData("zcash", false)]
@@ -53,7 +62,42 @@ public class EquihashErgoPublicationTests : TestBase
     public Task FailureIssuingFirstJobPreservesSingleAckAndCloses(string coin, bool authorizeFirst) =>
         Check(coin, authorizeFirst, false, 1, failFirstJob: true);
 
-    private async Task Check(string coin, bool authorizeFirst, bool staticHint, int floor, bool failFirstJob = false)
+    [Theory]
+    [InlineData("zcash", true, 16, true)]
+    [InlineData("zcash", false, 16, true)]
+    [InlineData("zcash", true, 128, true)]
+    [InlineData("zcash", false, 128, true)]
+    [InlineData("ergo", true, 16, true)]
+    [InlineData("ergo", false, 16, true)]
+    [InlineData("ergo", true, 128, true)]
+    [InlineData("ergo", false, 128, true)]
+    [InlineData("zcash", true, 16, false)]
+    [InlineData("ergo", true, 16, false)]
+    public Task NicehashFirstWorkCombinesAcceptedPasswordAndProvider(string coin, bool authorizeFirst, int provider, bool password) =>
+        Check(coin, authorizeFirst, password, 1, provider: provider);
+
+    [Theory]
+    [InlineData("zcash", true, false)]
+    [InlineData("zcash", false, false)]
+    [InlineData("ergo", true, false)]
+    [InlineData("ergo", false, false)]
+    [InlineData("zcash", true, true)]
+    [InlineData("zcash", false, true)]
+    [InlineData("ergo", true, true)]
+    [InlineData("ergo", false, true)]
+    public Task NicehashCancellationOrUnrepresentableMinimumClosesAfterOneAck(string coin, bool authorizeFirst, bool cancel) =>
+        Check(coin, authorizeFirst, true, 1, provider: cancel ? 16 : OversizedMinimum, cancelLookup: cancel);
+
+    [Theory]
+    [InlineData("zcash", true)]
+    [InlineData("zcash", false)]
+    [InlineData("ergo", true)]
+    [InlineData("ergo", false)]
+    public Task ProviderExceptionPreservesOriginalFailureAfterOneAck(string coin, bool authorizeFirst) =>
+        Check(coin, authorizeFirst, true, 1, provider: 16, failLookup: true);
+
+    private async Task Check(string coin, bool authorizeFirst, bool staticHint, int floor, bool failFirstJob = false,
+        double provider = 0, bool cancelLookup = false, int passwordDifficulty = 64, bool failLookup = false)
     {
         var eq = coin == "zcash";
         var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
@@ -68,10 +112,16 @@ public class EquihashErgoPublicationTests : TestBase
         });
         var streams = new RecyclableMemoryStreamManager();
         using var http = new HttpClient();
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var nicehash = provider > 0;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var requestCancellation = new CancellationTokenSource();
+        var lookups = 0;
         var poolType = eq ? typeof(EquihashPool) : typeof(ErgoPool);
-        var pool = (PoolBase) Activator.CreateInstance(eq ? poolType : typeof(OverridingErgoPool), scope, jsonSerializerSettings,
+        var pool = (PoolBase) Activator.CreateInstance(eq ? typeof(OverridingEquihashPool) : typeof(OverridingErgoPool), scope, jsonSerializerSettings,
             Substitute.For<IConnectionFactory>(), Substitute.For<IStatsRepository>(), Substitute.For<IMapper>(),
-            clock, bus, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), Substitute.For<IMemoryCache>()));
+            clock, bus, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), cache));
         var endpoint = new IPEndPoint(IPAddress.Loopback, 10101);
         var config = new PoolConfig
         {
@@ -80,7 +130,21 @@ public class EquihashErgoPublicationTests : TestBase
             Ports = new Dictionary<int, PoolEndpoint> { [endpoint.Port] = new()
                 { Difficulty = 32, VarDiff = new VarDiffConfig { MinDiff = floor } } }
         };
-        pool.Configure(config, new ClusterConfig());
+        pool.Configure(config, new ClusterConfig { Nicehash = new NicehashClusterConfig { EnableAutoDiff = nicehash } });
+        if(nicehash)
+        {
+            // Use the real service cache and Ergo's provider-unit conversion, without a network or timer.
+            cache.Set("nicehash_algos", new Dictionary<string, NicehashMiningAlgorithm>
+            {
+                [config.Template.GetAlgorithmName()] = new() { MinimalPoolDifficulty = eq ? provider : provider * uint.MaxValue }
+            });
+            ((ILookupProbe) pool).BeforeLookup = ct =>
+            {
+                Interlocked.Increment(ref lookups);
+                entered.TrySetResult();
+                return resume.Task.WaitAsync(ct);
+            };
+        }
         var sourceA = Template("A", 1024);
         object selected = sourceA;
         WorkerContextBase worker = null;
@@ -129,22 +193,66 @@ public class EquihashErgoPublicationTests : TestBase
         await Broadcast("B");
         Assert.False(worker.HasPendingDifficulty);
         Task second;
-        await worker.AssignmentGate.WaitAsync();
-        try
+        if(nicehash)
         {
             second = Request(!authorizeFirst);
-            Assert.False(second.IsCompleted);
-            Assert.Equal(authorizeFirst, worker.IsAuthorized);
-            Assert.Equal(!authorizeFirst, worker.IsSubscribed);
-            if(authorizeFirst)
-                Assert.Null(eq ? ((EquihashWorkerContext) worker).ExtraNonce1 : ((ErgoWorkerContext) worker).ExtraNonce1);
-            await Broadcast("B").WaitAsync(TimeSpan.FromSeconds(5));
-            await pool.RunIdleVarDiffPassAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Equal(0, selections);
-            Assert.Empty(applied);
-            Assert.False(connection.TryReceiveQueuedMessage(out _));
+            try
+            {
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                ReadAck(!authorizeFirst);
+                Assert.Equal(authorizeFirst, worker.IsAuthorized);
+                Assert.Equal(!authorizeFirst, worker.IsSubscribed);
+                Assert.True(worker.AssignmentGate.Wait(0), "NiceHash lookup retained the assignment gate");
+                worker.AssignmentGate.Release();
+                await Broadcast("B").WaitAsync(TimeSpan.FromSeconds(5));
+                await pool.RunIdleVarDiffPassAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(0, selections);
+                Assert.False(connection.TryReceiveQueuedMessage(out _));
+                if(cancelLookup) requestCancellation.Cancel();
+                if(failLookup) resume.SetException(failure);
+            }
+            finally { resume.TrySetResult(); }
+
+            if(cancelLookup || failLookup || provider == OversizedMinimum)
+            {
+                if(cancelLookup)
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => second.WaitAsync(TimeSpan.FromSeconds(5)));
+                else if(failLookup)
+                    Assert.Same(failure, await Assert.ThrowsAsync<StratumException>(() => second.WaitAsync(TimeSpan.FromSeconds(5))));
+                else
+                {
+                    Assert.True(provider > worker.WireTargetMaximumDifficulty);
+                    await Assert.ThrowsAsync<StratumException>(() => second.WaitAsync(TimeSpan.FromSeconds(5)));
+                }
+                Assert.True(connection.IsDisconnectRequested);
+                Assert.False(worker.IsAuthorized);
+                Assert.Equal(0, selections);
+                Assert.Equal(1, lookups);
+                Assert.Equal(1, worker.AssignmentGate.CurrentCount);
+                Assert.Empty(applied);
+                Assert.False(connection.TryReceiveQueuedMessage(out _));
+                return;
+            }
         }
-        finally { worker.AssignmentGate.Release(); }
+        else
+        {
+            await worker.AssignmentGate.WaitAsync();
+            try
+            {
+                second = Request(!authorizeFirst);
+                Assert.False(second.IsCompleted);
+                Assert.Equal(authorizeFirst, worker.IsAuthorized);
+                Assert.Equal(!authorizeFirst, worker.IsSubscribed);
+                if(authorizeFirst)
+                    Assert.Null(eq ? ((EquihashWorkerContext) worker).ExtraNonce1 : ((ErgoWorkerContext) worker).ExtraNonce1);
+                await Broadcast("B").WaitAsync(TimeSpan.FromSeconds(5));
+                await pool.RunIdleVarDiffPassAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(0, selections);
+                Assert.Empty(applied);
+                Assert.False(connection.TryReceiveQueuedMessage(out _));
+            }
+            finally { worker.AssignmentGate.Release(); }
+        }
         if(failFirstJob)
         {
             var observed = await Assert.ThrowsAsync<StratumException>(() => second.WaitAsync(TimeSpan.FromSeconds(5)));
@@ -157,10 +265,11 @@ public class EquihashErgoPublicationTests : TestBase
             return;
         }
         await second.WaitAsync(TimeSpan.FromSeconds(5));
-        ReadAck(!authorizeFirst);
+        if(!nicehash) ReadAck(!authorizeFirst);
         Assert.True(worker.IsAuthorized && worker.IsSubscribed);
         await CheckJob("B", true);
-        if(staticHint || floor > 1)
+        Assert.Equal(nicehash ? 1 : 0, lookups);
+        if(nicehash || staticHint || floor > 1)
             return;
 
         Install("C", 4);
@@ -211,10 +320,10 @@ public class EquihashErgoPublicationTests : TestBase
         Task Request(bool authorize)
         {
             var request = new JsonRpcRequest(authorize ? BitcoinStratumMethods.Authorize : BitcoinStratumMethods.Subscribe,
-                authorize ? new[] { "miner.rig", staticHint ? "d=64" : "x" } : new[] { "test-miner" }, authorize ? 2 : 1);
+                authorize ? new[] { "miner.rig", staticHint ? $"d={passwordDifficulty}" : "x" } : new[] { nicehash ? "NiceHash/1.0" : "test-miner" }, authorize ? 2 : 1);
             return (Task) poolType.GetMethod("OnRequestAsync", flags, null,
                 new[] { typeof(StratumConnection), typeof(Timestamped<JsonRpcRequest>), typeof(CancellationToken) }, null)
-                .Invoke(pool, new object[] { connection, new Timestamped<JsonRpcRequest>(request, clock.Now), CancellationToken.None });
+                .Invoke(pool, new object[] { connection, new Timestamped<JsonRpcRequest>(request, clock.Now), requestCancellation.Token });
         }
 
         void ReadAck(bool authorize)
@@ -241,13 +350,13 @@ public class EquihashErgoPublicationTests : TestBase
         async Task CheckJob(string id, bool clean)
         {
             var ceiling = CandidateShareCredit.Limit(selected);
-            var bound = staticHint ? 64 : Math.Max(floor, ceiling);
+            var bound = nicehash ? Math.Max(staticHint ? passwordDifficulty : 0, provider) : staticHint ? passwordDifficulty : Math.Max(floor, ceiling);
             Assert.Equal(1, selections);
             selections = 0;
             Assert.Equal((double?) ceiling, Assert.Single(applied));
             applied.Clear();
             Assert.Equal(bound, worker.Difficulty);
-            if(eq && staticHint)
+            if(eq && (staticHint || nicehash))
             {
                 Assert.True(connection.TryReceiveQueuedMessage(out var negotiated));
                 var legacy = Assert.IsType<JsonRpcRequest<object[]>>(negotiated);
@@ -258,7 +367,14 @@ public class EquihashErgoPublicationTests : TestBase
             var announcement = Assert.IsType<JsonRpcRequest<object[]>>(diff);
             Assert.Equal(eq ? EquihashStratumMethods.SetTarget : BitcoinStratumMethods.SetDifficulty, announcement.Method);
             var value = Assert.Single(Assert.IsType<object[]>(announcement.Params));
-            if(eq) Assert.Equal(EquihashUtils.EncodeTarget(bound, chain), value);
+            if(eq)
+            {
+                var hex = Assert.IsType<string>(value);
+                Assert.Equal(64, hex.Length);
+                Assert.Equal(chain.Diff1BValue / (int) bound,
+                    new System.Numerics.BigInteger(Convert.FromHexString(hex), isUnsigned: true, isBigEndian: true));
+            }
+            else if(nicehash) Assert.Equal(bound * 4294967296d, Assert.IsType<double>(value));
             else Assert.Equal(1, value); // Ergo encodes actual difficulty in the job.
             Assert.True(connection.TryReceiveQueuedMessage(out var notification));
             var (method, job) = notification switch
@@ -286,19 +402,47 @@ public class EquihashErgoPublicationTests : TestBase
                 Assert.False(connection.TryReceiveQueuedMessage(out _));
             }
             var receipt = worker.CaptureShareReceipt();
-            worker.SetDifficulty(128); // Distinguish the job's binding from a fallback to current difficulty.
+            worker.SetDifficulty(bound * 2); // Distinguish the job's binding from a fallback to current difficulty.
             using(worker.UseShareReceipt(receipt))
                 Assert.Equal(bound, worker.ValidateShareDifficulty(bound, false, issued));
             Assert.False(connection.TryReceiveQueuedMessage(out _));
         }
     }
 
+    private interface ILookupProbe
+    {
+        Func<CancellationToken, Task> BeforeLookup { set; }
+    }
+
+    private sealed class OverridingEquihashPool(IComponentContext ctx, Newtonsoft.Json.JsonSerializerSettings settings,
+        IConnectionFactory cf, IStatsRepository stats, IMapper mapper, IMasterClock clock, IMessageBus bus,
+        RecyclableMemoryStreamManager streams, NicehashService nicehash)
+        : EquihashPool(ctx, settings, cf, stats, mapper, clock, bus, streams, nicehash), ILookupProbe
+    {
+        public Func<CancellationToken, Task> BeforeLookup { private get; set; }
+
+        protected override async Task<double?> GetNicehashStaticMinDiff(WorkerContextBase context, string coinName,
+            string algoName, CancellationToken ct)
+        {
+            if(BeforeLookup != null) await BeforeLookup(ct);
+            return await base.GetNicehashStaticMinDiff(context, coinName, algoName, ct);
+        }
+    }
+
     private sealed class OverridingErgoPool(IComponentContext ctx, Newtonsoft.Json.JsonSerializerSettings settings,
         IConnectionFactory cf, IStatsRepository stats, IMapper mapper, IMasterClock clock, IMessageBus bus,
         RecyclableMemoryStreamManager streams, NicehashService nicehash)
-        : ErgoPool(ctx, settings, cf, stats, mapper, clock, bus, streams, nicehash)
+        : ErgoPool(ctx, settings, cf, stats, mapper, clock, bus, streams, nicehash), ILookupProbe
     {
         internal int SubscribeCalls;
+        public Func<CancellationToken, Task> BeforeLookup { private get; set; }
+
+        protected override async Task<double?> GetNicehashStaticMinDiff(WorkerContextBase context, string coinName,
+            string algoName, CancellationToken ct)
+        {
+            if(BeforeLookup != null) await BeforeLookup(ct);
+            return await base.GetNicehashStaticMinDiff(context, coinName, algoName, ct);
+        }
 
         protected override Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> request)
         {

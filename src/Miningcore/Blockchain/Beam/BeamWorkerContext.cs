@@ -2,11 +2,27 @@ using System.Collections.Generic;
 using System.Reactive;
 using System.Reactive.Linq;
 using Miningcore.Mining;
+using Miningcore.Configuration;
+using Miningcore.Time;
 
 namespace Miningcore.Blockchain.Beam;
 
 public class BeamWorkerContext : WorkerContextBase
 {
+    internal override double MinimumDifficulty => VarDiff == null ? 1 : BeamUtils.CeilingDifficulty(VarDiff.Config.MinDiff);
+    internal override double MaximumDifficulty => BeamUtils.MaximumDifficulty;
+
+    // Work validation and credit retain the exact difficulty advertised on the wire.
+    protected override double ValidateDifficulty(double value) => BeamUtils.UnpackedDifficulty(BeamUtils.PackedDifficulty(value));
+
+    public override void Init(double difficulty, VarDiffConfig varDiffConfig, IMasterClock clock, TimeProvider timeProvider = null,
+        int difficultyGraceSeconds = 30)
+    {
+        if(varDiffConfig != null && difficulty >= varDiffConfig.MinDiff)
+            difficulty = Math.Max(difficulty, BeamUtils.CeilingDifficulty(varDiffConfig.MinDiff));
+        base.Init(difficulty, varDiffConfig, clock, timeProvider, difficultyGraceSeconds);
+    }
+
     /// <summary>
     /// Usually a wallet address
     /// </summary>

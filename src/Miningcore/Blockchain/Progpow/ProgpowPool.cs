@@ -157,6 +157,8 @@ public class ProgpowPool : PoolBase
         {
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
+            if(await RejectUnrepresentableLoginDifficultyAsync(connection, request.Id, staticDiff, ct))
+                return;
 
             var assignmentGate = await EnterAssignmentAsync(connection, ct);
             try
@@ -439,7 +441,10 @@ public class ProgpowPool : PoolBase
 
     protected override WorkerContextBase CreateWorkerContext()
     {
-        return new ProgpowWorkerContext();
+        return new ProgpowWorkerContext
+        {
+            WireTargetMaximumDifficulty = UInt256ShareTarget.MaximumDifficulty(coin.Symbol == "FIRO" ? FiroConstants.Diff1B : RavencoinConstants.Diff1B)
+        };
     }
 
     protected override async Task OnRequestAsync(StratumConnection connection,

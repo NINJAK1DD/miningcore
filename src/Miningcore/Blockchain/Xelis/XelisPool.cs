@@ -292,7 +292,12 @@ public class XelisPool : PoolBase
                 context.AddJob(job, maxActiveJobs);
             }
 
-            return job.GetJobParams(cleanJob);
+            // A VarDiff reissue may be the first assignment for a different
+            // work hash, target, algorithm or recovered epoch.
+            var jobParams = job.GetJobParams(cleanJob ||
+                context.LastAssignedJob is { } previous && !job.HasSameWorkAs(previous));
+            context.LastAssignedJob = job;
+            return jobParams;
         }
         catch(XelisWorkUnavailableException) { return null; }
     }
@@ -395,12 +400,12 @@ public class XelisPool : PoolBase
         logger.Info(() => $"Broadcasting job {((object[]) jobParams)[0]}");
 
         await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
-            PublishJobUpdateAsync(connection, (bool) ((object[]) jobParams)[^1])));
+            PublishJobUpdateAsync(connection)));
     }
 
-    private async Task PublishJobUpdateAsync(StratumConnection connection, bool cleanJob, bool onlyIfDifficultyChanged = false)
+    private async Task PublishJobUpdateAsync(StratumConnection connection, bool onlyIfDifficultyChanged = false)
     {
-        var jobParams = PrepareWorkerJob(connection, cleanJob, onlyIfDifficultyChanged, out var changed);
+        var jobParams = PrepareWorkerJob(connection, cleanJob: false, onlyIfDifficultyChanged, out var changed);
         if(jobParams == null)
             return;
         if(changed)
@@ -536,7 +541,7 @@ public class XelisPool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        await PublishJobUpdateAsync(connection, cleanJob: false, onlyIfDifficultyChanged: true);
+        await PublishJobUpdateAsync(connection, onlyIfDifficultyChanged: true);
     }
 
     #endregion // Overrides

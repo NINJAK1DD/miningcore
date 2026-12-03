@@ -40,7 +40,8 @@ public class WorkerContextBase
     private readonly Dictionary<(object Template, uint ExtraNonce), IssuedDifficulty> blobDifficulties = new();
     private sealed record JobSnapshot(IssuedDifficulty Assignment, object Job);
     internal virtual double MinimumDifficulty => 0;
-    internal virtual double MaximumDifficulty => double.MaxValue;
+    internal double WireTargetMaximumDifficulty { get; init; } = double.MaxValue;
+    internal virtual double MaximumDifficulty => WireTargetMaximumDifficulty;
     internal virtual bool RequiresIntegerDifficulty => false;
     protected virtual double ValidateDifficulty(double value) => value;
     // One gate for the worker lifetime, including replacement/disabled contexts.
@@ -83,6 +84,8 @@ public class WorkerContextBase
     {
         if(!double.IsFinite(value) || value <= 0)
             throw new ArgumentOutOfRangeException(nameof(value), "Difficulty must be finite and positive");
+        if(value > WireTargetMaximumDifficulty)
+            throw new ArgumentOutOfRangeException(nameof(value), "Difficulty requires a zero share target");
         return ValidateDifficulty(value);
     }
 
@@ -127,6 +130,8 @@ public class WorkerContextBase
         if(difficultyGraceSeconds is < 0 or > 300)
             throw new ArgumentOutOfRangeException(nameof(difficultyGraceSeconds));
         difficulty = ValidateAssignment(difficulty);
+        if(varDiffConfig?.MinDiff > WireTargetMaximumDifficulty)
+            throw new ArgumentOutOfRangeException(nameof(varDiffConfig), "VarDiff minimum requires a zero share target");
         assignmentTimeProvider = timeProvider ?? TimeProvider.System;
         difficultyGrace = TimeSpan.FromSeconds(difficultyGraceSeconds);
         assignmentsClosed = false;

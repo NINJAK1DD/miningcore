@@ -104,18 +104,33 @@ public abstract class FirstLoginCandidateCeilingScenario : TestBase
 
         if(!staticHint && floor == 1)
         {
-            var next = Install("C", 4);
             manager.ClearReceivedCalls();
-            await Broadcast("C");
+            // Both managers emit true notices only. Delay B's notice while the
+            // manager advances: inspect the very first frame for C, not a later fanout.
+            var next = await QueueAcrossSelection(() => Broadcast("B"), "C", 4);
             ReadAssignment(next, CandidateShareCredit.Limit(next));
             manager.Received(1).GetJobForStratum();
 
-            var idle = Install("D", 2);
+            Select(next);
+            await Retarget(); // First regular sample establishes its time baseline.
+            time.AdvanceMonotonic(TimeSpan.FromSeconds(20));
             manager.ClearReceivedCalls();
+            var d = await QueueAcrossSelection(Retarget, "D", 2);
+            ReadAssignment(d, CandidateShareCredit.Limit(d), clean: true);
+            manager.Received(1).GetJobForStratum();
+
+            Select(d);
+            await Broadcast("D"); // Its true manager notice must not discard D a second time.
+            ReadWork(d, clean: false);
+
+            Select(d);
             time.AdvanceMonotonic(TimeSpan.FromSeconds(20));
             await pool.RunIdleVarDiffPassAsync(CancellationToken.None);
-            ReadAssignment(idle, CandidateShareCredit.Limit(idle), clean: false);
-            manager.Received(1).GetJobForStratum();
+            // Same source, different per-worker difficulty/job ID.
+            ReadAssignment(d, 1, clean: false, reissue: true);
+
+            var e = await QueueAcrossSelection(() => Broadcast("D"), "E", 2);
+            ReadWork(e, clean: true); // New parent (Warthog) or algorithm only (Xelis), same difficulty.
         }
         else
             worker.SetDifficulty(128); // Accounting check only; no further job publication.
@@ -124,10 +139,32 @@ public abstract class FirstLoginCandidateCeilingScenario : TestBase
 
         TJob Install(string id, int difficulty)
         {
-            selected = template(id, difficulty);
-            Set(manager, "currentJob", selected);
+            Select(template(id, difficulty));
             return selected;
         }
+
+        void Select(TJob source) => Set(manager, "currentJob", selected = source);
+
+        async Task<TJob> QueueAcrossSelection(Func<Task> publish, string id, int difficulty)
+        {
+            var timeout = TimeSpan.FromSeconds(5);
+            Assert.True(await worker.AssignmentGate.WaitAsync(timeout));
+            Task queued;
+            TJob source;
+            try
+            {
+                queued = publish();
+                Assert.False(queued.IsCompleted);
+                Assert.False(connection.TryReceiveQueuedMessage(out _));
+                source = Install(id, difficulty);
+            }
+            finally { worker.AssignmentGate.Release(); }
+            await queued.WaitAsync(timeout);
+            return source;
+        }
+
+        Task Retarget() => (Task) typeof(PoolBase).GetMethod("UpdateVarDiffAsync", flags).Invoke(pool,
+            new object[] { connection, false, CancellationToken.None });
 
         object Read()
         {
@@ -135,18 +172,31 @@ public abstract class FirstLoginCandidateCeilingScenario : TestBase
             return frame;
         }
 
-        TJob ReadAssignment(TJob source, double difficulty, bool clean = true)
+        TJob ReadAssignment(TJob source, double difficulty, bool clean = true, bool reissue = false)
         {
             var target = Assert.IsType<JsonRpcRequest<object[]>>(Read());
             Assert.Equal(BitcoinStratumMethods.SetDifficulty, target.Method);
             Assert.Equal(difficulty, Assert.IsType<double>(Assert.Single(target.ParamsAs<object[]>())));
+            Assert.Equal(difficulty, worker.Difficulty);
+            return ReadWork(source, clean, reissue);
+        }
+
+        TJob ReadWork(TJob source, bool clean, bool reissue = false)
+        {
             var work = Assert.IsType<JsonRpcRequest<object>>(Read());
             Assert.Equal(BitcoinStratumMethods.MiningNotify, work.Method);
             var args = Assert.IsType<object[]>(work.Params);
             Assert.Equal(clean, Assert.IsType<bool>(args[^1]));
             var job = retained(connection, Assert.IsType<string>(args[0]));
-            Assert.Same(source, job);
-            Assert.Equal(difficulty, worker.Difficulty);
+            Assert.NotNull(job);
+            if(reissue)
+            {
+                Assert.NotSame(source, job);
+                var templateProperty = typeof(TJob).GetProperty("BlockTemplate");
+                Assert.Same(templateProperty.GetValue(source), templateProperty.GetValue(job));
+            }
+            else
+                Assert.Same(source, job);
             Assert.False(connection.TryReceiveQueuedMessage(out _));
             return job;
         }

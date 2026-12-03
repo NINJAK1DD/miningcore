@@ -149,8 +149,17 @@ public class BitcoinPool : PoolBase
         var context = connection.ContextAs<BitcoinWorkerContext>();
         var userAgent = preparedSubscription.UserAgent;
 
-        if(preparedSubscription.NicehashDifficulty is { } preparedDifficulty)
+        var nicehashDiff = preparedSubscription.NicehashDifficulty;
+        if(nicehashDiff is { } preparedDifficulty)
+        {
             context.ValidateRequestedDifficulty(preparedDifficulty);
+            // In subscribe-first order NiceHash selects a fixed assignment and
+            // a valid password can only raise it. Compare against that same
+            // baseline even if the password was below the original port setting.
+            if(context.IsAuthorized && context.PreSubscriptionPasswordDifficulty is { } passwordDifficulty &&
+                passwordDifficulty > preparedDifficulty && IsValidDifficulty(context, passwordDifficulty))
+                nicehashDiff = passwordDifficulty;
+        }
 
         var data = new object[]
         {
@@ -179,15 +188,13 @@ public class BitcoinPool : PoolBase
         context.UserAgent = userAgent;
 
         // Nicehash support
-        var nicehashDiff = preparedSubscription.NicehashDifficulty;
-
         if(nicehashDiff.HasValue)
         {
-            logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
-
             context.VarDiff = null; // disable vardiff
             context.SetDifficulty(nicehashDiff.Value);
+            logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using difficulty {context.Difficulty}");
         }
+        context.PreSubscriptionPasswordDifficulty = null;
 
         // Make an authorized worker visible to sweeps after its reply and setup.
         // A broadcast skipped before this point is covered by the template capture
@@ -261,6 +268,8 @@ public class BitcoinPool : PoolBase
                 if(!CanCompleteAuthorization(connection))
                     return;
                 var newlyAuthorized = !context.IsAuthorized;
+                if(newlyAuthorized)
+                    context.PreSubscriptionPasswordDifficulty = null;
                 context.SessionId = WorkerSessionTracker.GetOrCreateSessionId(poolConfig.Id, minerName, workerName,
                     connection.RemoteEndpoint?.Address?.ToString(), DateTime.UtcNow);
                 context.AuthorizeIdentity(minerName, workerName);
@@ -336,6 +345,8 @@ public class BitcoinPool : PoolBase
     {
         var context = connection.ContextAs<BitcoinWorkerContext>();
         // Static diff
+        if(!context.IsSubscribed && staticDiff is > 0)
+            context.PreSubscriptionPasswordDifficulty = Math.Max(context.PreSubscriptionPasswordDifficulty ?? 0, staticDiff.Value);
         if(ShouldApplyStaticDifficulty(context, staticDiff))
         {
             context.VarDiff = null; // disable vardiff
@@ -621,6 +632,7 @@ public class BitcoinPool : PoolBase
         if(requestedDiff > poolEndpoint.Difficulty && (parsedDifficulty.HasValue || requestedDiff != context.Difficulty))
         {
             context.SetDifficulty(requestedDiff.Value);
+            context.PreSubscriptionPasswordDifficulty = null;
             await NotifyAssignedDifficultyAsync(connection);
             await PublishReplacementAssignmentAsync(connection);
 

@@ -180,7 +180,7 @@ public class WarthogPool : PoolBase
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
                 }
 
-                await PublishJobAsync(connection, cleanJob: true, announceInitialDifficulty: true);
+                await PublishJobAsync(connection, announceInitialDifficulty: true);
 
                 logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
@@ -211,8 +211,8 @@ public class WarthogPool : PoolBase
 
     // Called with the assignment gate held. A later manager update cannot change
     // the ceiling between this selection and registration of the worker job.
-    private async Task PublishJobAsync(StratumConnection connection, bool cleanJob,
-        bool announceInitialDifficulty = false, bool onlyIfDifficultyChanged = false)
+    private async Task PublishJobAsync(StratumConnection connection, bool announceInitialDifficulty = false,
+        bool onlyIfDifficultyChanged = false)
     {
         var context = connection.ContextAs<WarthogWorkerContext>();
         var source = manager.GetJobForStratum();
@@ -228,10 +228,14 @@ public class WarthogPool : PoolBase
             context.AddJob(job, maxActiveJobs);
         }
 
+        // The manager installs work on a changed header parent, not on height or job ID.
+        var cleanJob = announceInitialDifficulty ||
+            context.LastAssignedPrevHash is { } previous && previous != source.PrevHash;
         var jobParams = job.GetJobParams(cleanJob);
         if(changed || announceInitialDifficulty)
             await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
         await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, jobParams);
+        context.LastAssignedPrevHash = source.PrevHash;
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -325,7 +329,7 @@ public class WarthogPool : PoolBase
         logger.Info(() => $"Broadcasting job {((object[]) jobParams)[0]}");
 
         await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
-            PublishJobAsync(connection, (bool) ((object[]) jobParams)[^1])));
+            PublishJobAsync(connection)));
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -439,7 +443,7 @@ public class WarthogPool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        await PublishJobAsync(connection, cleanJob: false, onlyIfDifficultyChanged: true);
+        await PublishJobAsync(connection, onlyIfDifficultyChanged: true);
     }
 
     #endregion // Overrides

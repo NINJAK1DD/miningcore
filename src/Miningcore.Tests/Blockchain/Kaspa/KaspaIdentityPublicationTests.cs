@@ -31,6 +31,7 @@ using Newtonsoft.Json.Linq;
 using NLog;
 using NSubstitute;
 using Xunit;
+using Kaspad = Miningcore.Blockchain.Kaspa.Kaspad;
 
 namespace Miningcore.Tests.Blockchain.Kaspa;
 
@@ -114,6 +115,75 @@ public class KaspaIdentityPublicationTests : IDisposable
             using(worker.UseShareReceipt(receipt))
                 Assert.Equal(expected, worker.ValidateShareDifficulty(expected, false, issued));
             worker.SetDifficulty(expected);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QueuedDagWorkKeepsItsNativeShape(bool large)
+    {
+        await Subscribe(large ? "bzminer" : "test-miner");
+        Assert.Equal(large, worker.IsLargeJob);
+        var a = manager.Current = DagJob("10", 100, 'a');
+        await Request(KaspaStratumMethods.Authorize, Address + ".rig", "x");
+        Assert.True(connection.TryReceiveQueuedMessage(out var ack));
+        Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(ack).Result));
+        AssertNotice(KaspaStratumMethods.SetDifficulty);
+        ReadWork(a);
+
+        var timeout = TimeSpan.FromSeconds(5);
+        Assert.True(await worker.AssignmentGate.WaitAsync(timeout));
+        Task queued;
+        KaspaJob b;
+        try
+        {
+            queued = pool.Broadcast(a.GetJobParams());
+            Assert.False(queued.IsCompleted);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+            // Increasing DAA score matches the manager's installation policy;
+            // the first parent stays the same but the second parent changes.
+            b = manager.Current = DagJob("11", 101, 'b');
+        }
+        finally { worker.AssignmentGate.Release(); }
+        await queued.WaitAsync(timeout);
+        ReadWork(b);
+        await pool.Retarget(connection, 16);
+        AssertNotice(KaspaStratumMethods.SetDifficulty);
+        ReadWork(b);
+
+        void ReadWork(KaspaJob source)
+        {
+            Assert.True(connection.TryReceiveQueuedMessage(out var frame));
+            var work = Assert.IsType<JsonRpcRequest<object[]>>(frame);
+            Assert.Equal(KaspaStratumMethods.MiningNotify, work.Method);
+            var args = work.ParamsAs<object[]>();
+            Assert.Equal(large ? 2 : 3, args.Length); // Neither dialect has a clean_jobs field.
+            var issued = worker.GetJob(Assert.IsType<string>(args[0]));
+            Assert.Same(source, issued.SourceTemplate);
+            if(large)
+                Assert.Equal(source.GetJobParams()[1], Assert.IsType<string>(args[1]));
+            else
+            {
+                Assert.Equal(Assert.IsType<ulong[]>(source.GetJobParams()[2]), Assert.IsType<ulong[]>(args[1]));
+                Assert.Equal(source.BlockTemplate.Header.Timestamp, Assert.IsType<long>(args[2]));
+            }
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+        }
+
+        static KaspaJob DagJob(string id, ulong score, char secondParent)
+        {
+            var root = new string('0', 64);
+            var header = new Kaspad.RpcBlockHeader
+            {
+                Bits = 0x1d00ffff, DaaScore = score, Timestamp = 42, HashMerkleRoot = root,
+                AcceptedIdMerkleRoot = root, UtxoCommitment = root, PruningPoint = root, BlueWork = "01",
+                Parents = { new Kaspad.RpcBlockLevelParents { ParentHashes = { root, new string(secondParent, 64) } } }
+            };
+            var hash = new Sha256D();
+            var job = new KaspaJob(hash, hash, hash);
+            job.Init(new Kaspad.RpcBlock { Header = header }, id, 1);
+            return job;
         }
     }
 
@@ -347,7 +417,7 @@ public class KaspaIdentityPublicationTests : IDisposable
             clusterConfig.Banning.BanOnLoginFailure = true;
             banManager = bans;
         }
-        public Task Broadcast() => OnNewJobAsync(new object[] { "template" });
+        public Task Broadcast(object[] notice = null) => OnNewJobAsync(notice ?? new object[] { "template" });
         public Task<double?> Lookup { get; set; }
         protected override Task<double?> GetNicehashStaticMinDiff(WorkerContextBase context, string coinName,
             string algoName, CancellationToken ct) => Lookup ?? base.GetNicehashStaticMinDiff(context, coinName, algoName, ct);

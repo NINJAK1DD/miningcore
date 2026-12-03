@@ -459,7 +459,7 @@ public class EthereumPool : PoolBase
 
     protected virtual async Task OnNewJobAsync()
     {
-        logger.Info("Broadcasting jobs");
+        logger.Info(() => $"Broadcasting job {manager.CurrentJobId}");
 
         await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
         {
