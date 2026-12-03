@@ -214,19 +214,19 @@ public abstract class PoolBase : StratumServer,
         }
     }
 
-    private async Task RunVardiffIdleUpdaterAsync(int interval, CancellationToken ct)
+    private async Task RunIdleSweepsAsync(int interval, Func<CancellationToken, Task> sweep, CancellationToken ct)
     {
         await Guard(async () =>
         {
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(interval));
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(interval), VarDiffTimeProvider);
 
             while(await timer.WaitForNextTickAsync(ct))
             {
-                logger.Debug(() => "Vardiff Idle Update pass begins");
+                logger.Debug(() => "Worker idle sweep begins");
 
-                await Guard(() => RunIdleVarDiffPassAsync(ct));
+                await Guard(() => sweep(ct));
 
-                logger.Debug(() => "Vardiff Idle Update pass ends");
+                logger.Debug(() => "Worker idle sweep ends");
             }
         }, ex =>
         {
@@ -244,6 +244,9 @@ public abstract class PoolBase : StratumServer,
 
     internal Task RunIdleVarDiffPassAsync(CancellationToken ct) =>
         ForEachMinerAsync(UpdateIdleVarDiffAsync, ct);
+
+    internal Task RunIdleExpiryPassAsync(CancellationToken ct) =>
+        ForEachMinerAsync(null, ct);
 
     internal Task UpdateIdleVarDiffAsync(StratumConnection connection, CancellationToken ct) =>
         Guard(() => UpdateVarDiffAsync(connection, true, ct), ex =>
@@ -383,10 +386,12 @@ public abstract class PoolBase : StratumServer,
             return true;
         if(connection.IsDisconnectRequested)
             return false;
-        if(request.Method is not ("mining.suggest_difficulty" or "mining.authorize" or "login" or "eth_submitLogin" or "mining.configure"))
+        var suggestion = request.Method is Blockchain.Bitcoin.BitcoinStratumMethods.SuggestDifficulty or
+            Blockchain.Equihash.EquihashStratumMethods.SuggestTarget;
+        if(!suggestion && request.Method is not ("mining.authorize" or "login" or "eth_submitLogin" or "mining.configure"))
             return true;
-        var controlled = request.Method == "mining.suggest_difficulty";
-        var parameters = request.Method == "mining.suggest_difficulty" || request.Params == null || configureRequestsMinimum.HasValue ? null :
+        var controlled = suggestion;
+        var parameters = suggestion || request.Params == null || configureRequestsMinimum.HasValue ? null :
             request.Params as Newtonsoft.Json.Linq.JToken ?? Newtonsoft.Json.Linq.JToken.FromObject(request.Params);
         if(request.Method is "mining.authorize" or "login" or "eth_submitLogin")
         {
@@ -461,32 +466,36 @@ public abstract class PoolBase : StratumServer,
 
             try
             {
-                if(CanContinueSweep())
+                if(!CanCheckIdle())
+                    return;
+
+                // Idle expiry protects transport capacity, including a worker whose
+                // reauthorization failed. Only an authorized identity has effort or work.
+                // A static-only timer checks expiry without doing effort lookups or retargets.
+                var checkWorker = func != null && connection.Context.IsAuthorized;
+                if(checkWorker)
                 {
                     await SuspiciousMinerEffortCheck(connection, _ct);
-                    // The effort lookup may have yielded across logout, cancellation or transport drain.
-                    if(!CanContinueSweep())
+                    if(!CanCheckIdle())
                         return;
-
-                    if(IsIdleTimeoutExceeded(connection))
-                    {
-                        // The claim deduplicates sweeps; the activity and transport-state
-                        // samples are not atomic with it (peer EOF can still race this point).
-                        if(CanContinueSweep() && connection.TryBeginDisconnect())
-                        {
-                            Disconnect(connection);
-                            logger.Info(() => $"[{connection.ConnectionId}] Worker disconnected: idle timeout exceeded");
-                            GuardPublicationCleanup(connection, () =>
-                                PublishTelemetry(TelemetryCategory.StratumAdmission, "idle-timeout", TimeSpan.Zero));
-                        }
-                        return;
-                    }
-
-                    // Subscription can be a protocol-specific prerequisite for work, but
-                    // must not exempt an authorized, unsubscribed socket from idle eviction.
-                    if(IsWorkerReadyForSweep(connection))
-                        await func(connection, _ct);
                 }
+
+                if(IsIdleTimeoutExceeded(connection))
+                {
+                    // The claim deduplicates sweeps; the activity and transport-state
+                    // samples are not atomic with it (peer EOF can still race this point).
+                    if(CanCheckIdle() && connection.TryBeginDisconnect())
+                    {
+                        Disconnect(connection);
+                        logger.Info(() => $"[{connection.ConnectionId}] Worker disconnected: idle timeout exceeded");
+                        GuardPublicationCleanup(connection, () =>
+                            PublishTelemetry(TelemetryCategory.StratumAdmission, "idle-timeout", TimeSpan.Zero));
+                    }
+                    return;
+                }
+
+                if(checkWorker && !_ct.IsCancellationRequested && CanPublishBackgroundAssignment(connection))
+                    await func(connection, _ct);
             }
 
             catch(OperationCanceledException) when(_ct.IsCancellationRequested)
@@ -502,8 +511,8 @@ public abstract class PoolBase : StratumServer,
                 Disconnect(connection);
             }
 
-            bool CanContinueSweep() => !_ct.IsCancellationRequested && connection.IsAlive &&
-                !connection.IsDisconnectRequested && !connection.IsTransportStopping && connection.Context?.IsAuthorized == true;
+            bool CanCheckIdle() => !_ct.IsCancellationRequested && connection.IsAlive &&
+                !connection.IsDisconnectRequested && !connection.IsTransportStopping && connection.Context != null;
         });
     }
 
@@ -635,21 +644,30 @@ public abstract class PoolBase : StratumServer,
         }
     }
 
-    private async Task RunStratum(CancellationToken ct,
+    internal async Task RunStratum(CancellationToken ct,
         StratumListenerReservation[] listeners)
     {
         var varDiffEnabled = listeners.Any(x =>
             x.Endpoint.PoolEndpoint.VarDiff != null);
 
-        var tasks = new List<Task>
+        var server = base.RunAsync(ct, listeners);
+        if(server.IsCompleted || (!varDiffEnabled && poolConfig.ClientConnectionTimeout <= 0))
         {
-            base.RunAsync(ct, listeners)
-        };
+            await server;
+            return;
+        }
 
-        if(varDiffEnabled)
-            tasks.Add(RunVardiffIdleUpdaterAsync(poolConfig.VardiffIdleSweepInterval ?? 30, ct));
-
-        await Task.WhenAll(tasks);
+        // A failed or stopped listener must not leave the periodic sweep keeping the pool alive.
+        using var stopSweeps = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var sweeps = varDiffEnabled
+            ? RunIdleSweepsAsync(poolConfig.VardiffIdleSweepInterval ?? 30, RunIdleVarDiffPassAsync, stopSweeps.Token)
+            : RunIdleSweepsAsync(30, RunIdleExpiryPassAsync, stopSweeps.Token);
+        try { await server; }
+        finally
+        {
+            stopSweeps.Cancel();
+            await sweeps;
+        }
     }
 
     // Validate a miner-supplied difficulty before acknowledging its login. A

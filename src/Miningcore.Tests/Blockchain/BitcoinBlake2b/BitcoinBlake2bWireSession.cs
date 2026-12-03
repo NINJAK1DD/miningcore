@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -587,6 +588,8 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
     // dispatcher and actual worker context, without starting auxiliary daemons.
     internal sealed class MergedPool : MergedMiningBitcoinPool, IWirePool
     {
+        internal MergedMiningBitcoinWorkerContext OnlyWorker =>
+            connections.Values.Single().ContextAs<MergedMiningBitcoinWorkerContext>();
         internal Func<WorkerContextBase, Task<double?>> NicehashLookup;
         protected override Task<double?> GetNicehashStaticMinDiff(WorkerContextBase context,
             string coinName, string algorithm, CancellationToken ct) =>

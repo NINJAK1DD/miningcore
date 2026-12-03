@@ -735,6 +735,27 @@ public class BitcoinMinimumDifficultyTests : TestBase
         Assert.Equal(8, wire.Connection.Context.Difficulty);
     }
 
+    [Theory]
+    [InlineData("proxy/NiCeHaSh/1.0", false, null, true)]
+    [InlineData("ordinary-miner", false, null, false)]
+    [InlineData("ordinary-miner", false, "NiceHash/old", false)]
+    [InlineData("ordinary-miner", true, null, true)]
+    public async Task FirstSubscribeReplyUsesIncomingAgentForExplicitNullError(string agent, bool asicBoost,
+        string priorAgent, bool explicitError)
+    {
+        var (config, manager, clock, bus) = Fixture(false);
+        config.EnableAsicBoost = asicBoost;
+        var cluster = new ClusterConfig { Nicehash = new NicehashClusterConfig { EnableAutoDiff = true } };
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus, canonical: true, cluster: cluster);
+        wire.Connection.Context.UserAgent = priorAgent;
+        wire.NicehashLookup = _ => Task.FromResult<double?>(null); // Reply compatibility does not depend on a provider result.
+        await wire.SendRequestAsync("mining.subscribe", agent);
+        var reply = await wire.ReadAsync();
+        Assert.Equal(1, reply["id"].Value<int>());
+        Assert.IsType<JArray>(reply["result"]);
+        Assert.Equal(explicitError ? JTokenType.Null : (JTokenType?) null, reply["error"]?.Type);
+    }
+
     public static IEnumerable<object[]> NicehashHandshakeCases()
     {
         foreach(var (merged, direct) in new[] { (false, false), (true, false), (false, true) })

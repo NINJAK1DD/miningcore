@@ -148,12 +148,11 @@ public class ErgoPool : PoolBase
         .Concat(manager.GetSubscriberData(connection))
         .ToArray();
 
-        // Nicehash's stupid validator insists on "error" property present
-        // in successful responses which is a violation of the JSON-RPC spec
-        // [We miss you Oliver <3 We miss you so much <3 Respect the goddamn standards Nicehash :(]
+        // NiceHash and ASICBoost clients require an explicit null error on success.
+        var userAgent = requestParams.FirstOrDefault()?.Trim();
         var response = new JsonRpcResponse<object[]>(data, request.Id);
 
-        if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+        if(WorkerContextBase.IsNicehashAgent(userAgent) || poolConfig.EnableAsicBoost == true)
         {
             response.Extra = new Dictionary<string, object>();
             response.Extra["error"] = null;
@@ -161,7 +160,7 @@ public class ErgoPool : PoolBase
 
         await connection.RespondAsync(response);
 
-        context.UserAgent = requestParams.FirstOrDefault()?.Trim();
+        context.UserAgent = userAgent;
         context.IsSubscribed = true;
     }
 
@@ -431,6 +430,7 @@ public class ErgoPool : PoolBase
 
     public override void Configure(PoolConfig pc, ClusterConfig cc)
     {
+        UInt256ShareTarget.ValidatePorts(pc, UInt256ShareTarget.MaximumDifficulty(BitcoinConstants.Diff1));
         coin = pc.Template.As<ErgoCoinTemplate>();
         extraPoolConfig = pc.Extra.SafeExtensionDataAs<ErgoPoolConfigExtra>();
 

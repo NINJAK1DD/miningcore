@@ -22,6 +22,9 @@ public class WorkerContextBase
     internal double MinimumVarDiffDifficulty => Math.Max(MinimumDifficulty, ExplicitDifficultyFloor ?? 0);
 
     private double? pendingDifficulty;
+    // A valid password below a fixed port's starting difficulty can still raise a lower provider minimum.
+    private double? passwordDifficultyBeforeSubscribe;
+    private double? deviceDifficultyFloor;
     private string userAgent;
     private VarDiffContext varDiff;
     private double difficulty;
@@ -70,6 +73,8 @@ public class WorkerContextBase
 
     internal void AuthorizeIdentity(string miner, string worker)
     {
+        if(passwordDifficultyBeforeSubscribe.HasValue && (!IsAuthorized || Miner != miner || Worker != worker))
+            passwordDifficultyBeforeSubscribe = null;
         Miner = miner;
         Worker = worker;
         IsAuthorized = true;
@@ -118,11 +123,14 @@ public class WorkerContextBase
         {
             userAgent = value;
 
-            IsNicehash = userAgent?.Contains(NicehashConstants.NicehashUA, StringComparison.OrdinalIgnoreCase) == true;
+            IsNicehash = IsNicehashAgent(userAgent);
         }
     }
 
     public bool IsNicehash { get; private set; }
+
+    internal static bool IsNicehashAgent(string agent) =>
+        agent?.Contains(NicehashConstants.NicehashUA, StringComparison.OrdinalIgnoreCase) == true;
 
     public virtual void Init(double difficulty, VarDiffConfig varDiffConfig, IMasterClock clock, TimeProvider timeProvider = null,
         int difficultyGraceSeconds = 30)
@@ -145,6 +153,8 @@ public class WorkerContextBase
         pendingDifficulty = null;
         this.difficulty = difficulty;
         ExplicitDifficultyFloor = null;
+        passwordDifficultyBeforeSubscribe = null;
+        deviceDifficultyFloor = null;
         PendingDifficultyOrigin = DifficultyOrigin.Automatic;
         LastActivity = clock.Now;
         Created = clock.Now;
@@ -211,6 +221,43 @@ public class WorkerContextBase
 
     public void SetDifficulty(double difficulty) => SetDifficulty(difficulty, DifficultyOrigin.Automatic);
 
+    internal bool TryApplyPasswordDifficulty(double? requested)
+    {
+        if(requested is not { } value || !double.IsFinite(value) || value <= 0 ||
+            value < MinimumVarDiffDifficulty || value > MaximumDifficulty ||
+            (RequiresIntegerDifficulty && value != Math.Truncate(value)))
+            return false;
+
+        if(VarDiff != null && value < VarDiff.Config.MinDiff)
+            return false;
+
+        if(VarDiff == null && value <= Difficulty)
+        {
+            if(!IsSubscribed)
+                passwordDifficultyBeforeSubscribe = Math.Max(value, passwordDifficultyBeforeSubscribe ?? 0);
+            return false; // No wire or assignment change against the current baseline.
+        }
+
+        VarDiff = null;
+        SetDifficulty(value, DifficultyOrigin.Static);
+        if(!IsSubscribed)
+            passwordDifficultyBeforeSubscribe = Difficulty;
+        return true;
+    }
+
+    // Both halves of this negotiation run under the assignment gate; the provider lookup does not.
+    internal void CompleteSubscriptionDifficulty(double? providerMinimum)
+    {
+        var password = passwordDifficultyBeforeSubscribe;
+        passwordDifficultyBeforeSubscribe = null;
+        if(providerMinimum is not { } minimum)
+            return;
+
+        minimum = Math.Max(ValidateAssignment(minimum), deviceDifficultyFloor ?? 0);
+        VarDiff = null;
+        SetDifficulty(IsAuthorized && password.HasValue ? Math.Max(minimum, password.Value) : minimum, DifficultyOrigin.Static);
+    }
+
     internal void SetDifficulty(double difficulty, DifficultyOrigin origin)
     {
         difficulty = ValidateAssignment(difficulty);
@@ -222,7 +269,12 @@ public class WorkerContextBase
             // constrain future automatic assignments without retiring current work.
             pendingDifficulty = null;
             if(origin is DifficultyOrigin.Static or DifficultyOrigin.Device)
+            {
+                passwordDifficultyBeforeSubscribe = null;
                 ExplicitDifficultyFloor = difficulty;
+                if(origin == DifficultyOrigin.Device)
+                    deviceDifficultyFloor = difficulty;
+            }
             if(difficulty == Difficulty)
                 return;
             var nextGeneration = checked(assignmentGeneration + 1);

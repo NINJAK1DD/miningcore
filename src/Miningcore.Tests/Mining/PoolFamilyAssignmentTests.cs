@@ -354,6 +354,35 @@ public class PoolFamilyAssignmentTests : TestBase
         Assert.Equal(10, fixture.Connection.Context.Difficulty);
     }
 
+    [Fact]
+    public async Task EquihashTargetSuggestionUsesSharedBudgetBeforeAssignmentGate()
+    {
+        await using var fixture = await Fixture.Create(this, "Equihash");
+        fixture.UseWire();
+        var worker = fixture.Connection.Context;
+        // Leave one token. A valid target consumes it and publishes mining.set_target.
+        var budget = worker.DifficultyRequests;
+        for(var i = 1; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
+            Assert.Equal(Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Admission.Allowed, budget.TryAcquire());
+        await fixture.DeviceRequest(55, 10);
+        Assert.Equal(55d, worker.Difficulty);
+        Assert.Single(fixture.Messages.Where(m => m["method"]?.Value<string>() == EquihashStratumMethods.SetTarget));
+        var before = fixture.Messages.Count;
+
+        await worker.AssignmentGate.WaitAsync();
+        try
+        {
+            // Refusal must not wait for, much less modify, an in-flight assignment.
+            await fixture.DeviceRequest(100, 11).WaitAsync(Timeout);
+            fixture.AssertError(11, StratumError.Other, "Too many difficulty requests; retry later");
+            Assert.Single(fixture.Messages.Skip(before).Where(m => m["method"]?.Value<string>() != "test.assignment.fence"));
+            Assert.Equal(55d, worker.Difficulty);
+            Assert.False(worker.HasPendingDifficulty);
+            Assert.False(fixture.Connection.IsDisconnectRequested);
+        }
+        finally { worker.AssignmentGate.Release(); }
+    }
+
     private async Task Race(string family, bool idleOwnsGate)
     {
         await using var fixture = await Fixture.Create(this, family);

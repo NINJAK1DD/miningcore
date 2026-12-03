@@ -418,14 +418,111 @@ public class PoolBaseVarDiffTests
             Assert.Empty(target.Logs);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnauthorizedWorker_BothWorkerSweepsCheckOnlyIdleExpiry(bool idlePass)
+    {
+        await using var worker = new Fixture();
+        var pool = worker.Pool;
+        var context = worker.Connection.Context;
+        context.IsAuthorized = false;
+        pool.Config.Banning = new PoolShareBasedBanningConfig { Enabled = true, MinerEffortPercent = 100, MinerEffortTime = 60 };
+        int attempts = 0, deliveries = 0;
+        pool.EnteringAssignment = _ => attempts++;
+        Task Pass() => (idlePass ? pool.RunIdleVarDiffPassAsync(default) :
+            pool.Broadcast(() => { deliveries++; return Task.CompletedTask; })).WaitAsync(Timeout);
+
+        context.LastActivity = Fixture.StartTime.AddSeconds(-601);
+        pool.Config.ClientConnectionTimeout = 0;
+        await Pass();
+        Assert.False(worker.Connection.IsDisconnectRequested);
+        context.LastActivity = Fixture.StartTime.AddSeconds(-600);
+        pool.Config.ClientConnectionTimeout = 600;
+        await Pass();
+        Assert.False(worker.Connection.IsDisconnectRequested);
+        context.LastActivity = Fixture.StartTime.AddSeconds(-601);
+        await Pass();
+        await worker.Completion.WaitAsync(Timeout);
+        Assert.False(pool.IsRegistered(worker.Connection));
+        Assert.Equal(0, attempts);
+        Assert.Equal(0, deliveries);
+        await pool.Database.DidNotReceive().OpenConnectionAsync();
+        pool.Bus.Received(1).SendMessage(Arg.Is<TelemetryEvent>(e =>
+            e.Category == TelemetryCategory.StratumAdmission && e.Info == "idle-timeout"), Arg.Any<string>());
+    }
+
     [Fact]
-    public async Task RegisteredSocket_IsInvisibleToWorkerPassesUntilInitializedAndAuthorized()
+    public async Task ExpiryOnlyPass_DoesNotCheckEffortOrEnterAssignmentEvenWhenAuthorized()
+    {
+        await using var worker = new Fixture();
+        var pool = worker.Pool;
+        pool.Config.ClientConnectionTimeout = 600;
+        pool.Config.Banning = new PoolShareBasedBanningConfig { Enabled = true, MinerEffortPercent = 100, MinerEffortTime = 60 };
+        var attempts = 0;
+        pool.EnteringAssignment = _ => attempts++;
+        await pool.RunIdleExpiryPassAsync(default).WaitAsync(Timeout);
+        Assert.False(worker.Connection.IsDisconnectRequested);
+        worker.Connection.Context.LastActivity = Fixture.StartTime.AddSeconds(-601);
+        await pool.RunIdleExpiryPassAsync(default).WaitAsync(Timeout);
+        await worker.Completion.WaitAsync(Timeout);
+        Assert.Equal(0, attempts);
+        Assert.Empty(pool.Notifications);
+        await pool.Database.DidNotReceive().OpenConnectionAsync();
+        pool.Bus.Received(1).SendMessage(Arg.Is<TelemetryEvent>(e =>
+            e.Category == TelemetryCategory.StratumAdmission && e.Info == "idle-timeout"), Arg.Any<string>());
+    }
+
+    [Theory]
+    [InlineData(false, 0, 0)]
+    [InlineData(false, 60, 30)]
+    [InlineData(true, 0, 7)]
+    [InlineData(true, 60, 7)]
+    public async Task PeriodicIdleSweep_UsesAtMostOneTimerAcrossPorts(bool mixed, int timeout, int cadence)
+    {
+        await using var fixture = new Fixture();
+        var pool = fixture.Pool;
+        var timerClock = Substitute.For<TimeProvider>();
+        pool.VarDiffTimeProvider = timerClock;
+        pool.Config.ClientConnectionTimeout = timeout;
+        pool.Config.VardiffIdleSweepInterval = mixed ? 7 : -1;
+        StratumListenerReservation Listen(VarDiffConfig varDiff)
+        {
+            var socket = StratumServer.CreateBoundSocket(new IPEndPoint(IPAddress.Loopback, 0));
+            var endpoint = new StratumEndpoint((IPEndPoint) socket.LocalEndPoint, new PoolEndpoint { Difficulty = 1, VarDiff = varDiff });
+            pool.Config.Ports[endpoint.IPEndPoint.Port] = endpoint.PoolEndpoint;
+            var listener = new StratumListenerReservation(pool.Config.Id, endpoint, socket);
+            listener.Activate();
+            return listener;
+        }
+
+        using var first = Listen(null);
+        using var second = Listen(mixed ? new VarDiffConfig() : null);
+        using var stop = new CancellationTokenSource();
+        var lifetime = pool.RunStratum(stop.Token, new[] { first, second });
+        try
+        {
+            timerClock.ReceivedWithAnyArgs(cadence == 0 ? 0 : 1).CreateTimer(default, default, default, default);
+            if(cadence != 0)
+                timerClock.Received(1).CreateTimer(Arg.Any<TimerCallback>(), Arg.Any<object>(),
+                    TimeSpan.FromSeconds(cadence), TimeSpan.FromSeconds(cadence));
+        }
+        finally
+        {
+            stop.Cancel();
+            await lifetime.WaitAsync(Timeout);
+        }
+    }
+
+    [Fact]
+    public async Task RegisteredSocket_SkipsExpiryUntilInitializedAndWorkUntilAuthorized()
     {
         var established = Signal();
         await using var worker = new Fixture(onRequest: _ => { established.TrySetResult(); return Task.CompletedTask; });
         await worker.SendRequestAsync();
         await established.Task.WaitAsync(Timeout);
         var pool = worker.Pool;
+        pool.Config.ClientConnectionTimeout = 600;
         worker.Connection.Context.IsAuthorized = true;
         using var logs = new LogFactory();
         var target = pool.CaptureSweepLogs(logs);
@@ -469,6 +566,8 @@ public class PoolBaseVarDiffTests
             var jobs = new ConcurrentBag<StratumConnection>();
             var assignments = new ConcurrentBag<StratumConnection>();
             pool.EnteringAssignment = assignments.Add;
+            await pool.RunIdleExpiryPassAsync(stop.Token).WaitAsync(Timeout);
+            Assert.Empty(assignments);
             await pool.Broadcast(c => { jobs.Add(c); return Task.CompletedTask; }).WaitAsync(Timeout);
             Assert.Same(worker.Connection, Assert.Single(jobs));
             assignments.Clear();
@@ -506,8 +605,10 @@ public class PoolBaseVarDiffTests
         Assert.DoesNotContain(target.Logs, line => line.StartsWith("Error|", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public async Task IdleJobBroadcasts_ClaimOneEvictionBeforeEnteringAssignment()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IdleJobBroadcasts_ClaimOneEvictionBeforeEnteringAssignment(bool authorized)
     {
         var now = Fixture.StartTime;
         var clock = Substitute.For<IMasterClock>();
@@ -515,7 +616,8 @@ public class PoolBaseVarDiffTests
         await using var worker = new Fixture(poolClock: clock);
         await using var peer = new Fixture();
         worker.Pool.Config.ClientConnectionTimeout = 600;
-        worker.Connection.Context.IsAuthorized = peer.Connection.Context.IsAuthorized = true;
+        worker.Connection.Context.IsAuthorized = authorized;
+        peer.Connection.Context.IsAuthorized = true;
         worker.Connection.Context.LastActivity = now.AddSeconds(-601);
         using var logs = new LogFactory();
         var target = worker.Pool.CaptureSweepLogs(logs);
@@ -586,9 +688,11 @@ public class PoolBaseVarDiffTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task MinerSweep_DrainingPeerIsNotAnIdleEviction(bool eofDuringTimeoutCheck)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task MinerSweep_DrainingPeerIsNotAnIdleEviction(bool eofDuringTimeoutCheck, bool authorized)
     {
         var entered = Signal();
         var draining = Signal();
@@ -604,7 +708,7 @@ public class PoolBaseVarDiffTests
             await releaseHandler.Task;
         });
         worker.Pool.Config.ClientConnectionTimeout = 600;
-        worker.Connection.Context.IsAuthorized = true;
+        worker.Connection.Context.IsAuthorized = authorized;
         worker.Connection.Context.LastActivity = Fixture.StartTime.AddSeconds(-601);
         using var logs = new LogFactory();
         var target = worker.Pool.CaptureSweepLogs(logs);

@@ -80,7 +80,14 @@ public class XelisPool : PoolBase
             throw new StratumException(StratumError.MinusOne, "missing request id");
 
         var context = connection.ContextAs<XelisWorkerContext>();
-        
+        ct.ThrowIfCancellationRequested();
+        if(!CanCompleteWorkerRequest(connection))
+            return;
+        // Requests are serial per socket. Retained jobs still validate against
+        // this subscription's extranonce; a repeat must not renegotiate it.
+        if(context.IsSubscribed)
+            throw new StratumException(StratumError.Other, "Already subscribed");
+
         var requestParams = request.ParamsAs<object[]>();
 
         if(requestParams?.Length < 1)
@@ -114,6 +121,9 @@ public class XelisPool : PoolBase
         await connection.RespondAsync(response);
 
         // setup worker context
+        ct.ThrowIfCancellationRequested();
+        if(!CanCompleteWorkerRequest(connection))
+            return;
         context.IsSubscribed = true;
 
         // Nicehash support
@@ -124,6 +134,8 @@ public class XelisPool : PoolBase
         {
             assignmentGate.Activate();
             ct.ThrowIfCancellationRequested();
+            if(!CanCompleteWorkerRequest(connection))
+                return;
             if(nicehashDiff.HasValue)
             {
                 logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");

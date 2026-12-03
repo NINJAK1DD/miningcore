@@ -48,9 +48,9 @@ public class ProgpowJobManager : BitcoinJobManagerBase<ProgpowJob>
         return new RpcResponse<BlockTemplate>(result!.ResultAs<BlockTemplate>());
     }
 
-    private ProgpowJob CreateJob()
+    internal static ProgpowJob CreateJob(string symbol)
     {
-        switch(coin.Symbol)
+        switch(symbol)
         {
             case "FIRO":
                 return new FiroJob();
@@ -137,7 +137,7 @@ public class ProgpowJobManager : BitcoinJobManagerBase<ProgpowJob>
 
             if(isNew || forceUpdate)
             {
-                job = CreateJob();
+                job = CreateJob(coin.Symbol);
 
                 var blockHeight = blockTemplate?.Height ?? currentJob.BlockTemplate.Height;
 

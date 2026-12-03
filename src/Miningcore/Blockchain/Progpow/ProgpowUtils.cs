@@ -5,8 +5,8 @@ namespace Miningcore.Blockchain.Progpow;
 public static class ProgpowUtils
 {
     public static string FiroEncodeTarget(double difficulty) =>
-        UInt256ShareTarget.Hex(FiroConstants.Diff1B, difficulty);
+        UInt256ShareTarget.Hex(FiroConstants.Diff1, difficulty);
 
     public static string RavencoinEncodeTarget(double difficulty) =>
-        UInt256ShareTarget.Hex(RavencoinConstants.Diff1B, difficulty);
+        UInt256ShareTarget.Hex(RavencoinConstants.Diff1, difficulty);
 }

@@ -8,7 +8,10 @@ jobs to that connection and rejects share submissions under its previous identit
 This pauses LTC mining on that connection too. A proxy that reauthorizes multiple
 workers on one connection should retry authorization after validation is available
 and resume work only after a successful reply. A first login already required
-successful validation. Previously accepted shares are unaffected.
+successful validation. Previously accepted shares are unaffected. A paused
+connection remains subject to `clientConnectionTimeout`. A failed reauthorization
+does not start a fresh grace period. Reconnect and authorize again if the idle
+sweep has already closed the socket.
 
 ## Unreleased (after v0.4.0-rc.3): Custom Bitcoin pools
 
@@ -26,12 +29,18 @@ This is a source change for custom pool developers, not a configuration change.
 
 ## Unreleased (after v0.4.0-rc.3): Miner targets and first work
 
-On Bitcoin-family, Equihash and Ergo ports using NiceHash autodifficulty,
+On Bitcoin-family, Handshake, Nexa, ProgPoW, Satoshicash, Equihash and Ergo ports using NiceHash autodifficulty,
 check the first usable job in either handshake order: an accepted password
 difficulty must not be reduced by a lower provider minimum.
 Ergo, Equihash and ProgPoW now divide the full difficulty-one target before
 rounding. High Ergo and ProgPoW difficulties therefore no longer produce zero
 work targets, and fractional Equihash difficulties below 1/255 are supported.
+KIIRO and REALI now advertise the same difficulty-one target their share
+validators use. No miner configuration change is needed for either coin.
+Ergo, Equihash and ProgPoW reject port and VarDiff bounds that would require a
+zero target at startup, rather than failing each incoming connection.
+On Warthog and Xelis, subscribe once per connection. A duplicate subscription
+does not rotate the extranonce or renegotiate the difficulty of outstanding work.
 Beam sends unsigned packed difficulty; its minimum is 1. Check Beam port and
 VarDiff bounds before upgrading, especially if you configured values below 1.
 These changes require no database migration. During soak, check first jobs,

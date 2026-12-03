@@ -21,6 +21,7 @@ using Miningcore.JsonRpc;
 using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Nicehash;
+using Miningcore.Nicehash.API;
 using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Repositories;
@@ -63,12 +64,35 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         Check<ProgpowPool, ProgpowJobManager, ProgpowJob, ProgpowWorkerContext>("ravencoin",
             varDiff: true, authorizeFirst: true, failLookup: true);
 
-    private Task CheckFamily(string family, bool varDiff, bool authorizeFirst = false) => family switch
+    public static IEnumerable<object[]> PasswordProviderCases()
     {
-        "Handshake" => Check<HandshakePool, HandshakeJobManager, HandshakeJob, HandshakeWorkerContext>("handshake", varDiff, authorizeFirst),
-        "Nexa" => Check<NexaPool, NexaJobManager, NexaJob, NexaWorkerContext>("nexa", varDiff, authorizeFirst),
-        "Progpow" => Check<ProgpowPool, ProgpowJobManager, ProgpowJob, ProgpowWorkerContext>("ravencoin", varDiff, authorizeFirst),
-        "Satoshicash" => Check<SatoshicashPool, SatoshicashJobManager, SatoshicashJob, SatoshicashWorkerContext>("satoshicash", varDiff, authorizeFirst),
+        foreach(var family in new[] { "Handshake", "Nexa", "Progpow", "Satoshicash" })
+        foreach(var authorizeFirst in new[] { false, true })
+        {
+            yield return new object[] { family, authorizeFirst, true, 64d, 16d, null, 64d };
+            yield return new object[] { family, authorizeFirst, true, 64d, 96d, null, 96d };
+            // Fixed port starts at 32. Only a provider minimum changes the baseline.
+            yield return new object[] { family, authorizeFirst, false, 16d, 8d, null, 16d };
+            yield return new object[] { family, authorizeFirst, false, 16d, null, null, 32d };
+            yield return new object[] { family, authorizeFirst, false, 0d, 8d, null, 8d };
+            yield return new object[] { family, authorizeFirst, false, 16d, 8d, 48d, 48d };
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(PasswordProviderCases))]
+    public Task FirstUsableJobHonorsPasswordAndProviderInEitherOrder(string family, bool authorizeFirst,
+        bool varDiff, double password, double? provider, double? deviceFloor, double expected) =>
+        CheckFamily(family, varDiff, authorizeFirst, new StaticLogin(password, provider, deviceFloor, expected));
+
+    private sealed record StaticLogin(double Password, double? Provider, double? DeviceFloor, double Expected);
+
+    private Task CheckFamily(string family, bool varDiff, bool authorizeFirst = false, StaticLogin login = null) => family switch
+    {
+        "Handshake" => Check<HandshakePool, HandshakeJobManager, HandshakeJob, HandshakeWorkerContext>("handshake", varDiff, authorizeFirst, login: login),
+        "Nexa" => Check<NexaPool, NexaJobManager, NexaJob, NexaWorkerContext>("nexa", varDiff, authorizeFirst, login: login),
+        "Progpow" => Check<ProgpowPool, ProgpowJobManager, ProgpowJob, ProgpowWorkerContext>("ravencoin", varDiff, authorizeFirst, login: login),
+        "Satoshicash" => Check<SatoshicashPool, SatoshicashJobManager, SatoshicashJob, SatoshicashWorkerContext>("satoshicash", varDiff, authorizeFirst, login: login),
         _ => throw new ArgumentOutOfRangeException(nameof(family))
     };
 
@@ -79,7 +103,8 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         ? Check<NexaPool, NexaJobManager, NexaJob, NexaWorkerContext>("nexa", true, false, suggest: true)
         : Check<SatoshicashPool, SatoshicashJobManager, SatoshicashJob, SatoshicashWorkerContext>("satoshicash", true, false, suggest: true);
 
-    private async Task Check<TPool, TManager, TJob, TWorker>(string coin, bool varDiff, bool authorizeFirst, bool failLookup = false, bool suggest = false)
+    private async Task Check<TPool, TManager, TJob, TWorker>(string coin, bool varDiff, bool authorizeFirst,
+        bool failLookup = false, bool suggest = false, StaticLogin login = null)
         where TPool : PoolBase where TManager : BitcoinJobManagerBase<TJob>
         where TJob : class, new() where TWorker : WorkerContextBase
     {
@@ -96,17 +121,25 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         var manager = Substitute.For<TManager>(scope, clock, bus, nonce);
         manager.ValidateAddressAsync("miner", Arg.Any<CancellationToken>()).Returns(true);
         var sourceA = InstallTemplate("A", 1024);
-        var poolType = authorizeFirst && typeof(TPool) == typeof(ProgpowPool) ? typeof(PausedProgpowPool) : typeof(TPool);
+        var provider = login?.Provider;
+        var poolType = authorizeFirst && login == null && typeof(TPool) == typeof(ProgpowPool) ? typeof(PausedProgpowPool) : typeof(TPool);
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var coinTemplate = ModuleInitializer.CoinTemplates[coin];
+        if(provider.HasValue)
+            cache.Set("nicehash_algos", new Dictionary<string, NicehashMiningAlgorithm>(StringComparer.OrdinalIgnoreCase)
+            {
+                [coinTemplate.GetAlgorithmName()] = new() { MinimalPoolDifficulty = provider.Value }
+            });
         var pool = (TPool) Activator.CreateInstance(poolType, scope, jsonSerializerSettings,
             Substitute.For<IConnectionFactory>(), Substitute.For<IStatsRepository>(), Substitute.For<IMapper>(),
-            clock, bus, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), Substitute.For<IMemoryCache>()));
+            clock, bus, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), cache));
         var endpoint = new IPEndPoint(IPAddress.Loopback, 10101);
         pool.Configure(new PoolConfig
         {
-            Id = coin, Template = ModuleInitializer.CoinTemplates[coin], EnableInternalStratum = true,
+            Id = coin, Template = coinTemplate, EnableInternalStratum = true,
             Ports = new Dictionary<int, PoolEndpoint> { [endpoint.Port] = new()
                 { Difficulty = 32, VarDiff = varDiff ? new VarDiffConfig { MinDiff = 1 } : null } }
-        }, new ClusterConfig());
+        }, new ClusterConfig { Nicehash = new NicehashClusterConfig { EnableAutoDiff = provider.HasValue } });
         Set(pool, "manager", manager);
         var connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, coin, false) { IsAlive = true };
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -116,6 +149,50 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         Assert.NotNull(worker.BeforeApplyPendingDifficulty);
         Assert.NotNull(worker.AfterApplyPendingDifficulty);
         typeof(StratumServer).GetMethod("RegisterConnection", flags).Invoke(pool, new object[] { connection });
+
+        if(login != null)
+        {
+            if(login.DeviceFloor is { } negotiated)
+                worker.SetDifficulty(negotiated, DifficultyOrigin.Device);
+            var start = worker.Difficulty;
+            var pass = FormattableString.Invariant($"d={login.Password}");
+            if(authorizeFirst)
+            {
+                await Authorize(pass);
+                if(login.Password > start)
+                    CheckTarget(login.Password);
+                else
+                    Assert.Equal(start, worker.Difficulty);
+                Assert.False(connection.TryReceiveQueuedMessage(out _)); // No usable work until subscribed.
+            }
+
+            await Request(BitcoinStratumMethods.Subscribe, "NiceHash/test");
+            var announcedNonce = ReadAnnouncedNonce();
+            var subscriptionBaseline = Math.Max(provider ?? start, login.DeviceFloor ?? 0);
+            CheckTarget(authorizeFirst ? login.Expected : subscriptionBaseline);
+            var work = ReadJob();
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+
+            var reissued = !authorizeFirst && login.Expected != subscriptionBaseline;
+            if(!authorizeFirst)
+            {
+                await Authorize(pass);
+                if(reissued)
+                {
+                    CheckTarget(login.Expected);
+                    var reissuedWork = ReadJob();
+                    Assert.NotEqual(work[0], reissuedWork[0]);
+                    work = reissuedWork;
+                }
+            }
+
+            Assert.True(worker.IsSubscribed && worker.IsAuthorized);
+            Assert.Null(worker.VarDiff);
+            Assert.Equal(login.Expected, worker.Difficulty);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+            CheckIssued(sourceA, work, login.Expected, announcedNonce, reissued);
+            return;
+        }
 
         if(authorizeFirst)
         {
@@ -279,9 +356,12 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
                 Assert.Equal(bound, worker.ValidateShareDifficulty(bound, false, issuedJob));
         }
 
-        async Task Authorize()
+        async Task Authorize(string password = null)
         {
-            await Request(BitcoinStratumMethods.Authorize, "miner.rig");
+            if(password == null)
+                await Request(BitcoinStratumMethods.Authorize, "miner.rig");
+            else
+                await Dispatch(new JsonRpcRequest(BitcoinStratumMethods.Authorize, new[] { "miner.rig", password }, 2));
             Assert.True(worker.IsAuthorized);
             Assert.True(connection.TryReceiveQueuedMessage(out var ack));
             Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(ack).Result));
@@ -314,7 +394,7 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
             }
         }
 
-        void CheckIssued(TJob source, object[] wire, double expected, string nonceOnWire)
+        void CheckIssued(TJob source, object[] wire, double expected, string nonceOnWire, bool reissued = false)
         {
             var id = Assert.IsType<string>(wire[0]);
             object issued = worker switch
@@ -325,7 +405,11 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
                 SatoshicashWorkerContext s => s.GetJob(id),
                 _ => throw new InvalidOperationException()
             };
-            Assert.Same(source, issued); // First issuance of this template for this worker.
+            Assert.NotNull(issued);
+            if(reissued)
+                Assert.NotSame(source, issued); // The prior wire ID still carries the old target.
+            else
+                Assert.Same(source, issued);
             if(worker is ProgpowWorkerContext pp && source is ProgpowJob templateJob)
             {
                 Assert.Equal(nonceOnWire, pp.GetJob(id).ExtraNonce1);

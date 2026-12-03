@@ -72,12 +72,11 @@ public class NexaPool : PoolBase
             .Concat(manager.GetSubscriberData(connection))
             .ToArray();
 
-            // Nicehash's stupid validator insists on "error" property present
-            // in successful responses which is a violation of the JSON-RPC spec
-            // [Respect the goddamn standards Nicehack :(]
+            // NiceHash and ASICBoost clients require an explicit null error on success.
+            var userAgent = requestParams.FirstOrDefault()?.Trim();
             var response = new JsonRpcResponse<object[]>(data, request.Id);
 
-            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+            if(WorkerContextBase.IsNicehashAgent(userAgent) || poolConfig.EnableAsicBoost == true)
             {
                 response.Extra = new Dictionary<string, object>();
                 response.Extra["error"] = null;
@@ -86,7 +85,7 @@ public class NexaPool : PoolBase
             await connection.RespondAsync(response);
 
             // setup worker context
-            context.UserAgent = requestParams.FirstOrDefault()?.Trim();
+            context.UserAgent = userAgent;
 
             // Socket requests are serial. Sweeps may run during the lookup, but
             // this worker is ineligible until the first assignment is ready.
@@ -99,13 +98,9 @@ public class NexaPool : PoolBase
             if(connection.IsDisconnectRequested || connection.IsTransportStopping)
                 return;
 
+            context.CompleteSubscriptionDifficulty(nicehashDiff);
             if(nicehashDiff.HasValue)
-            {
-                logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
-
-                context.VarDiff = null; // disable vardiff
-                context.SetDifficulty(nicehashDiff.Value, DifficultyOrigin.Static);
-            }
+                logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using difficulty {context.Difficulty}");
 
             context.IsSubscribed = true;
             await PublishJobUpdateAsync(connection, true, announceInitialDifficulty: true);
@@ -166,14 +161,9 @@ public class NexaPool : PoolBase
                 await connection.RespondAsync(response);
 
                 // Static diff
-                var changeDifficulty = staticDiff.HasValue &&
-                   (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
-                       context.VarDiff == null && staticDiff.Value > context.Difficulty);
+                var changeDifficulty = context.TryApplyPasswordDifficulty(staticDiff);
                 if(changeDifficulty)
                 {
-                    context.VarDiff = null; // disable vardiff
-                    context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
-
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
 
                     await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });

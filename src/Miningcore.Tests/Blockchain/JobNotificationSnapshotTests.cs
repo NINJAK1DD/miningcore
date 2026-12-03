@@ -294,8 +294,7 @@ public class JobNotificationSnapshotTests : TestBase
         var pool = CreatePool("progpow", scope, clock, streams,
             new NicehashService(Substitute.For<IHttpClientFactory>(), memoryCache));
         FindField(typeof(ProgpowPool), "manager").SetValue(pool, manager);
-        FindField(typeof(ProgpowPool), "coin").SetValue(pool, ModuleInitializer.CoinTemplates["ravencoin"]);
-        FindField(typeof(PoolBase), "poolConfig").SetValue(pool, new PoolConfig());
+        pool.Configure(new PoolConfig { Id = "progpow-subscribe", Template = ModuleInitializer.CoinTemplates["ravencoin"] }, new ClusterConfig());
         if(broadcast.HasValue)
             await (Task) FindMethod(typeof(ProgpowPool), "OnNewJobAsync", typeof(object))
                 .Invoke(pool, new[] { job.GetJobParams(broadcast.Value) });
@@ -355,8 +354,7 @@ public class JobNotificationSnapshotTests : TestBase
         using var cache = new MemoryCache(new MemoryCacheOptions());
         var pool = CreatePool("progpow", scope, clock, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), cache));
         FindField(typeof(ProgpowPool), "manager").SetValue(pool, manager);
-        FindField(typeof(ProgpowPool), "coin").SetValue(pool, ModuleInitializer.CoinTemplates["ravencoin"]);
-        FindField(typeof(PoolBase), "poolConfig").SetValue(pool, new PoolConfig());
+        pool.Configure(new PoolConfig { Id = "queued-progpow", Template = ModuleInitializer.CoinTemplates["ravencoin"] }, new ClusterConfig());
         var worker = new ProgpowWorkerContext();
         worker.Init(1, null, clock);
         worker.ExtraNonce1 = "00000001";
