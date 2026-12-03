@@ -54,7 +54,8 @@ public class HandshakePool : PoolBase
 
         if(requestParams?.Length < 1)
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             throw new StratumException(StratumError.Other, "invalid params");
         }
 
@@ -115,7 +116,7 @@ public class HandshakePool : PoolBase
                     var template = manager.GetJobForStratum();
                     var catchUp = context.LastAssignedTemplateId != template.JobId;
                     if(changeDifficulty || catchUp)
-                        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, catchUp, template));
+                        await PublishJobUpdateAsync(connection, catchUp, template);
                 }
 
                 logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
@@ -130,10 +131,11 @@ public class HandshakePool : PoolBase
 
         else
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -364,18 +366,19 @@ public class HandshakePool : PoolBase
     {
         logger.Info(() => $"Broadcasting job {((object[]) jobParams)[0]}");
 
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
-        {
-            var context = connection.ContextAs<HandshakeWorkerContext>();
-            // varDiff: if the client has a pending difficulty change, apply it now
-            if(context.ApplyPendingDifficulty())
-                await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
+            PublishJobUpdateAsync(connection, true)));
+    }
 
-            var minerJobParams = CreateWorkerJob(connection, true);
+    // Both callers own the assignment gate. Apply the pending adjustment and announce
+    // the effective target before binding the replacement job to its difficulty.
+    private async Task PublishJobUpdateAsync(StratumConnection connection, bool cleanJob, HandshakeJob template = null)
+    {
+        var context = connection.ContextAs<HandshakeWorkerContext>();
+        if(context.ApplyPendingDifficulty())
+            await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
 
-            // send job
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
-        }));
+        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, cleanJob, template));
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -453,6 +456,7 @@ public class HandshakePool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
 
         try
@@ -483,9 +487,9 @@ public class HandshakePool : PoolBase
             }
         }
 
-        catch(StratumException ex) when(!connection.IsDisconnectRequested)
+        catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex);
         }
     }
 

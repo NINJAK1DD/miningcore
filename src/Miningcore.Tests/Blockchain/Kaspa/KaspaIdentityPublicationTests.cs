@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Reactive;
 using System.Reflection;
@@ -9,6 +10,7 @@ using Autofac;
 using AutoMapper;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.IO;
+using Miningcore.Banning;
 using Miningcore.Blockchain;
 using Miningcore.Blockchain.Kaspa;
 using Miningcore.Configuration;
@@ -136,6 +138,78 @@ public class KaspaIdentityPublicationTests : IDisposable
         Assert.False(connection.IsDisconnectRequested);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LoginFailureDisconnect_CannotStealOrRepeatAClaim(bool otherOwner)
+    {
+        Assert.False(pool.ClaimLoginFailureDisconnect(connection)); // Login bans disabled.
+        pool.EnableLoginBans(Substitute.For<IBanManager>());
+        Assert.False(pool.ClaimLoginFailureDisconnect(connection, new CancellationToken(canceled: true)));
+        Assert.False(connection.IsDisconnectRequested);
+
+        if(otherOwner)
+            Assert.True(connection.TryBeginDisconnect());
+        Assert.Equal(!otherOwner, pool.ClaimLoginFailureDisconnect(connection));
+        Assert.True(connection.IsDisconnectRequested);
+        Assert.False(pool.ClaimLoginFailureDisconnect(connection));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RejectedLoginDrain_OnlyLiveClientReceivesDenialAndBan(bool disconnectDuringDrain)
+    {
+        // The live control proves that this client can be attributed and banned.
+        var client = IPAddress.Parse("192.0.2.17");
+        typeof(StratumConnection).GetProperty(nameof(StratumConnection.RemoteEndpoint))
+            .SetValue(connection, new IPEndPoint(client, 12345));
+        var bans = Substitute.For<IBanManager>();
+        bans.When(x => x.Ban(client, Arg.Any<TimeSpan>())).Do(_ => Assert.True(connection.IsDisconnectRequested));
+        pool.EnableLoginBans(bans);
+        await Subscribe();
+        await Request(KaspaStratumMethods.Authorize, Address + ".previous");
+        Assert.True(worker.IsAuthorized);
+        Assert.True(connection.TryReceiveQueuedMessage(out var ack));
+        Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(ack).Result));
+        AssertNotice(KaspaStratumMethods.SetDifficulty);
+        AssertNotice(KaspaStratumMethods.MiningNotify);
+        var sequence = connection.ResponseSequence;
+        var timeout = TimeSpan.FromSeconds(5);
+        Assert.True(await worker.AssignmentGate.WaitAsync(timeout));
+        Task rejection;
+        try
+        {
+            rejection = Request(KaspaStratumMethods.Authorize, "not-an-address.other");
+            Assert.False(worker.IsAuthorized);
+            Assert.False(rejection.IsCompleted);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+            bans.DidNotReceiveWithAnyArgs().Ban(default, default);
+            if(disconnectDuringDrain)
+                connection.Disconnect();
+        }
+        finally { worker.AssignmentGate.Release(); }
+
+        await rejection.WaitAsync(timeout);
+        Assert.True(connection.IsDisconnectRequested);
+        Assert.False(worker.IsAuthorized);
+        Assert.Equal(Address, worker.Miner);
+        Assert.Equal("previous", worker.Worker);
+        Assert.Equal(1, worker.AssignmentGate.CurrentCount);
+        if(disconnectDuringDrain)
+        {
+            Assert.Equal(sequence, connection.ResponseSequence);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+            bans.DidNotReceiveWithAnyArgs().Ban(default, default);
+        }
+        else
+        {
+            Assert.Equal(sequence + 1, connection.ResponseSequence);
+            AssertDenialOnly();
+            bans.Received(1).Ban(client, Arg.Any<TimeSpan>());
+        }
+    }
+
     [Fact]
     public async Task RemoteDifficultyLookupFollowsSingleAckAndFailsClosed()
     {
@@ -207,6 +281,13 @@ public class KaspaIdentityPublicationTests : IDisposable
         clock, bus, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), Substitute.For<IMemoryCache>()))
     {
         public void Register(StratumConnection connection) => RegisterConnection(connection);
+        public bool ClaimLoginFailureDisconnect(StratumConnection connection, CancellationToken ct = default) =>
+            TryClaimLoginFailureDisconnect(connection, ct);
+        public void EnableLoginBans(IBanManager bans)
+        {
+            clusterConfig.Banning.BanOnLoginFailure = true;
+            banManager = bans;
+        }
         public Task Broadcast() => OnNewJobAsync(new object[] { "template" });
         public Task<double?> Lookup { get; set; }
         protected override Task<double?> GetNicehashStaticMinDiff(WorkerContextBase context, string coinName,

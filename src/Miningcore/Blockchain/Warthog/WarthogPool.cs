@@ -77,7 +77,7 @@ public class WarthogPool : PoolBase
         // [Respect the goddamn standards Nicehack :(]
         var response = new JsonRpcResponse<object[]>(data, request.Id);
 
-        if(context.IsNicehash || context.UserAgent.Contains(WarthogConstants.JanusMiner))
+        if(context.IsNicehash || context.IsJanusMiner)
         {
             response.Extra = new Dictionary<string, object>();
             response.Extra["error"] = null;
@@ -127,7 +127,8 @@ public class WarthogPool : PoolBase
 
         if(requestParams?.Length < 1)
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             throw new StratumException(StratumError.Other, "invalid params");
         }
 
@@ -160,7 +161,7 @@ public class WarthogPool : PoolBase
 
                 var response = new JsonRpcResponse<object>(true, request.Id);
 
-                if(context.IsNicehash || context.UserAgent.Contains(WarthogConstants.JanusMiner))
+                if(context.IsNicehash || context.IsJanusMiner)
                 {
                     response.Extra = new Dictionary<string, object>();
                     response.Extra["error"] = null;
@@ -197,10 +198,11 @@ public class WarthogPool : PoolBase
 
         else
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -231,6 +233,7 @@ public class WarthogPool : PoolBase
     {
         var request = tsRequest.Value;
         var context = connection.ContextAs<WarthogWorkerContext>();
+        var responseSequence = connection.ResponseSequence;
 
         try
         {
@@ -265,7 +268,7 @@ public class WarthogPool : PoolBase
             // [Respect the goddamn standards Nicehack :(]
             var response = new JsonRpcResponse<object>(true, request.Id);
 
-            if(context.IsNicehash || context.UserAgent.Contains(WarthogConstants.JanusMiner))
+            if(context.IsNicehash || context.IsJanusMiner)
             {
                 response.Extra = new Dictionary<string, object>();
                 response.Extra["error"] = null;
@@ -289,7 +292,7 @@ public class WarthogPool : PoolBase
             await UpdateVarDiffAsync(connection, false, ct);
         }
 
-        catch(StratumException ex)
+        catch(StratumException ex) when(connection.ResponseSequence == responseSequence)
         {
             // telemetry
             PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, false);
@@ -301,19 +304,14 @@ public class WarthogPool : PoolBase
             // banning
             ConsiderBan(connection, context, poolConfig.Banning);
 
-            if(context.UserAgent.Contains(WarthogConstants.JanusMiner))
-            {
-                // Little hack to allow JanusMiner to mine on our stratum without interruptions even though we should still be able to ban it just in case
-                // [Respect the goddamn standards though :(]
-                var response = new JsonRpcResponse<object>(true, request.Id);
-                response.Extra = new Dictionary<string, object>();
-                response.Extra["error"] = null;
-                
-                // respond
-                await connection.RespondAsync(response);
-            }
-            else
+            if(!context.IsJanusMiner || connection.IsDisconnectRequested || connection.IsTransportStopping)
                 throw;
+
+            // JanusMiner expects a success-shaped rejection while the session is live.
+            await connection.RespondAsync(new JsonRpcResponse<object>(true, request.Id)
+            {
+                Extra = new Dictionary<string, object> { ["error"] = null },
+            });
         }
     }
 
@@ -409,6 +407,7 @@ public class WarthogPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
 
         try
@@ -435,9 +434,9 @@ public class WarthogPool : PoolBase
             }
         }
 
-        catch(StratumException ex) when(!connection.IsDisconnectRequested)
+        catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex);
         }
     }
 

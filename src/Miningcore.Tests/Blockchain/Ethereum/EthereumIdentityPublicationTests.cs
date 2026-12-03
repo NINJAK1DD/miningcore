@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Net.Http;
 using System.Reactive;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using Autofac;
 using AutoMapper;
@@ -35,28 +36,9 @@ public class EthereumIdentityPublicationTests
     public async Task ValidatedIdentityPrecedesFirstWorkAndLoginKeepsItsProtocolShape(int version)
     {
         var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
-        var streams = new RecyclableMemoryStreamManager();
         var bus = Substitute.For<IMessageBus>();
-        var builder = new ContainerBuilder();
-        builder.RegisterInstance(Substitute.For<IBlockRepository>());
-        builder.RegisterInstance(Substitute.For<IShareRepository>());
-        using var ctx = builder.Build();
-        var nonce = Substitute.For<IExtraNonceProvider>();
-        nonce.Next().Returns("1234");
-        var jobs = new TestManager(ctx, bus, clock, nonce);
-        var pool = new TestPool(ctx, bus, clock, streams);
-        typeof(EthereumPool).GetField("manager", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(pool, jobs);
-        var coin = Substitute.For<EthereumCoinTemplate>();
-        coin.GetAlgorithmName().Returns("ethash");
-        pool.Configure(new PoolConfig { Id = "ethereum-identity", Template = coin,
-            EnableAsicBoost = true, Extra = new Dictionary<string, object> { ["enableEthashStratumV1"] = true } },
-            new ClusterConfig { Banning = new ClusterBanningConfig { BanOnLoginFailure = false } });
-        var connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, "ethereum-identity", false);
-        var worker = new EthereumWorkerContext();
-        worker.Init(1, null, clock);
-        connection.SetContext(worker);
-        connection.IsAlive = true;
-        pool.Register(connection);
+        using var ctx = CreateContainer();
+        var (pool, jobs, connection, worker) = CreateSession(ctx, bus, clock);
         if(version == 2)
         {
             await Request(EthereumStratumMethods.Subscribe, "test-miner", EthereumConstants.EthereumStratumVersion);
@@ -133,6 +115,103 @@ public class EthereumIdentityPublicationTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task V1WorkPushDoesNotConsumeConcurrentRequestDenial(bool retarget)
+    {
+        var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
+        using var ctx = CreateContainer();
+        var (pool, jobs, connection, worker) = CreateSession(ctx, Substitute.For<IMessageBus>(), clock);
+        await Request("eth_submitLogin", 1, "0x" + new string('A', 40) + ".rig");
+        Assert.True(worker.IsAuthorized);
+        Assert.True(connection.TryReceiveQueuedMessage(out var login));
+        Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(login).Result));
+
+        var sequence = connection.ResponseSequence;
+        await Request("eth_getWork", 0);
+        AssertWorkEnvelope();
+        Assert.Equal(sequence + 1, connection.ResponseSequence); // Solicited, even with id 0.
+        Assert.False(connection.TryReceiveQueuedMessage(out _));
+
+        // Pause the real push while it owns the assignment gate but before enqueue.
+        // The rejected request snapshots the sequence, revokes readiness, then waits for that gate.
+        var timeout = TimeSpan.FromSeconds(10);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        jobs.OnSnapshot = () =>
+        {
+            entered.TrySetResult();
+            if(!resume.Wait(timeout))
+                throw new TimeoutException("Work push was not released");
+        };
+        var push = Task.Run(() => retarget ? pool.Retarget(connection) : pool.Broadcast());
+        Task denial;
+        try
+        {
+            await entered.Task.WaitAsync(timeout);
+            denial = Request("eth_submitLogin", 47); // Missing login argument: one ordinary denial.
+            Assert.False(worker.IsAuthorized);
+            Assert.False(denial.IsCompleted);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+        }
+        finally { resume.Set(); }
+        await Task.WhenAll(push, denial).WaitAsync(timeout);
+
+        AssertWorkEnvelope();
+        Assert.True(connection.TryReceiveQueuedMessage(out var rejected));
+        var error = Assert.IsType<JsonRpcResponse>(rejected);
+        Assert.Equal(47, error.Id);
+        Assert.Equal((int) StratumError.MinusOne, error.Error.Code);
+        Assert.False(((JToken) error.Result).Value<bool>());
+        Assert.Equal(sequence + 2, connection.ResponseSequence); // Only the poll and denial counted.
+        Assert.False(connection.TryReceiveQueuedMessage(out _));
+        Assert.False(connection.IsDisconnectRequested);
+
+        Task Request(string method, int id, params string[] args) => pool.Request(connection,
+            new Timestamped<JsonRpcRequest>(new JsonRpcRequest(method, args, id), clock.Now));
+
+        void AssertWorkEnvelope()
+        {
+            Assert.True(connection.TryReceiveQueuedMessage(out var message));
+            var actual = JObject.FromObject(Assert.IsType<JsonRpcResponse<object[]>>(message));
+            var expected = new JObject { ["id"] = 0, ["error"] = JValue.CreateNull(),
+                ["result"] = JArray.FromObject(jobs.GetWorkParamsForStratum(worker)) };
+            Assert.True(JToken.DeepEquals(expected, actual), actual.ToString());
+        }
+    }
+
+    private static IContainer CreateContainer()
+    {
+        var builder = new ContainerBuilder();
+        builder.RegisterInstance(Substitute.For<IBlockRepository>());
+        builder.RegisterInstance(Substitute.For<IShareRepository>());
+        return builder.Build();
+    }
+
+    private static (TestPool, TestManager, StratumConnection, EthereumWorkerContext) CreateSession(
+        IComponentContext ctx, IMessageBus bus, IMasterClock clock)
+    {
+        var streams = new RecyclableMemoryStreamManager();
+        var nonce = Substitute.For<IExtraNonceProvider>();
+        nonce.Next().Returns("1234");
+        var jobs = new TestManager(ctx, bus, clock, nonce);
+        var pool = new TestPool(ctx, bus, clock, streams);
+        typeof(EthereumPool).GetField("manager", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(pool, jobs);
+        var coin = Substitute.For<EthereumCoinTemplate>();
+        coin.GetAlgorithmName().Returns("ethash");
+        pool.Configure(new PoolConfig { Id = "ethereum-identity", Template = coin,
+            EnableAsicBoost = true, Extra = new Dictionary<string, object> { ["enableEthashStratumV1"] = true } },
+            new ClusterConfig { Banning = new ClusterBanningConfig { BanOnLoginFailure = false } });
+        var connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, "ethereum-identity", false);
+        var worker = new EthereumWorkerContext();
+        worker.Init(1, null, clock);
+        connection.SetContext(worker);
+        connection.IsAlive = true;
+        pool.Register(connection);
+        return (pool, jobs, connection, worker);
+    }
+
     private sealed class TestPool(IComponentContext ctx, IMessageBus bus, IMasterClock clock,
         RecyclableMemoryStreamManager streams) : EthereumPool(ctx, new JsonSerializerSettings(),
         Substitute.For<IConnectionFactory>(), Substitute.For<IStatsRepository>(), Substitute.For<IMapper>(),
@@ -140,6 +219,8 @@ public class EthereumIdentityPublicationTests
     {
         public void Register(StratumConnection connection) => RegisterConnection(connection);
         public Task Broadcast() => OnNewJobAsync();
+        public Task Retarget(StratumConnection connection) =>
+            RunAssignmentAsync(connection, () => OnVarDiffUpdateAsync(connection, 2, default));
         public Task Request(StratumConnection connection, Timestamped<JsonRpcRequest> request) =>
             OnRequestAsync(connection, request, default);
     }
@@ -157,7 +238,7 @@ public class EthereumIdentityPublicationTests
         public Action OnSnapshot { get; set; }
         public override EthereumJob GetJobForStratum()
         {
-            OnSnapshot();
+            OnSnapshot?.Invoke();
             return base.GetJobForStratum();
         }
     }

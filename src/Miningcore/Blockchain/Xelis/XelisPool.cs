@@ -156,7 +156,8 @@ public class XelisPool : PoolBase
 
         if(requestParams?.Length < 1)
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             throw new StratumException(StratumError.Other, "invalid params");
         }
 
@@ -177,7 +178,8 @@ public class XelisPool : PoolBase
 
         if(manager.IsWorkSuspended || connection.IsDisconnectRequested)
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             Disconnect(connection);
             return;
         }
@@ -246,10 +248,11 @@ public class XelisPool : PoolBase
 
         else
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))

@@ -494,6 +494,10 @@ public class StratumConnection
         return SendAsync(response);
     }
 
+    // V1 work pushes use a response envelope but do not acknowledge an inbound request.
+    // Never infer that distinction from the wire id: a poll can also have id 0.
+    internal Task PushV1WorkAsync(JsonRpcResponse<object[]> work) => SendAsync(work);
+
     public Task NotifyAsync<T>(string method, T payload)
     {
         return NotifyAsync(new JsonRpcRequest<T>(method, payload, null));

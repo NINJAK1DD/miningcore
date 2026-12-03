@@ -104,7 +104,8 @@ public class EthereumPool : PoolBase
         var requestParams = request.ParamsAs<string[]>();
         if(isV1 && requestParams?.Length < 1)
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             throw new StratumException(StratumError.MinusOne, "invalid request");
         }
 
@@ -123,10 +124,11 @@ public class EthereumPool : PoolBase
 
         if(!validAddress)
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             await connection.RespondAsync(response);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 if(BanClient(connection, loginFailureBanTimeout))
                     logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
@@ -147,7 +149,8 @@ public class EthereumPool : PoolBase
             if(ackBeforeLookup)
             {
                 // Drain prior work before acknowledging a re-login; the remote lookup must not hold the gate.
-                await SetWorkerUnauthorizedAsync(connection, ct);
+                if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                    return;
                 ct.ThrowIfCancellationRequested();
                 if(connection.IsDisconnectRequested)
                     return;
@@ -359,7 +362,7 @@ public class EthereumPool : PoolBase
             var request = tsRequest.Value;
             var context = connection.ContextAs<EthereumWorkerContext>();
 
-            await SendWork(context, connection, request.Id);
+            await connection.RespondAsync(CreateWorkResponse(context, connection, request.Id));
         }
         catch(Exception ex)
         {
@@ -369,7 +372,7 @@ public class EthereumPool : PoolBase
         finally { assignmentGate.Release(); }
     }
 
-    private async Task SendWork(EthereumWorkerContext context, StratumConnection connection, object requestId)
+    private JsonRpcResponse<object[]> CreateWorkResponse(EthereumWorkerContext context, StratumConnection connection, object requestId)
     {
         // V1 carries its target in every work response, including polling.
         context.ApplyPendingDifficulty();
@@ -387,8 +390,7 @@ public class EthereumPool : PoolBase
             response.Extra["error"] = null;
         }
 
-        // respond
-        await connection.RespondAsync(response);
+        return response;
     }
 
     #endregion // Protocol V1 handlers
@@ -468,7 +470,7 @@ public class EthereumPool : PoolBase
             switch(context.ProtocolVersion)
             {
                 case 1:
-                    await SendWork(context, connection, 0);
+                    await connection.PushV1WorkAsync(CreateWorkResponse(context, connection, 0));
                     break;
 
                 case 2:
@@ -490,6 +492,7 @@ public class EthereumPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
         var context = connection.ContextAs<EthereumWorkerContext>();
 
@@ -600,9 +603,9 @@ public class EthereumPool : PoolBase
             }
         }
 
-        catch(StratumException ex) when(!connection.IsDisconnectRequested)
+        catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex);
         }
     }
 
@@ -630,7 +633,7 @@ public class EthereumPool : PoolBase
                 case 1:
                     context.ApplyPendingDifficulty();
 
-                    await SendWork(context, connection, 0);
+                    await connection.PushV1WorkAsync(CreateWorkResponse(context, connection, 0));
                     break;
 
                 case 2:

@@ -188,7 +188,7 @@ public class ProgpowPool : PoolBase
                     var template = manager.GetJobForStratum();
                     var catchUp = context.LastAssignedTemplateId != template.JobId;
                     if(changeDifficulty || catchUp)
-                        await connection.NotifyAsync(ProgpowStratumMethods.MiningNotify, CreateWorkerJob(connection, catchUp, template));
+                        await PublishJobUpdateAsync(connection, catchUp, template);
                 }
 
                 logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
@@ -203,10 +203,11 @@ public class ProgpowPool : PoolBase
 
         else
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -338,18 +339,19 @@ public class ProgpowPool : PoolBase
         // Bind this broadcast to its own flag while miner callbacks are running.
         var cleanJobs = notification.CleanJobs;
 
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, _) =>
-        {
-            var context = connection.ContextAs<ProgpowWorkerContext>();
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
+            PublishJobUpdateAsync(connection, cleanJobs)));
+    }
 
-            if(context.ApplyPendingDifficulty())
-                await connection.NotifyAsync(ProgpowStratumMethods.SetDifficulty, new object[] { createEncodeTarget(context.Difficulty) });
+    // Both callers own the assignment gate. Apply the pending adjustment and announce
+    // the effective target before binding the replacement job to its difficulty.
+    private async Task PublishJobUpdateAsync(StratumConnection connection, bool cleanJob, ProgpowJob template = null)
+    {
+        var context = connection.ContextAs<ProgpowWorkerContext>();
+        if(context.ApplyPendingDifficulty())
+            await connection.NotifyAsync(ProgpowStratumMethods.SetDifficulty, new object[] { createEncodeTarget(context.Difficulty) });
 
-            var minerJobParams = CreateWorkerJob(connection, cleanJobs);
-
-            // send job
-            await connection.NotifyAsync(ProgpowStratumMethods.MiningNotify, minerJobParams);
-        }));
+        await connection.NotifyAsync(ProgpowStratumMethods.MiningNotify, CreateWorkerJob(connection, cleanJob, template));
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -438,6 +440,7 @@ public class ProgpowPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
 
         try
@@ -476,9 +479,9 @@ public class ProgpowPool : PoolBase
             }
         }
 
-        catch(StratumException ex) when(!connection.IsDisconnectRequested)
+        catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex);
         }
     }
 

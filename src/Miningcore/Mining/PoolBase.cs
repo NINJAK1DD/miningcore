@@ -295,15 +295,27 @@ public abstract class PoolBase : StratumServer,
     // Login requests are serial per socket, but a job or idle update may already own
     // its assignment gate. Close eligibility first; drain that owner before replying
     // to the rejected login. Callers already inside the gate clear the flag directly.
-    protected async Task SetWorkerUnauthorizedAsync(StratumConnection connection, CancellationToken ct)
+    protected async Task<bool> SetWorkerUnauthorizedAsync(StratumConnection connection, CancellationToken ct)
     {
         var worker = connection.Context;
-        if(!worker.IsAuthorized)
-            return;
-        worker.IsAuthorized = false;
-        var gate = await EnterAssignmentAsync(connection, ct);
-        gate.Release();
+        if(worker.IsAuthorized)
+        {
+            worker.IsAuthorized = false;
+            var gate = await EnterAssignmentAsync(connection, ct);
+            gate.Release();
+        }
+        ct.ThrowIfCancellationRequested();
+        return CanCompleteWorkerRequest(connection);
     }
+
+    protected bool CanCompleteWorkerRequest(StratumConnection connection) =>
+        connection.IsAlive && !connection.IsDisconnectRequested && !connection.IsTransportStopping && IsConnectionAdmissionOpen;
+
+    // A queued denial does not own teardown. Only the first live claimant may
+    // apply the login ban and disconnect; a competing owner keeps that responsibility.
+    protected bool TryClaimLoginFailureDisconnect(StratumConnection connection, CancellationToken ct) =>
+        clusterConfig?.Banning?.BanOnLoginFailure != false && CanCompleteWorkerRequest(connection) &&
+        !ct.IsCancellationRequested && connection.TryBeginDisconnect();
 
     protected virtual bool IsWorkerReadyForSweep(StratumConnection connection) =>
         connection.Context?.IsAuthorized == true;
@@ -332,6 +344,27 @@ public abstract class PoolBase : StratumServer,
     }
 
     protected virtual bool UsesSharedDifficultyRequestBudget => true;
+
+    // A reply already attempted by this request cannot be replaced with a denial.
+    // In contrast, a pre-reply rejection that triggered an auto-ban is a normal close.
+    private protected static bool CloseAfterStartedResponse(StratumConnection connection, long responseSequence)
+    {
+        if(connection.ResponseSequence == responseSequence)
+            return false;
+
+        Guard(connection.Disconnect);
+        return true;
+    }
+
+    private protected static Task HandleRequestDenialAsync(StratumConnection connection, long responseSequence,
+        object requestId, StratumException failure)
+    {
+        if(CloseAfterStartedResponse(connection, responseSequence))
+            return Task.FromException(failure);
+
+        return connection.IsDisconnectRequested || connection.IsTransportStopping ? Task.CompletedTask :
+            connection.RespondErrorAsync(failure.Code, failure.Message, requestId, false);
+    }
 
     protected Task<bool> AdmitDifficultyRequestAsync(StratumConnection connection, Miningcore.JsonRpc.JsonRpcRequest request) =>
         AdmitDifficultyRequestCoreAsync(connection, request);
@@ -495,6 +528,19 @@ public abstract class PoolBase : StratumServer,
 
                 if(minerEffort.Value >= poolConfig.Banning.MinerEffortPercent.Value)
                 {
+                    // Login publishes its identity under this gate. Keep database I/O and
+                    // external ban callbacks outside; only the final check and close claim
+                    // must be indivisible with respect to a successful re-login.
+                    var gate = await EnterAssignmentAsync(connection, ct);
+                    try
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if(!CanCompleteWorkerRequest(connection) || !worker.IsAuthorized ||
+                            !string.Equals(miner, worker.Miner, StringComparison.Ordinal) || !connection.TryBeginDisconnect())
+                            return;
+                    }
+                    finally { gate.Release(); }
+
                     var banned = BanClient(connection, TimeSpan.FromSeconds(poolConfig.Banning.MinerEffortTime.Value));
                     if(banned)
                         logger.Info(() => $"[{connection.ConnectionId}] Banning worker for suspicious effort for {poolConfig.Banning.MinerEffortTime.Value} sec");

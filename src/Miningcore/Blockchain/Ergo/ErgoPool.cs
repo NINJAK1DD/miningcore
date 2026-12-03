@@ -121,7 +121,8 @@ public class ErgoPool : PoolBase
                 if(ackBeforeLookup)
                 {
                     // Drain prior work before acknowledging a re-login; the remote lookup must not hold the gate.
-                    await SetWorkerUnauthorizedAsync(connection, ct);
+                    if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                        return;
                     ct.ThrowIfCancellationRequested();
                     if(connection.IsDisconnectRequested)
                         return;
@@ -194,10 +195,11 @@ public class ErgoPool : PoolBase
 
         else
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -411,6 +413,7 @@ public class ErgoPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
 
         try
@@ -437,9 +440,9 @@ public class ErgoPool : PoolBase
             }
         }
 
-        catch(StratumException ex) when(!connection.IsDisconnectRequested)
+        catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex);
         }
     }
 

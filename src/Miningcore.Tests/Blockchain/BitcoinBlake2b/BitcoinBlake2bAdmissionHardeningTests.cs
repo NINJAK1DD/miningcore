@@ -163,14 +163,21 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
     [InlineData(true)]
     public async Task SubscribeFirst_AuthorizeCatchesUpWithoutRepeatingAnUnchangedBlake2bAssignment(bool refresh)
     {
-        var (config, manager, clock, bus) = Fixture();
-        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus);
-        await Subscribe(wire);
-        await Fence(wire);
+        var (config, manager, clock, bus) = Fixture("1d00ffff");
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus, difficulty: 8,
+            varDiff: new VarDiffConfig { MinDiff = 0.25, TargetTime = 10, RetargetTime = 1 });
+        await wire.SendRequestAsync("mining.subscribe", "worker");
+        Assert.NotNull((await wire.ReadAsync())["result"]);
+        await Assignment(wire, 1); // The initial job's wire target must already match the chain ceiling.
         var context = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        var template = (BitcoinBlake2bJob) manager.GetJobForStratum();
+        var initial = Assert.Single(context.validJobs);
+        Assert.Same(template.BlockTemplate, initial.BlockTemplate);
+        Assert.Equal(template.ForDifficulty(1).JobId, initial.JobId);
+        await Fence(wire);
         if(refresh)
         {
-            var (_, replacement, _, _) = Fixture(jobId: "replacement");
+            var (_, replacement, _, _) = Fixture("1d00ffff", jobId: "replacement");
             manager.SetCurrentJob((BitcoinBlake2bJob) replacement.GetJobForStratum());
             await wire.AnnounceJobAsync(manager.GetJobForStratum().GetJobParams(true)).WaitAsync(BarrierTimeout);
         }
@@ -192,6 +199,31 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         await Fence(wire);
         Assert.True(context.IsAuthorized);
         Assert.Equal(refresh ? 2 : 1, wire.JobsCreated);
+    }
+
+    [Fact]
+    public async Task AuthorizeFirstBlake2b_SubscriptionAnnouncesAndBindsFirstJobAtFallingCeiling()
+    {
+        var (config, manager, clock, bus) = Fixture("1c0ffff0");
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus, difficulty: 8,
+            varDiff: new VarDiffConfig { MinDiff = 0.25, TargetTime = 10, RetargetTime = 1 });
+        await wire.AuthorizeAsync();
+        var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        worker.EnqueueNewDifficulty(12);
+        var (_, next, _, _) = Fixture("1d00ffff", "next", nextBlock: true);
+        var template = (BitcoinBlake2bJob) next.GetJobForStratum();
+        manager.SetCurrentJob(template);
+        await wire.AnnounceJobAsync(template.GetJobParams(true));
+        Assert.Empty(worker.validJobs);
+        await wire.SendRequestAsync("mining.subscribe", "worker");
+        Assert.NotNull((await wire.ReadAsync())["result"]);
+        await Assignment(wire, 1);
+        var job = Assert.Single(worker.validJobs);
+        Assert.Same(template.BlockTemplate, job.BlockTemplate);
+        Assert.Equal(template.ForDifficulty(1).JobId, job.JobId);
+        Assert.False(worker.HasPendingDifficulty);
+        await Fence(wire);
+        Assert.Equal(1, wire.JobsCreated);
     }
 
     [Theory]

@@ -1500,6 +1500,7 @@ public partial class StratumDiagnosticTests
         public ILogger Logger { get; }
         public Action<string> OnMessage { set => target.OnMessage = value; }
         public string[] Messages => target.Messages.ToArray();
+        public void AssertNoErrors() => Assert.DoesNotContain(target.Events, e => e.Level >= LogLevel.Error);
         public async Task WaitForEvent(string operation)
         {
             using var deadline = new CancellationTokenSource(Deadline);

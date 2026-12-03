@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Net;
 using System.Net.Http;
 using System.Reactive;
 using System.Reflection;
@@ -37,18 +39,27 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
     [InlineData("Nexa")]
     [InlineData("Progpow")]
     [InlineData("Satoshicash")]
-    public Task AuthorizationCatchesSkippedTemplateOnceWithoutDifficultyHint(string family) => family switch
+    public Task AuthorizationCatchesSkippedTemplateOnceWithoutDifficultyHint(string family) => CheckFamily(family, false);
+
+    [Theory]
+    [InlineData("Handshake")]
+    [InlineData("Nexa")]
+    [InlineData("Progpow")]
+    [InlineData("Satoshicash")]
+    public Task CatchUpPublishesBoundVarDiffBeforeWorkAndBindsItToTheIssuedJob(string family) => CheckFamily(family, true);
+
+    private Task CheckFamily(string family, bool varDiff) => family switch
     {
-        "Handshake" => Check<HandshakePool, HandshakeJobManager, HandshakeJob, HandshakeWorkerContext>("handshake"),
-        "Nexa" => Check<NexaPool, NexaJobManager, NexaJob, NexaWorkerContext>("nexa"),
-        "Progpow" => Check<ProgpowPool, ProgpowJobManager, ProgpowJob, ProgpowWorkerContext>("ravencoin"),
-        "Satoshicash" => Check<SatoshicashPool, SatoshicashJobManager, SatoshicashJob, SatoshicashWorkerContext>("satoshicash"),
+        "Handshake" => Check<HandshakePool, HandshakeJobManager, HandshakeJob, HandshakeWorkerContext>("handshake", varDiff),
+        "Nexa" => Check<NexaPool, NexaJobManager, NexaJob, NexaWorkerContext>("nexa", varDiff),
+        "Progpow" => Check<ProgpowPool, ProgpowJobManager, ProgpowJob, ProgpowWorkerContext>("ravencoin", varDiff),
+        "Satoshicash" => Check<SatoshicashPool, SatoshicashJobManager, SatoshicashJob, SatoshicashWorkerContext>("satoshicash", varDiff),
         _ => throw new ArgumentOutOfRangeException(nameof(family))
     };
 
-    private async Task Check<TPool, TManager, TJob, TWorker>(string coin)
+    private async Task Check<TPool, TManager, TJob, TWorker>(string coin, bool varDiff)
         where TPool : PoolBase where TManager : BitcoinJobManagerBase<TJob>
-        where TJob : class, new() where TWorker : WorkerContextBase, new()
+        where TJob : class, new() where TWorker : WorkerContextBase
     {
         var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
         var bus = Substitute.For<IMessageBus>();
@@ -62,18 +73,23 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         var streams = new RecyclableMemoryStreamManager();
         var manager = Substitute.For<TManager>(scope, clock, bus, nonce);
         manager.ValidateAddressAsync("miner", Arg.Any<CancellationToken>()).Returns(true);
-        var template = Template("A");
-        manager.GetJobForStratum().Returns(_ => template);
+        InstallTemplate("A", 1024);
         var pool = (TPool) Activator.CreateInstance(typeof(TPool), scope, jsonSerializerSettings,
             Substitute.For<IConnectionFactory>(), Substitute.For<IStatsRepository>(), Substitute.For<IMapper>(),
             clock, bus, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), Substitute.For<IMemoryCache>()));
-        pool.Configure(new PoolConfig { Id = coin, Template = ModuleInitializer.CoinTemplates[coin] }, new ClusterConfig());
+        var endpoint = new IPEndPoint(IPAddress.Loopback, 10101);
+        pool.Configure(new PoolConfig
+        {
+            Id = coin, Template = ModuleInitializer.CoinTemplates[coin], EnableInternalStratum = true,
+            Ports = new Dictionary<int, PoolEndpoint> { [endpoint.Port] = new()
+                { Difficulty = 32, VarDiff = varDiff ? new VarDiffConfig { MinDiff = 1 } : null } }
+        }, new ClusterConfig());
         Set(pool, "manager", manager);
-        var worker = new TWorker();
-        worker.Init(1, null, clock);
         var connection = new StratumConnection(LogManager.GetCurrentClassLogger(), streams, clock, coin, false) { IsAlive = true };
-        connection.SetContext(worker);
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        // Use the real endpoint setup, including its candidate-ceiling callbacks.
+        typeof(PoolBase).GetMethod("OnConnect", flags).Invoke(pool, new object[] { connection, endpoint });
+        var worker = connection.ContextAs<TWorker>();
         typeof(StratumServer).GetMethod("RegisterConnection", flags).Invoke(pool, new object[] { connection });
 
         await Request(BitcoinStratumMethods.Subscribe, "test-miner");
@@ -87,17 +103,43 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         var first = ReadJob();
         Assert.False(connection.TryReceiveQueuedMessage(out _));
 
-        template = Template("B");
+        if(varDiff)
+            worker.EnqueueNewDifficulty(64);
+        var template = InstallTemplate("B", 8);
         var notice = template is ProgpowJob progpow ? progpow.GetJobParams(true) : new object[] { "B", true };
         await (Task) typeof(TPool).GetMethod("OnNewJobAsync", flags).Invoke(pool, new[] { notice });
         Assert.False(connection.TryReceiveQueuedMessage(out _));
+        Assert.Equal(32d, worker.Difficulty);
+        Assert.Equal(varDiff, worker.HasPendingDifficulty);
         await Authorize();
+        var bound = CandidateShareCredit.Limit(template);
+        if(varDiff)
+        {
+            Assert.InRange(bound, 7.99, 8.01);
+            Assert.False(worker.HasPendingDifficulty);
+            Assert.Equal(bound, worker.Difficulty);
+            Assert.True(connection.TryReceiveQueuedMessage(out var targetMessage));
+            var target = Assert.IsType<JsonRpcRequest<object[]>>(targetMessage);
+            var value = Assert.Single(Assert.IsType<object[]>(target.Params));
+            if(worker is ProgpowWorkerContext)
+            {
+                Assert.Equal(ProgpowStratumMethods.SetDifficulty, target.Method);
+                Assert.Equal(ProgpowUtils.RavencoinEncodeTarget(bound), Assert.IsType<string>(value));
+            }
+            else
+            {
+                Assert.Equal(BitcoinStratumMethods.SetDifficulty, target.Method);
+                Assert.Equal(bound, Assert.IsType<double>(value));
+            }
+        }
         var replacement = ReadJob();
         Assert.NotEqual(first[0], replacement[0]);
         if(worker is ProgpowWorkerContext pp)
         {
             Assert.Equal("B", pp.GetJob((string) replacement[0]).Job.JobId);
             Assert.True((bool) replacement[4]);
+            if(varDiff)
+                Assert.Equal(ProgpowUtils.RavencoinEncodeTarget(bound), Assert.IsType<string>(replacement[3]));
         }
         else
             Assert.Equal("B", replacement[0]);
@@ -105,6 +147,25 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
         await Authorize(); // Same template and assignment: no duplicate notify.
         Assert.False(connection.TryReceiveQueuedMessage(out _));
         Assert.False(connection.IsDisconnectRequested);
+
+        if(varDiff)
+        {
+            var id = Assert.IsType<string>(replacement[0]);
+            object issuedJob = worker switch
+            {
+                HandshakeWorkerContext h => h.GetJob(id),
+                NexaWorkerContext n => n.GetJob(id),
+                ProgpowWorkerContext p => p.GetJob(id).Job,
+                SatoshicashWorkerContext s => s.GetJob(id),
+                _ => throw new InvalidOperationException()
+            };
+            Assert.NotNull(issuedJob);
+            // A later, harder current assignment cannot supply the claimed credit by fallback.
+            var receipt = worker.CaptureShareReceipt();
+            worker.SetDifficulty(128);
+            using(worker.UseShareReceipt(receipt))
+                Assert.Equal(bound, worker.ValidateShareDifficulty(bound, false, issuedJob));
+        }
 
         async Task Authorize()
         {
@@ -127,14 +188,16 @@ public class SubscribeFirstTemplateCatchUpTests : TestBase
             return Assert.IsType<object[]>(job.Params);
         }
 
-        static TJob Template(string id)
+        TJob InstallTemplate(string id, double ceiling)
         {
             var job = typeof(TJob) == typeof(ProgpowJob) ?
                 (TJob) (object) JobNotificationSnapshotTests.CreateProgpowJob("progpow") : new TJob();
             Set(job, "JobId", id);
             if(job is not ProgpowJob)
                 Set(job, "jobParams", new object[] { id, false });
-            ConfigurePolicy(job);
+            ConfigurePolicy(job, ceiling);
+            Set(manager, "currentJob", job);
+            manager.GetJobForStratum().Returns(job);
             return job;
         }
     }

@@ -15,10 +15,13 @@ remain errors; they are not classified as idle-worker evictions.
 
 For Bitcoin, including direct-SOLO, merged mining and Bitcoin BLAKE2b, authorization
 alone does not enable background assignments: the miner must also subscribe so it
-receives its extranonce before a job notification. A rejected repeat login closes eligibility
-for background work without assigning shares to the rejected identity. An
-already-owned assignment can finish before the rejection reply. These checks do
-not change the pool's handling of an already accepted proof.
+receives its extranonce before a job notification. The first usable job uses the
+same automatic difficulty limits as a subsequent broadcast. A rejected repeat
+address validation, including an unavailable auxiliary-address validator, closes
+eligibility for background work without assigning shares to the rejected identity.
+An already-owned assignment can finish before the rejection reply. If teardown
+has already claimed the connection, the pool does not need to send that reply.
+These checks do not change the handling of an already accepted proof.
 
 ## Policy and operator controls
 

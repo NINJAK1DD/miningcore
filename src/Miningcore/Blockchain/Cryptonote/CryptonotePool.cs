@@ -157,11 +157,12 @@ public class CryptonotePool : PoolBase
 
         else
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             context.IsSubscribed = false;
             await connection.RespondErrorAsync(StratumError.MinusOne, "invalid login", request.Id);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 if(BanClient(connection, loginFailureBanTimeout))
                     logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
@@ -473,8 +474,9 @@ public class CryptonotePool : PoolBase
 
         catch(StratumException ex)
         {
-            if(request.Method == CryptonoteStratumMethods.Login)
-                await SetWorkerUnauthorizedAsync(connection, ct);
+            if(request.Method == CryptonoteStratumMethods.Login &&
+                !await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
         }
     }

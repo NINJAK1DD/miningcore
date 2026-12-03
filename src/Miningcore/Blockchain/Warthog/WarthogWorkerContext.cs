@@ -7,6 +7,8 @@ namespace Miningcore.Blockchain.Warthog;
 
 public class WarthogWorkerContext : WorkerContextBase
 {
+    internal bool IsJanusMiner => UserAgent?.Contains(WarthogConstants.JanusMiner, StringComparison.Ordinal) == true;
+
     /// <summary>
     /// Usually a wallet address
     /// </summary>

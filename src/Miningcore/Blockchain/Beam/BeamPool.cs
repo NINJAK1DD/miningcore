@@ -154,7 +154,8 @@ public class BeamPool : PoolBase
 
         else
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             // response
             var loginFailureResponse = new BeamLoginResponse {
                 Code = BeamConstants.BeamRpcLoginFailure,
@@ -164,7 +165,7 @@ public class BeamPool : PoolBase
             // respond
             await connection.NotifyAsync(loginFailureResponse);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -480,8 +481,9 @@ public class BeamPool : PoolBase
 
         catch(StratumException ex)
         {
-            if(request.Method == BeamStratumMethods.Login)
-                await SetWorkerUnauthorizedAsync(connection, ct);
+            if(request.Method == BeamStratumMethods.Login &&
+                !await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
         }
     }

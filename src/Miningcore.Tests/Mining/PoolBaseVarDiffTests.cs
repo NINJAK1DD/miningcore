@@ -12,6 +12,7 @@ using Autofac;
 using AutoMapper;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.IO;
+using Miningcore.Banning;
 using Miningcore.Blockchain;
 using Miningcore.Configuration;
 using Miningcore.JsonRpc;
@@ -686,6 +687,56 @@ public class PoolBaseVarDiffTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EffortDisconnectAndRelogin_AreOrderedByTheWorkerGate(bool reloginFirst)
+    {
+        await using var fixture = new Fixture();
+        var pool = fixture.Pool;
+        var connection = fixture.Connection;
+        var worker = connection.Context;
+        worker.AuthorizeIdentity("original", "rig");
+        pool.Config.Banning = new PoolShareBasedBanningConfig { Enabled = true, MinerEffortPercent = 100, MinerEffortTime = 60 };
+        var bans = Substitute.For<IBanManager>();
+        pool.SetBanManager(bans);
+        pool.Database.OpenConnectionAsync().Returns(Task.FromResult(Substitute.For<System.Data.IDbConnection>()));
+        pool.Shares.GetMinerEffortBetweenCreatedAsync(default, default, default, default, default, default)
+            .ReturnsForAnyArgs(Task.FromResult<double?>(200));
+
+        var owned = Signal();
+        var release = Signal();
+        var queued = Signal();
+        pool.AfterAcquisition = async () => { owned.TrySetResult(); await release.Task.WaitAsync(Timeout); };
+        pool.AssignmentWaiting = () => queued.TrySetResult();
+        var deliveries = 0;
+        Task Relogin() => pool.AssignOperation(connection, () =>
+        {
+            worker.AuthorizeIdentity("replacement", "rig");
+            return Task.CompletedTask;
+        });
+        Task Sweep() => pool.Sweep(_ => { deliveries++; return Task.CompletedTask; });
+
+        var first = reloginFirst ? Relogin() : Sweep();
+        Task second;
+        try
+        {
+            await owned.Task.WaitAsync(Timeout);
+            second = reloginFirst ? Sweep() : Relogin();
+            await queued.Task.WaitAsync(Timeout);
+            // Both queries have completed before the effort decision takes its turn.
+            await pool.Shares.Received(1).GetMinerEffortBetweenCreatedAsync(Arg.Any<System.Data.IDbConnection>(),
+                pool.Config.Id, "original", Arg.Any<DateTime>(), Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
+        }
+        finally { release.TrySetResult(); }
+        await Task.WhenAll(first, second).WaitAsync(Timeout);
+        Assert.Equal(reloginFirst ? "replacement" : "original", worker.Miner);
+        Assert.Equal(!reloginFirst, connection.IsDisconnectRequested);
+        Assert.Equal(reloginFirst ? 1 : 0, deliveries);
+        bans.Received(reloginFirst ? 0 : 1).Ban(IPAddress.Loopback, TimeSpan.FromSeconds(60));
+        Assert.Equal(1, worker.AssignmentGate.CurrentCount);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task RevocationDrainsOwnedBackgroundAssignment_WithoutPublishingOrRetargeting(bool idle)
@@ -982,6 +1033,7 @@ public class PoolBaseVarDiffTests
         internal Action<StratumConnection, Exception> Failed => OnConnectionError;
         internal bool IsRegistered(StratumConnection connection) => connections.ContainsKey(connection.ConnectionId);
         internal IMessageBus Bus => messageBus;
+        internal void SetBanManager(IBanManager value) => banManager = value;
         internal IConnectionFactory Database => cf;
         internal IShareRepository Shares => shareRepo;
         internal Action<StratumConnection> EnteringAssignment;

@@ -194,16 +194,12 @@ public class BitcoinPool : PoolBase
         // reading the current template below; later broadcasts wait on our gate.
         context.IsSubscribed = true;
 
-        // Send initial update. Direct-SOLO work is withheld until the username
-        // address has passed network-aware authorization.
-        await NotifyAssignedDifficultyAsync(connection);
-        if(!manager.DirectCoinbasePayoutEnabled || context.IsAuthorized)
-        {
-            var minerJobParams = CreateWorkerJob(connection,
-                context.IsSubscribed);
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify,
-                minerJobParams);
-        }
+        // Even a pre-auth subscription can issue work at the current chain ceiling.
+        // Direct-SOLO must wait for an authorized payout destination to bind a job.
+        if(context.IsAuthorized || !manager.DirectCoinbasePayoutEnabled)
+            await PublishTemplateAssignmentAsync(connection, cleanJob: true, announceInitialDifficulty: true);
+        else
+            await NotifyAssignedDifficultyAsync(connection);
     }
 
     protected virtual Task OnAuthorizeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct) =>
@@ -272,34 +268,26 @@ public class BitcoinPool : PoolBase
                     ? $"[{connection.ConnectionId}] Authorized direct-SOLO worker (payout destination retained in immutable job audit state)"
                     : $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
 
-                // Subscribe-first clients may have missed a template while unauthorized.
-                // Sample after publishing readiness, but before a static replacement
-                // could register the new template as if the worker already had it.
-                var catchUp = newlyAuthorized && context.IsSubscribed && !manager.DirectCoinbasePayoutEnabled &&
-                    !HasCurrentTemplate(context);
-                await ApplyStaticDifficultyAsync(connection, staticDiff, ct, deferJob: catchUp);
+                // Every direct login needs work for its new payout generation. For other
+                // workers, check for a missed template before static difficulty can replace it.
+                var needsCleanJob = context.IsSubscribed &&
+                    (manager.DirectCoinbasePayoutEnabled || newlyAuthorized && !HasCurrentTemplate(context));
+                await ApplyStaticDifficultyAsync(connection, staticDiff, ct, deferJob: needsCleanJob);
 
                 if(!CanCompleteAuthorization(connection))
                     return;
-                if(catchUp)
+                if(needsCleanJob)
                     await PublishTemplateAssignmentAsync(connection, cleanJob: true);
-                else if(context.IsSubscribed && manager.DirectCoinbasePayoutEnabled)
-                {
-                    var minerJobParams = CreateWorkerJob(connection, true);
-                    await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
-                }
             }, ct);
         }
 
         else
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
-            ct.ThrowIfCancellationRequested();
-            if(!CanCompleteAuthorization(connection))
+            if(!await RevokeAuthorizationForReplyAsync(connection, ct))
                 return;
             await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(!DirectJobPipelineFailed && TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -318,8 +306,10 @@ public class BitcoinPool : PoolBase
             context.VarDiff == null && difficulty.Value > context.Difficulty);
 
     private bool CanCompleteAuthorization(StratumConnection connection) =>
-        connection.IsAlive && !connection.IsDisconnectRequested && !connection.IsTransportStopping &&
-        IsConnectionAdmissionOpen && !DirectJobPipelineFailed;
+        CanCompleteWorkerRequest(connection) && !DirectJobPipelineFailed;
+
+    private async Task<bool> RevokeAuthorizationForReplyAsync(StratumConnection connection, CancellationToken ct) =>
+        await SetWorkerUnauthorizedAsync(connection, ct) && !DirectJobPipelineFailed;
 
     private bool HasCurrentTemplate(BitcoinWorkerContext context)
     {
@@ -888,13 +878,13 @@ public class BitcoinPool : PoolBase
     protected override bool IsWorkerReadyForSweep(StratumConnection connection) =>
         base.IsWorkerReadyForSweep(connection) && connection.Context.IsSubscribed;
 
-    // Both live broadcasts and authorization catch-up own the assignment gate.
+    // Subscription, authorization and live broadcasts all own the assignment gate here.
     // Bind work only after applying and announcing the effective difficulty.
-    protected async Task PublishTemplateAssignmentAsync(StratumConnection connection, bool cleanJob)
+    protected async Task PublishTemplateAssignmentAsync(StratumConnection connection, bool cleanJob, bool announceInitialDifficulty = false)
     {
         EnforceChainDifficultyCeiling(connection);
         var context = connection.ContextAs<BitcoinWorkerContext>();
-        if(ApplyBroadcastDifficulty(context))
+        if(ApplyBroadcastDifficulty(context) || announceInitialDifficulty)
             await NotifyAssignedDifficultyAsync(connection);
         await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, cleanJob));
     }
@@ -1255,6 +1245,10 @@ public class BitcoinPool : PoolBase
 
         catch(StratumException ex)
         {
+            // A validation RPC can fail with a retryable protocol error instead
+            // of returning false. Preserve the error, not the previous login.
+            if(request.Method == BitcoinStratumMethods.Authorize && !await RevokeAuthorizationForReplyAsync(connection, ct))
+                return;
             await OnRequestErrorAsync(connection, request, ex, false, ct);
         }
     }

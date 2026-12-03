@@ -187,9 +187,10 @@ public class ZanoPool : PoolBase
 
         else
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             await RespondAuthorizationAsync(connection, request.Id, false);
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 if(BanClient(connection, loginFailureBanTimeout))
                     logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
@@ -414,11 +415,12 @@ public class ZanoPool : PoolBase
 
         else
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             context.IsSubscribed = false;
             await connection.RespondErrorAsync(StratumError.MinusOne, "invalid login", request.Id);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 if(BanClient(connection, loginFailureBanTimeout))
                     logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
@@ -539,11 +541,12 @@ public class ZanoPool : PoolBase
 
         else
         {
-            await SetWorkerUnauthorizedAsync(connection, ct);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             context.IsSubscribed = false;
             await connection.RespondErrorAsync(StratumError.MinusOne, "invalid login", request.Id);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 if(BanClient(connection, loginFailureBanTimeout))
                     logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
@@ -767,7 +770,7 @@ public class ZanoPool : PoolBase
                     }
 
                     // notify
-                    await connection.RespondAsync(response);
+                    await connection.PushV1WorkAsync(response);
                     break;
 
                 case 2:
@@ -980,8 +983,9 @@ public class ZanoPool : PoolBase
 
         catch(StratumException ex)
         {
-            if(request.Method is ZanoStratumMethods.Login or ZanoStratumMethods.SubmitLogin or ZanoStratumMethods.Authorize)
-                await SetWorkerUnauthorizedAsync(connection, ct);
+            if((request.Method is ZanoStratumMethods.Login or ZanoStratumMethods.SubmitLogin or ZanoStratumMethods.Authorize) &&
+                !await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
         }
     }
@@ -1026,7 +1030,7 @@ public class ZanoPool : PoolBase
                     }
 
                     // re-send job
-                    await connection.RespondAsync(response);
+                    await connection.PushV1WorkAsync(response);
                     break;
 
                 case 2:
