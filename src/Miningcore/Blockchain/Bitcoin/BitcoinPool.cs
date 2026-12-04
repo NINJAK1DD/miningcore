@@ -192,7 +192,7 @@ public class BitcoinPool : PoolBase
             context.SetDifficulty(nicehashDiff.Value);
             logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using difficulty {context.Difficulty}");
         }
-        context.PreSubscriptionPasswordDifficulty = null;
+        context.FinishPasswordNegotiation();
 
         // Make an authorized worker visible to sweeps after its reply and setup.
         // A broadcast skipped before this point is covered by the template capture
@@ -267,7 +267,7 @@ public class BitcoinPool : PoolBase
                     return;
                 var newlyAuthorized = !context.IsAuthorized;
                 if(newlyAuthorized || context.Miner != minerName || context.Worker != workerName)
-                    context.PreSubscriptionPasswordDifficulty = null;
+                    context.RestorePasswordBaseline();
                 context.SessionId = WorkerSessionTracker.GetOrCreateSessionId(poolConfig.Id, minerName, workerName,
                     connection.RemoteEndpoint?.Address?.ToString(), DateTime.UtcNow);
                 context.AuthorizeIdentity(minerName, workerName);
@@ -347,6 +347,8 @@ public class BitcoinPool : PoolBase
             context.PreSubscriptionPasswordDifficulty = Math.Max(context.PreSubscriptionPasswordDifficulty ?? 0, staticDiff.Value);
         if(ShouldApplyStaticDifficulty(context, staticDiff))
         {
+            if(!context.IsSubscribed)
+                context.RememberPasswordBaseline();
             context.VarDiff = null; // disable vardiff
             context.SetDifficulty(staticDiff.Value);
 
@@ -629,8 +631,8 @@ public class BitcoinPool : PoolBase
         // notification contract; generic no-ops publish nothing beyond the ack.
         if(requestedDiff > poolEndpoint.Difficulty && (parsedDifficulty.HasValue || requestedDiff != context.Difficulty))
         {
+            context.RestorePasswordBaseline();
             context.SetDifficulty(requestedDiff.Value);
-            context.PreSubscriptionPasswordDifficulty = null;
             await NotifyAssignedDifficultyAsync(connection);
             await PublishReplacementAssignmentAsync(connection);
 

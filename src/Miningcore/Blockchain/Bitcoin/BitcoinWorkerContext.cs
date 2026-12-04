@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Miningcore.Mining;
 using Miningcore.Configuration;
 using Miningcore.Time;
+using Miningcore.VarDiff;
 using NBitcoin;
 
 namespace Miningcore.Blockchain.Bitcoin;
@@ -27,6 +28,26 @@ public class BitcoinWorkerContext : WorkerContextBase
     // Handshake-only input, not a negotiated floor. A later explicit difficulty
     // negotiation supersedes it and subscription consumes it exactly once.
     internal double? PreSubscriptionPasswordDifficulty { get; set; }
+    // Assignment-gate owned. Save the effective port/device policy once, before
+    // the first eager password override, not the result of a same-identity retry.
+    private (double Difficulty, VarDiffContext VarDiff)? beforePassword;
+    internal void RememberPasswordBaseline() => beforePassword ??= (Difficulty, VarDiff);
+
+    internal void FinishPasswordNegotiation()
+    {
+        beforePassword = null;
+        PreSubscriptionPasswordDifficulty = null;
+    }
+
+    internal void RestorePasswordBaseline()
+    {
+        if(beforePassword is { } baseline)
+        {
+            VarDiff = baseline.VarDiff;
+            SetDifficulty(baseline.Difficulty);
+        }
+        FinishPasswordNegotiation();
+    }
     private double shareMultiplier = 1;
     private Func<double, double> difficultyValidator;
     internal override double MinimumDifficulty => NegotiatedMinimumDifficulty ?? 0;
@@ -68,8 +89,8 @@ public class BitcoinWorkerContext : WorkerContextBase
     internal void SetMinimumDifficulty(double value)
     {
         value = ValidateRequestedDifficulty(value);
+        RestorePasswordBaseline();
         NegotiatedMinimumDifficulty = value;
-        PreSubscriptionPasswordDifficulty = null;
         if(VarDiff != null && value <= Difficulty)
             SetDifficulty(Difficulty); // Keep dynamic retargeting; discard stale pending work.
         else
@@ -89,7 +110,7 @@ public class BitcoinWorkerContext : WorkerContextBase
         TimeProvider timeProvider = null, int difficultyGraceSeconds = 30)
     {
         NegotiatedMinimumDifficulty = null;
-        PreSubscriptionPasswordDifficulty = null;
+        FinishPasswordNegotiation();
         AnnouncedDifficulty = null;
         CandidateCreditWarning = null;
         base.Init(difficulty, varDiffConfig, clock, timeProvider, difficultyGraceSeconds);

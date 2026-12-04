@@ -586,7 +586,7 @@ public class BitcoinBlake2bPool : BitcoinPool, IIsolatedMiningPool
         // any JSON value, as with other extensible request arrays.
         var parameters = ((JArray) request.Value.Params).Take(2).Select(x => x.Value<string>()).ToArray();
         var password = parameters?.Length > 1 ? parameters[1] : null;
-        // Use exactly the inherited parser once, including legacy embedded d= syntax.
+        // Classify and apply the same complete password control field.
         var difficulty = GetStaticDiffFromPassparts(password?.Split(PasswordControlVarsSeparator));
         if(difficulty.HasValue && !await AdmitDifficultyRequestAsync(connection,
             difficultyBudgets.GetValue(connection, createDifficultyBudget), request.Value, null))

@@ -154,7 +154,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests : TestBase
     [Theory]
     [InlineData("d={0}")]
     [InlineData("x;d={0};other=value")]
-    [InlineData("prefixd={0}")]
+    [InlineData("prefixd=1;d={0}")]
     public async Task RepeatedStaticDifficultyAuthorization_CannotBypassBudget(string passwordFormat)
     {
         var (config, manager, clock, bus) = Fixture();

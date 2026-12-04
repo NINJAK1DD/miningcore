@@ -50,7 +50,7 @@ public class BeamPool : PoolBase
     internal virtual Task<bool> ValidateLoginAddressAsync(string address, CancellationToken ct) =>
         manager.ValidateAddressAsync(address, ct);
 
-    private static double? ReadDifficultyHint(string[] parts)
+    protected override double? GetStaticDiffFromPassparts(string[] parts)
     {
         if(parts == null)
             return null;
@@ -87,7 +87,7 @@ public class BeamPool : PoolBase
         {
             context.UserAgent = request.UserAgent;
             // extract control vars from password
-            var staticDiff = ReadDifficultyHint(passParts);
+            var staticDiff = GetStaticDiffFromPassparts(passParts);
 
             // Nicehash support
             var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);

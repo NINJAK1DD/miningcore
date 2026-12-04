@@ -837,6 +837,59 @@ public class BitcoinMinimumDifficultyTests : TestBase
         await Fence(wire);
     }
 
+    public static IEnumerable<object[]> EagerPasswordCases =>
+        from direct in new[] { false, true }
+        from dynamicPort in new[] { false, true }
+        from change in new[] { "miner", "worker-with-hint", "same", "device-minimum" }
+        select new object[] { direct, dynamicPort, change };
+
+    [Theory]
+    [MemberData(nameof(EagerPasswordCases))]
+    public async Task FirstBitcoinJobUsesOnlyCurrentIdentityPassword(bool direct, bool dynamicPort, string change)
+    {
+        var (config, manager, clock, bus) = Fixture(false, direct);
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus, canonical: true,
+            difficulty: 8, varDiff: dynamicPort ? new VarDiffConfig { MinDiff = 1, TargetTime = 10, RetargetTime = 1 } : null);
+        var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        var originalVarDiff = worker.VarDiff;
+        var first = new KeyId(new byte[20]).GetAddress(Network.RegTest).ToString();
+        var second = change == "miner"
+            ? new KeyId(Enumerable.Repeat((byte) 1, 20).ToArray()).GetAddress(Network.RegTest).ToString() : first;
+        if(change == "device-minimum")
+        {
+            await wire.SendRequestAsync("mining.configure", Minimum(16));
+            Assert.True((await wire.ReadAsync())["result"]["minimum-difficulty"].Value<bool>());
+        }
+        await wire.SendRequestAsync("mining.authorize", first + ".first", "d=64");
+        Assert.True((await wire.ReadAsync())["result"].Value<bool>());
+        await ReadDifficulty(64);
+        Assert.Null(worker.VarDiff);
+        var rig = change == "same" ? "first" : "second";
+        await wire.SendRequestAsync("mining.authorize", second + "." + rig, change == "worker-with-hint" ? "d=32" : "x");
+        Assert.True((await wire.ReadAsync())["result"].Value<bool>());
+        if(change == "worker-with-hint")
+            await ReadDifficulty(32);
+        var expected = change switch { "same" => 64d, "worker-with-hint" => 32d, "device-minimum" => 16d, _ => 8d };
+        var notify = await Subscribe(wire, expected);
+        var job = worker.GetJob(notify["params"][0].Value<string>());
+        Assert.Equal(expected, worker.Difficulty);
+        worker.SetDifficulty(128); // A live fallback cannot pass for the original job's bound credit.
+        Assert.Equal(expected, worker.ValidateShareDifficulty(expected, false, job));
+        Assert.Equal(second, worker.Miner);
+        Assert.Equal(rig, worker.Worker);
+        Assert.Same(change == "miner" ? originalVarDiff : null, worker.VarDiff);
+        if(direct) Assert.Equal(second, job.DirectPayoutAddress);
+        Assert.Equal(1, wire.JobsCreated);
+        await Fence(wire);
+
+        async Task ReadDifficulty(double expectedValue)
+        {
+            var message = await wire.ReadAsync();
+            Assert.Equal("mining.set_difficulty", message["method"].Value<string>());
+            Assert.Equal(expectedValue, message["params"][0].Value<double>());
+        }
+    }
+
     [Fact]
     public async Task NewerDeviceNegotiationSupersedesPasswordBeforeNicehashSubscription()
     {

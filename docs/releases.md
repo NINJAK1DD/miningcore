@@ -51,6 +51,11 @@ A Bitcoin password difficulty offered before subscription belongs to the validat
 miner and worker, including on direct-SOLO ports. Changing either identity drops
 the old hint; retrying the same identity preserves it. A newer device difficulty
 supersedes an older password hint when subscription negotiates a provider minimum.
+This also applies when the old hint had already set the live difficulty or disabled
+VarDiff: a new identity starts from the port or negotiated device policy.
+For password difficulty use a complete semicolon-separated field such as `x;d=64`.
+Embedded matches such as `password=64` no longer select or consume a difficulty
+change. Zano's V1 login uses the same connection allowance for difficulty hints.
 Equihash sends an accepted target change to an active miner immediately before
 replacement work at that target, without waiting for a daemon template refresh.
 Repeating the same target still sets the device floor and sends `mining.set_target`;

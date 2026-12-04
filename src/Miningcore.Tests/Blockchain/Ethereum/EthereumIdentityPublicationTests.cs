@@ -143,25 +143,26 @@ public class EthereumIdentityPublicationTests
         var (pool, _, connection, worker) = CreateSession(ctx, Substitute.For<IMessageBus>(), clock, prefix);
         Task Login(int id, char address, string password) => pool.Request(connection, new Timestamped<JsonRpcRequest>(
             new JsonRpcRequest(prefix + EthereumStratumMethods.SubmitLogin, new[] { "0x" + new string(address, 40) + ".rig", password }, id), clock.Now));
-        await Login(1, 'a', "x");
+        for(var i = 1; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
+            worker.DifficultyRequests.TryAcquire();
+        await Login(1, 'a', "x;d=16;other=1");
         Assert.True(connection.TryReceiveQueuedMessage(out var first));
         Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(first).Result));
-        var difficulty = worker.Difficulty;
-        for(var i = 0; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
-            worker.DifficultyRequests.TryAcquire();
+        Assert.Equal(16, worker.Difficulty);
         await Login(2, 'b', "d=64");
         Assert.True(connection.TryReceiveQueuedMessage(out var rejected));
         var error = Assert.IsType<JsonRpcResponse>(rejected);
         Assert.Equal(2, error.Id);
         Assert.Equal("Too many difficulty requests; retry later", error.Error.Message);
         Assert.Equal("0x" + new string('a', 40), worker.Miner);
-        Assert.Equal(difficulty, worker.Difficulty);
+        Assert.Equal(16, worker.Difficulty);
         Assert.False(worker.HasPendingDifficulty);
         Assert.True(worker.IsAuthorized);
-        await Login(3, 'b', "x");
+        await Login(3, 'b', "password=64;d=128junk");
         Assert.True(connection.TryReceiveQueuedMessage(out var allowed));
         Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(allowed).Result));
         Assert.Equal("0x" + new string('b', 40), worker.Miner);
+        Assert.Equal(16, worker.Difficulty);
         Assert.Equal("1234", worker.ExtraNonce1);
         Assert.Empty(worker.validJobs);
         Assert.False(connection.TryReceiveQueuedMessage(out _));

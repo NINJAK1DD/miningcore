@@ -1004,6 +1004,9 @@ public class ZanoPool : PoolBase
     protected override bool UsesCandidateDifficultyPolicy => true;
     protected override double CandidateAssignmentLimit => manager?.CandidateDifficultyLimit ?? double.MaxValue;
 
+    protected override bool IsDifficultyLogin(string method) =>
+        base.IsDifficultyLogin(method) || method == ZanoStratumMethods.SubmitLogin;
+
     public override double ShareMultiplier => coin.ShareMultiplier;
 
     protected override async Task OnVarDiffUpdateAsync(StratumConnection connection, double newDiff, CancellationToken ct)

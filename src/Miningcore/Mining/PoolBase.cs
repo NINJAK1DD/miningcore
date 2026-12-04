@@ -73,7 +73,8 @@ public abstract class PoolBase : StratumServer,
     protected BlockchainStats blockchainStats;
     protected static readonly TimeSpan maxShareAge = TimeSpan.FromSeconds(6);
     protected static readonly TimeSpan loginFailureBanTimeout = TimeSpan.FromSeconds(10);
-    protected static readonly Regex regexStaticDiff = new(@";?d=(\d*(\.\d+)?)", RegexOptions.Compiled);
+    private static readonly Regex regexStaticDiff = new(@"\Ad=(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z",
+        RegexOptions.Compiled | RegexOptions.NonBacktracking);
     protected const string PasswordControlVarsSeparator = ";";
     private StratumListenerReservationSession stratumListenerReservations;
     internal TimeProvider VarDiffTimeProvider { get; set; } = TimeProvider.System;
@@ -86,22 +87,18 @@ public abstract class PoolBase : StratumServer,
     }
     protected abstract WorkerContextBase CreateWorkerContext();
 
-    protected double? GetStaticDiffFromPassparts(string[] parts)
+    protected virtual double? GetStaticDiffFromPassparts(string[] parts)
     {
         if(parts == null || parts.Length == 0)
             return null;
 
         foreach(var part in parts)
         {
-            var m = regexStaticDiff.Match(part);
-
-            if(m.Success)
-            {
-                var str = m.Groups[1].Value.Trim();
-                if(double.TryParse(str, NumberStyles.Float, CultureInfo.InvariantCulture, out var diff) &&
-                   !double.IsNaN(diff) && !double.IsInfinity(diff))
-                    return diff;
-            }
+            var field = part.AsSpan().Trim();
+            if(regexStaticDiff.IsMatch(field) &&
+                double.TryParse(field[2..], NumberStyles.Float, CultureInfo.InvariantCulture, out var diff) &&
+                double.IsFinite(diff))
+                return diff;
         }
 
         return null;
@@ -414,7 +411,8 @@ public abstract class PoolBase : StratumServer,
             controlled = connection.Context.IsNicehash ||
                 agent?.Type == Newtonsoft.Json.Linq.JTokenType.String && agent.ToObject<string>()
                     .Contains(Miningcore.Nicehash.API.NicehashConstants.NicehashUA, StringComparison.OrdinalIgnoreCase) ||
-                password?.Type == Newtonsoft.Json.Linq.JTokenType.String && regexStaticDiff.IsMatch(password.ToObject<string>());
+                password?.Type == Newtonsoft.Json.Linq.JTokenType.String &&
+                GetStaticDiffFromPassparts(password.ToObject<string>().Split(PasswordControlVarsSeparator)).HasValue;
         }
         if(request.Method == "mining.configure")
             controlled = configureRequestsMinimum ?? (parameters is Newtonsoft.Json.Linq.JArray config && config.First is Newtonsoft.Json.Linq.JArray extensions &&

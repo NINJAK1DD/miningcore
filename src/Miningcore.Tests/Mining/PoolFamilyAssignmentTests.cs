@@ -759,6 +759,20 @@ public class PoolFamilyAssignmentTests : TestBase
         fixture.AssertOneSuccess(1);
         Assert.True(worker.IsAuthorized);
         Assert.Equal(55, worker.Difficulty);
+        if(protocol == ZanoStratumMethods.SubmitLogin)
+        {
+            // The first hinted login spent one token. After the rest are spent,
+            // admission must reject another hint without revoking the V1 session.
+            for(var i = 1; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
+                worker.DifficultyRequests.TryAcquire();
+            await fixture.DispatchLogin(protocol, 100, 2);
+            fixture.AssertError(2, StratumError.Other, "Too many difficulty requests; retry later");
+            Assert.True(worker.IsAuthorized);
+            Assert.Equal(55, worker.Difficulty);
+            await fixture.DispatchLogin(protocol, null, 3);
+            fixture.AssertOneSuccess(3);
+            Assert.Equal(55, worker.Difficulty);
+        }
     }
 
     public static IEnumerable<object[]> CandidateManagedFamilies => Families.Where(f => f != "Bitcoin" && !NeedsNative(f)).Select(f => new object[] { f });
