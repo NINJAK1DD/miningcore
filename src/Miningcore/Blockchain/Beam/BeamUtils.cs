@@ -4,6 +4,11 @@ namespace Miningcore.Blockchain.Beam;
 
 public static class BeamUtils
 {
+    // Stock explorers emit Unix seconds as a JSON decimal, including whole
+    // seconds with a .0 suffix. Preserve fractions and the old unsigned range.
+    internal static decimal ExplorerTimestamp(decimal seconds) => seconds is >= 0 and <= ulong.MaxValue
+        ? seconds : throw new System.Text.Json.JsonException("Beam explorer timestamp outside supported range");
+
     // https://github.com/BeamMW/beam/blob/90a8be3ba2bed3e3adac748867658e9381b3f462/core/difficulty.cpp
     // Beam core/difficulty.{h,cpp}: unsigned order, implicit leading one and 24
     // fraction bits. For 256-bit chainwork s_MaxOrder is 231; s_Inf is the last

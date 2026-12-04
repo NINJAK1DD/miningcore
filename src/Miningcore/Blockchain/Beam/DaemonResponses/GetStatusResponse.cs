@@ -11,5 +11,5 @@ public record GetStatusResponse
     [JsonPropertyName("peers_count")]
     public int PeersCount { get; set; }
     
-    public ulong Timestamp { get; set; }
+    public decimal Timestamp { get; set => field = BeamUtils.ExplorerTimestamp(value); }
 }
