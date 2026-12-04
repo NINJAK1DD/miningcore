@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Autofac;
 using Microsoft.IO;
 using Miningcore.Blockchain.Bitcoin;
+using Miningcore.Blockchain.Bitcoin.MergedMining;
 using Miningcore.Configuration;
 using Miningcore.Messaging;
 using Miningcore.Mining;
@@ -25,6 +26,63 @@ namespace Miningcore.Tests.Blockchain.Bitcoin.MergedMining;
 
 public partial class MergedMiningManagerReorgTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeniedReloginBeforeSubscribe_RestoresFirstJobPolicy(bool negotiateMinimum)
+    {
+        static JObject Valid() => new() { ["result"] = new JObject { ["isvalid"] = true }, ["error"] = null };
+        await using var parentRpc = new SequenceJsonRpcServer(Valid(), Valid(), Valid());
+        await using var auxRpc = new SequenceJsonRpcServer(Valid(), SequenceJsonRpcServer.RpcError(-1, "unavailable"), Valid());
+        var (parent, _, cluster) = CreateConfig(auxRpc.Port);
+        parent.Daemons[0].Port = parentRpc.Port;
+        parent.Template = new LoginTemplate { Symbol = "LTC", Name = "Litecoin", Family = CoinFamily.Bitcoin };
+        var builder = new ContainerBuilder();
+        builder.RegisterInstance(new JsonSerializerSettings());
+        builder.RegisterInstance(new RecyclableMemoryStreamManager());
+        builder.RegisterInstance(Substitute.For<IShareRepository>());
+        builder.RegisterInstance(Substitute.For<IBlockRepository>());
+        using var container = builder.Build();
+        var clock = new MockMasterClock { CurrentTime = DateTime.UtcNow };
+        var bus = new MessageBus();
+        var manager = new TestManager(container, clock, bus, new BitcoinExtraNonceProvider("login-test", null),
+            Substitute.For<IBlockCandidateRecorder>());
+        manager.Configure(parent, cluster);
+        manager.Seed(CreateParentTemplate(), CreateAuxiliaryTemplate());
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, parent, manager, bus,
+            merged: true, difficulty: 8, varDiff: new VarDiffConfig { MinDiff = 1, TargetTime = 10, RetargetTime = 30 });
+        var worker = wire.Connection.ContextAs<MergedMiningBitcoinWorkerContext>();
+        var originalVarDiff = worker.VarDiff;
+        Assert.NotNull(originalVarDiff);
+        if(negotiateMinimum)
+            Assert.True((await wire.RequestAsync("mining.configure", new[] { "minimum-difficulty" },
+                new Dictionary<string, object> { ["minimum-difficulty.value"] = 8 }))["result"]["minimum-difficulty"].Value<bool>());
+        Assert.True((await wire.RequestAsync("mining.authorize", "parent.first", "d=64;doge=old"))["result"].Value<bool>());
+        Assert.Equal(64d, (await wire.ReadAsync())["params"][0].Value<double>());
+        Assert.Null(worker.VarDiff);
+        var denial = await wire.RequestAsync("mining.authorize", "parent.second", "doge=new");
+        Assert.Equal("auxiliary payout-address validation is temporarily unavailable", denial["error"]["message"].Value<string>());
+        Assert.False(worker.IsAuthorized);
+        Assert.NotNull((await wire.RequestAsync("mining.subscribe", "regular-miner"))["result"]);
+        var set = await wire.ReadAsync();
+        Assert.Equal("mining.set_difficulty", (string)set["method"]);
+        Assert.Equal(8d, set["params"][0].Value<double>());
+        var jobNotice = await wire.ReadAsync();
+        Assert.Equal("mining.notify", (string)jobNotice["method"]);
+        var job = worker.GetJob(jobNotice["params"][0].Value<string>());
+        Assert.NotNull(job);
+        Assert.True((await wire.RequestAsync("mining.authorize", "parent.second", "doge=new"))["result"].Value<bool>());
+        Assert.True((await wire.RequestAsync("mining.extranonce.subscribe"))["result"].Value<bool>());
+        Assert.True(worker.IsAuthorized);
+        Assert.Equal("second", worker.Worker);
+        Assert.Equal("new", worker.AuxiliaryMiner);
+        Assert.Same(originalVarDiff, worker.VarDiff);
+        Assert.Equal(negotiateMinimum ? 8d : (double?)null, worker.NegotiatedMinimumDifficulty);
+        Assert.Equal(8d, worker.Difficulty);
+        worker.SetDifficulty(128);
+        Assert.Equal(8d, worker.ValidateShareDifficulty(8, false, job));
+    }
+
     [Theory]
     [InlineData(true, 0)]
     [InlineData(false, 0)]

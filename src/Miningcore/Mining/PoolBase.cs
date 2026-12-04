@@ -380,7 +380,7 @@ public abstract class PoolBase : StratumServer,
     protected virtual bool IsDifficultyLogin(string method) => method is "mining.authorize" or "login";
 
     protected async Task<bool> AdmitDifficultyRequestCoreAsync(StratumConnection connection, Miningcore.JsonRpc.JsonRpcRequest request,
-        bool? configureRequestsMinimum = null)
+        bool? configureRequestsMinimum = null, bool? loginRequestsDifficulty = null)
     {
         if(!UsesSharedDifficultyRequestBudget)
             return true;
@@ -391,10 +391,10 @@ public abstract class PoolBase : StratumServer,
         var login = IsDifficultyLogin(request.Method);
         if(!suggestion && !login && request.Method != "mining.configure")
             return true;
-        var controlled = suggestion;
-        var parameters = suggestion || request.Params == null || configureRequestsMinimum.HasValue ? null :
+        var controlled = suggestion || login && loginRequestsDifficulty == true;
+        var parameters = suggestion || request.Params == null || configureRequestsMinimum.HasValue || loginRequestsDifficulty.HasValue ? null :
             request.Params as Newtonsoft.Json.Linq.JToken ?? Newtonsoft.Json.Linq.JToken.FromObject(request.Params);
-        if(login)
+        if(login && !loginRequestsDifficulty.HasValue)
         {
             // Authorization itself is not a difficulty producer. Inspect only
             // protocol hint fields, including Beam's top-level login fields.

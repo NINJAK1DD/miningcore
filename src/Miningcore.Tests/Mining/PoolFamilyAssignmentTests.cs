@@ -772,6 +772,34 @@ public class PoolFamilyAssignmentTests : TestBase
             await fixture.DispatchLogin(protocol, null, 3);
             fixture.AssertOneSuccess(3);
             Assert.Equal(55, worker.Difficulty);
+            var originalAgent = worker.UserAgent;
+            await fixture.DispatchRequest(new JsonRpcRequest(ZanoStratumMethods.Subscribe, Array.Empty<string>(), 4));
+            fixture.AssertError(4, StratumError.MinusOne, "invalid request");
+            await fixture.DispatchRequest(new JsonRpcRequest(ZanoStratumMethods.Subscribe, new[] { "other", "2" }, 5));
+            fixture.AssertError(5, StratumError.MinusOne, "protocol mismatch");
+            Assert.Equal(1, ((ZanoWorkerContext)worker).ProtocolVersion);
+            Assert.True(worker.IsAuthorized && worker.IsSubscribed);
+            Assert.Equal(originalAgent, worker.UserAgent);
+            await fixture.ZanoGetJob();
+            var poll = fixture.Messages.Single(m => m["id"]?.ToString() == "30")["result"];
+            Assert.NotEmpty(Assert.IsType<JArray>(poll));
+            var start = fixture.Messages.Count;
+            await fixture.Broadcast();
+            await fixture.Flush();
+            var push = Assert.Single(fixture.Messages.Skip(start).Where(m => (string)m["method"] != "test.assignment.fence"));
+            Assert.Null(push["method"]);
+            Assert.True(JToken.DeepEquals(poll, push["result"]));
+        }
+        else if(family == "Zano" && protocol == ZanoStratumMethods.Authorize)
+        {
+            foreach(var method in new[] { ZanoStratumMethods.SubmitLogin, ZanoStratumMethods.Login })
+            {
+                var id = method == ZanoStratumMethods.Login ? 5 : 4;
+                await fixture.DispatchRequest(new JsonRpcRequest(method, Array.Empty<string>(), id));
+                fixture.AssertError(id, StratumError.MinusOne, "protocol mismatch");
+            }
+            Assert.True(worker.IsAuthorized && worker.IsSubscribed);
+            Assert.Equal(2, ((ZanoWorkerContext)worker).ProtocolVersion);
         }
     }
 
@@ -961,9 +989,10 @@ public class PoolFamilyAssignmentTests : TestBase
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp()
         {
-            if(Block)
+            // Pause the selected operation, not unrelated consumers of the shared
+            // clock (for example admission while the idle sweep owns the gate).
+            if(Block && Entered.TrySetResult())
             {
-                Entered.TrySetResult();
                 if(!Release.Wait(Timeout))
                     throw new TimeoutException("Concrete pool idle calculation did not release");
             }
@@ -1349,7 +1378,7 @@ public class PoolFamilyAssignmentTests : TestBase
             Assert.Equal(message, response["error"]["message"].Value<string>());
         }
 
-        private async Task DispatchRequest(JsonRpcRequest request)
+        internal async Task DispatchRequest(JsonRpcRequest request)
         {
             requestHandled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             await client.GetStream().WriteAsync(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(request) + "\n"));

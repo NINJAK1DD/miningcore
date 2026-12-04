@@ -68,14 +68,16 @@ public class BeamPool : PoolBase
     {
         // Beam stratum API: https://github.com/BeamMW/beam/wiki/Beam-mining-protocol-API-(Stratum)
         var request = JsonConvert.DeserializeObject<BeamLoginRequest>(JsonConvert.SerializeObject(tsRequest.Value));
+        var staticDiff = GetStaticDiffFromPassparts(request.Password?.Split(PasswordControlVarsSeparator));
+        if(!await AdmitDifficultyRequestCoreAsync(connection, tsRequest.Value,
+            loginRequestsDifficulty: staticDiff.HasValue || WorkerContextBase.IsNicehashAgent(request.UserAgent)))
+            return;
         
         if(request.Login == null)
             throw new StratumException(StratumError.MinusOne, "Login failed: missing 'api_key'");
         
         var context = connection.ContextAs<BeamWorkerContext>();
         var workerValue = request?.Login;
-        var password = !string.IsNullOrEmpty(request?.Password) ? request.Password : null;
-        var passParts = password?.Split(PasswordControlVarsSeparator);
 
         // extract worker/miner
         var split = workerValue?.Split('.');
@@ -86,9 +88,6 @@ public class BeamPool : PoolBase
         if(await ValidateLoginAddressAsync(minerName, ct))
         {
             context.UserAgent = request.UserAgent;
-            // extract control vars from password
-            var staticDiff = GetStaticDiffFromPassparts(passParts);
-
             // Nicehash support
             var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
 
@@ -413,7 +412,8 @@ public class BeamPool : PoolBase
     protected override async Task OnRequestAsync(StratumConnection connection,
         Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
-        if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
+        // Login classifies the native envelope once, using the same fields as assignment.
+        if(tsRequest.Value.Method != BeamStratumMethods.Login && !await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
         var responseSequence = connection.ResponseSequence;

@@ -149,6 +149,11 @@ public class BitcoinPool : PoolBase
         var context = connection.ContextAs<BitcoinWorkerContext>();
         var userAgent = preparedSubscription.UserAgent;
 
+        // A recoverable login denial can precede this subscription. Do not commit
+        // or publish the revoked identity's eager password override as the baseline.
+        if(!context.IsAuthorized)
+            context.RestorePasswordBaseline();
+
         var nicehashDiff = preparedSubscription.NicehashDifficulty;
         if(nicehashDiff is { } preparedDifficulty)
         {

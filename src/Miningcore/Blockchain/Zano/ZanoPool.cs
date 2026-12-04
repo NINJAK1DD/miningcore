@@ -49,7 +49,7 @@ public class ZanoPool : PoolBase
 
     #region // Protocol V2 handlers - https://github.com/nicehash/Specifications/blob/master/EthereumStratum_NiceHash_v1.0.0.txt
 
-    private async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest)
+    private async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         var request = tsRequest.Value;
         var context = connection.ContextAs<ZanoWorkerContext>();
@@ -62,7 +62,16 @@ public class ZanoPool : PoolBase
         if(requestParams == null || requestParams.Length < 2 || requestParams.Any(string.IsNullOrEmpty))
             throw new StratumException(StratumError.MinusOne, "invalid request");
 
-        context.UserAgent = requestParams.FirstOrDefault()?.Trim();
+        if(context.ProtocolVersion == 1)
+            throw new StratumException(StratumError.MinusOne, "protocol mismatch");
+        await RunAssignmentAsync(connection, () => CommitSubscriptionAsync(connection, context, request, requestParams), ct);
+    }
+
+    private async Task CommitSubscriptionAsync(StratumConnection connection, ZanoWorkerContext context, JsonRpcRequest request, string[] requestParams)
+    {
+        if(!CanCompleteWorkerRequest(connection))
+            return;
+        var agent = context.IsSubscribed ? context.UserAgent : requestParams[0].Trim();
 
         var data = new object[]
         {
@@ -80,7 +89,7 @@ public class ZanoPool : PoolBase
         // in successful responses which is a violation of the JSON-RPC spec
         var response = new JsonRpcResponse<object[]>(data, request.Id);
 
-        if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+        if(WorkerContextBase.IsNicehashAgent(agent) || poolConfig.EnableAsicBoost == true)
         {
             response.Extra = new Dictionary<string, object>();
             response.Extra["error"] = null;
@@ -88,7 +97,8 @@ public class ZanoPool : PoolBase
 
         await connection.RespondAsync(response);
 
-        // setup worker context
+        context.UserAgent = agent;
+        context.ProtocolVersion = 2;
         context.IsSubscribed = true;
     }
 
@@ -869,6 +879,7 @@ public class ZanoPool : PoolBase
         var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
         var context = connection.ContextAs<ZanoWorkerContext>();
+        var loginAttempt = false;
 
         try
         {
@@ -876,14 +887,12 @@ public class ZanoPool : PoolBase
             {
                 // V2/Nicehash Stratum Methods
                 case ZanoStratumMethods.Subscribe:
-                    context.ProtocolVersion = 2;    // lock in protocol version
-
-                    await OnSubscribeAsync(connection, tsRequest);
+                    await OnSubscribeAsync(connection, tsRequest, ct);
                     break;
 
                 case ZanoStratumMethods.Authorize:
                     EnsureProtocolVersion(context, 2);
-
+                    loginAttempt = true;
                     await OnAuthorizeAsync(connection, tsRequest, ct);
                     break;
 
@@ -913,10 +922,16 @@ public class ZanoPool : PoolBase
                     break;
 
                 case ZanoStratumMethods.Login:
+                    if(context.ProtocolVersion == 2)
+                        throw new StratumException(StratumError.MinusOne, "protocol mismatch");
+                    loginAttempt = true;
                     await OnLoginAsync(connection, tsRequest, ct);
                     break;
 
                 case ZanoStratumMethods.SubmitLogin:
+                    if(context.ProtocolVersion == 2)
+                        throw new StratumException(StratumError.MinusOne, "protocol mismatch");
+                    loginAttempt = true;
                     await OnSubmitLoginAsync(connection, tsRequest, ct);
                     break;
 
@@ -987,7 +1002,7 @@ public class ZanoPool : PoolBase
         catch(StratumException ex)
         {
             await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex,
-                revokeAuthorization: request.Method is ZanoStratumMethods.Login or ZanoStratumMethods.SubmitLogin or ZanoStratumMethods.Authorize, ct: ct);
+                revokeAuthorization: loginAttempt, ct: ct);
         }
     }
 

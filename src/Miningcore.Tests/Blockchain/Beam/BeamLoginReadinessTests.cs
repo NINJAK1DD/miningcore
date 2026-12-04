@@ -42,6 +42,36 @@ public class BeamLoginReadinessTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private const string Prefix = "1234";
 
+    [Theory]
+    [InlineData("d=64", "miner")]
+    [InlineData("x", "NiceHash/1.0")]
+    public async Task LoginAdmissionUsesNativePasswordAndAgent(string password, string agent)
+    {
+        using var f = new Fixture();
+        for(var i = 0; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
+            f.Worker.DifficultyRequests.TryAcquire();
+        Task Request(string pass, string ua, string nestedPass, string nestedAgent) =>
+            f.Pool.WireRequest(f.Connection, new JsonRpcRequest(BeamStratumMethods.Login,
+                new JObject { ["pass"] = nestedPass, ["agent"] = nestedAgent }, "login")
+                { Extra = new Dictionary<string, object> { ["api_key"] = "test-miner.rig", ["pass"] = pass, ["agent"] = ua } }, default);
+        await Request(password, agent, "x", "ordinary").WaitAsync(Timeout);
+        var refusal = f.Read<JsonRpcResponse>();
+        Assert.Equal("Too many difficulty requests; retry later", refusal.Error.Message);
+        Assert.False(f.Pool.Validating.Task.IsCompleted);
+        Assert.Equal(0, f.Pool.ProviderLookups);
+        Assert.False(f.Worker.IsAuthorized);
+        Assert.Null(f.Worker.UserAgent);
+        Assert.Equal(1d, f.Worker.Difficulty);
+        Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+
+        f.Pool.Validated.SetResult(true);
+        await Request("x", "ordinary", "d=64", "NiceHash/1.0").WaitAsync(Timeout);
+        Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
+        f.AssertJob("1", 1);
+        Assert.Equal("ordinary", f.Worker.UserAgent);
+        Assert.Equal(1d, f.Worker.Difficulty);
+    }
+
     [Fact]
     public async Task FirstLogin_BroadcastAfterSnapshotQueuesNewTemplateBehindFirstJob()
     {
@@ -526,6 +556,13 @@ public class BeamLoginReadinessTests
         }
 
         internal TaskCompletionSource Validating { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int ProviderLookups { get; private set; }
+        protected override Task<double?> GetNicehashStaticMinDiff(WorkerContextBase context, string coinName,
+            string algorithm, CancellationToken ct)
+        {
+            ProviderLookups++;
+            return base.GetNicehashStaticMinDiff(context, coinName, algorithm, ct);
+        }
         internal TaskCompletionSource<bool> Validated { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal override Task<bool> ValidateLoginAddressAsync(string address, CancellationToken ct)
         {

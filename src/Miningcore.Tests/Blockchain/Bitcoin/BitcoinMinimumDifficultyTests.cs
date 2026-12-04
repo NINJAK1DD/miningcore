@@ -891,6 +891,36 @@ public class BitcoinMinimumDifficultyTests : TestBase
     }
 
     [Fact]
+    public async Task DeniedDirectLoginBeforeSubscribe_FirstJobUsesRestoredPolicyAndNewDestination()
+    {
+        var (config, manager, clock, bus) = Fixture(false, direct: true);
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
+            canonical: true, difficulty: 8, varDiff: new VarDiffConfig { MinDiff = 1, TargetTime = 10, RetargetTime = 30 },
+            cluster: new ClusterConfig { Banning = new ClusterBanningConfig { BanOnLoginFailure = false } });
+        var worker = wire.Connection.ContextAs<BitcoinWorkerContext>();
+        var varDiff = worker.VarDiff;
+        var first = new KeyId(new byte[20]).GetAddress(Network.RegTest).ToString();
+        var second = new KeyId(Enumerable.Repeat((byte) 1, 20).ToArray()).GetAddress(Network.RegTest).ToString();
+        Assert.True((await wire.RequestAsync("mining.authorize", first + ".old", "d=64"))["result"].Value<bool>());
+        Assert.Equal(64d, (await wire.ReadAsync())["params"][0].Value<double>());
+        var denied = await wire.RequestAsync("mining.authorize", "invalid-address.old", "x");
+        Assert.Equal("Authorization failed", (string)denied["error"]["message"]);
+        Assert.False(worker.IsAuthorized);
+        Assert.NotNull((await wire.RequestAsync("mining.subscribe", "regular"))["result"]);
+        Assert.Equal(8d, (await wire.ReadAsync())["params"][0].Value<double>());
+        Assert.Equal(0, wire.JobsCreated);
+        Assert.True((await wire.RequestAsync("mining.authorize", second + ".new", "x"))["result"].Value<bool>());
+        var notice = await wire.ReadAsync();
+        Assert.Equal("mining.notify", (string)notice["method"]);
+        var job = worker.GetJob((string)notice["params"][0]);
+        Assert.Equal(second, job.DirectPayoutAddress);
+        Assert.NotNull(varDiff);
+        Assert.Same(varDiff, worker.VarDiff);
+        worker.SetDifficulty(128);
+        Assert.Equal(8d, worker.ValidateShareDifficulty(8, false, job));
+    }
+
+    [Fact]
     public async Task NewerDeviceNegotiationSupersedesPasswordBeforeNicehashSubscription()
     {
         var (config, manager, clock, bus) = Fixture(false);

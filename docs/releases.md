@@ -26,6 +26,9 @@ If the override registers its own non-direct work, use the worker context's
 the incoming flag alone does not detect a change of tip. For direct-SOLO work,
 keep the base implementation's payout-generation checks.
 This is a source change for custom pool developers, not a configuration change.
+Custom pools that referenced the protected `PoolBase.regexStaticDiff` field should
+use `GetStaticDiffFromPassparts(password?.Split(PasswordControlVarsSeparator))`
+instead. The regex is now private; override the parser if the protocol needs a different grammar.
 
 ## Unreleased (after v0.4.0-rc.3): Miner targets and first work
 
@@ -55,7 +58,11 @@ This also applies when the old hint had already set the live difficulty or disab
 VarDiff: a new identity starts from the port or negotiated device policy.
 For password difficulty use a complete semicolon-separated field such as `x;d=64`.
 Embedded matches such as `password=64` no longer select or consume a difficulty
-change. Zano's V1 login uses the same connection allowance for difficulty hints.
+change. Commas are not control-field separators: replace `c=LTC,d=8` with
+`c=LTC;d=8` or the port's normal difficulty policy applies. The documented
+`d=65536;doge=…` merged-mining password still works.
+Zano's V1 login uses the same connection allowance for difficulty hints. Reconnect
+to change protocol versions; a rejected subscription does not interrupt V1 work.
 Equihash sends an accepted target change to an active miner immediately before
 replacement work at that target, without waiting for a daemon template refresh.
 Repeating the same target still sets the device floor and sends `mining.set_target`;
