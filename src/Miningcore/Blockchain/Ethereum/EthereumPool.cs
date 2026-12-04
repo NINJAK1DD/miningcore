@@ -41,6 +41,10 @@ public class EthereumPool : PoolBase
     private EthereumJobManager manager;
     private EthereumCoinTemplate coin;
     private EthereumPoolConfigExtra extraPoolConfig;
+    private string v1LoginMethod;
+
+    protected override bool IsDifficultyLogin(string method) =>
+        base.IsDifficultyLogin(method) || method != null && method == v1LoginMethod;
 
     #region // Protocol V2 handlers - https://github.com/nicehash/Specifications/blob/master/EthereumStratum_NiceHash_v1.0.0.txt
 
@@ -68,9 +72,11 @@ public class EthereumPool : PoolBase
     {
         if(!CanCompleteWorkerRequest(connection))
             return;
-        manager.PrepareWorker(connection);
-
-        context.UserAgent = agent.Trim();
+        if(!context.IsSubscribed)
+        {
+            manager.PrepareWorker(connection);
+            context.UserAgent = agent.Trim();
+        }
 
         var data = new object[]
         {
@@ -412,6 +418,7 @@ public class EthereumPool : PoolBase
     public override void Configure(PoolConfig pc, ClusterConfig cc)
     {
         coin = pc.Template.As<EthereumCoinTemplate>();
+        v1LoginMethod = coin.RpcMethodPrefix + EthereumStratumMethods.SubmitLogin;
         extraPoolConfig = pc.Extra.SafeExtensionDataAs<EthereumPoolConfigExtra>();
 
         base.Configure(pc, cc);
@@ -501,9 +508,9 @@ public class EthereumPool : PoolBase
     {
         var request = tsRequest.Value;
         var prefix = coin?.RpcMethodPrefix ?? string.Empty;
-        if(extraPoolConfig?.EnableEthashStratumV1 != true && request.Method?.StartsWith(prefix, StringComparison.Ordinal) == true &&
-            request.Method.AsSpan(prefix.Length) is EthereumStratumMethods.SubmitLogin or EthereumStratumMethods.GetWork or
-                EthereumStratumMethods.SubmitWork or EthereumStratumMethods.SubmitHashrate)
+        if(extraPoolConfig?.EnableEthashStratumV1 != true && (request.Method == v1LoginMethod ||
+            request.Method?.StartsWith(prefix, StringComparison.Ordinal) == true &&
+            request.Method.AsSpan(prefix.Length) is EthereumStratumMethods.GetWork or EthereumStratumMethods.SubmitWork))
         {
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Info, "EthereumPool.OnRequestAsync");
             await connection.RespondErrorAsync(StratumError.Other, $"Unsupported request {request.Method}", request.Id);
@@ -563,7 +570,7 @@ public class EthereumPool : PoolBase
                 // https://eips.ethereum.org/EIPS/eip-1571
                 // https://github.com/AndreaLanfranchi/EthereumStratum-2.0.0/issues/10#issuecomment-595053258
                 // Based on that critical fact, mining pool should be cautious of the risks of using a such deprecated and broken stratum protocol. Used it at your own risks.
-                case var _ when request.Method == coin.RpcMethodPrefix + EthereumStratumMethods.SubmitLogin:
+                case var _ when request.Method == v1LoginMethod:
                     if(context.ProtocolVersion == 2)
                         throw new StratumException(StratumError.MinusOne, "protocol mismatch");
                     loginAttempt = true;

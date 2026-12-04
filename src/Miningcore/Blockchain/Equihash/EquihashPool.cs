@@ -349,7 +349,7 @@ public class EquihashPool : PoolBase
     }
 
     private async Task PublishJobAsync(StratumConnection connection, bool cleanJob, bool announceTarget = false,
-        bool onlyIfDifficultyChanged = false)
+        bool onlyIfDifficultyChanged = false, bool skipRepeatWork = false)
     {
         var context = connection.ContextAs<EquihashWorkerContext>();
         var source = manager.GetJobForStratum();
@@ -372,11 +372,13 @@ public class EquihashPool : PoolBase
         }
         if(changed || announceTarget)
             await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
-        var previous = context.LastPublishedTemplate;
+        var previous = context.LastPublishedJob;
+        if(skipRepeatWork && ReferenceEquals(previous, job))
+            return; // The requested target was acknowledged; this exact job is still usable.
         cleanJob |= previous == null || source.BlockTemplate?.PreviousBlockhash != previous.BlockTemplate?.PreviousBlockhash ||
             source.BlockTemplate?.Height > previous.BlockTemplate?.Height;
         await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, job.GetJobParams(cleanJob));
-        context.LastPublishedTemplate = source;
+        context.LastPublishedJob = job;
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -490,7 +492,7 @@ public class EquihashPool : PoolBase
                         context.EnqueueNewDifficulty(newDiff, DifficultyOrigin.Device);
                         // ZIP 301: set_target takes effect on the next job, not on outstanding work.
                         if(context.IsAuthorized && context.IsSubscribed)
-                            await PublishJobAsync(connection, cleanJob: false, announceTarget: true);
+                            await PublishJobAsync(connection, cleanJob: false, announceTarget: true, skipRepeatWork: true);
                         else
                         {
                             context.ApplyPendingDifficulty();

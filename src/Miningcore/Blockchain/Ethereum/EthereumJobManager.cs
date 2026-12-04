@@ -383,7 +383,8 @@ public class EthereumJobManager : JobManagerBase<EthereumJob>
     public void PrepareWorker(StratumConnection client)
     {
         var context = client.ContextAs<EthereumWorkerContext>();
-        context.ExtraNonce1 = extraNonceProvider.Next();
+        // A live job can still be submitted after a subscription retry or V1 re-login.
+        context.ExtraNonce1 ??= extraNonceProvider.Next();
     }
 
     public async Task<Share> SubmitShareV1Async(StratumConnection worker, string[] request, string workerName, CancellationToken ct)

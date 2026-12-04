@@ -380,6 +380,8 @@ public abstract class PoolBase : StratumServer,
     protected Task<bool> AdmitDifficultyRequestAsync(StratumConnection connection, Miningcore.JsonRpc.JsonRpcRequest request) =>
         AdmitDifficultyRequestCoreAsync(connection, request);
 
+    protected virtual bool IsDifficultyLogin(string method) => method is "mining.authorize" or "login";
+
     protected async Task<bool> AdmitDifficultyRequestCoreAsync(StratumConnection connection, Miningcore.JsonRpc.JsonRpcRequest request,
         bool? configureRequestsMinimum = null)
     {
@@ -389,12 +391,13 @@ public abstract class PoolBase : StratumServer,
             return false;
         var suggestion = request.Method is Blockchain.Bitcoin.BitcoinStratumMethods.SuggestDifficulty or
             Blockchain.Equihash.EquihashStratumMethods.SuggestTarget;
-        if(!suggestion && request.Method is not ("mining.authorize" or "login" or "eth_submitLogin" or "mining.configure"))
+        var login = IsDifficultyLogin(request.Method);
+        if(!suggestion && !login && request.Method != "mining.configure")
             return true;
         var controlled = suggestion;
         var parameters = suggestion || request.Params == null || configureRequestsMinimum.HasValue ? null :
             request.Params as Newtonsoft.Json.Linq.JToken ?? Newtonsoft.Json.Linq.JToken.FromObject(request.Params);
-        if(request.Method is "mining.authorize" or "login" or "eth_submitLogin")
+        if(login)
         {
             // Authorization itself is not a difficulty producer. Inspect only
             // protocol hint fields, including Beam's top-level login fields.

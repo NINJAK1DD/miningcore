@@ -26,8 +26,8 @@ public class EquihashWorkerContext : WorkerContextBase
     // when authorization precedes the subscription that supplies the extranonce.
     internal bool AnnounceStaticDifficulty { get; set; }
 
-    // Source of the last queued mining.notify, owned by the assignment gate.
-    internal EquihashJob LastPublishedTemplate { get; set; }
+    // The per-assignment job actually queued, not just its template. Owned by the assignment gate.
+    internal EquihashJob LastPublishedJob { get; set; }
 
     /// <summary>
     /// Current N job(s) assigned to this worker

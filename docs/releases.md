@@ -53,8 +53,15 @@ the old hint; retrying the same identity preserves it. A newer device difficulty
 supersedes an older password hint when subscription negotiates a provider minimum.
 Equihash sends an accepted target change to an active miner immediately before
 replacement work at that target, without waiting for a daemon template refresh.
+Repeating the same target still sets the device floor and sends `mining.set_target`;
+it does not resend an already issued job unless the template or assignment changed.
 Ethash V1 login and work require `enableEthashStratumV1`; reconnect to change
 protocol versions rather than switching an established connection in place.
+Ethash V2 subscription retries return the original subscription and keep the original
+agent and extranonce, so outstanding work remains valid. V1 re-logins also keep the
+connection's extranonce. On both Ethereum and Cortex, a V1 password difficulty hint
+uses the connection's difficulty-request allowance; an ordinary login does not.
+Hashrate reports are acknowledged without issuing work, even when V1 is disabled.
 Beam sends unsigned packed difficulty; its minimum is 1. Check Beam port and
 VarDiff bounds before upgrading, especially if you configured values below 1.
 If the Beam port starts below its VarDiff minimum, the first job uses at least

@@ -334,7 +334,7 @@ public class PoolFamilyAssignmentTests : TestBase
     [InlineData("login", "nicehash-top-level")]
     public async Task SharedAdmissionChargesOnlyDifficultyHintsAcrossLoginShapes(string method, string shape)
     {
-        await using var fixture = await Fixture.Create(this, "Bitcoin");
+        await using var fixture = await Fixture.Create(this, method == "eth_submitLogin" ? "Ethereum" : "Bitcoin");
         var admission = typeof(PoolBase).GetMethod("AdmitDifficultyRequestAsync", BindingFlags.Instance | BindingFlags.NonPublic);
         Task<bool> Admit(bool hint)
         {
@@ -399,9 +399,9 @@ public class PoolFamilyAssignmentTests : TestBase
         Assert.NotNull(first);
         var initial = worker.Difficulty;
         var start = fixture.Messages.Count;
-        // Same template throughout: a suggestion must give the miner usable replacement work.
+        // A changed target needs replacement work even on the same template.
         var budget = worker.DifficultyRequests;
-        for(var i = 1; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
+        for(var i = 3; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
             Assert.Equal(Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Admission.Allowed, budget.TryAcquire());
         await fixture.DeviceRequest(55, 10);
         Assert.Equal(55d, worker.Difficulty);
@@ -412,6 +412,22 @@ public class PoolFamilyAssignmentTests : TestBase
         Assert.NotEqual(firstId, nextId);
         var replacement = worker.GetJob(nextId);
         Assert.NotNull(replacement);
+        start = fixture.Messages.Count;
+        await fixture.DeviceRequest(55, 12);
+        var repeat = Assert.Single(fixture.Messages.Skip(start).Where(m => (string)m["method"] != "test.assignment.fence"));
+        Assert.True(JToken.DeepEquals(pair[0], repeat));
+        Assert.Equal(55d, worker.ExplicitDifficultyFloor);
+        Assert.Same(replacement, worker.GetJob(nextId));
+
+        fixture.AdvanceEquihashTemplate();
+        start = fixture.Messages.Count;
+        await fixture.DeviceRequest(55, 13);
+        var fresh = fixture.Messages.Skip(start).Where(m => (string)m["method"] != "test.assignment.fence").ToArray();
+        Assert.Equal(new[] { EquihashStratumMethods.SetTarget, BitcoinStratumMethods.MiningNotify }, fresh.Select(m => (string)m["method"]));
+        Assert.True(JToken.DeepEquals(pair[0], fresh[0]));
+        var freshId = fresh[1]["params"][0].Value<string>();
+        Assert.NotEqual(nextId, freshId);
+        Assert.NotNull(worker.GetJob(freshId));
         var before = fixture.Messages.Count;
 
         await worker.AssignmentGate.WaitAsync();
@@ -1179,6 +1195,14 @@ public class PoolFamilyAssignmentTests : TestBase
         }
 
         internal void RemoveTemplateForFault() => SetField(manager, "currentJob", null);
+        internal void AdvanceEquihashTemplate()
+        {
+            var (_, wire, _, next) = JobNotificationSnapshotTests.CreateArrayJob("equihash");
+            SetProperty(next, "JobId", "next");
+            wire[0] = "next";
+            NonBitcoinCandidateCreditTests.ConfigurePolicy(next);
+            SetField(manager, "currentJob", next);
+        }
         internal void SuspendXelisWork()
         {
             XelisEpoch().Retire();

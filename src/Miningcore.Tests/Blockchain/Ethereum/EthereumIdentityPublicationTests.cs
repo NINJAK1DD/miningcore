@@ -13,6 +13,7 @@ using Microsoft.IO;
 using Miningcore.Blockchain;
 using Miningcore.Blockchain.Ethereum;
 using Miningcore.Configuration;
+using Miningcore.Crypto.Hashing.Ethash;
 using Miningcore.JsonRpc;
 using Miningcore.Messaging;
 using Miningcore.Mining;
@@ -46,7 +47,7 @@ public class EthereumIdentityPublicationTests
         for(var i = 0; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
             budget.TryAcquire();
         foreach(var suffix in new[] { EthereumStratumMethods.SubmitLogin, EthereumStratumMethods.GetWork,
-                    EthereumStratumMethods.SubmitWork, EthereumStratumMethods.SubmitHashrate })
+                    EthereumStratumMethods.SubmitWork })
         {
             var method = prefix + suffix;
             await pool.Request(connection, new Timestamped<JsonRpcRequest>(
@@ -64,6 +65,106 @@ public class EthereumIdentityPublicationTests
         Assert.Empty(worker.validJobs);
         Assert.False(connection.TryReceiveQueuedMessage(out _));
         Assert.False(connection.IsDisconnectRequested);
+    }
+
+    [Theory]
+    [InlineData("eth")]
+    [InlineData("ctxc")]
+    public async Task V2RetryPreservesIssuedNonceAndHashrateAcknowledgement(string prefix)
+    {
+        var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
+        using var ctx = CreateContainer();
+        var (pool, jobs, connection, worker) = CreateSession(ctx, Substitute.For<IMessageBus>(), clock, prefix, enableV1: false);
+        var cache = new NonceProbe();
+        var ethash = Substitute.For<IEthashLight>();
+        ethash.GetCacheAsync(Arg.Any<ILogger>(), Arg.Any<ulong>(), Arg.Any<CancellationToken>()).Returns(cache);
+        jobs.Current = new EthereumJob("work", new EthereumBlockTemplate { Header = "0x" + new string('1', 64),
+            Seed = "0x" + new string('2', 64), Target = new string('0', 63) + "1", Height = 1 },
+            LogManager.GetCurrentClassLogger(), ethash);
+        Task Request(string method, int id, params string[] args) => pool.Request(connection,
+            new Timestamped<JsonRpcRequest>(new JsonRpcRequest(method, args, id), clock.Now));
+        T Read<T>()
+        {
+            Assert.True(connection.TryReceiveQueuedMessage(out var item));
+            return Assert.IsType<T>(item);
+        }
+
+        await Request(EthereumStratumMethods.Subscribe, 1, "original-agent", EthereumConstants.EthereumStratumVersion);
+        var original = Read<JsonRpcResponse<object[]>>();
+        Assert.Equal("1234", original.ResultAs<object[]>()[1]);
+        await Request(EthereumStratumMethods.Authorize, 2, "0x" + new string('a', 40) + ".rig");
+        Assert.True(Assert.IsType<bool>(Read<JsonRpcResponse<object>>().Result));
+        Assert.Equal(EthereumStratumMethods.SetDifficulty, Read<JsonRpcRequest<object[]>>().Method);
+        var work = Read<JsonRpcRequest<object[]>>();
+        Assert.Equal(EthereumStratumMethods.MiningNotify, work.Method);
+        var jobId = Assert.IsType<string>(work.ParamsAs<object[]>()[0]);
+        var issued = worker.GetJob(jobId);
+        Assert.NotNull(issued);
+        await Request(EthereumStratumMethods.Subscribe, 3, "NiceHash/retry", EthereumConstants.EthereumStratumVersion);
+        var retry = Read<JsonRpcResponse<object[]>>();
+        Assert.Equal(3, retry.Id);
+        Assert.True(JToken.DeepEquals(JToken.FromObject(original.Result), JToken.FromObject(retry.Result)));
+        await Request(prefix + EthereumStratumMethods.SubmitHashrate, 4, "0x1");
+        var ack = Read<JsonRpcResponse<object>>();
+        Assert.Equal(4, ack.Id);
+        Assert.True(Assert.IsType<bool>(ack.Result));
+        Assert.False(connection.TryReceiveQueuedMessage(out _));
+        Assert.True(worker.IsSubscribed && worker.IsAuthorized);
+        Assert.Equal(2, worker.ProtocolVersion);
+        Assert.Same(issued, Assert.Single(worker.validJobs));
+        var share = await jobs.SubmitShareV2Async(connection, new[] { "rig", jobId, "000000000001" }, default);
+        Assert.Equal(0x1234000000000001UL, cache.Nonce);
+        Assert.Equal("original-agent", share.UserAgent);
+        Assert.False(share.IsBlockCandidate);
+        Assert.Equal(EthereumConstants.Pow2x32, share.Difficulty);
+    }
+
+    private sealed class NonceProbe : IEthashCache
+    {
+        public ulong? Nonce { get; private set; }
+        public bool Compute(ILogger logger, byte[] header, ulong nonce, out byte[] mix, out byte[] result)
+        {
+            Nonce = nonce;
+            mix = new byte[32];
+            result = new byte[32];
+            result[^1] = 2; // Valid at issued difficulty, above the candidate target of one.
+            return true;
+        }
+        public void Dispose() { }
+    }
+
+    [Theory]
+    [InlineData("eth")]
+    [InlineData("ctxc")]
+    public async Task V1LoginBudgetRefusesHintButAllowsOrdinaryRelogin(string prefix)
+    {
+        var clock = new MockMasterClock { CurrentTime = DateTime.UnixEpoch };
+        using var ctx = CreateContainer();
+        var (pool, _, connection, worker) = CreateSession(ctx, Substitute.For<IMessageBus>(), clock, prefix);
+        Task Login(int id, char address, string password) => pool.Request(connection, new Timestamped<JsonRpcRequest>(
+            new JsonRpcRequest(prefix + EthereumStratumMethods.SubmitLogin, new[] { "0x" + new string(address, 40) + ".rig", password }, id), clock.Now));
+        await Login(1, 'a', "x");
+        Assert.True(connection.TryReceiveQueuedMessage(out var first));
+        Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(first).Result));
+        var difficulty = worker.Difficulty;
+        for(var i = 0; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
+            worker.DifficultyRequests.TryAcquire();
+        await Login(2, 'b', "d=64");
+        Assert.True(connection.TryReceiveQueuedMessage(out var rejected));
+        var error = Assert.IsType<JsonRpcResponse>(rejected);
+        Assert.Equal(2, error.Id);
+        Assert.Equal("Too many difficulty requests; retry later", error.Error.Message);
+        Assert.Equal("0x" + new string('a', 40), worker.Miner);
+        Assert.Equal(difficulty, worker.Difficulty);
+        Assert.False(worker.HasPendingDifficulty);
+        Assert.True(worker.IsAuthorized);
+        await Login(3, 'b', "x");
+        Assert.True(connection.TryReceiveQueuedMessage(out var allowed));
+        Assert.True(Assert.IsType<bool>(Assert.IsType<JsonRpcResponse<object>>(allowed).Result));
+        Assert.Equal("0x" + new string('b', 40), worker.Miner);
+        Assert.Equal("1234", worker.ExtraNonce1);
+        Assert.Empty(worker.validJobs);
+        Assert.False(connection.TryReceiveQueuedMessage(out _));
     }
 
     [Theory]
@@ -437,7 +538,7 @@ public class EthereumIdentityPublicationTests
     {
         var streams = new RecyclableMemoryStreamManager();
         var nonce = Substitute.For<IExtraNonceProvider>();
-        nonce.Next().Returns("1234");
+        nonce.Next().Returns("1234", "abcd");
         var jobs = new TestManager(ctx, bus, clock, nonce);
         var pool = new TestPool(ctx, bus, clock, streams);
         typeof(EthereumPool).GetField("manager", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(pool, jobs);
@@ -488,6 +589,8 @@ public class EthereumIdentityPublicationTests
         public TestManager(IComponentContext ctx, IMessageBus bus, IMasterClock clock, IExtraNonceProvider nonce)
             : base(ctx, clock, bus, nonce)
         {
+            poolConfig = new PoolConfig { Id = "ethereum-identity" };
+            clusterConfig = new ClusterConfig { ClusterName = "lab" };
             currentJob = new EthereumJob("1", new EthereumBlockTemplate { Header = "0x" + new string('1', 64),
                 Seed = "0x" + new string('2', 64), Target = new string('1', 64), Height = 1 },
                 LogManager.GetCurrentClassLogger(), null);
