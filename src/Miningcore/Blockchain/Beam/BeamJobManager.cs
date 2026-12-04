@@ -47,7 +47,9 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         this.extraNonceProvider = extraNonceProvider;
         proofHistory = new BeamProofHistory(historyCapacity, height =>
             logger.Warn(() => $"Beam ordinary share history approaching capacity at height {height}; check pool difficulty and share rate. Network candidates remain eligible."),
-            height => logger.Warn(() => $"Beam worker prefix reached its ordinary share allowance at height {height}; check worker difficulty. Network candidates remain eligible."));
+            height => logger.Warn(() => $"Beam worker prefix reached its ordinary share allowance at height {height}; check worker difficulty. Network candidates remain eligible."),
+            archivePressure: () => logger.Warn("Beam retired-input archive at or approaching capacity; verify explorer progress and template churn."),
+            candidatePressure: height => logger.Warn(() => $"Beam candidate overflow capacity reached at height {height}; further overflow candidates are suspended for this height."));
     }
 
     private DaemonEndpointConfig[] daemonEndpoints;
@@ -258,7 +260,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
 
         catch(BeamArchiveFullException)
         {
-            logger.Error("Beam replay archive is full; verify the daemon and explorer agree on fresh work before restarting the pool.");
+            logger.Warn("Beam replay archive is full inside the protected window; retrying as the explorer advances.");
             work.Session.Dispose();
         }
         catch(RetiredBeamPuzzleException)
@@ -301,6 +303,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         lock(workGate)
         {
             explorerTip = confirmedTip; // A subsequent independent observation can establish a rollback.
+            proofHistory.ObserveExplorerTip(confirmedTip);
             foreach(var h in issuedHeights.Keys.Where(h => h <= confirmedTip).ToArray())
             {
                 issuedHeights[h].Retire();
@@ -324,13 +327,20 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         logger.Warn("Beam upstream work was overtaken by the explorer tip; waiting for a fresh template.");
     }
 
-    private async Task UpdateNetworkStatsAsync(CancellationToken ct)
+    internal async Task UpdateNetworkStatsAsync(CancellationToken ct)
     {
         try
         {
             var observed = UsableJob;
             var latestBlock = await explorerRestClient.Get<GetStatusResponse>(BeamExplorerCommands.GetStatus, ct);
             RetireStaleWork(observed, latestBlock.Height);
+            BlockchainStats.BlockHeight = latestBlock.Height;
+            BlockchainStats.ConnectedPeers = latestBlock.PeersCount;
+            if(latestBlock.Height == 0)
+            {
+                BlockchainStats.NetworkHashrate = 0;
+                return; // No previous block from which to estimate a rate.
+            }
             if(walletRpc == null) return;
             
             var latestBlockHeaderRequest = new GetBlockHeaderRequest
@@ -341,13 +351,11 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             var responseWalletRpc = await walletRpc.ExecuteAsync<GetBlockHeaderResponse>(logger, BeamWalletCommands.GetBlockHeaders, ct, latestBlockHeaderRequest);
 
             // extract results
-            var peerCount = latestBlock.PeersCount;
-
             var latestBlockHeight = latestBlock.Height;
             var latestBlockTimestamp = latestBlock.Timestamp;
             var latestBlockDifficulty = responseWalletRpc.Response.Difficulty;
 
-            var sampleSize = (ulong) 300;
+            var sampleSize = Math.Min(300UL, latestBlockHeight);
             var sampleBlockNumber = latestBlockHeight - sampleSize;
             
             var sampleBlockHeaderRequest = new GetBlockHeaderRequest
@@ -361,9 +369,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             var blockTime = (double) (latestBlockTimestamp - sampleBlockTimestamp) / sampleSize;
             var networkHashrate = latestBlockDifficulty / blockTime;
             
-            BlockchainStats.BlockHeight = latestBlockHeight;
             BlockchainStats.NetworkHashrate = blockTime > 0 ? networkHashrate : 0;
-            BlockchainStats.ConnectedPeers = peerCount;
         }
 
         catch(Exception ex)
@@ -482,7 +488,10 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         ConfigureDaemons();
     }
 
-    public async Task<bool> ValidateAddressAsync(string address, CancellationToken ct)
+    public async Task<bool> ValidateAddressAsync(string address, CancellationToken ct) =>
+        await CheckLoginAddressAsync(address, ct) == true;
+
+    internal async Task<bool?> CheckLoginAddressAsync(string address, CancellationToken ct)
     {
         if(string.IsNullOrEmpty(address))
             return false;
@@ -498,7 +507,10 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         // Beam wallets come with a lot of flavors
         // I tried to enable payments for most of them but there could be some margin for errors
         // https://github.com/BeamMW/beam/wiki/Beam-wallet-protocol-API-v7.1#create_address
-        if (responseWalletRpc.Error != null || responseWalletRpc.Response?.IsValid != true)
+        ct.ThrowIfCancellationRequested();
+        if(responseWalletRpc.Error != null || responseWalletRpc.Response == null)
+            return null;
+        if(!responseWalletRpc.Response.IsValid)
             return false;
         
         if (string.Equals(responseWalletRpc.Response.Type, "max_privacy", StringComparison.OrdinalIgnoreCase))
@@ -550,12 +562,21 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
 
         // Only the pool supplies a trusted receipt time. Retirement cannot take
         // credit away from an already received proof; later arrivals are stale.
-        if(job.DaemonSession?.Admits(context.TransportShareReceipt) == false ||
-            job.Admission?.Admits(context.TransportShareReceipt) == false)
+        if(job.DaemonSession?.Admits(context.TransportShareReceipt) == false)
+            return (new Share {}, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
+
+        var candidatesOnly = job.Admission?.Admits(context.TransportShareReceipt) == false;
+        bool CanRaceTip()
+        {
+            lock(workGate)
+                return job.BlockTemplate.Height == explorerTip && job.DaemonSession is { IsClosed: false } issuing &&
+                    ReferenceEquals(waitingForFreshWork, issuing);
+        }
+        if(candidatesOnly && !CanRaceTip())
             return (new Share {}, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
 
         // validate & process
-        var (share, blockHex, stratumError) = job.ProcessShare(worker, nonce, solution);
+        var (share, blockHex, stratumError) = job.ProcessShare(worker, nonce, solution, candidatesOnly);
         
         if (stratumError != BeamConstants.BeamRpcShareAccepted)
             return (share, stratumError, StratumError.Other);
@@ -572,7 +593,13 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
 
         // if block candidate, submit & check if accepted by network
         if(share.IsBlockCandidate)
+        {
+            if(candidatesOnly && !CanRaceTip())
+                return (new Share {}, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
             await SubmitCandidateAsync(job, share, nonce, solution);
+            if(candidatesOnly && !share.IsBlockCandidate)
+                return (new Share {}, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
+        }
 
         return (share, stratumError, StratumError.Other);
     }

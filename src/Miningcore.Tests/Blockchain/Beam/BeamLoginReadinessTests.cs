@@ -330,13 +330,14 @@ public class BeamLoginReadinessTests
         Assert.Equal(1d, rejected.share.Difficulty); // candidate cap remains in force
         foreach(var sample in new[] { 0, 1, 2 })
             Assert.Equal(BeamConstants.BeamRpcDuplicateShare, (await Submit(fresh.Id, sample)).stratumError);
+        f.Manager.RetireStaleWork(template, 777777);
+        Assert.Null(f.Manager.GetJobForStratum());
+        Assert.Equal(BeamConstants.BeamRpcExpired, (await Submit(ordinary.Id, 3)).stratumError);
         var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        async Task<Share> Race(int i)
+        async Task<(Share share, short stratumError, StratumError rejection)> Race(int i)
         {
             await start.Task;
-            var result = await Submit(fresh.Id, i);
-            Assert.Equal(BeamConstants.BeamRpcShareAccepted, result.stratumError);
-            return result.share;
+            return await Submit(fresh.Id, i);
         }
         var race = new[]{ Race(3), Race(4) };
         start.SetResult();
@@ -345,9 +346,11 @@ public class BeamLoginReadinessTests
         {
             var frame = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
             Assert.True(outputs.Add((string)frame["output"]));
-            await Send(new { method = "result", id = "issuing", code = 1 });
+            await Send(new { method = "result", id = "issuing", code = i + 1 });
         }
-        Assert.All(await Task.WhenAll(race), s => Assert.True(s.IsBlockCandidate));
+        var outcomes = await Task.WhenAll(race);
+        Assert.True(Assert.Single(outcomes, x => x.stratumError == BeamConstants.BeamRpcShareAccepted).share.IsBlockCandidate);
+        Assert.Equal(0d, Assert.Single(outcomes, x => x.stratumError == BeamConstants.BeamRpcExpired).share.Difficulty);
         f.Manager.Dispose();
         Assert.Null(f.Manager.GetJobForStratum());
         Assert.Equal(BeamConstants.BeamRpcExpired, (await Submit(fresh.Id, 1)).stratumError);
@@ -464,12 +467,16 @@ public class BeamLoginReadinessTests
         var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var handledSolutions = 0;
+        var handlerDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var flushing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFlush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if(prefixChange) f.Connection.OutputStreamOverride = wire => new HeldReply(wire, flushing, releaseFlush.Task);
         var dispatch = f.Connection.DispatchAsync(socket, stop.Token,
             new StratumEndpoint((IPEndPoint)listener.LocalEndpoint, new PoolEndpoint()), (IPEndPoint)socket.RemoteEndPoint, null,
             async (c, req, ct) =>
             {
                 if(req.Method == "barrier") { blocked.TrySetResult(); await release.Task.WaitAsync(ct); }
-                else { Interlocked.Increment(ref handledSolutions); await f.Pool.WireRequest(c, req, ct); }
+                else { Interlocked.Increment(ref handledSolutions); await f.Pool.WireRequest(c, req, ct); handlerDone.TrySetResult(); }
             }, _ => { }, (_, _) => { });
         Task Send(object frame) => client.GetStream().WriteAsync(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(frame) + "\n"), stop.Token).AsTask();
         var proof = new { method = "solution", id = issued.Id, nonce, output = solution };
@@ -508,7 +515,15 @@ public class BeamLoginReadinessTests
             }
             f.MoveWallClock(TimeSpan.FromMinutes(-5));
             release.TrySetResult();
-            if(prefixChange) await dispatch.WaitAsync(stop.Token);
+            if(prefixChange)
+            {
+                await Task.WhenAll(flushing.Task, handlerDone.Task).WaitAsync(stop.Token);
+                Assert.False(dispatch.IsCompleted);
+                releaseFlush.SetResult();
+                Assert.Equal(BeamConstants.BeamRpcShareAccepted, await Reply());
+                Assert.Null(await reader.ReadLineAsync(stop.Token));
+                await dispatch.WaitAsync(stop.Token);
+            }
             else
             {
                 Assert.Equal(BeamConstants.BeamRpcShareAccepted, await Reply());
@@ -519,10 +534,78 @@ public class BeamLoginReadinessTests
                 Assert.Equal(BeamConstants.BeamRpcExpired, await Reply());
             }
         }
-        finally { release.TrySetResult(); stop.Cancel(); await dispatch.WaitAsync(Timeout); }
+        finally { release.TrySetResult(); releaseFlush.TrySetResult(); stop.Cancel(); await dispatch.WaitAsync(Timeout); }
         Assert.Equal(1, f.Worker.Stats.ValidShares);
         Assert.Equal(0, f.Worker.Stats.InvalidShares);
         Assert.Equal(prefixChange ? 1 : 3, handledSolutions);
+    }
+
+    private sealed class HeldReply(Stream wire, TaskCompletionSource entering, Task release) : MemoryStream
+    {
+        public override async Task FlushAsync(CancellationToken ct)
+        {
+            entering.TrySetResult();
+            await release.WaitAsync(ct);
+            await wire.WriteAsync(ToArray(), ct);
+            await wire.FlushAsync(ct);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PrefixChangeWithNoPendingFramesFlushesQueuedReplyOrAbortsAtDeadline(bool release)
+    {
+        using var f = new Fixture();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var client = new TcpClient();
+        using var limit = new CancellationTokenSource(Timeout);
+        await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, limit.Token);
+        using var socket = await listener.AcceptSocketAsync(limit.Token);
+        using var reader = new StreamReader(client.GetStream());
+        var flushing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Connection.OutputStreamOverride = wire => new HeldReply(wire, flushing, gate.Task);
+        if(!release) f.Connection.PeerDrainGrace = TimeSpan.FromMilliseconds(100);
+        var dispatch = f.Connection.DispatchAsync(socket, limit.Token,
+            new StratumEndpoint((IPEndPoint)listener.LocalEndpoint, new PoolEndpoint()), (IPEndPoint)socket.RemoteEndPoint, null,
+            (_, _, _) => Task.CompletedTask, _ => { }, (_, _) => { });
+        try
+        {
+            await f.Connection.NotifyAsync(new { id = "last" });
+            await flushing.Task.WaitAsync(limit.Token);
+            f.Connection.DisconnectAfterBufferedFrames();
+            if(release)
+            {
+                gate.SetResult();
+                Assert.Equal("last", (string)JObject.Parse(await reader.ReadLineAsync(limit.Token))["id"]);
+                Assert.Null(await reader.ReadLineAsync(limit.Token));
+            }
+            await dispatch.WaitAsync(limit.Token);
+            Assert.Equal(!release, f.Connection.IsDisconnectRequested);
+        }
+        finally { gate.TrySetResult(); limit.Cancel(); await dispatch.WaitAsync(Timeout); }
+    }
+
+    [Fact]
+    public async Task WalletOutageAllowsLoginRetryButInvalidAddressStillTriggersPolicy()
+    {
+        using var f = new Fixture();
+        f.Pool.EnableLoginBans();
+        f.Pool.Validated.SetResult(true);
+        f.Pool.ValidatorOffline = true;
+        await f.Login();
+        Assert.Contains("retry", f.Read<BeamLoginResponse>().Description);
+        Assert.False(f.Worker.IsAuthorized);
+        Assert.False(f.Connection.IsDisconnectRequested);
+        f.Pool.ValidatorOffline = false;
+        await f.Login();
+        Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
+        f.AssertJob("1", 1);
+        await f.Login("invalid");
+        Assert.Equal(BeamConstants.BeamRpcLoginFailure, f.Read<BeamLoginResponse>().Code);
+        Assert.True(f.Connection.IsDisconnectRequested);
     }
 
     private sealed class ReceiptClock : TimeProvider
@@ -1026,6 +1109,7 @@ public class BeamLoginReadinessTests
             poolConfig.Banning = new PoolShareBasedBanningConfig { Enabled = true, CheckThreshold = threshold, InvalidPercent = 50, Time = 30 };
             clusterConfig.Banning.BanOnInvalidShares = true;
         }
+        internal void EnableLoginBans() => clusterConfig.Banning.BanOnLoginFailure = true;
         private TaskCompletionSource gateWaiter;
         internal Task BroadcastAndObserveWait(BeamJob job, out Task waiting)
         {
@@ -1051,10 +1135,12 @@ public class BeamLoginReadinessTests
             return base.GetNicehashStaticMinDiff(context, coinName, algorithm, ct);
         }
         internal TaskCompletionSource<bool> Validated { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal override Task<bool> ValidateLoginAddressAsync(string address, CancellationToken ct)
+        internal bool ValidatorOffline;
+        internal override async Task<bool?> ValidateLoginAddressAsync(string address, CancellationToken ct)
         {
             Validating.TrySetResult();
-            return address == "test-miner" ? Validated.Task : Task.FromResult(false);
+            if(ValidatorOffline) return null;
+            return address == "test-miner" && await Validated.Task;
         }
     }
 }

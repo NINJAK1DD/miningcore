@@ -6,6 +6,7 @@ public record GetStatusResponse
 {
     public string Chainwork { get; set; }
     public string Hash { get; set; }
+    [JsonRequired]
     public ulong Height { get; set; }
     
     [JsonPropertyName("peers_count")]

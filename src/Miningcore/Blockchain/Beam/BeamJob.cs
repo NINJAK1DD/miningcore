@@ -136,7 +136,10 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
 
     public string JobId { get; protected set; }
 
-    public (Share Share, string BlockHex, short stratumError) ProcessShare(StratumConnection worker, string nonce, string solution)
+    public (Share Share, string BlockHex, short stratumError) ProcessShare(StratumConnection worker, string nonce, string solution) =>
+        ProcessShare(worker, nonce, solution, false);
+
+    internal (Share Share, string BlockHex, short stratumError) ProcessShare(StratumConnection worker, string nonce, string solution, bool candidatesOnly)
     {
         Contract.RequiresNonNull(worker);
         Contract.Requires<ArgumentException>(!string.IsNullOrEmpty(nonce));
@@ -157,6 +160,8 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         if(admission != BeamConstants.BeamRpcShareAccepted)
             return (new Share {}, null, admission);
         var result = ProcessShareInternal(worker, nonce, solution);
+        if(candidatesOnly && !result.Share.IsBlockCandidate)
+            return (new Share {}, null, BeamConstants.BeamRpcExpired);
         if(result.stratumError != BeamConstants.BeamRpcShareAccepted)
             return result;
         admission = ProofHistory.Check(proofRound, proofInput, key, true, result.Share.IsBlockCandidate, issuedPrefix);

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
 using Miningcore.Blockchain.Beam;
@@ -150,6 +151,41 @@ public class BeamConfirmationTests
         Assert.Throws<BeamArchiveFullException>(() => history.Observe(26, c));
         Assert.Throws<RetiredBeamPuzzleException>(() => history.Observe(2000, a));
         Assert.Equal(BeamConstants.BeamRpcDuplicateShare, history.Check(live, b, "2", false));
+        history.ObserveExplorerTip(1450); // exactly 1,440 blocks: still protected
+        Assert.Throws<BeamArchiveFullException>(() => history.Observe(1451, c));
+        history.ObserveExplorerTip(1451);
+        Assert.True(history.Observe(1452, c).Active);
+        Assert.Throws<RetiredBeamPuzzleException>(() => history.Observe(1453, b));
+    }
+
+    [Fact]
+    public void RetiringTwoHeightsArchivesOnePhysicalPuzzle()
+    {
+        int warnings = 0;
+        using var history = new BeamProofHistory(archiveCapacity: 1, archivePressure: () => warnings++);
+        var puzzle = BeamProofHistory.Input(2, "ab");
+        foreach(var height in new ulong[]{10, 11})
+            Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(history.Observe(height, puzzle), puzzle, height.ToString(), true));
+        Assert.True(history.Observe(20, BeamProofHistory.Input(2, "cd")).Active);
+        Assert.Throws<RetiredBeamPuzzleException>(() => history.Observe(21, puzzle));
+        Assert.Equal(1, warnings);
+    }
+
+    [Fact]
+    public void CandidateOverflowIsBoundedWithoutForgettingAcceptedProofs()
+    {
+        var warnings = new List<ulong>();
+        using var history = new BeamProofHistory(1, candidateCapacity: 2, candidatePressure: warnings.Add);
+        var puzzle = BeamProofHistory.Input(2, "ab");
+        var round = history.Observe(10, puzzle);
+        for(var i = 0; i < 1024; i++)
+            Assert.Equal(i < 3 ? BeamConstants.BeamRpcShareAccepted : BeamProofHistory.CandidateCapacityRejected,
+                history.Check(round, puzzle, i.ToString(), true, true));
+        Assert.Single(round.Proofs);
+        Assert.Equal(2, round.Overflow.Count);
+        Assert.Equal(10UL, Assert.Single(warnings));
+        Assert.Equal(BeamConstants.BeamRpcDuplicateShare, history.Check(round, puzzle, "1", true, true));
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(history.Observe(11, puzzle), puzzle, "fresh", true, true));
     }
 
     [Fact]

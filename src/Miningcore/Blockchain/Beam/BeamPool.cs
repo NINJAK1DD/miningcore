@@ -47,8 +47,8 @@ public class BeamPool : PoolBase
     private BeamPoolConfigExtra extraPoolConfig;
     private BeamCoinTemplate coin;
     
-    internal virtual Task<bool> ValidateLoginAddressAsync(string address, CancellationToken ct) =>
-        manager.ValidateAddressAsync(address, ct);
+    internal virtual Task<bool?> ValidateLoginAddressAsync(string address, CancellationToken ct) =>
+        manager.CheckLoginAddressAsync(address, ct);
 
     protected override double? GetStaticDiffFromPassparts(string[] parts)
     {
@@ -98,7 +98,15 @@ public class BeamPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that workerName is an address
-        if(await ValidateLoginAddressAsync(minerName, ct))
+        var valid = await ValidateLoginAddressAsync(minerName, ct);
+        if(valid == null)
+        {
+            if(await SetWorkerUnauthorizedAsync(connection, ct))
+                await connection.RespondNativeAsync(new BeamLoginResponse { Id = tsRequest.Value.Id,
+                    Code = BeamConstants.BeamRpcLoginFailure, Description = "Address validator unavailable; retry login" });
+            return;
+        }
+        if(valid.Value)
         {
             context.UserAgent = request.UserAgent;
             // Nicehash support
@@ -314,6 +322,12 @@ public class BeamPool : PoolBase
             }
 
             var (share, code, rejection) = await manager.SubmitShareAsync(connection, request.Id, request.Nonce, request.Output, ct);
+            if(code == BeamProofHistory.CandidateCapacityRejected)
+            {
+                await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request.Id, Code = BeamConstants.BeamRpcCapacityRejected,
+                    Description = "candidate overflow capacity reached for this height; wait for fresh work" });
+                return; // Local capacity refusal: no credit, retarget or ban.
+            }
             if(code == BeamConstants.BeamRpcCapacityRejected)
             {
                 await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request.Id, Code = code,

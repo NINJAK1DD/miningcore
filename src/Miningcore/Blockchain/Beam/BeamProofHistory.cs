@@ -9,8 +9,11 @@ internal sealed class BeamArchiveFullException() : Exception("Beam replay archiv
 // Active assignments carry the Round reference. Reusing its height or node id
 // after a rollback cannot resurrect an evicted assignment.
 internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> approachingCapacity = null,
-    Action<ulong> prefixExhausted = null, int archiveCapacity = 1 << 20) : IDisposable
+    Action<ulong> prefixExhausted = null, int archiveCapacity = 1 << 20, int candidateCapacity = 65536,
+    Action archivePressure = null, Action<ulong> candidatePressure = null) : IDisposable
 {
+    internal const short CandidateCapacityRejected = -32768; // internal only; mapped to native code 2
+    private const ulong ReplayHorizon = 1440;
     internal readonly record struct Puzzle(ulong A, ulong B, ulong C, ulong D);
     internal sealed class Round(ulong height)
     {
@@ -25,7 +28,28 @@ internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> appro
 
     private readonly Dictionary<ulong, Round> rounds = new();
     private readonly HashSet<Puzzle> archivedInputs = new();
+    private readonly SortedDictionary<ulong, HashSet<Puzzle>> archivedByHeight = new();
+    private ulong explorerTip;
+    private bool warnedArchive;
     private bool disposed;
+
+    private bool BeyondHorizon(ulong height) => explorerTip > height && explorerTip - height > ReplayHorizon;
+
+    internal void ObserveExplorerTip(ulong height)
+    {
+        lock(rounds)
+        {
+            explorerTip = height;
+            while(archivedByHeight.Count != 0)
+            {
+                var oldest = archivedByHeight.First();
+                if(!BeyondHorizon(oldest.Key)) break;
+                archivedInputs.ExceptWith(oldest.Value);
+                archivedByHeight.Remove(oldest.Key);
+            }
+            if((long) archivedInputs.Count * 5 < (long) archiveCapacity * 4) warnedArchive = false;
+        }
+    }
 
     internal static Puzzle Input(int variant, string input)
     {
@@ -45,13 +69,32 @@ internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> appro
             var retiring = rounds.Values.Where(r => r.Height > height || height - r.Height >= 8).ToArray();
             if(archivedInputs.Contains(input) || retiring.Any(r => r.CreditedInputs.Contains(input)))
                 throw new RetiredBeamPuzzleException();
-            // The upstream supplies height separately from the puzzle: silently aging a digest
-            // out would re-open credit if an old puzzle were relabelled. Refuse before mutation.
-            if((long) archivedInputs.Count + retiring.Sum(r => (long) r.CreditedInputs.Count) > archiveCapacity)
+            // Count physical inputs, not aliases. Protect each until its newest credited height ages out.
+            var additions = new Dictionary<Puzzle, ulong>();
+            foreach(var old in retiring)
+                foreach(var puzzle in old.CreditedInputs)
+                    if(!archivedInputs.Contains(puzzle) && !additions.ContainsKey(puzzle))
+                    {
+                        var newest = rounds.Values.Where(r => r.CreditedInputs.Contains(puzzle)).Max(r => r.Height);
+                        if(!BeyondHorizon(newest)) additions.Add(puzzle, newest);
+                    }
+            var projected = (long) archivedInputs.Count + additions.Count;
+            if(!warnedArchive && projected * 5 >= (long) archiveCapacity * 4)
+            {
+                warnedArchive = true;
+                archivePressure?.Invoke();
+            }
+            if(projected > archiveCapacity)
                 throw new BeamArchiveFullException();
+            foreach(var (puzzle, newest) in additions)
+            {
+                if(!archivedByHeight.TryGetValue(newest, out var bucket))
+                    archivedByHeight.Add(newest, bucket = new());
+                bucket.Add(puzzle);
+                archivedInputs.Add(puzzle);
+            }
             foreach(var old in retiring)
             {
-                foreach(var credited in old.CreditedInputs) archivedInputs.Add(credited);
                 old.Active = false;
                 old.Overflow.Clear();
                 old.OrdinaryByPrefix.Clear();
@@ -89,7 +132,9 @@ internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> appro
                     }
                     return BeamConstants.BeamRpcCapacityRejected;
                 }
+                if(round.Overflow.Count >= candidateCapacity) return CandidateCapacityRejected;
                 round.Overflow.Add(key); // independent of ordinary capacity; only verified winners
+                if(round.Overflow.Count == candidateCapacity) candidatePressure?.Invoke(round.Height);
             }
             else
             {
@@ -108,6 +153,7 @@ internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> appro
         {
             disposed = true;
             archivedInputs.Clear();
+            archivedByHeight.Clear();
             foreach(var round in rounds.Values)
             {
                 round.Active = false;

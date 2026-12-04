@@ -176,6 +176,14 @@ public class BeamSettlementTests
                 n.Message.Contains("conflicting-solo-recipient") && n.Message.Contains($"row {ordered[0].Id} at") &&
                 n.Message.Contains($"blocking row {ordered[1].Id},")));
             var later = await Insert(5, 'c', 201, recipient: a.Miner);
+            foreach(var h in new[] {197,198,199})
+                await shares.BatchInsertAsync(db.Observer, null, new[] {new Miningcore.Persistence.Model.Share {
+                    PoolId = a.PoolId, Miner = a.Miner, BlockHeight = (ulong)h, Created = a.Created.AddSeconds(h-200),
+                    IpAddress = "127.0.0.1", Difficulty = 1, NetworkDifficulty = 1 }}, ct);
+            Task<double?> Effort() => shares.GetMinerShareDifficultyBetweenAsync(db.Observer, a.PoolId,
+                a.Miner, a.Created.AddMinutes(-1), a.Created, ct);
+            var before = await Effort();
+            Assert.Equal(4d, before);
             await AddShare(later);
             Assert.True(await Classify(later, true));
             await Settle(later);
@@ -183,7 +191,9 @@ public class BeamSettlementTests
             Assert.Equal(1, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id", config));
             Assert.Equal(1m, await db.Observer.QuerySingleAsync<decimal>("SELECT amount FROM balances WHERE poolid=@PoolId AND address=@Miner", a));
             foreach(var claim in ordered)
-                Assert.Equal(new long[] {200}, await db.Observer.QueryAsync<long>("SELECT blockheight FROM shares WHERE poolid=@PoolId AND miner=@Miner", claim));
+                Assert.Equal(claim.Id == a.Id ? new long[] {197,198,199,200} : new long[] {200},
+                    await db.Observer.QueryAsync<long>("SELECT blockheight FROM shares WHERE poolid=@PoolId AND miner=@Miner ORDER BY blockheight", claim));
+            Assert.Equal(before, await Effort());
         }
         config.Id = "beam-distinct-proofs";
         var known = await Insert(3, 'a', 200);

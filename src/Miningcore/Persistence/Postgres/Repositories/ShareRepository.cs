@@ -1041,9 +1041,10 @@ public class ShareRepository : IShareRepository
     public Task<int> DeleteSettledBeamSoloSharesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
         long height, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition(@"
             DELETE FROM shares s WHERE s.poolid = @poolId AND s.miner = @miner AND s.blockheight <= @height
-               AND (s.blockheight = @height OR NOT EXISTS (
-                    SELECT 1 FROM blocks b WHERE b.poolid = s.poolid AND b.blockheight = s.blockheight
-                      AND b.miner = s.miner AND b.status IN ('pending', 'quarantined')))",
+               AND NOT EXISTS (
+                    SELECT 1 FROM blocks b WHERE b.poolid = s.poolid AND b.blockheight <> @height
+                      AND b.miner = s.miner AND b.status IN ('pending', 'quarantined')
+                      AND (s.blockheight = b.blockheight OR s.created <= b.created))",
             new { poolId, miner, height }, tx, cancellationToken: ct));
 
     public async Task DeleteSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct)

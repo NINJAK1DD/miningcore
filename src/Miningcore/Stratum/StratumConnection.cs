@@ -123,6 +123,8 @@ public class StratumConnection
     private int peerDrainExpired;
     private long completeFrameEnd, processedFrameEnd, drainThrough = -1;
     private ITimer bufferedDrainTimer;
+    private static readonly object bufferedFlushMarker = new();
+    private int flushQueued, bufferedFlushOutcome; // 1=flushed, 2=deadline
     private readonly object bufferedDrainGate = new();
     internal bool IsBufferedDisconnectPending => Volatile.Read(ref drainThrough) >= 0;
     internal bool TrackBufferedDisconnect { get; set; }
@@ -135,15 +137,25 @@ public class StratumConnection
         {
             if(IsBufferedDisconnectPending || IsRequestProcessingStopping) return;
             var cutoff = Volatile.Read(ref completeFrameEnd);
-            Volatile.Write(ref drainThrough, cutoff);
-            if(Volatile.Read(ref processedFrameEnd) < cutoff)
+            Interlocked.Exchange(ref drainThrough, cutoff);
+            if(socket != null)
             {
                 bufferedDrainTimer = PeerDrainTimeProvider.CreateTimer(_ =>
-                    ActionUtils.Guard(Disconnect), null, PeerDrainGrace, Timeout.InfiniteTimeSpan);
+                {
+                    if(Interlocked.CompareExchange(ref bufferedFlushOutcome, 2, 0) == 0)
+                        ActionUtils.Guard(Disconnect);
+                }, null, PeerDrainGrace, Timeout.InfiniteTimeSpan);
+                if(Volatile.Read(ref processedFrameEnd) >= cutoff) FinishBufferedInput();
                 return;
             }
         }
         Disconnect();
+    }
+
+    private void FinishBufferedInput()
+    {
+        if(Interlocked.Exchange(ref flushQueued, 1) == 0)
+            sendQueue.Post(bufferedFlushMarker); // FIFO: every admitted handler has already enqueued its reply.
     }
 
     internal bool IsDisconnectRequested => Volatile.Read(ref disconnectRequested) != 0;
@@ -394,7 +406,7 @@ public class StratumConnection
                     // A peer-driven clean EOF may close gracefully. Host shutdown and the
                     // independent financial fail-stop gate remain abortive so accepted sockets
                     // cannot delay exclusive listener reacquisition.
-                    if(peerEof && !IsDisconnectRequested && Volatile.Read(ref peerDrainExpired) == 0 &&
+                    if((peerEof || Volatile.Read(ref bufferedFlushOutcome) == 1) && !IsDisconnectRequested && Volatile.Read(ref peerDrainExpired) == 0 &&
                         Volatile.Read(ref startupState) != 2 &&
                         !ct.IsCancellationRequested &&
                         !failStopToken.IsCancellationRequested)
@@ -731,7 +743,11 @@ public class StratumConnection
                         var lineEnd = consumedBytes + slice.Length + 1;
                         var limit = TrackBufferedDisconnect ? Volatile.Read(ref drainThrough) : -1;
                         if(limit >= 0 && lineEnd > limit)
+                        {
+                            FinishBufferedInput();
+                            await Task.Delay(Timeout.Infinite, ct); // writer or deadline owns normal termination
                             return;
+                        }
                         while(receiveStamps.TryPeek(out var stamp) && stamp.End < lineEnd)
                             receiveStamps.TryDequeue(out _);
                         var receipt = receiveStamps.TryPeek(out var received) ? received.Receipt :
@@ -758,12 +774,13 @@ public class StratumConnection
                         consumedBytes = lineEnd;
                         if(TrackBufferedDisconnect)
                         {
-                            Volatile.Write(ref processedFrameEnd, lineEnd);
+                            Interlocked.Exchange(ref processedFrameEnd, lineEnd);
                             var cutoff = Volatile.Read(ref drainThrough);
                             if(cutoff >= 0 && lineEnd >= cutoff)
                             {
-                                TryBeginDisconnect();
-                                return; // Dispatch cancels I/O and joins all transport tasks.
+                                FinishBufferedInput();
+                                await Task.Delay(Timeout.Infinite, ct);
+                                return;
                             }
                         }
                         ct.ThrowIfCancellationRequested();
@@ -831,6 +848,12 @@ public class StratumConnection
 
             var msg = await sendQueue.ReceiveAsync(sendCt);
             sendCt.ThrowIfCancellationRequested();
+            if(ReferenceEquals(msg, bufferedFlushMarker))
+            {
+                if(Interlocked.CompareExchange(ref bufferedFlushOutcome, 1, 0) == 0)
+                    socket.Shutdown(SocketShutdown.Send);
+                return;
+            }
 
             if(SendMessageOverride != null)
                 await SendMessageOverride(msg, sendCt);

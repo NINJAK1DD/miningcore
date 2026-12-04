@@ -11,8 +11,8 @@ a write may have reached the node and the reply is lost, the block is kept
 pending without announcing a find. Do not replay it. At maturity, reconciliation
 requires the wallet's proof at that height and the subsidy for the same block
 hash from the explorer. Missing evidence leaves the record pending; check wallet
-and explorer connectivity if it does not progress. No configuration change
-is required. Beam miners receive a native `result` when a difficulty request
+and explorer connectivity if it does not progress. Mining-only operators must
+also configure wallet RPC as described below. Beam miners receive a native `result` when a difficulty request
 is refused. CryptoNote, Conceal and Zano apply the same difficulty limit to
 all property spellings their object-form login already accepts.
 
@@ -20,8 +20,9 @@ The supported upstream prefix is the stock Beam node's zero to six hex
 digits; the pool reserves a separate worker suffix. A nonstandard longer
 prefix is refused, not truncated. If the node assigns a different prefix on
 reconnect, affected miners must log in again to receive their new range. Complete
-solution frames already received can finish before disconnect (up to five seconds
-to drain the transport); later frames cannot extend this grace. A timeout
+solution frames already received can finish before disconnect. Their replies
+are flushed before orderly close; processing and flushing share a single
+five-second deadline. Later frames cannot extend this grace. A timeout
 retires the issuing connection and its work immediately; the first reconnect
 after a successful session is immediate, with backoff for repeated failures.
 During an outage, miners cannot obtain fresh work until the replacement node
@@ -38,7 +39,10 @@ usable work within 15 seconds is replaced. TCP keepalive is enabled. Once work i
 available, a quiet connection remains usable until the independently polled explorer
 tip reaches its outstanding candidate height; the pool then retires that stale job
 without advertising it again on a replacement socket. At equal height the node
-can deliver its next job without disconnecting miners. A fresh lower explorer
+can deliver its next job without disconnecting miners. While waiting on that same
+connection, a competing network proof can still be submitted; a rejected late
+candidate earns no ordinary share credit. An incomplete explorer response does
+not reset the last confirmed height. A fresh lower explorer
 tip allows genuinely rolled-back work to be considered again.
 
 The running pool keeps up to eight active heights and 65,536 ordinary proof
@@ -46,22 +50,27 @@ slots per height. A warning at 80% is a signal to check the pool's share rate
 and difficulty. One issued worker nonce prefix can use at most 4,096 of the
 65,536 slots, so a single connection cannot consume the whole ordinary budget.
 At either limit, new ordinary credit stops for the affected prefix or height, but
-network-difficulty proofs are still verified, deduplicated and submitted.
+network-difficulty proofs have a separate allowance of 65,536 overflow receipts
+per active height. Once it fills, additional overflow candidates are refused
+without credit or a ban; the pool logs a warning and a new height has its own budget.
 Capacity refusal is a native rejection, not an expired job or an invalid-share
 penalty. The first capacity refusal at a new height can inform VarDiff; replaying
 an unrecorded proof cannot add more samples for that height.
 Fresh branch inputs remain usable after a rollback. Old assignments expire;
-the pool does not re-advertise an identical previously credited puzzle once
-its detailed receipts have been pruned. Overflow proof digests stay in memory
+the pool does not re-advertise an identical previously credited puzzle inside
+its protected replay window. Overflow proof digests stay in memory
 only while their height is active. The replay archive holds at most 1,048,576
-distinct 32-byte retired puzzle IDs. If it fills, new rounds requiring eviction
-are refused: check that the node and explorer agree on fresh work before restarting.
-An upstream supplies height separately from the puzzle, so dropping old IDs on
-height alone would let relabelled work earn credit. Neither index needs writable
-temp storage. This protects one process lifetime, not a financial ledger.
+distinct 32-byte retired puzzle IDs. At 80% check explorer progress and template
+churn. Only the independently observed explorer tip ages out IDs, more than
+1,440 blocks past their latest credited height. If the protected window itself
+fills, new rounds needing extra space wait until eligible entries age out; no
+restart is required. Neither index is a financial ledger: replay protection
+does not extend beyond the retained window or across a process restart.
 
 Configure a wallet RPC endpoint even on mining-only pools: address validation
 and network discovery need read access; this does not enable payments.
+A wallet outage refuses new logins with a retry response, not an invalid-address
+ban. No cached validation is used: offline addresses can exhaust their payments.
 On mainnet, testnet and masternet the wallet-reported network selects the stock
 BeamHash fork schedule even when the node omits fork heights at login. Conflicting
 heights are refused. Other networks require a complete ordered schedule from
@@ -83,7 +92,8 @@ a reorg: paying a new chain does not reverse balances paid on the old one.
 Conflicting unresolved SOLO recipients at the same height stay pending unless
 the other row records a demonstrably different full proof or legacy solution
 digest; neither disputed claimant receives funds for that height until ownership
-is resolved. A later undisputed SOLO win preserves the earlier claimant shares.
+is resolved. A later undisputed SOLO win preserves the earlier claimant's
+effort evidence, including ordinary shares at preceding heights.
 A routine earlier pending
 round logs a warning before depth 300 and alerts only once overdue. Other
 financial administrator alerts and warnings identify both the held row and

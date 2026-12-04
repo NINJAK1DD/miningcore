@@ -872,7 +872,12 @@ jobs:
         if(!(Test-Path 'build\windows-x64\libodocrypt.dll' -PathType Leaf)) {
           throw 'Published Windows build is missing the source-built Odocrypt runtime'
         }
-        .\build\windows-x64\Miningcore.exe --version
+        $identity = .\build\windows-x64\Miningcore.exe --version
+        if ($LASTEXITCODE -ne 0 -or !$env:GitVersion_FullSemVer -or
+            $identity[-1] -cne "$env:GitVersion_FullSemVer [$(git rev-parse HEAD)]") {
+          throw "Published Windows build does not report the computed version and checked-out commit: $identity"
+        }
+        $identity
 
     - name: Verify published Windows dependencies and selected runtimes
       shell: pwsh
