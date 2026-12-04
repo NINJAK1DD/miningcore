@@ -1127,7 +1127,6 @@ public class PoolFamilyAssignmentTests : TestBase
             else if(family == "Zano") SetField(manager, "networkType", ZanoNetworkType.Main);
             if(family is "Alephium" or "Beam" or "Ergo" or "Kaspa" or "Warthog" or "Xelis")
                 SetField(manager, "maxActiveJobs", 8);
-            if(family == "Beam") SetField(manager, "PoolNoncePrefix", "00000001");
             var logConfig = new NLog.Config.LoggingConfiguration();
             logConfig.AddRule(LogLevel.Error, LogLevel.Fatal, Errors);
             logConfig.AddRule(LogLevel.Warn, LogLevel.Warn, Warnings);

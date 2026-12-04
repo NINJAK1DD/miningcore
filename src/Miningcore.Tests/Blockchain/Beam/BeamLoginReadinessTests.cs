@@ -115,6 +115,13 @@ public class BeamLoginReadinessTests
         try { await pump.WaitAsync(deadline.Token); }
         catch(IOException) when(!code.HasValue) { }
         catch(ObjectDisposedException) when(!code.HasValue) { }
+
+        // A replacement session without the original upstream prefix cannot
+        // silently hand incompatible work to a miner using its login range.
+        await f.Pool.Broadcast(f.Seed("43", 43)).WaitAsync(deadline.Token);
+        Assert.True(f.Connection.IsDisconnectRequested);
+        Assert.Null(f.Worker.GetJob("43"));
+        Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
     }
 
     [Theory]

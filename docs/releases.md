@@ -14,6 +14,11 @@ is required. Beam miners receive a native `result` when a difficulty request
 is refused. CryptoNote, Conceal and Zano apply the same difficulty limit to
 all property spellings their object-form login already accepts.
 
+The supported upstream prefix is the stock Beam node's zero to six hex
+digits; the pool reserves a separate worker suffix. A nonstandard longer
+prefix is refused, not truncated. If the node assigns a different prefix on
+reconnect, affected miners must log in again to receive their new range.
+
 ## Unreleased (after v0.4.0-rc.3): Merged-mining reauthorization
 
 On an LTC/DOGE merged-mining port, if the DOGE daemon cannot validate the

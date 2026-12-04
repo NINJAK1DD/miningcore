@@ -244,6 +244,12 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         var session = job.DaemonSession;
         var outcome = session == null ? BeamDaemonSession.Outcome.Unknown :
             await session.SubmitAsync(job.BlockTemplate.JobId, nonce, solution, TimeSpan.FromSeconds(10));
+        RpcConsumerDiagnostics.Write(logger, LogLevel.Debug, "BeamJobManager.SubmitBlock", stage: outcome switch
+        {
+            BeamDaemonSession.Outcome.Accepted => RpcConsumerDiagnostics.Stage.Response,
+            BeamDaemonSession.Outcome.Rejected => RpcConsumerDiagnostics.Stage.Rejected,
+            _ => RpcConsumerDiagnostics.Stage.Unavailable,
+        });
         if(outcome != BeamDaemonSession.Outcome.Accepted)
         {
             // The local proof remains a creditable share. No unacknowledged
