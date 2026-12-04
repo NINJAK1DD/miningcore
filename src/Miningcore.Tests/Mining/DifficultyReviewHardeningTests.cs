@@ -299,6 +299,28 @@ public class DifficultyReviewHardeningTests
     }
 
     [Fact]
+    public void BeamDownwardRetargetDoesNotApplyToEarlierReceipts()
+    {
+        var time = new ManualTimeProvider();
+        var worker = new BeamWorkerContext();
+        worker.Init(32, null, new MockMasterClock(), time);
+        var template = new BeamJob();
+        NonBitcoinCandidateCreditTests.ConfigurePolicy(template);
+        var old = template.ForWorker(worker);
+        var receipt = worker.CaptureShareReceipt();
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(1));
+        worker.SetDifficulty(8);
+        var current = template.ForWorker(worker, nextId: () => "2");
+        using(worker.UseShareReceipt(receipt))
+        {
+            Assert.Throws<StratumException>(() => worker.ValidateShareDifficulty(12, false, old));
+            Assert.Throws<StratumException>(() => worker.ValidateShareDifficulty(12, false, current));
+        }
+        using(worker.UseShareReceipt(worker.CaptureShareReceipt()))
+            Assert.Equal(8d, worker.ValidateShareDifficulty(12, false, current));
+    }
+
+    [Fact]
     public void BeamStableInputKeepsSeparateNumericEchoesAndIssuedTargets()
     {
         var worker = new BeamWorkerContext();

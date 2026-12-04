@@ -20,17 +20,22 @@ public class BlockRepository : IBlockRepository
         con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834957, hashtext(@poolId))", new { poolId }, tx);
 
     public Task<BeamSettlementBlocker> GetBeamSettlementBlockerAsync(IDbConnection con, IDbTransaction tx,
-        string poolId, long height, DateTime created, long id, bool shared) =>
-        con.QuerySingleOrDefaultAsync<BeamSettlementBlocker>(@"SELECT id, CASE
+        string poolId, long height, DateTime created, long id, bool shared, bool solo, string miner, string winningProof) =>
+        con.QuerySingleOrDefaultAsync<BeamSettlementBlocker>(@"SELECT id, blockheight AS height, CASE
             WHEN status = 'confirmed' AND blockheight = @height THEN 'height-already-settled'
             WHEN status = 'confirmed' THEN 'later-round-settled'
+            WHEN @solo THEN 'conflicting-solo-recipient'
             WHEN status = 'quarantined' THEN 'earlier-quarantined'
             WHEN created = @created THEN 'equal-round-time' ELSE 'earlier-pending' END AS reason
             FROM blocks WHERE poolid = @poolId AND id <> @id AND
               ((status = 'confirmed' AND (blockheight = @height OR (@shared AND created >= @created)))
-               OR (@shared AND status IN ('pending','quarantined') AND created <= @created))
+               OR (@shared AND status IN ('pending','quarantined') AND created <= @created)
+               OR (@solo AND blockheight = @height AND status IN ('pending','quarantined')
+                   AND miner IS DISTINCT FROM @miner
+                   AND (CAST(@winningProof AS text) IS NULL OR hash IS NULL OR length(hash) <> length(@winningProof)
+                        OR hash !~ '^[0-9A-Fa-f]+$' OR lower(hash) = @winningProof)))
             ORDER BY (status = 'confirmed') DESC, (blockheight = @height) DESC, created, id LIMIT 1",
-            new { poolId, height, created, id, shared }, tx);
+            new { poolId, height, created, id, shared, solo, miner, winningProof }, tx);
 
     public Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id)

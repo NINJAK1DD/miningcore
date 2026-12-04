@@ -44,14 +44,36 @@ public class BeamWorkerContext : WorkerContextBase
     /// Current N job(s) assigned to this worker
     /// </summary>
     public Queue<BeamJob> validJobs { get; private set; } = new();
+    private BeamJob[] issuedWindow = [];
+    private readonly Queue<string> recentlyExpired = new();
+
+    internal override ShareReceipt CaptureShareReceipt()
+    {
+        // The socket reader must not wait behind publication to timestamp a frame.
+        var window = Volatile.Read(ref issuedWindow);
+        return base.CaptureShareReceipt() with { JobWindow = window };
+    }
+
+    internal BeamJob GetReceivedJob(string id) => TransportShareReceipt?.JobWindow is BeamJob[] window
+        ? Array.FindLast(window, x => x.JobId == id) : GetJob(id);
+
+    internal bool RecentlyExpired(string id) => recentlyExpired.Contains(id);
 
     public virtual void AddJob(BeamJob job, int maxActiveJobs)
     {
-        if(!validJobs.Contains(job))
+        lock(this)
+        {
+            if(validJobs.Contains(job)) return;
             validJobs.Enqueue(job);
-
-        while(validJobs.Count > maxActiveJobs)
-            validJobs.Dequeue();
+            while(validJobs.Count > Math.Max(1, maxActiveJobs))
+            {
+                recentlyExpired.Enqueue(validJobs.Dequeue().JobId);
+                if(recentlyExpired.Count > 64) recentlyExpired.Dequeue();
+            }
+            // Buffered reads retain this immutable window, not continued admission
+            // to evicted jobs for frames arriving after the retarget.
+            Volatile.Write(ref issuedWindow, validJobs.ToArray());
+        }
     }
 
     public BeamJob GetJob(string jobId)

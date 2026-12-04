@@ -317,6 +317,27 @@ public class BeamLoginReadinessTests
         Assert.Equal(1d, rejected.share.Difficulty); // candidate cap remains in force
         foreach(var sample in new[] { 0, 1, 2 })
             Assert.Equal(BeamConstants.BeamRpcDuplicateShare, (await Submit(fresh.Id, sample)).stratumError);
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<Share> Race(int i)
+        {
+            await start.Task;
+            var result = await Submit(fresh.Id, i);
+            Assert.Equal(BeamConstants.BeamRpcShareAccepted, result.stratumError);
+            return result.share;
+        }
+        var race = new[]{ Race(3), Race(4) };
+        start.SetResult();
+        var outputs = new HashSet<string>();
+        for(var i=0; i<2; i++)
+        {
+            var frame = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
+            Assert.True(outputs.Add((string)frame["output"]));
+            await Send(new { method = "result", id = "issuing", code = 1 });
+        }
+        Assert.All(await Task.WhenAll(race), s => Assert.True(s.IsBlockCandidate));
+        f.Manager.Dispose();
+        Assert.Null(f.Manager.GetJobForStratum());
+        Assert.Equal(BeamConstants.BeamRpcExpired, (await Submit(fresh.Id, 1)).stratumError);
     }
 
     [Theory]
@@ -347,14 +368,19 @@ public class BeamLoginReadinessTests
         await healthy.GetStream().WriteAsync(Encoding.UTF8.GetBytes(ack + frame + "\n"), deadline.Token);
         await ready.Task.WaitAsync(deadline.Token);
         Assert.Equal("healthy", f.Manager.GetJobForStratum().BlockTemplate.JobId);
+        var job = f.Manager.GetJobForStratum();
+        f.Manager.RetireStaleWork(job, 777776);
+        Assert.Same(job, f.Manager.GetJobForStratum());
+        f.Manager.RetireStaleWork(job, 777777);
+        Assert.Null(f.Manager.GetJobForStratum());
     }
 
-    internal static async Task CheckRetirementBoundary(string nonce, string solution)
+    internal static async Task CheckRetirementBoundary(string nonce, string solution, bool retarget = false)
     {
         var time = new ReceiptClock();
-        using var f = new Fixture(suffix: nonce[..4], time: time);
+        using var f = new Fixture(suffix: nonce[..4], time: time, maxActiveJobs: 1);
         using var session = new BeamDaemonSession(new TcpClient(), time: time);
-        var source = f.Seed("1", 777777, session: session);
+        var source = f.Seed(f.Manager.NextWorkerJobId("D"), 777777, retarget ? BeamUtils.PackedDifficulty(1e9) : 0, session);
         f.Pool.Validated.SetResult(true);
         await f.Login();
         Assert.Equal(BeamConstants.BeamRpcLoginSuccess, f.Read<BeamLoginResponse>().Code);
@@ -390,7 +416,16 @@ public class BeamLoginReadinessTests
             await Send(proof);
             await received.WaitAsync(stop.Token); // transport sampled the complete frame; dispatch still blocked
             time.Tick();
-            session.Dispose();
+            if(retarget)
+            {
+                f.Worker.SetDifficulty(32);
+                await f.Pool.Broadcast(source);
+                var announced = JObject.Parse(await reader.ReadLineAsync(stop.Token));
+                Assert.NotEqual(issued.Id, (string)announced["id"]);
+                Assert.Null(f.Worker.GetJob(issued.Id));
+                Assert.Single(f.Worker.validJobs);
+            }
+            else session.Dispose();
             f.MoveWallClock(TimeSpan.FromMinutes(-5));
             release.TrySetResult();
             Assert.Equal(BeamConstants.BeamRpcShareAccepted, await Reply());
@@ -774,7 +809,7 @@ public class BeamLoginReadinessTests
 
         internal void MoveWallClock(TimeSpan delta) => clock.CurrentTime += delta;
         internal Fixture(VarDiffConfig varDiff = null, ILogger log = null, double difficulty = 1, string suffix = Prefix,
-            TimeProvider time = null, int historyCapacity = 65536)
+            TimeProvider time = null, int historyCapacity = 65536, int maxActiveJobs = 4)
         {
             var builder = new ContainerBuilder();
             builder.RegisterInstance(new JsonSerializerSettings());
@@ -794,6 +829,7 @@ public class BeamLoginReadinessTests
             Connection = new StratumConnection(log ?? LogManager.GetCurrentClassLogger(), streams, clock, "first-login", false) { IsAlive = true };
             const int port = 1234;
             config.EnableInternalStratum = true;
+            config.Extra = new Dictionary<string, object> { ["maxActiveJobs"] = maxActiveJobs };
             config.Ports = new() { [port] = new PoolEndpoint { Difficulty = difficulty, VarDiff = varDiff } };
             Pool.Configure(config, cluster);
             if(time != null) Pool.VarDiffTimeProvider = time;

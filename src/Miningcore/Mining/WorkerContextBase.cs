@@ -347,14 +347,14 @@ public class WorkerContextBase
             var accepted = issued.TryValidate(proofDifficulty, blockCandidate, out credit, shareReceipt.Value);
             // Retired work may still satisfy the currently issued target. This never
             // grants old easier credit after expiry, or revives another session.
-            accepted = accepted || assignment != null && assignment.TryValidate(proofDifficulty, blockCandidate, out credit);
+            accepted = accepted || assignment != null && assignment.TryValidate(proofDifficulty, blockCandidate, out credit, shareReceipt.Value);
             if(accepted && blockCandidate)
                 credit = CandidateShareCredit.Cap(credit, CandidateShareCredit.Limit(job));
             return accepted;
         }
     }
 
-    internal ShareReceipt CaptureShareReceipt() => new(assignmentTimeProvider, assignmentTimeProvider.GetTimestamp());
+    internal virtual ShareReceipt CaptureShareReceipt() => new(assignmentTimeProvider, assignmentTimeProvider.GetTimestamp());
     internal ShareReceipt? TransportShareReceipt => shareReceipt.Value;
 
     internal IDisposable UseShareReceipt(ShareReceipt receipt)

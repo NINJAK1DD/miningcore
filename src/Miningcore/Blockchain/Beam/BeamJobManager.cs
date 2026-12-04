@@ -46,7 +46,8 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         this.httpClientFactory = httpClientFactory;
         this.extraNonceProvider = extraNonceProvider;
         proofHistory = new BeamProofHistory(historyCapacity, height =>
-            logger.Warn(() => $"Beam ordinary share history approaching capacity at height {height}; check pool difficulty and share rate. Network candidates remain eligible."));
+            logger.Warn(() => $"Beam ordinary share history approaching capacity at height {height}; check pool difficulty and share rate. Network candidates remain eligible."),
+            height => logger.Warn(() => $"Beam worker prefix reached its ordinary share allowance at height {height}; check worker difficulty. Network candidates remain eligible."));
     }
 
     private DaemonEndpointConfig[] daemonEndpoints;
@@ -57,7 +58,20 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
     private SimpleRestClient explorerRestClient;
     private BeamHash solver = new BeamHash();
     private readonly BeamProofHistory proofHistory;
-    public void Dispose() => proofHistory.Dispose();
+    private readonly CancellationTokenSource shutdown = new();
+    private readonly System.Reactive.Disposables.SerialDisposable statsPoll = new();
+    private int disposed;
+    public void Dispose()
+    {
+        if(Interlocked.Exchange(ref disposed, 1) != 0) return;
+        try { shutdown.Cancel(); }
+        finally
+        {
+            statsPoll.Dispose();
+            proofHistory.Dispose();
+            shutdown.Dispose();
+        }
+    }
     private readonly IMasterClock clock;
     private readonly IExtraNonceProvider extraNonceProvider;
     protected int maxActiveJobs = 4;
@@ -74,9 +88,10 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
     private IObservable<Work> SubscribeWork(CancellationToken ct, DaemonEndpointConfig endpoint, object request) =>
         Observable.Create<Work>(async (observer, stop) =>
         {
-            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, stop);
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, stop, shutdown.Token);
             var token = lifetime.Token;
             long? lastFastRetry = null;
+            var warnedNoWork = false;
             while(!token.IsCancellationRequested)
             {
                 BeamDaemonSession attempted = null;
@@ -85,11 +100,21 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
                     if(!KnownForkSchedule(BlockchainStats.NetworkType).HasValue)
                         await RefreshNetworkAsync(token);
                     using var client = new TcpClient { NoDelay = true };
+                    client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                     await client.ConnectAsync(endpoint.Host, endpoint.Port, token);
                     using var session = attempted = new BeamDaemonSession(client, RetireSession);
-                    await session.RunAsync(request, json => observer.OnNext(new Work(json, session)), token, StartupTimeout);
+                    await session.RunAsync(request, json =>
+                    {
+                        observer.OnNext(new Work(json, session));
+                        if(!session.IsClosed) warnedNoWork = false;
+                    }, token, StartupTimeout);
                 }
                 catch(OperationCanceledException) when(token.IsCancellationRequested) { break; }
+                catch(OperationCanceledException) when(attempted != null)
+                {
+                    if(!warnedNoWork) logger.Warn("Beam upstream did not supply login and usable work before the deadline; it may be syncing. Reconnecting.");
+                    warnedNoWork = true;
+                }
                 catch(Exception ex)
                 {
                     RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BeamJobManager.BeamSubscribeStratumApiSocketClient", failure: ex);
@@ -177,9 +202,12 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
                 // init job
                 job = new BeamJob { DaemonSession = work.Session, ProofHistory = proofHistory };
 
-                job.Init(blockTemplate, NextJobId("D"), poolConfig, clusterConfig, clock, solver);
-
-                Volatile.Write(ref currentJob, job);
+                lock(work.Session)
+                {
+                    if(work.Session.IsClosed) return null;
+                    job.Init(blockTemplate, NextJobId("D"), poolConfig, clusterConfig, clock, solver);
+                    Volatile.Write(ref currentJob, job);
+                }
                 if(work.Session.IsClosed) { RetireSession(work.Session); return null; }
                 // Only advertise work that passed validation and session retirement checks.
                 Forkheight = second;
@@ -216,6 +244,11 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             // ignored
         }
 
+        catch(RetiredBeamPuzzleException)
+        {
+            logger.Warn("Beam daemon repeated previously retired credited work; waiting for a fresh template.");
+            work.Session.Dispose();
+        }
         catch(Exception ex)
         {
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BeamJobManager.UpdateJob", failure: ex);
@@ -246,11 +279,25 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         }
     }
 
+    internal void RetireStaleWork(BeamJob observed, ulong confirmedTip)
+    {
+        if(observed?.DaemonSession is not {} session || confirmedTip < observed.BlockTemplate.Height) return;
+        lock(session)
+        {
+            if(!ReferenceEquals(UsableJob, observed)) return; // A newer job won the poll race.
+            session.Dispose();
+        }
+        logger.Warn("Beam upstream work was overtaken by the explorer tip; reconnecting for a fresh template.");
+    }
+
     private async Task UpdateNetworkStatsAsync(CancellationToken ct)
     {
         try
         {
+            var observed = UsableJob;
             var latestBlock = await explorerRestClient.Get<GetStatusResponse>(BeamExplorerCommands.GetStatus, ct);
+            RetireStaleWork(observed, latestBlock.Height);
+            if(walletRpc == null) return;
             
             var latestBlockHeaderRequest = new GetBlockHeaderRequest
             {
@@ -352,7 +399,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         get
         {
             var job = Volatile.Read(ref currentJob);
-            return job?.DaemonSession?.IsClosed == true ? null : job;
+            return Volatile.Read(ref disposed) != 0 || job?.DaemonSession?.IsClosed == true ? null : job;
         }
     }
 
@@ -467,7 +514,9 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
 
         lock(context)
         {
-            job = context.GetJob(JobId);
+            job = context.GetReceivedJob(JobId);
+            if(job == null && context.RecentlyExpired(JobId))
+                return (new Share {}, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
         }
 
         // Beam uses -32008 for both a missing job and an invalid proof.
@@ -658,7 +707,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         await UpdateNetworkStatsAsync(ct);
 
         // Periodically update network stats
-        Observable.Interval(TimeSpan.FromMinutes(1))
+        statsPoll.Disposable = Observable.Interval(TimeSpan.FromMinutes(1))
             .Select(via => Observable.FromAsync(() =>
                 Guard(()=> UpdateNetworkStatsAsync(ct),
                     ex=> RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BeamJobManager.PostStartInitAsync", failure: ex))))

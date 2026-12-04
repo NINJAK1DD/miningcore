@@ -297,9 +297,11 @@ public class BeamPayoutHandler : PayoutHandlerBase,
         if(reward?.Height != block.BlockHeight ||
             !header.BlockHash.Equals(reward.Hash, StringComparison.OrdinalIgnoreCase)) return false;
         block.CustodialClassificationIdentity = CustodialBlockIdentity.Capture(block);
+        block.BeamObservedTip = tip;
         if(matches)
         {
             if(reward.Subsidy == 0) return false;
+            block.BeamWinningProof = header.Pow[..proofLength].ToLowerInvariant();
             if(block.Type == BeamConstants.UncertainBlockType)
             {
                 block.Type = null;

@@ -118,10 +118,38 @@ public class BeamConfirmationTests
         Assert.Equal(1, warnings);
         var tip = history.Observe(108, fork);
         Assert.Equal(BeamConstants.BeamRpcExpired, history.Check(old, input, key, true));
-        Assert.Throws<System.IO.InvalidDataException>(() => history.Observe(100, input));
-        var replacement = history.Observe(100, fork);
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(tip, fork, next, true));
+        Assert.Throws<RetiredBeamPuzzleException>(() => history.Observe(100, input));
+        var malformed = new BeamJob { ProofHistory = history };
+        Assert.Throws<ArgumentOutOfRangeException>(() => malformed.Init(new BeamBlockTemplate {
+            Input = new string('1',64), Height = 100, PowType = 2, PackedDifficulty = -1 }, "3",
+            new Miningcore.Configuration.PoolConfig { Template = new Miningcore.Configuration.BeamCoinTemplate() },
+            new Miningcore.Configuration.ClusterConfig(), new Miningcore.Tests.Util.MockMasterClock(), new Miningcore.Native.BeamHash()));
+        Assert.Same(tip, history.Observe(108, fork));
+        Assert.Equal(BeamConstants.BeamRpcDuplicateShare, history.Check(tip, fork, next, true));
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(tip, fork, key, false));
+        var replacementInput = BeamProofHistory.Input(2, "02");
+        var replacement = history.Observe(100, replacementInput);
         Assert.Equal(BeamConstants.BeamRpcExpired, history.Check(tip, fork, key, false));
-        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(replacement, fork, key, true));
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(replacement, replacementInput, key, true));
+        history.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => history.Observe(101, replacementInput));
+        Assert.Equal(BeamConstants.BeamRpcExpired, history.Check(replacement, replacementInput, key, false));
+    }
+
+    [Fact]
+    public void OrdinaryQuotaIsPerIssuedPrefixButPhysicalDuplicatesAreGlobal()
+    {
+        using var history = new BeamProofHistory(32);
+        var round = history.Observe(100, "input");
+        short Record(string key, string prefix, bool candidate = false) =>
+            history.Check(round, "input", key, true, candidate, prefix);
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, Record("first","ab"));
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, Record("second","AB"));
+        Assert.Equal(BeamConstants.BeamRpcExpired, Record("third","ab"));
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, Record("fourth","cd"));
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, Record("third","ab",true));
+        Assert.Equal(BeamConstants.BeamRpcDuplicateShare, Record("third","cd",true));
     }
 
     [Fact]

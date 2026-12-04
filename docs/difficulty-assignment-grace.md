@@ -153,7 +153,10 @@ Kaspa's numeric compatibility lookup uses inclusive comparison of native source
 IDs and rejects malformed or overflowing submitted IDs without parsing exceptions.
 
 Beam assigns a distinct numeric miner-facing ID when it reissues the same input
-at a new target. Buffered shares retain their issued target and receipt-time grace.
+at a new target. The socket read that completes a frame retains its Beam job window,
+even with `maxActiveJobs: 1`. A later down-retarget cannot retroactively qualify
+a proof that missed the target at receipt. Recent evicted IDs expire without an
+invalid-share penalty; a never-issued ID is still rejected.
 Candidates still go to the issuing daemon socket with its original `BlockTemplate.JobId`.
 Beam's [reference OpenCL miner](https://github.com/BeamMW/beam/blob/90a8be3ba2bed3e3adac748867658e9381b3f462/pow/opencl_pow.cpp)
 ignores a job update if the input is unchanged. Use a fixed-difficulty port for miners

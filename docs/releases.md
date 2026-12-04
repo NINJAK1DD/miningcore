@@ -32,18 +32,23 @@ hit the configured invalid-share ban threshold. Retargets use separate numeric
 miner-facing IDs; use fixed difficulty for clients that ignore same-input updates.
 Retirement uses monotonic socket receipt time, including complete frames queued
 behind another request. A connected upstream that does not supply login and
-usable work within 15 seconds is replaced.
+usable work within 15 seconds is replaced. TCP keepalive is enabled. Once work is
+available, a quiet connection remains usable until the independently polled explorer
+tip reaches its outstanding candidate height; the pool then retires that stale job
+and reconnects. A newer template is not invalidated by an older poll.
 
 The running pool keeps up to eight active heights and 65,536 ordinary proof
 slots per height. A warning at 80% is a signal to check the pool's share rate
-and difficulty. At capacity, new ordinary credit stops for that height, but
+and difficulty. One issued worker nonce prefix can use at most 4,096 of the
+65,536 slots, so a single connection cannot consume the whole ordinary budget.
+At either limit, new ordinary credit stops for the affected prefix or height, but
 network-difficulty proofs are still verified, deduplicated and submitted.
 Fresh branch inputs remain usable after a rollback. Old assignments expire;
 the pool does not re-advertise an identical previously credited puzzle once
-its detailed receipts have been pruned. Keep the service's temp directory
-writable: private delete-on-close scratch indexes store proof digests for
-overflow candidates and identifiers of retired credited puzzles, not wallet
-data. They provide process-lifetime replay protection, not a financial ledger.
+its detailed receipts have been pruned. Overflow proof digests stay in memory
+only while their height is active. The in-memory archive grows by one identifier
+per distinct retired credited puzzle, not per share. Neither index needs writable
+temp storage. This is process-lifetime replay protection, not a financial ledger.
 
 On mainnet, testnet and masternet the wallet-reported network selects the stock
 BeamHash fork schedule even when the node omits fork heights at login. Conflicting
@@ -63,9 +68,23 @@ Rounds with identical creation timestamps cannot be safely ordered automatically
 All schemes, including SOLO, allocate at most one reward per pool and chain
 height. A second row at an already settled height is quarantined, even after
 a reorg: paying a new chain does not reverse balances paid on the old one.
-Financial administrator alerts and warnings identify both the held row and
+Conflicting unresolved SOLO recipients at the same height stay pending unless
+the other row records a demonstrably different full proof; neither disputed
+claimant receives funds until ownership is resolved. A routine earlier pending
+round logs a warning before depth 300 and alerts only once overdue. Other
+financial administrator alerts and warnings identify both the held row and
 the blocking row; repeated holds are rate-limited to one per pool and reason
 per 15 minutes. Do not delete the blocker just to restart payouts.
+
+Custom persistence adapters must implement `IBlockRepository.LockBeamSettlementAsync`
+(transaction-scoped per-pool lock, acquired before locking the block row) and
+`GetBeamSettlementBlockerAsync(con, tx, poolId, height, created, id, shared, solo, miner, winningProof)`.
+Read committed state under that lock; return the blocking row ID, height and reason.
+Check settled heights for all schemes, unresolved conflicting recipients for SOLO,
+and pending/quarantined predecessors or later confirmed rounds for shared allocation.
+Custom Beam subclasses calling `BeamSubscribeStratumApiSocketClient(ct, endpoint, request)`
+must remove the former optional payload and serializer arguments: the request is
+the login, and candidate writes belong to the issuing session.
 
 ## Unreleased (after v0.4.0-rc.3): Merged-mining reauthorization
 

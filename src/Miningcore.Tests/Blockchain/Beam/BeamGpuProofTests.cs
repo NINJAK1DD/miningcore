@@ -124,6 +124,7 @@ public class BeamGpuProofTests
         if(assignment == 2)
         {
             await BeamLoginReadinessTests.CheckRetirementBoundary(nonce, solution);
+            await BeamLoginReadinessTests.CheckRetirementBoundary(nonce, solution, retarget: true);
             using var samples = typeof(BeamGpuProofTests).Assembly.GetManifestResourceStream("Miningcore.Tests.Fixtures.Beam.gpu-beamhash3.json");
             using var json = new StreamReader(samples);
             var vectors = (JArray)JObject.Parse(json.ReadToEnd())["proofs"];

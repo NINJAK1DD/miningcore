@@ -4,7 +4,7 @@ using Miningcore.Blockchain.Bitcoin;
 
 namespace Miningcore.Persistence.Repositories;
 
-public sealed record BeamSettlementBlocker(long Id, string Reason);
+public sealed record BeamSettlementBlocker(long Id, long Height, string Reason);
 
 public interface IBlockRepository
 {
@@ -17,7 +17,7 @@ public interface IBlockRepository
         string poolId, DateTime created, long id);
     Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId);
     Task<BeamSettlementBlocker> GetBeamSettlementBlockerAsync(IDbConnection con, IDbTransaction tx,
-        string poolId, long height, DateTime created, long id, bool shared);
+        string poolId, long height, DateTime created, long id, bool shared, bool solo, string miner, string winningProof);
 
     Task<Block[]> PageBlocksAsync(IDbConnection con, string poolId, BlockStatus[] status, int page, int pageSize, CancellationToken ct);
     Task<Block[]> PageBlocksAsync(IDbConnection con, BlockStatus[] status, int page, int pageSize, CancellationToken ct);

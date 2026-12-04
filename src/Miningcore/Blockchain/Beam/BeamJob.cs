@@ -109,7 +109,6 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         coin = poolConfig.Template.As<BeamCoinTemplate>();
         BlockTemplate = blockTemplate;
         proofInput = BeamProofHistory.Input(blockTemplate.PowType, blockTemplate.Input);
-        proofRound = ProofHistory.Observe(blockTemplate.Height, proofInput);
         JobId = jobId;
         blockTemplate.Difficulty = BeamUtils.UnpackedDifficulty(blockTemplate.PackedDifficulty);
         Difficulty = blockTemplate.Difficulty;
@@ -117,6 +116,7 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         // Misc
         this.solver = solver;
         Miningcore.Mining.CandidateShareCredit.Initialize(this);
+        proofRound = ProofHistory.Observe(blockTemplate.Height, proofInput);
     }
 
     public BeamBlockTemplate BlockTemplate { get; protected set; }
@@ -147,7 +147,7 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         var result = ProcessShareInternal(worker, nonce, solution);
         if(result.stratumError != BeamConstants.BeamRpcShareAccepted)
             return result;
-        admission = ProofHistory.Check(proofRound, proofInput, key, true, result.Share.IsBlockCandidate);
+        admission = ProofHistory.Check(proofRound, proofInput, key, true, result.Share.IsBlockCandidate, issuedPrefix);
         return admission == BeamConstants.BeamRpcShareAccepted ? result : (new Share {}, null, admission);
     }
     
