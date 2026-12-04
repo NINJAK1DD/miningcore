@@ -52,6 +52,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>
     private IHttpClientFactory httpClientFactory;
     private SimpleRestClient explorerRestClient;
     private BeamHash solver = new BeamHash();
+    private readonly BeamProofHistory proofHistory = new();
     private readonly IMasterClock clock;
     private readonly IExtraNonceProvider extraNonceProvider;
     protected int maxActiveJobs = 4;
@@ -76,9 +77,11 @@ public class BeamJobManager : JobManagerBase<BeamJob>
                 BeamDaemonSession attempted = null;
                 try
                 {
+                    if(!KnownForkSchedule(BlockchainStats.NetworkType).HasValue)
+                        await RefreshNetworkAsync(token);
                     using var client = new TcpClient { NoDelay = true };
                     await client.ConnectAsync(endpoint.Host, endpoint.Port, token);
-                    using var session = attempted = new BeamDaemonSession(client, RetireSession);
+                    using var session = attempted = new BeamDaemonSession(client, RetireSession, () => clock.Now);
                     await session.RunAsync(request, json => observer.OnNext(new Work(json, session)), token);
                 }
                 catch(OperationCanceledException) when(token.IsCancellationRequested) { break; }
@@ -87,13 +90,36 @@ public class BeamJobManager : JobManagerBase<BeamJob>
                     RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BeamJobManager.BeamSubscribeStratumApiSocketClient", failure: ex);
                 }
                 var backoff = TimeSpan.FromSeconds(10);
-                if(attempted?.Login != null && (lastFastRetry == null ||
-                    System.Diagnostics.Stopwatch.GetElapsedTime(lastFastRetry.Value) >= backoff))
+                if(CanFastRetry(attempted?.Login != null, lastFastRetry.HasValue ?
+                    System.Diagnostics.Stopwatch.GetElapsedTime(lastFastRetry.Value) : null, backoff))
                     lastFastRetry = System.Diagnostics.Stopwatch.GetTimestamp();
                 else
                     await Task.Delay(backoff, token);
             }
         });
+
+    internal static bool CanFastRetry(bool loggedIn, TimeSpan? sinceRetry, TimeSpan backoff) =>
+        loggedIn && (!sinceRetry.HasValue || sinceRetry >= backoff);
+
+    private bool warnedNetwork;
+    protected virtual async Task<GetVersionResponse> ReadWalletVersionAsync(CancellationToken ct)
+    {
+        if(walletRpc == null) return null;
+        var result = await walletRpc.ExecuteAsync<GetVersionResponse>(logger, BeamWalletCommands.GetVersion, ct, new {});
+        return result.Error == null ? result.Response : null;
+    }
+
+    private async Task RefreshNetworkAsync(CancellationToken ct)
+    {
+        var version = await ReadWalletVersionAsync(ct);
+        BlockchainStats.NetworkType = version?.Network;
+        if(!string.IsNullOrEmpty(version?.BeamVersion)) BlockchainStats.NodeVersion = version.BeamVersion;
+        if(!KnownForkSchedule(version?.Network).HasValue && !warnedNetwork)
+        {
+            logger.Warn("Beam work requires a recognized wallet network (wallet API 6.1 or later) or both node fork heights; network discovery will retry on reconnect");
+            warnedNetwork = true;
+        }
+    }
     
     private void RetireSession(BeamDaemonSession session)
     {
@@ -102,15 +128,15 @@ public class BeamJobManager : JobManagerBase<BeamJob>
             Interlocked.CompareExchange(ref currentJob, null, job);
     }
 
-    internal static (ulong Second, ulong Third) ForkSchedule(string network, ulong? second, ulong? third)
-    {
-        // Beam Rules::SetNetworkParams. Never silently choose mainnet for an
-        // unidentified wallet, or BeamHash I because optional fields were absent.
-        (ulong, ulong)? known = network?.Trim().ToLowerInvariant() switch
+    private static (ulong, ulong)? KnownForkSchedule(string network) =>
+        network?.Trim().ToLowerInvariant() switch
         {
             "mainnet" => (321321, 777777), "testnet" => (270910, 690000),
             "masternet" => (30, 30), _ => null
         };
+    internal static (ulong Second, ulong Third) ForkSchedule(string network, ulong? second, ulong? third)
+    {
+        var known = KnownForkSchedule(network);
         if(known is { } schedule && ((second.HasValue && second != schedule.Item1) ||
             (third.HasValue && third != schedule.Item2)))
             throw new InvalidDataException("Conflicting Beam fork schedule");
@@ -135,14 +161,17 @@ public class BeamJobManager : JobManagerBase<BeamJob>
             var job = currentJob;
 
             var isNew = blockTemplate.Input != null && (job == null || job.DaemonSession != work.Session ||
-                blockTemplate.JobId != job.BlockTemplate.JobId || blockTemplate.Height > job.BlockTemplate.Height);
+                blockTemplate.JobId != job.BlockTemplate.JobId || blockTemplate.Height != job.BlockTemplate.Height ||
+                blockTemplate.PackedDifficulty != job.BlockTemplate.PackedDifficulty ||
+                !string.Equals(blockTemplate.Input, job.BlockTemplate.Input, StringComparison.OrdinalIgnoreCase));
 
             if(isNew)
             {
                 // init job
-                job = new BeamJob { DaemonSession = work.Session };
+                job = new BeamJob { DaemonSession = work.Session, ProofHistory = proofHistory };
 
                 job.Init(blockTemplate, NextJobId("D"), poolConfig, clusterConfig, clock, solver);
+                proofHistory.Observe(blockTemplate.Height);
 
                 Volatile.Write(ref currentJob, job);
                 if(work.Session.IsClosed) { RetireSession(work.Session); return null; }
@@ -322,6 +351,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>
     }
 
     public override BeamJob GetJobForStratum() => UsableJob;
+    internal bool HasUsableWork => UsableJob != null;
 
     #region API-Surface
     
@@ -417,8 +447,12 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         return (share, code);
     }
 
-    public async Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
-        string JobId, string nonce, string solution, CancellationToken ct)
+    public Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
+        string JobId, string nonce, string solution, CancellationToken ct) =>
+        SubmitShareAsync(worker, JobId, nonce, solution, ct, null);
+
+    internal async Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
+        string JobId, string nonce, string solution, CancellationToken ct, DateTime? received)
     {
         Contract.RequiresNonNull(worker);
         Contract.RequiresNonNull(JobId);
@@ -439,6 +473,11 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         {
             return (new Share {}, BeamConstants.BeamRpcJobNotFound, StratumError.JobNotFound);
         }
+
+        // Only the pool supplies a trusted receipt time. Retirement cannot take
+        // credit away from an already received proof; later arrivals are stale.
+        if(job.DaemonSession?.Admits(received) == false)
+            return (new Share {}, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
 
         // validate & process
         var (share, blockHex, stratumError) = job.ProcessShare(worker, nonce, solution);
@@ -612,20 +651,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         
         // method available only since wallet API v6.1, so upgrade your node in order to enjoy that feature
         // https://github.com/BeamMW/beam/wiki/Beam-wallet-protocol-API-v6.1
-        var responseNetwork = await walletRpc.ExecuteAsync<GetVersionResponse>(logger, BeamWalletCommands.GetVersion, ct, new {});
-        if(responseNetwork.Error == null)
-        {
-            BlockchainStats.NetworkType = responseNetwork.Response?.Network;
-        }
-        
-        else
-        {
-            BlockchainStats.NetworkType = "N/A [Wallet API >= 6.1]";
-        }
-        
-        // update stats
-        if(!string.IsNullOrEmpty(responseNetwork.Response?.BeamVersion))
-            BlockchainStats.NodeVersion = responseNetwork.Response?.BeamVersion;
+        await RefreshNetworkAsync(ct);
         
         await UpdateNetworkStatsAsync(ct);
 

@@ -12,14 +12,14 @@ public class BeamConfirmationTests
 {
     [Theory]
     [InlineData("match", BlockStatus.Confirmed, 1)]
-    [InlineData("different", BlockStatus.Orphaned, 0)]
+    [InlineData("different", BlockStatus.Orphaned, 1)]
     [InlineData("missing", BlockStatus.Pending, 0)]
     [InlineData("truncated", BlockStatus.Pending, 0)]
     [InlineData("wrong-height", BlockStatus.Pending, 0)]
     [InlineData("tip-behind", BlockStatus.Pending, 0)]
     [InlineData("explorer-reorg", BlockStatus.Pending, 1)]
     [InlineData("legacy-match", BlockStatus.Confirmed, 1)]
-    [InlineData("legacy-mismatch", BlockStatus.Orphaned, 0)]
+    [InlineData("legacy-mismatch", BlockStatus.Orphaned, 1)]
     public async Task MatureCandidateRequiresPositiveWalletAndRewardIdentity(string scenario, BlockStatus expected, int reads)
     {
         var proof = new string('a', BeamConstants.SolutionSize + BeamConstants.NonceSize);
@@ -54,6 +54,64 @@ public class BeamConfirmationTests
         Assert.Equal(expected == BlockStatus.Confirmed ? 1m : 0m, block.Reward);
         Assert.Equal(expected == BlockStatus.Confirmed, block.NotifyBlockFoundOnUpdate);
         if(expected == BlockStatus.Confirmed) Assert.Null(block.Type);
+    }
+
+    [Fact]
+    public async Task ExplorerDisagreementDefersOrphanUntilBothSourcesAgree()
+    {
+        var proof = new string('a', BeamConstants.SolutionSize + BeamConstants.NonceSize);
+        var block = new Block { Status = BlockStatus.Pending, BlockHeight = 100, Hash = proof, Type = BeamConstants.UncertainBlockType };
+        var header = new GetBlockHeaderResponse { Height = 100, BlockHash = new string('b', 64), Pow = proof + "00000000" };
+        Task<GetBlockResponse> NoRead() => throw new InvalidOperationException("immature proof fetched a reward");
+        Assert.True(await BeamPayoutHandler.ClassifyCandidateAsync(block, 220, header, NoRead));
+        Assert.Equal(0.5, block.ConfirmationProgress);
+        Assert.False(block.NotifyBlockConfirmationProgressOnUpdate);
+        header.Pow = new string('c', proof.Length) + "00000000";
+        Assert.False(await BeamPayoutHandler.ClassifyCandidateAsync(block, 221, header, NoRead));
+        var explorer = new GetBlockResponse { Height = 100, Hash = new string('d', 64) };
+        Assert.False(await BeamPayoutHandler.ClassifyCandidateAsync(block, 400, header, () => Task.FromResult(explorer)));
+        Assert.Equal(BlockStatus.Pending, block.Status);
+        Assert.Equal(proof, block.Hash);
+        explorer.Hash = header.BlockHash;
+        Assert.True(await BeamPayoutHandler.ClassifyCandidateAsync(block, 401, header, () => Task.FromResult(explorer)));
+        Assert.Equal(BlockStatus.Orphaned, block.Status);
+    }
+
+    [Fact]
+    public async Task UnavailableObservationDoesNotHideOtherCandidatesOrSwallowCancellation()
+    {
+        var blocks = new[] { new Block { Status = BlockStatus.Pending, BlockHeight = 100 },
+            new Block { Status = BlockStatus.Pending, BlockHeight = 101 },
+            new Block { Status = BlockStatus.Pending, BlockHeight = 90 } };
+        var failures = 0;
+        var (changed, overdue) = await BeamPayoutHandler.ClassifyObservedBlocksAsync(blocks, 400, b =>
+        {
+            if(b == blocks[0]) throw new System.Net.Http.HttpRequestException();
+            if(b == blocks[1]) return Task.FromResult(false);
+            b.Status = BlockStatus.Confirmed;
+            return Task.FromResult(true);
+        }, _ => failures++, default);
+        Assert.Same(blocks[2], Assert.Single(changed));
+        Assert.Equal(1, failures);
+        Assert.Equal(1, overdue);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => BeamPayoutHandler.ClassifyObservedBlocksAsync(blocks,
+            400, _ => throw new InvalidOperationException(), _ => failures++, new System.Threading.CancellationToken(true)));
+    }
+
+    [Fact]
+    public void PhysicalProofHistoryIsBoundedAndNeverReopensExpiredWork()
+    {
+        var history = new BeamProofHistory(1);
+        var key = BeamProofHistory.Key(2, "ab", "cd", "ef");
+        Assert.Equal(key, BeamProofHistory.Key(2, "AB", "CD", "EF"));
+        Assert.NotEqual(key, BeamProofHistory.Key(1, "ab", "cd", "ef"));
+        history.Observe(100);
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(100, key, true));
+        Assert.Equal(BeamConstants.BeamRpcExpired, history.Check(100, "other", false));
+        history.Observe(107);
+        Assert.Equal(BeamConstants.BeamRpcDuplicateShare, history.Check(107, key, true));
+        history.Observe(108);
+        Assert.Equal(BeamConstants.BeamRpcExpired, history.Check(100, key, true));
     }
 
     [Fact]

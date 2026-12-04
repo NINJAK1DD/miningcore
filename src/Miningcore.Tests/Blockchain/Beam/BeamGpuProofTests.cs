@@ -114,5 +114,6 @@ public class BeamGpuProofTests
         Assert.Equal(1, accepted.Share.Difficulty);
         Assert.Equal(BeamConstants.BeamRpcDuplicateShare, source.ForWorker(context).ProcessShare(worker, nonce, solution).stratumError);
         await BeamLoginReadinessTests.CheckCandidate(assignment == 2 ? 1 : 2, nonce, solution);
+        if(assignment == 2) await BeamLoginReadinessTests.CheckRetirementBoundary(nonce, solution);
     }
 }

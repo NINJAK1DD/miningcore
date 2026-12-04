@@ -1,0 +1,110 @@
+using System;
+using System.Data;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Autofac;
+using Dapper;
+using Miningcore.Blockchain.Beam;
+using Miningcore.Blockchain.Beam.DaemonResponses;
+using Miningcore.Configuration;
+using Miningcore.Extensions;
+using Miningcore.Messaging;
+using Miningcore.Mining;
+using Miningcore.Payments;
+using Miningcore.Payments.PaymentSchemes;
+using Miningcore.Persistence;
+using Miningcore.Persistence.Model;
+using Miningcore.Persistence.Postgres.Repositories;
+using Miningcore.Tests.Blockchain.BitcoinBlake2b;
+using Miningcore.Tests.Persistence.Postgres;
+using NSubstitute;
+using Xunit;
+
+namespace Miningcore.Tests.Blockchain.Beam;
+
+public class BeamSettlementTests
+{
+    [PostgresIntegrationFact]
+    public async Task MissingFirstProofRetainsBothRoundsUntilOrderedSettlement()
+    {
+        await using var db = await BitcoinBlake2bLedgerProbe.CreateAsync(fullSchema: true);
+        var mapper = AutoMapperFactory.CreateMapper();
+        var blocks = new BlockRepository(mapper);
+        var shares = new ShareRepository(mapper);
+        var balances = new BalanceRepository(mapper);
+        using var services = new ContainerBuilder().Build();
+        var cluster = new ClusterConfig { PaymentProcessing = new ClusterPaymentProcessingConfig() };
+        var manager = new PayoutManager(services, db.Factory, blocks, shares, balances, cluster,
+            Substitute.For<IMessageBus>(), Substitute.For<IPayoutManagerLease>(), new ProcessStatus());
+        var pool = Substitute.For<IMiningPool>();
+        var config = new PoolConfig { Id = "beam", Template = new BeamCoinTemplate(),
+            PaymentProcessing = new PoolPaymentProcessingConfig { PayoutScheme = PayoutScheme.PROP } };
+        pool.Config.Returns(config);
+        var handler = Substitute.For<IPayoutHandler>();
+        handler.AdjustShareDifficulty(Arg.Any<double>()).Returns(c => c.Arg<double>());
+        handler.UpdateBlockRewardBalancesAsync(Arg.Any<IDbConnection>(), Arg.Any<IDbTransaction>(),
+            pool, Arg.Any<Block>(), Arg.Any<CancellationToken>()).Returns(c => Task.FromResult(c.Arg<Block>().Reward));
+        var scheme = new PROPPaymentScheme(db.Factory, shares, blocks, balances);
+        var ct = CancellationToken.None;
+        var start = DateTime.UtcNow.AddHours(-2);
+        async Task<Block> Insert(int i, char digit)
+        {
+            var b = new Block { PoolId = config.Id, BlockHeight = (ulong)(100 + i), Miner = "miner-" + i,
+                Hash = new string(digit, BeamConstants.SolutionSize + BeamConstants.NonceSize), Status = BlockStatus.Pending,
+                Type = BeamConstants.UncertainBlockType, TransactionConfirmationData = i.ToString(),
+                NetworkDifficulty = 1, Created = start.AddMinutes(i) };
+            Assert.True(await blocks.InsertAsync(db.Observer, null, b));
+            var id = await db.Observer.ExecuteScalarAsync<long>("SELECT id FROM blocks WHERE hash=@Hash", b);
+            return await db.Factory.RunTx((c,t) => blocks.GetBlockByIdForUpdateAsync(c,t,id));
+        }
+        async Task<bool> Classify(Block b, bool available)
+        {
+            var hash = new string('1', 64);
+            return await BeamPayoutHandler.ClassifyCandidateAsync(b, 1000, available ?
+                new GetBlockHeaderResponse { Height = b.BlockHeight, BlockHash = hash, Pow = b.Hash + "00000000" } : null,
+                () => Task.FromResult(new GetBlockResponse { Height = b.BlockHeight, Hash = hash, Subsidy = 100000000 }));
+        }
+        Task Settle(Block b) => manager.RunBlockUpdateTransactionAsync(config, b,
+            (c,t) => manager.ApplyConfirmedBlockAsync(c,t,pool,b,handler,scheme,ct));
+        Task<int> CountShares() => db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares");
+        Task<decimal> Balance(Block b) => db.Observer.ExecuteScalarAsync<decimal>("SELECT coalesce(sum(amount),0) FROM balances WHERE address=@Miner", b);
+
+        var first = await Insert(1, 'a');
+        var second = await Insert(2, 'b');
+        await shares.BatchInsertAsync(db.Observer, null, new[] { first, second }.Select(b => new Miningcore.Persistence.Model.Share {
+            PoolId = b.PoolId, BlockHeight = b.BlockHeight, Miner = b.Miner, IpAddress = "127.0.0.1",
+            Created = b.Created, Difficulty = 1, NetworkDifficulty = 1 }).ToArray(), ct);
+        Assert.False(await Classify(first, false));
+        Assert.True(await Classify(second, true));
+        foreach(var shared in new[] { PayoutScheme.PPLNS, PayoutScheme.PPLNSBF, PayoutScheme.PROP })
+        {
+            config.PaymentProcessing.PayoutScheme = shared;
+            await Settle(second);
+            Assert.Equal(2, await CountShares());
+        }
+        Assert.Equal(2, await CountShares());
+        Assert.Equal(0m, await Balance(first));
+        Assert.Equal(0m, await Balance(second));
+        Assert.True(await Classify(first, true));
+        await Settle(first);
+        Assert.Equal(1, await CountShares());
+        Assert.Equal(1m, await Balance(first));
+        Assert.Equal(0m, await Balance(second));
+        await Settle(second);
+        await Settle(second); // retry must not pay twice
+        Assert.Equal(0, await CountShares());
+        Assert.Equal(1m, await Balance(first));
+        Assert.Equal(1m, await Balance(second));
+
+        // Historical settlement already pruned the shares: do not reconstruct an allocation.
+        var missed = await Insert(0, 'c');
+        var original = missed.Hash;
+        Assert.True(await Classify(missed, true));
+        await Settle(missed);
+        var held = await db.Factory.RunTx((c,t) => blocks.GetBlockByIdForUpdateAsync(c,t,missed.Id));
+        Assert.Equal(BlockStatus.Quarantined, held.Status);
+        Assert.Equal(original, held.Hash);
+        Assert.Equal(0m, await Balance(missed));
+    }
+}

@@ -216,45 +216,50 @@ public class BeamPayoutHandler : PayoutHandlerBase,
         Contract.RequiresNonNull(poolConfig);
         Contract.RequiresNonNull(blocks);
 
-        var pageSize = 100;
-        var pageCount = (int) Math.Ceiling(blocks.Length / (double) pageSize);
-        var result = new List<Block>();
-        var lastBlock = await restClient.Get<GetStatusResponse>(BeamExplorerCommands.GetStatus, ct);
-
-        for(var i = 0; i < pageCount; i++)
+        GetStatusResponse lastBlock;
+        try { lastBlock = await restClient.Get<GetStatusResponse>(BeamExplorerCommands.GetStatus, ct); }
+        catch(Exception ex) when(IsObservationFailure(ex, ct))
         {
-            // get a page full of blocks
-            var page = blocks
-                .Skip(i * pageSize)
-                .Take(pageSize)
-                .ToArray();
-
-            // NOTE: beam-node does not support batch-requests???
-            for(var j = 0; j < page.Length; j++)
-            {
-                var block = page[j];
-                
-                var request = new GetBlockHeaderRequest
-                {
-                    Height = block.BlockHeight
-                };
-                
-                var rpcResult = await rpcClientWallet.ExecuteAsync<GetBlockHeaderResponse>(logger, BeamWalletCommands.GetBlockHeaders, ct, request);
-
-                if(rpcResult.Error != null)
-                {
-                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamPayoutHandler.ClassifyBlocksAsync", code: rpcResult.Error?.Code);
-                    continue;
-                }
-
-                if(await ClassifyCandidateAsync(block, lastBlock?.Height ?? 0, rpcResult.Response,
-                    () => restClient.Get<GetBlockResponse>(BeamExplorerCommands.GetBlock + block.BlockHeight, ct)))
-                    result.Add(block);
-            }
+            logger.Warn("Beam explorer tip unavailable; block classifications remain pending");
+            return Array.Empty<Block>();
         }
-
-        return result.ToArray();
+        var tip = lastBlock?.Height ?? 0;
+        var (result, overdue) = await ClassifyObservedBlocksAsync(blocks, tip, async block =>
+        {
+            var request = new GetBlockHeaderRequest { Height = block.BlockHeight };
+            var rpcResult = await rpcClientWallet.ExecuteAsync<GetBlockHeaderResponse>(logger, BeamWalletCommands.GetBlockHeaders, ct, request);
+            ct.ThrowIfCancellationRequested();
+            if(rpcResult.Error != null)
+            {
+                RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamPayoutHandler.ClassifyBlocksAsync", code: rpcResult.Error.Code);
+                return false;
+            }
+            return await ClassifyCandidateAsync(block, tip, rpcResult.Response,
+                () => restClient.Get<GetBlockResponse>(BeamExplorerCommands.GetBlock + block.BlockHeight, ct));
+        }, ex => RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamPayoutHandler.ClassifyBlocksAsync", failure: ex), ct);
+        if(overdue > 0) logger.Warn(() => $"Beam: {overdue} blocks remain unresolved at least 60 confirmations beyond maturity; check wallet and explorer agreement before settlement");
+        return result;
     }
+
+    internal static async Task<(Block[] Changed, int Overdue)> ClassifyObservedBlocksAsync(Block[] blocks, ulong tip,
+        Func<Block,Task<bool>> classify, Action<Exception> onUnavailable, CancellationToken ct)
+    {
+        var result = new List<Block>();
+        var overdue = 0;
+        foreach(var block in blocks)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { if(await classify(block)) result.Add(block); }
+            catch(Exception ex) when(IsObservationFailure(ex, ct)) { onUnavailable(ex); }
+            if(block.Status == BlockStatus.Pending && tip >= block.BlockHeight &&
+                tip - block.BlockHeight >= BeamConstants.PayoutMinBlockConfirmations + 60) overdue++;
+        }
+        return (result.ToArray(), overdue);
+    }
+
+    private static bool IsObservationFailure(Exception ex, CancellationToken ct) =>
+        !ct.IsCancellationRequested && ex is HttpRequestException or System.IO.IOException or
+            System.Text.Json.JsonException or Newtonsoft.Json.JsonException or OperationCanceledException;
 
     internal static async Task<bool> ClassifyCandidateAsync(Block block, ulong tip, GetBlockHeaderResponse header,
         Func<Task<GetBlockResponse>> loadReward)
@@ -288,11 +293,13 @@ public class BeamPayoutHandler : PayoutHandlerBase,
             return true;
         }
 
+        var reward = await loadReward();
+        if(reward?.Height != block.BlockHeight ||
+            !header.BlockHash.Equals(reward.Hash, StringComparison.OrdinalIgnoreCase)) return false;
+        block.CustodialClassificationIdentity = CustodialBlockIdentity.Capture(block);
         if(matches)
         {
-            var reward = await loadReward();
-            if(reward?.Height != block.BlockHeight || reward.Subsidy == 0 ||
-                !header.BlockHash.Equals(reward.Hash, StringComparison.OrdinalIgnoreCase)) return false;
+            if(reward.Subsidy == 0) return false;
             if(block.Type == BeamConstants.UncertainBlockType)
             {
                 block.Type = null;

@@ -84,6 +84,13 @@ public class BeamPool : PoolBase
         
         var context = connection.ContextAs<BeamWorkerContext>();
         var workerValue = request?.Login;
+        if(!manager.HasUsableWork)
+        {
+            if(await SetWorkerUnauthorizedAsync(connection, ct))
+                await connection.RespondNativeAsync(new BeamLoginResponse { Id = tsRequest.Value.Id,
+                    Code = BeamConstants.BeamRpcLoginFailure, Description = "No current daemon work; retry login" });
+            return;
+        }
 
         // extract worker/miner
         var split = workerValue?.Split('.');
@@ -240,7 +247,7 @@ public class BeamPool : PoolBase
             return null;
 
         var maxActiveJobs = extraPoolConfig?.MaxActiveJobs ?? 4;
-        var job = template.ForWorker(context);
+        var job = template.ForWorker(context, prefix);
 
         // update context
         lock(context)
@@ -306,7 +313,13 @@ public class BeamPool : PoolBase
                 return;
             }
 
-            var (share, code, rejection) = await manager.SubmitShareAsync(connection, request.Id, request.Nonce, request.Output, ct);
+            var (share, code, rejection) = await manager.SubmitShareAsync(connection, request.Id, request.Nonce, request.Output, ct,
+                tsRequest.Timestamp.UtcDateTime);
+            if(code == BeamConstants.BeamRpcExpired)
+            {
+                await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request.Id, Code = code, Description = "work expired" });
+                return; // Pool-side retirement must not count toward miner bans.
+            }
             if(code != BeamConstants.BeamRpcShareAccepted)
             {
                 var description = code switch
@@ -314,7 +327,7 @@ public class BeamPool : PoolBase
                     BeamConstants.BeamRpcJobNotFound when rejection == StratumError.JobNotFound => "job not found",
                     BeamConstants.BeamRpcInvalidShare => "Invalid Share",
                     BeamConstants.BeamRpcLowDifficultyShare => $"low difficulty share ({share.Difficulty})",
-                    BeamConstants.BeamRpcShareBadNonce => $"incorrect size of nonce ({request.Nonce?.Length}), expected: {BeamConstants.NonceSize}",
+                    BeamConstants.BeamRpcShareBadNonce => "invalid nonce encoding or outside assigned nonce range",
                     BeamConstants.BeamRpcShareBadSolution => $"incorrect size of solution ({request.Output?.Length}), expected: {BeamConstants.SolutionSize}",
                     BeamConstants.BeamRpcDuplicateShare => "duplicate share",
                     _ => throw new InvalidOperationException("Unexpected Beam share status")

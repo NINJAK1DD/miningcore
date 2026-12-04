@@ -286,7 +286,7 @@ public class WorkerContextBase
     // Call under the worker assignment gate, before registry insertion/publication.
     // Shallow job copies deliberately retain the template's duplicate-proof set.
     internal T JobForDifficulty<T>(T template, Func<T, string, T> copy, string jobId,
-        Func<string> nextJobId = null, bool preserveId = false) where T : class
+        Func<string> nextJobId = null, bool preserveId = false, bool workerCopy = false) where T : class
     {
         ArgumentNullException.ThrowIfNull(template);
         CandidateShareCredit.Prepare(template);
@@ -299,7 +299,7 @@ public class WorkerContextBase
             // ID, allocated from the same manager counter as template IDs.
             var id = cached == null || preserveId ? jobId :
                 (nextJobId?.Invoke() ?? $"{jobId}-d{assignmentGeneration:x}");
-            var job = cached == null && !issuedDifficulties.TryGetValue(template, out _) ? template : copy(template, id);
+            var job = !workerCopy && cached == null && !issuedDifficulties.TryGetValue(template, out _) ? template : copy(template, id);
             CandidateShareCredit.Copy(template, job);
             issuedDifficulties.Add(job, assignment);
             jobSnapshots.Remove(template);

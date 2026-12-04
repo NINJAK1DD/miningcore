@@ -25,18 +25,20 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
 {
     double Miningcore.Mining.ICandidateCreditJob.CandidateDifficulty => Difficulty;
 
-    internal BeamJob ForWorker(Miningcore.Mining.WorkerContextBase context) =>
+    internal BeamJob ForWorker(Miningcore.Mining.WorkerContextBase context, string prefix = null) =>
         context.JobForDifficulty(this, (_, id) =>
         {
             var result = (BeamJob) MemberwiseClone();
             result.JobId = id;
+            result.issuedPrefix = prefix;
             return result;
-        }, JobId, preserveId: true);
+        }, JobId, preserveId: true, workerCopy: true);
 
     protected IMasterClock clock;
     protected BeamCoinTemplate coin;
     
-    protected readonly ConcurrentDictionary<string, bool> submissions = new(StringComparer.OrdinalIgnoreCase);
+    internal BeamProofHistory ProofHistory { get; init; } = new();
+    private string issuedPrefix;
 
     protected BeamHash solver;
     internal BeamDaemonSession DaemonSession { get; init; }
@@ -88,20 +90,6 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         return (result, null, BeamConstants.BeamRpcShareAccepted);
     }
 
-    private bool RegisterSubmit(string nonce, string solution)
-    {
-        var key = nonce + solution;
-
-        return submissions.TryAdd(key, true);
-    }
-
-    private bool IsDuplicateSubmit(string nonce, string solution)
-    {
-        var key = nonce + solution;
-
-        return submissions.ContainsKey(key);
-    }
-
     #region API-Surface
 
     public void Init(BeamBlockTemplate blockTemplate, string jobId,
@@ -138,26 +126,25 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         Contract.Requires<ArgumentException>(!string.IsNullOrEmpty(nonce));
         Contract.Requires<ArgumentException>(!string.IsNullOrEmpty(solution));
 
-        var context = worker.ContextAs<BeamWorkerContext>();
-
         // validate nonce
         if(!ProofHex.IsExact(nonce, BeamConstants.NonceSize) ||
-            DaemonSession?.Login?.Nonceprefix is { } prefix && !nonce.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            (issuedPrefix ?? DaemonSession?.Login?.Nonceprefix) is { } prefix &&
+            !nonce.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             return (new Share {}, null, BeamConstants.BeamRpcShareBadNonce);
 
         // validate solution
         if(!ProofHex.IsExact(solution, BeamConstants.SolutionSize))
             return (new Share {}, null, BeamConstants.BeamRpcShareBadSolution);
 
-        if(IsDuplicateSubmit(nonce, solution))
-            return (new Share {}, null, BeamConstants.BeamRpcDuplicateShare);
+        var key = BeamProofHistory.Key(BlockTemplate.PowType, BlockTemplate.Input, nonce, solution);
+        var admission = ProofHistory.Check(BlockTemplate.Height, key, false);
+        if(admission != BeamConstants.BeamRpcShareAccepted)
+            return (new Share {}, null, admission);
         var result = ProcessShareInternal(worker, nonce, solution);
         if(result.stratumError != BeamConstants.BeamRpcShareAccepted)
             return result;
-        if(!RegisterSubmit(nonce, solution))
-            return (new Share {}, null, BeamConstants.BeamRpcDuplicateShare);
-
-        return result;
+        admission = ProofHistory.Check(BlockTemplate.Height, key, true);
+        return admission == BeamConstants.BeamRpcShareAccepted ? result : (new Share {}, null, admission);
     }
     
     public object[] GetJobParamsForStratum()

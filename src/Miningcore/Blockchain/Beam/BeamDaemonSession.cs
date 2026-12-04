@@ -13,7 +13,8 @@ namespace Miningcore.Blockchain.Beam;
 
 // Beam assigns a nonce prefix to a TCP login, and uses the job id (not a unique
 // request id) for solution replies. Never move a solution to a replacement socket.
-internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSession> retire = null) : IDisposable
+internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSession> retire = null,
+    Func<DateTime> utcNow = null) : IDisposable
 {
     internal enum Outcome { NotSent, Unknown, Rejected, Accepted }
     internal BeamLoginResponse Login { get; private set; }
@@ -22,7 +23,10 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
     private TaskCompletionSource<Outcome> pending;
     private string pendingId;
     private bool closed;
+    private long retiredTicks;
     internal bool IsClosed => Volatile.Read(ref closed);
+    internal bool Admits(DateTime? received) => !IsClosed ||
+        (received.HasValue && received.Value.Ticks < Volatile.Read(ref retiredTicks));
 
     internal string WorkerPrefix(string workerSuffix)
     {
@@ -128,6 +132,7 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
         lock(gate)
         {
             if(closed) return;
+            Volatile.Write(ref retiredTicks, (utcNow?.Invoke() ?? DateTime.UtcNow).Ticks);
             Volatile.Write(ref closed, true);
             pending?.TrySetResult(Outcome.Unknown);
         }

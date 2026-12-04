@@ -4,8 +4,9 @@
 
 Beam now advertises the node's login-specific nonce prefix as part of each
 worker's nonce range. It sends a candidate's full verified nonce and solution
-back on the connection that issued the job. A rejected, expired or known-unsent
-candidate still earns ordinary share credit, but creates no block record. If
+back on the connection that issued the job. A valid proof received before the
+connection retired still earns ordinary share credit if the candidate is
+rejected or cannot be sent, but creates no block record in those cases. If
 a write may have reached the node and the reply is lost, the block is kept
 pending without announcing a find. Do not replay it. At maturity, reconciliation
 requires the wallet's proof at that height and the subsidy for the same block
@@ -23,11 +24,28 @@ retires the issuing connection and its work immediately; the first reconnect
 after a successful session is immediate, with backoff for repeated failures.
 During an outage, miners cannot obtain fresh work until the replacement node
 supplies a valid template. Miner-facing job IDs are independent of node IDs.
+Shares received at or after retirement get a native expired-work reply and
+do not count toward a miner ban. A new job ID does not reset duplicate
+protection for identical work. Only the complete advertised worker nonce
+range is accepted. Within one running pool process the proof history retains
+eight heights and up to 65,536 validated proofs per height; older work or a
+full height is refused rather than evicting an already credited proof.
 
 On mainnet, testnet and masternet the wallet-reported network selects the stock
 BeamHash fork schedule even when the node omits fork heights at login. Conflicting
 heights are refused. Other networks require a complete ordered schedule from
-the node; an unidentified network is never assumed to be mainnet.
+the node; an unidentified network is never assumed to be mainnet. For a stock
+node, check that the wallet API is 6.1 or later and reports the expected network.
+The pool retries network discovery after reconnect; a restart is not required.
+
+Beam requires wallet and explorer agreement at the candidate height before
+either confirmation or orphaning. An unresolved block at depth 300 or more
+produces a warning. Check both endpoints are synchronized to the same chain;
+do not replay a send or manually mark the block orphaned. PROP, PPLNS and
+PPLNSBF defer allocation while an earlier round is pending or quarantined.
+If a later round already settled, the older allocation is quarantined: retain
+the database and reconcile historical shares and balances before intervening.
+Rounds with identical creation timestamps cannot be safely ordered automatically.
 
 ## Unreleased (after v0.4.0-rc.3): Merged-mining reauthorization
 

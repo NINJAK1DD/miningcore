@@ -28,6 +28,7 @@ ERGO_FACTS = (
     "ErgoExactNetworkDifficultyPersistsReplaysAndScoresPartialPplnsWindows",
 )
 LIVE_FACTS = ERGO_FACTS + (
+    "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
     "SettlementAudit_DetectsSpecialAndInvalidLegacyRowsWithoutChangingData",
     "StaticDifficulty_RealInFlightProofKeepsOriginalExactlyOnceCredit",
     "MinimumDifficulty_RealInFlightProofKeepsOriginalExactlyOnceCredit",

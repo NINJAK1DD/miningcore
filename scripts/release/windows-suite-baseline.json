@@ -721,6 +721,11 @@
       "case": "PhysicalProofCandidateCapsCreditAndKeepsDuplicateOwnership"
     },
     {
+      "class": "Miningcore.Tests.Blockchain.Beam.BeamSettlementTests",
+      "method": "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
+      "case": "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement"
+    },
+    {
       "class": "Miningcore.Tests.Blockchain.Bitcoin.BitcoinDirectSoloRegtestTests",
       "method": "CustodialJob_SubmitsBip54CoinbaseToPreActivationNode",
       "case": "CustodialJob_SubmitsBip54CoinbaseToPreActivationNode"

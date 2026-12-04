@@ -16,6 +16,12 @@ public class BlockRepository : IBlockRepository
 
     private readonly IMapper mapper;
 
+    public Task<bool> HasEarlierUnsettledBeamRoundAsync(IDbConnection con, IDbTransaction tx,
+        string poolId, DateTime created, long id) =>
+        con.ExecuteScalarAsync<bool>(@"SELECT EXISTS (SELECT 1 FROM blocks WHERE poolid = @poolId
+            AND status IN ('pending', 'quarantined') AND id <> @id AND created <= @created)",
+            new { poolId, created, id }, tx);
+
     public Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id)
     {

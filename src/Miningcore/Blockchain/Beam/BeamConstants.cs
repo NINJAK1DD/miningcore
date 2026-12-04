@@ -26,6 +26,7 @@ public class BeamConstants
     public const short BeamRpcUnauthorizedWorker = -32003;
     public const short BeamRpcNotSubscribed = -32003;
     public const short BeamRpcShareAccepted = 1;
+    public const short BeamRpcExpired = 3;
     
     // BEAM smallest unit is called GROTH
     public const decimal SmallestUnit = 100000000;

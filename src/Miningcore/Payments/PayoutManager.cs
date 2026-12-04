@@ -542,6 +542,30 @@ public class PayoutManager : ProcessStatusBackgroundService
             if(persisted == null)
                 return false;
 
+            if(poolConfig.Template is BeamCoinTemplate)
+            {
+                if(persisted.Status != BlockStatus.Pending ||
+                   persisted.PoolId != poolConfig.Id ||
+                   (block.CustodialClassificationIdentity ?? CustodialBlockIdentity.Capture(block)) != CustodialBlockIdentity.Capture(persisted))
+                    return false;
+
+                if(block.Status == BlockStatus.Confirmed &&
+                    poolConfig.PaymentProcessing.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
+                {
+                    // Inside the financial writer lease and locked block transaction:
+                    // neither missing classifications nor a process restart may skip a round.
+                    if(await blockRepo.HasLaterConfirmedCustodialBlockAsync(con, tx, persisted.PoolId, persisted.Created, persisted.Id))
+                    {
+                        persisted.Status = BlockStatus.Quarantined; // retain the original proof and financial evidence
+                        block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
+                        logger.Warn(() => $"Holding Beam block {persisted.BlockHeight} for reconciliation: a later share round has already settled");
+                        return await blockRepo.UpdateBlockAsync(con, tx, persisted);
+                    }
+                    if(await blockRepo.HasEarlierUnsettledBeamRoundAsync(con, tx, persisted.PoolId, persisted.Created, persisted.Id))
+                        return false;
+                }
+            }
+
             if(BitcoinConfirmationPolicy.UsesSharedClassification(poolConfig.Template) &&
                !(BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted) &&
                  BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block)))
