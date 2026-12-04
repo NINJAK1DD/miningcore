@@ -105,7 +105,7 @@
         </PackageReference>
         <PackageReference Include="NLog.Extensions.Hosting" Version="5.3.8" />
         <PackageReference Include="AutoMapper" Version="17.0.0" />
-        <PackageReference Include="Dapper" Version="2.1.89" />
+        <PackageReference Include="Dapper" Version="2.1.100" />
         <PackageReference Include="FluentValidation" Version="12.2.0" />
         <PackageReference Include="FluentValidation.AspNetCore" Version="11.3.1" />
         <PackageReference Include="FluentValidation.DependencyInjectionExtensions" Version="12.2.0" />
