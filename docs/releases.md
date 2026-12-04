@@ -4,12 +4,13 @@
 
 Beam now advertises the node's login-specific nonce prefix as part of each
 worker's nonce range. It sends a candidate's full verified nonce and solution
-back on the connection that issued the job. Only a matching acceptance from
-the node counts as a block find. A rejected or expired candidate still earns
-ordinary share credit. If the connection is lost or the reply times out, the
-pool records an **unknown** submission outcome in the log and sends an operator
-alert with the height and proof digest. Check the node's records before making
-any reward adjustment; do not replay the solution. No configuration change
+back on the connection that issued the job. A rejected, expired or known-unsent
+candidate still earns ordinary share credit, but creates no block record. If
+a write may have reached the node and the reply is lost, the block is kept
+pending without announcing a find. Do not replay it. At maturity, reconciliation
+requires the wallet's proof at that height and the subsidy for the same block
+hash from the explorer. Missing evidence leaves the record pending; check wallet
+and explorer connectivity if it does not progress. No configuration change
 is required. Beam miners receive a native `result` when a difficulty request
 is refused. CryptoNote, Conceal and Zano apply the same difficulty limit to
 all property spellings their object-form login already accepts.
@@ -17,7 +18,16 @@ all property spellings their object-form login already accepts.
 The supported upstream prefix is the stock Beam node's zero to six hex
 digits; the pool reserves a separate worker suffix. A nonstandard longer
 prefix is refused, not truncated. If the node assigns a different prefix on
-reconnect, affected miners must log in again to receive their new range.
+reconnect, affected miners must log in again to receive their new range. A timeout
+retires the issuing connection and its work immediately; the first reconnect
+after a successful session is immediate, with backoff for repeated failures.
+During an outage, miners cannot obtain fresh work until the replacement node
+supplies a valid template. Miner-facing job IDs are independent of node IDs.
+
+On mainnet, testnet and masternet the wallet-reported network selects the stock
+BeamHash fork schedule even when the node omits fork heights at login. Conflicting
+heights are refused. Other networks require a complete ordered schedule from
+the node; an unidentified network is never assumed to be mainnet.
 
 ## Unreleased (after v0.4.0-rc.3): Merged-mining reauthorization
 

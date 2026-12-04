@@ -1256,7 +1256,15 @@ public class PoolFamilyAssignmentTests : TestBase
             SetField(manager, "currentJob", job);
         }
 
-        internal void RemoveTemplateForFault() => SetField(manager, "currentJob", null);
+        internal void RemoveTemplateForFault()
+        {
+            // No current Beam job is a normal upstream outage. Break the template of
+            // an available job to exercise the terminal construction-failure path.
+            if(family == "Beam")
+                SetProperty(job, "BlockTemplate", null);
+            else
+                SetField(manager, "currentJob", null);
+        }
         internal void AdvanceEquihashTemplate()
         {
             var (_, wire, _, next) = JobNotificationSnapshotTests.CreateArrayJob("equihash");

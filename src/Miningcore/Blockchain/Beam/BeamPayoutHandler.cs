@@ -216,7 +216,6 @@ public class BeamPayoutHandler : PayoutHandlerBase,
         Contract.RequiresNonNull(poolConfig);
         Contract.RequiresNonNull(blocks);
 
-        var coin = poolConfig.Template.As<BeamCoinTemplate>();
         var pageSize = 100;
         var pageCount = (int) Math.Ceiling(blocks.Length / (double) pageSize);
         var result = new List<Block>();
@@ -248,46 +247,69 @@ public class BeamPayoutHandler : PayoutHandlerBase,
                     continue;
                 }
 
-                // update progress
-                block.ConfirmationProgress = Math.Min(1.0d, (double) (lastBlock.Height - block.BlockHeight) / BeamConstants.PayoutMinBlockConfirmations);
-                result.Add(block);
-
-                messageBus.NotifyBlockConfirmationProgress(poolConfig.Id, block, coin);
-                
-                // Be aware for BEAM, the block verification and confirmation must be performed with `block.Hash` if the socket did not return a `Nonceprefix` after login
-                bool IsOrphaned = (!string.IsNullOrEmpty(block.Hash)) ? (!string.IsNullOrEmpty(rpcResult.Response?.Pow) && rpcResult.Response?.Pow.Contains(block.Hash) == false) : (!string.IsNullOrEmpty(rpcResult.Response?.BlockHash) && rpcResult.Response?.BlockHash == block.TransactionConfirmationData);
-
-                // orphaned?
-                if(IsOrphaned)
-                {
-                    block.Hash = null;
-                    block.Status = BlockStatus.Orphaned;
-                    block.Reward = 0;
-
-                    messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
-                    continue;
-                }
-
-                // matured and spendable?
-                if((lastBlock.Height - block.BlockHeight) >= BeamConstants.PayoutMinBlockConfirmations)
-                {
-                    block.Hash = (!string.IsNullOrEmpty(block.Hash)) ? rpcResult.Response?.BlockHash : null;
-                    block.Status = BlockStatus.Confirmed;
-                    block.ConfirmationProgress = 1;
-                    
-                    // Better way of calculating blockReward
-                    var maturedBlock = await restClient.Get<GetBlockResponse>(BeamExplorerCommands.GetBlock + block.BlockHeight, ct);
-                    
-                    block.Reward = (decimal) maturedBlock.Subsidy / BeamConstants.SmallestUnit;
-
-                    logger.Info(() => $"[{LogCategory}] Unlocked block {block.BlockHeight} worth {FormatAmount(block.Reward)}");
-
-                    messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
-                }
+                if(await ClassifyCandidateAsync(block, lastBlock?.Height ?? 0, rpcResult.Response,
+                    () => restClient.Get<GetBlockResponse>(BeamExplorerCommands.GetBlock + block.BlockHeight, ct)))
+                    result.Add(block);
             }
         }
 
         return result.ToArray();
+    }
+
+    internal static async Task<bool> ClassifyCandidateAsync(Block block, ulong tip, GetBlockHeaderResponse header,
+        Func<Task<GetBlockResponse>> loadReward)
+    {
+        const int proofLength = BeamConstants.SolutionSize + BeamConstants.NonceSize;
+        if(block.Status != BlockStatus.Pending || tip < block.BlockHeight || block.BlockHeight == 0 ||
+            header?.Height != block.BlockHeight || !Stratum.ProofHex.IsExact(header.BlockHash, 64))
+            return false;
+
+        // Stock block_details encodes the whole PoW struct: indices, nonce,
+        // then four bytes of packed difficulty. Compare the proof at offset zero,
+        // never a substring or the height alone.
+        if(!Stratum.ProofHex.IsExact(header.Pow, proofLength + 8)) return false;
+        bool matches;
+        if(Stratum.ProofHex.IsExact(block.Hash, proofLength))
+            matches = header.Pow.StartsWith(block.Hash, StringComparison.OrdinalIgnoreCase);
+        else if(string.IsNullOrEmpty(block.Hash) && Stratum.ProofHex.IsExact(block.TransactionConfirmationData, 64))
+        {
+            // Legacy prefixed submissions stored SHA256(solution), not the header hash.
+            var digest = System.Security.Cryptography.SHA256.HashData(Convert.FromHexString(header.Pow[..BeamConstants.SolutionSize]));
+            matches = Convert.ToHexString(digest).Equals(block.TransactionConfirmationData, StringComparison.OrdinalIgnoreCase);
+        }
+        else return false;
+
+        var depth = tip - block.BlockHeight;
+        if(depth < BeamConstants.PayoutMinBlockConfirmations)
+        {
+            if(!matches) return false;
+            block.ConfirmationProgress = (double)depth / BeamConstants.PayoutMinBlockConfirmations;
+            block.NotifyBlockConfirmationProgressOnUpdate = block.Type != BeamConstants.UncertainBlockType;
+            return true;
+        }
+
+        if(matches)
+        {
+            var reward = await loadReward();
+            if(reward?.Height != block.BlockHeight || reward.Subsidy == 0 ||
+                !header.BlockHash.Equals(reward.Hash, StringComparison.OrdinalIgnoreCase)) return false;
+            if(block.Type == BeamConstants.UncertainBlockType)
+            {
+                block.Type = null;
+                block.NotifyBlockFoundOnUpdate = true;
+            }
+            block.Status = BlockStatus.Confirmed;
+            block.Hash = header.BlockHash;
+            block.Reward = (decimal)reward.Subsidy / BeamConstants.SmallestUnit;
+        }
+        else
+        {
+            block.Status = BlockStatus.Orphaned;
+            block.Reward = 0;
+        }
+        block.ConfirmationProgress = 1;
+        block.NotifyBlockUnlockedOnUpdate = block.Type != BeamConstants.UncertainBlockType;
+        return true;
     }
 
     public async Task PayoutAsync(IMiningPool pool, Balance[] balances, CancellationToken ct)

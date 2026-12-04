@@ -6416,6 +6416,7 @@ public class ShareRecorderTests
     [Theory]
     [InlineData("auxpow-claim")]
     [InlineData("merged-parent-uncertain")]
+    [InlineData("beam-submission-uncertain")]
     public async Task PersistSharesCoreAsync_UncertainBlockDoesNotEmitBlockFoundNotification(
         string blockType)
     {

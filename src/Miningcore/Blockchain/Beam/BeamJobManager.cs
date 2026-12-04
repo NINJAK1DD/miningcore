@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO;
 using System.Reactive.Linq;
 using System.Net.Sockets;
 using Autofac;
@@ -69,13 +70,15 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         {
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, stop);
             var token = lifetime.Token;
+            long? lastFastRetry = null;
             while(!token.IsCancellationRequested)
             {
+                BeamDaemonSession attempted = null;
                 try
                 {
                     using var client = new TcpClient { NoDelay = true };
                     await client.ConnectAsync(endpoint.Host, endpoint.Port, token);
-                    using var session = new BeamDaemonSession(client);
+                    using var session = attempted = new BeamDaemonSession(client, RetireSession);
                     await session.RunAsync(request, json => observer.OnNext(new Work(json, session)), token);
                 }
                 catch(OperationCanceledException) when(token.IsCancellationRequested) { break; }
@@ -83,25 +86,49 @@ public class BeamJobManager : JobManagerBase<BeamJob>
                 {
                     RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BeamJobManager.BeamSubscribeStratumApiSocketClient", failure: ex);
                 }
-                await Task.Delay(TimeSpan.FromSeconds(10), token);
+                var backoff = TimeSpan.FromSeconds(10);
+                if(attempted?.Login != null && (lastFastRetry == null ||
+                    System.Diagnostics.Stopwatch.GetElapsedTime(lastFastRetry.Value) >= backoff))
+                    lastFastRetry = System.Diagnostics.Stopwatch.GetTimestamp();
+                else
+                    await Task.Delay(backoff, token);
             }
         });
     
-    private bool UpdateJob(string via, Work work)
+    private void RetireSession(BeamDaemonSession session)
+    {
+        var job = Volatile.Read(ref currentJob);
+        if(job?.DaemonSession == session)
+            Interlocked.CompareExchange(ref currentJob, null, job);
+    }
+
+    internal static (ulong Second, ulong Third) ForkSchedule(string network, ulong? second, ulong? third)
+    {
+        // Beam Rules::SetNetworkParams. Never silently choose mainnet for an
+        // unidentified wallet, or BeamHash I because optional fields were absent.
+        (ulong, ulong)? known = network?.Trim().ToLowerInvariant() switch
+        {
+            "mainnet" => (321321, 777777), "testnet" => (270910, 690000),
+            "masternet" => (30, 30), _ => null
+        };
+        if(known is { } schedule && ((second.HasValue && second != schedule.Item1) ||
+            (third.HasValue && third != schedule.Item2)))
+            throw new InvalidDataException("Conflicting Beam fork schedule");
+        if(known.HasValue) return known.Value;
+        if(second is > 0 && third >= second) return (second.Value, third.Value);
+        throw new InvalidDataException("Unknown Beam fork schedule");
+    }
+
+    private BeamJob UpdateJob(string via, Work work)
     {
         try
         {
             var blockTemplate = GetBlockTemplateFromJson(work.Json);
             var login = work.Session.Login;
-            if (login.Forkheight2 > 0 && blockTemplate.Height >= login.Forkheight2)
-            {
-                blockTemplate.PowType = 2;
-            }
-
-            else if (login.Forkheight > 0 && blockTemplate.Height >= login.Forkheight)
-            {
-                blockTemplate.PowType = 1;
-            }
+            var (second, third) = ForkSchedule(BlockchainStats.NetworkType, login.Forkheight, login.Forkheight2);
+            if(blockTemplate.Height == 0 || !ProofHex.IsExact(blockTemplate.Input, 64))
+                throw new InvalidDataException("Incomplete Beam work");
+            blockTemplate.PowType = blockTemplate.Height >= third ? 2 : blockTemplate.Height >= second ? 1 : 0;
 
             logger.Debug(() => $"POW applied: BEAMHASH{blockTemplate.PowType+1}");
 
@@ -115,13 +142,14 @@ public class BeamJobManager : JobManagerBase<BeamJob>
                 // init job
                 job = new BeamJob { DaemonSession = work.Session };
 
-                job.Init(blockTemplate, blockTemplate.JobId, poolConfig, clusterConfig, clock, solver);
+                job.Init(blockTemplate, NextJobId("D"), poolConfig, clusterConfig, clock, solver);
 
-                // Invalid daemon work (including reserved difficulty words) must not advertise a new height.
+                Volatile.Write(ref currentJob, job);
+                if(work.Session.IsClosed) { RetireSession(work.Session); return null; }
+                // Only advertise work that passed validation and session retirement checks.
+                Forkheight = second;
+                Forkheight2 = third;
                 messageBus.NotifyChainHeight(poolConfig.Id, blockTemplate.Height, poolConfig.Template);
-                Forkheight = login.Forkheight;
-                Forkheight2 = login.Forkheight2;
-                currentJob = job;
 
                 if(via != null)
                     logger.Info(() => $"Detected new block {blockTemplate.Height} [{via}]");
@@ -145,7 +173,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>
                     logger.Debug(() => $"Template update {blockTemplate.Height}");
             }
 
-            return isNew;
+            return isNew ? job : null;
         }
 
         catch(OperationCanceledException)
@@ -156,9 +184,10 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         catch(Exception ex)
         {
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BeamJobManager.UpdateJob", failure: ex);
+            work.Session.Dispose();
         }
 
-        return false;
+        return null;
     }
 
     private BeamBlockTemplate GetBlockTemplateFromJson(string json)
@@ -234,15 +263,17 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         var context = worker.ContextAs<BeamWorkerContext>();
 
         // assign unique ExtraNonce1 to worker (miner)
+        var job = UsableJob;
+        if(job == null) return null;
         context.ExtraNonce1 ??= extraNonceProvider.Next();
         
-        return context.AnnouncedPrefix = currentJob?.DaemonSession?.WorkerPrefix(context.ExtraNonce1) ?? context.ExtraNonce1;
+        return context.AnnouncedPrefix = job.DaemonSession?.WorkerPrefix(context.ExtraNonce1) ?? context.ExtraNonce1;
     }
 
     internal async Task SubmitCandidateAsync(BeamJob job, Share share, string nonce, string solution)
     {
         var session = job.DaemonSession;
-        var outcome = session == null ? BeamDaemonSession.Outcome.Unknown :
+        var outcome = session == null ? BeamDaemonSession.Outcome.NotSent :
             await session.SubmitAsync(job.BlockTemplate.JobId, nonce, solution, TimeSpan.FromSeconds(10));
         RpcConsumerDiagnostics.Write(logger, LogLevel.Debug, "BeamJobManager.SubmitBlock", stage: outcome switch
         {
@@ -250,16 +281,12 @@ public class BeamJobManager : JobManagerBase<BeamJob>
             BeamDaemonSession.Outcome.Rejected => RpcConsumerDiagnostics.Stage.Rejected,
             _ => RpcConsumerDiagnostics.Stage.Unavailable,
         });
-        if(outcome != BeamDaemonSession.Outcome.Accepted)
+        if(outcome is BeamDaemonSession.Outcome.NotSent or BeamDaemonSession.Outcome.Rejected)
         {
             // The local proof remains a creditable share. No unacknowledged
             // candidate may enter block rewards or produce a block-found event.
             share.IsBlockCandidate = false;
             logger.Warn(() => $"Beam block {share.BlockHeight} submission {outcome}; proof digest {share.BlockHash}");
-            if(outcome == BeamDaemonSession.Outcome.Unknown)
-                messageBus.SendMessage(new AdminNotification("Beam block submission outcome unknown",
-                    $"Pool {poolConfig.Id}: reconcile height {share.BlockHeight}, proof digest {share.BlockHash}. Do not replay the solution.",
-                    AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id));
             share.BlockHash = null;
             return;
         }
@@ -268,22 +295,33 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         // the nonce range was allocated. A prefix is not a block identifier.
         share.TransactionConfirmationData = share.BlockHeight.ToString(CultureInfo.InvariantCulture);
         share.BlockHash = solution.ToLowerInvariant() + nonce.ToLowerInvariant();
+        if(outcome == BeamDaemonSession.Outcome.Unknown)
+        {
+            share.BlockType = BeamConstants.UncertainBlockType;
+            logger.Warn(() => $"Beam block {share.BlockHeight} submission unknown; retaining proof for reconciliation");
+            return;
+        }
         logger.Info(() => $"Daemon accepted block {share.BlockHeight} (miner identity withheld)");
         OnBlockFound();
     }
     
     public object[] GetJobParamsForStratum()
     {
-        var job = currentJob;
+        var job = UsableJob;
 
         return job?.GetJobParamsForStratum() ?? Array.Empty<object>();
     }
 
-    public override BeamJob GetJobForStratum()
+    private BeamJob UsableJob
     {
-        var job = currentJob;
-        return job;
+        get
+        {
+            var job = Volatile.Read(ref currentJob);
+            return job?.DaemonSession?.IsClosed == true ? null : job;
+        }
     }
+
+    public override BeamJob GetJobForStratum() => UsableJob;
 
     #region API-Surface
     
@@ -371,6 +409,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         return responseWalletRpc.Response?.IsValid == true;
     }
 
+    [Obsolete("Use SubmitShareAsync to await the daemon result without blocking a thread.")]
     public (Share share, short stratumError) SubmitShare(StratumConnection worker,
         string JobId, string nonce, string solution, CancellationToken ct)
     {
@@ -378,7 +417,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         return (share, code);
     }
 
-    internal async Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
+    public async Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
         string JobId, string nonce, string solution, CancellationToken ct)
     {
         Contract.RequiresNonNull(worker);
@@ -616,18 +655,17 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         };
         
         // Listen to the stratum API socket
-        Jobs = SubscribeWork(ct, daemonEndpoint, loginRequest)
+        Jobs = ObserveJobs(ct, daemonEndpoint, loginRequest);
+    }
+
+    internal IObservable<object[]> ObserveJobs(CancellationToken ct, DaemonEndpointConfig daemonEndpoint, GetLoginRequest loginRequest) =>
+        SubscribeWork(ct, daemonEndpoint, loginRequest)
             .Select(work => UpdateJob(JobRefreshBy.Socket, work))
-            .Where(x => x)
-            .Do(x =>
-            {
-                if(x)
-                    hasInitialBlockTemplate = true;
-            })
-            .Select(x => GetJobParamsForStratum())
+            .Where(job => job != null)
+            .Do(_ => hasInitialBlockTemplate = true)
+            .Select(job => job.GetJobParamsForStratum())
             .Publish()
             .RefCount();
-    }
 
     #endregion // Overrides
 }

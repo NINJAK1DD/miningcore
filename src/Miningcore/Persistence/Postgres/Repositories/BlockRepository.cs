@@ -29,7 +29,7 @@ public class BlockRepository : IBlockRepository
     }
     internal const int MaximumPublicPageSize = 100;
     private const string PublicBlockTypesFilter =
-        "(type IS NULL OR type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain'))";
+        "(type IS NULL OR type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain', 'beam-submission-uncertain'))";
     private const string BlockMetadataColumns = @"id, poolid, blockheight,
         networkdifficulty, status, type, confirmationprogress, effort,
         minereffort, transactionconfirmationdata, miner, reward, source,

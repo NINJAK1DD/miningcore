@@ -295,6 +295,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
     private static readonly HashSet<string> UncertainBlockTypes = new(StringComparer.OrdinalIgnoreCase)
     {
         "auxpow-claim",
+        Blockchain.Beam.BeamConstants.UncertainBlockType,
         "parent-uncertain",
         "merged-parent-uncertain",
     };

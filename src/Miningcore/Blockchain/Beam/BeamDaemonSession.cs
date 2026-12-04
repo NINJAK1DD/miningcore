@@ -13,15 +13,16 @@ namespace Miningcore.Blockchain.Beam;
 
 // Beam assigns a nonce prefix to a TCP login, and uses the job id (not a unique
 // request id) for solution replies. Never move a solution to a replacement socket.
-internal sealed class BeamDaemonSession(TcpClient client) : IDisposable
+internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSession> retire = null) : IDisposable
 {
-    internal enum Outcome { Unknown, Rejected, Accepted }
+    internal enum Outcome { NotSent, Unknown, Rejected, Accepted }
     internal BeamLoginResponse Login { get; private set; }
     private readonly SemaphoreSlim sender = new(1, 1);
     private readonly object gate = new();
     private TaskCompletionSource<Outcome> pending;
     private string pendingId;
     private bool closed;
+    internal bool IsClosed => Volatile.Read(ref closed);
 
     internal string WorkerPrefix(string workerSuffix)
     {
@@ -89,28 +90,35 @@ internal sealed class BeamDaemonSession(TcpClient client) : IDisposable
     {
         using var limit = new CancellationTokenSource(timeout);
         try { await sender.WaitAsync(limit.Token); }
-        catch(OperationCanceledException) { return Outcome.Unknown; }
+        catch(OperationCanceledException) { return Outcome.NotSent; }
+        var writeAttempted = false;
         try
         {
             var reply = new TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously);
-            lock(gate)
-            {
-                if(closed || Login == null) return Outcome.Unknown;
-                pending = reply;
-                pendingId = id;
-            }
             // Upstream compares the prefix as text. Preserve its casing without
             // changing any of the eight nonce bytes validated by BeamHash.
-            var prefix = Login.Nonceprefix ?? "";
-            if(!nonce.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return Outcome.Rejected;
-            await WriteAsync(new BeamSubmitRequest { Id = id, Nonce = prefix + nonce[prefix.Length..], Output = solution }, limit.Token);
+            ValueTask write;
+            lock(gate)
+            {
+                if(closed || Login == null || limit.IsCancellationRequested) return Outcome.NotSent;
+                var prefix = Login.Nonceprefix ?? "";
+                if(!nonce.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return Outcome.NotSent;
+                var data = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new BeamSubmitRequest {
+                    Id = id, Nonce = prefix + nonce[prefix.Length..], Output = solution }) + "\n");
+                var stream = client.GetStream();
+                pending = reply;
+                pendingId = id;
+                writeAttempted = true; // even a failed write may have sent a partial frame
+                write = stream.WriteAsync(data, limit.Token);
+            }
+            await write;
             return await reply.Task.WaitAsync(limit.Token);
         }
         catch(Exception ex) when(ex is IOException or SocketException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
         {
             // A late reply for this job id must never acknowledge a later candidate.
             Dispose();
-            return Outcome.Unknown;
+            return writeAttempted ? Outcome.Unknown : Outcome.NotSent;
         }
         finally { lock(gate) pending = null; sender.Release(); }
     }
@@ -120,9 +128,10 @@ internal sealed class BeamDaemonSession(TcpClient client) : IDisposable
         lock(gate)
         {
             if(closed) return;
-            closed = true;
+            Volatile.Write(ref closed, true);
             pending?.TrySetResult(Outcome.Unknown);
         }
-        client.Dispose();
+        try { client.Dispose(); }
+        finally { retire?.Invoke(this); }
     }
 }

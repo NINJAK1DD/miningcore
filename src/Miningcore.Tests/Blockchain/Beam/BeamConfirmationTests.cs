@@ -1,0 +1,70 @@
+using System;
+using System.Security.Cryptography;
+using System.Threading.Tasks;
+using Miningcore.Blockchain.Beam;
+using Miningcore.Blockchain.Beam.DaemonResponses;
+using Miningcore.Persistence.Model;
+using Xunit;
+
+namespace Miningcore.Tests.Blockchain.Beam;
+
+public class BeamConfirmationTests
+{
+    [Theory]
+    [InlineData("match", BlockStatus.Confirmed, 1)]
+    [InlineData("different", BlockStatus.Orphaned, 0)]
+    [InlineData("missing", BlockStatus.Pending, 0)]
+    [InlineData("truncated", BlockStatus.Pending, 0)]
+    [InlineData("wrong-height", BlockStatus.Pending, 0)]
+    [InlineData("tip-behind", BlockStatus.Pending, 0)]
+    [InlineData("explorer-reorg", BlockStatus.Pending, 1)]
+    [InlineData("legacy-match", BlockStatus.Confirmed, 1)]
+    [InlineData("legacy-mismatch", BlockStatus.Orphaned, 0)]
+    public async Task MatureCandidateRequiresPositiveWalletAndRewardIdentity(string scenario, BlockStatus expected, int reads)
+    {
+        var proof = new string('a', BeamConstants.SolutionSize + BeamConstants.NonceSize);
+        var block = new Block { Status = BlockStatus.Pending, BlockHeight = 100, Hash = proof,
+            Type = BeamConstants.UncertainBlockType, TransactionConfirmationData = "100" };
+        var header = new GetBlockHeaderResponse { Height = 100, BlockHash = new string('b', 64), Pow = proof.ToUpperInvariant() + "11223344" };
+        ulong tip = 340;
+        switch(scenario)
+        {
+            case "different": header.Pow = new string('c', proof.Length) + "11223344"; break;
+            case "missing": header.Pow = null; break;
+            case "truncated": header.Pow = proof[..^2]; break;
+            case "wrong-height": header.Height--; break;
+            case "tip-behind": tip = 99; break;
+            case "legacy-match":
+            case "legacy-mismatch":
+                block.Hash = null;
+                block.TransactionConfirmationData = scenario == "legacy-match" ?
+                    Convert.ToHexString(SHA256.HashData(Convert.FromHexString(proof[..BeamConstants.SolutionSize]))) : new string('0',64);
+                break;
+        }
+        var calls = 0;
+        var changed = await BeamPayoutHandler.ClassifyCandidateAsync(block, tip, header, () =>
+        {
+            calls++;
+            return Task.FromResult(new GetBlockResponse { Height = 100,
+                Hash = scenario == "explorer-reorg" ? new string('d',64) : header.BlockHash, Subsidy = 100000000 });
+        });
+        Assert.Equal(reads, calls);
+        Assert.Equal(expected, block.Status);
+        Assert.Equal(expected != BlockStatus.Pending, changed);
+        Assert.Equal(expected == BlockStatus.Confirmed ? 1m : 0m, block.Reward);
+        Assert.Equal(expected == BlockStatus.Confirmed, block.NotifyBlockFoundOnUpdate);
+        if(expected == BlockStatus.Confirmed) Assert.Null(block.Type);
+    }
+
+    [Fact]
+    public void ForkScheduleFillsMissingMetadataButRejectsUnresolvedOrConflictingHeights()
+    {
+        Assert.Equal((270910UL, 690000UL), BeamJobManager.ForkSchedule("testnet", null, 690000));
+        Assert.Equal((30UL, 30UL), BeamJobManager.ForkSchedule("masternet", 30, null));
+        Assert.Equal((4UL, 9UL), BeamJobManager.ForkSchedule("custom", 4, 9));
+        Assert.Throws<System.IO.InvalidDataException>(() => BeamJobManager.ForkSchedule(null, null, null));
+        Assert.Throws<System.IO.InvalidDataException>(() => BeamJobManager.ForkSchedule("custom", 4, null));
+        Assert.Throws<System.IO.InvalidDataException>(() => BeamJobManager.ForkSchedule("custom", 9, 4));
+        Assert.Throws<System.IO.InvalidDataException>(() => BeamJobManager.ForkSchedule("mainnet", null, 9));
+    }
+}

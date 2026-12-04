@@ -6,6 +6,7 @@ namespace Miningcore.Blockchain.Beam;
 
 public class BeamConstants
 {
+    public const string UncertainBlockType = "beam-submission-uncertain";
     public const string WalletDaemonCategory = "wallet";
     public const string ExplorerDaemonCategory = "explorer";
     

@@ -135,6 +135,15 @@ public class BeamPool : PoolBase
                 if(connection.IsDisconnectRequested)
                     return;
 
+                var prefix = manager.GetSubscriberData(connection);
+                if(prefix == null)
+                {
+                    context.IsAuthorized = context.IsSubscribed = false;
+                    await connection.RespondNativeAsync(new BeamLoginResponse { Id = tsRequest.Value.Id,
+                        Code = BeamConstants.BeamRpcLoginFailure, Description = "No current daemon work; retry login" });
+                    return;
+                }
+
                 // Static diff
                 if(staticDiff.HasValue &&
                    (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
@@ -154,7 +163,7 @@ public class BeamPool : PoolBase
                     Id = tsRequest.Value.Id,
                     Code = BeamConstants.BeamRpcLoginSuccess,
                     Description = "Login successful",
-                    Nonceprefix = manager.GetSubscriberData(connection),
+                    Nonceprefix = prefix,
                     Forkheight = manager?.Forkheight,
                     Forkheight2 = manager?.Forkheight2
                 };
@@ -167,7 +176,13 @@ public class BeamPool : PoolBase
                 context.AuthorizeIdentity(minerName, workerName);
                 var jobResponse = CreateWorkerJob(connection);
                 if(jobResponse == null)
+                {
+                    // Login was acknowledged, but the upstream session retired before
+                    // its first job. Do not send a second reply or leave a ready worker.
+                    context.IsAuthorized = context.IsSubscribed = false;
+                    Disconnect(connection);
                     return;
+                }
                 logger.Info(() => $"Broadcasting job {jobResponse.Id}");
 
                 // respond
@@ -211,6 +226,7 @@ public class BeamPool : PoolBase
     {
         var context = connection.ContextAs<BeamWorkerContext>();
         var template = manager.GetJobForStratum();
+        if(template == null) return null;
         var prefix = template.DaemonSession?.WorkerPrefix(context.ExtraNonce1) ?? context.ExtraNonce1;
         if(context.AnnouncedPrefix != null && context.AnnouncedPrefix != prefix)
         {
@@ -312,7 +328,7 @@ public class BeamPool : PoolBase
 
             PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, true);
             logger.Info(() => $"[{connection.ConnectionId}] Share accepted: D={Math.Round(share.Difficulty, 3)}");
-            if(share.IsBlockCandidate)
+            if(share.IsBlockCandidate && share.BlockType != BeamConstants.UncertainBlockType)
                 poolStats.LastPoolBlockTime = clock.Now;
             context.Stats.ValidShares++;
             await UpdateVarDiffAsync(connection, false, ct);
