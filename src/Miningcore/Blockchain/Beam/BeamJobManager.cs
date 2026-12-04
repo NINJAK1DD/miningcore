@@ -87,9 +87,9 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
 
     protected IObservable<string> BeamSubscribeStratumApiSocketClient(CancellationToken ct,
         DaemonEndpointConfig endpoint, object request) =>
-        SubscribeWork(ct, endpoint, request).Select(work => work.Json);
+        SubscribeWork(ct, endpoint, request, rawSubscriber: true).Select(work => work.Json);
 
-    private IObservable<Work> SubscribeWork(CancellationToken ct, DaemonEndpointConfig endpoint, object request) =>
+    private IObservable<Work> SubscribeWork(CancellationToken ct, DaemonEndpointConfig endpoint, object request, bool rawSubscriber = false) =>
         Observable.Create<Work>(async (observer, stop) =>
         {
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, stop, shutdown.Token);
@@ -107,11 +107,13 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
                     client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                     await client.ConnectAsync(endpoint.Host, endpoint.Port, token);
                     using var session = attempted = new BeamDaemonSession(client, RetireSession);
+                    // Extension subscribers consume raw frames and maintain their own job state.
+                    bool DeliveredWork() => !session.IsClosed && (rawSubscriber || UsableJob?.DaemonSession == session);
                     await session.RunAsync(request, json =>
                     {
                         observer.OnNext(new Work(json, session));
-                        if(UsableJob?.DaemonSession == session) warnedNoWork = false;
-                    }, token, StartupTimeout, () => UsableJob?.DaemonSession == session);
+                        if(DeliveredWork()) warnedNoWork = false;
+                    }, token, StartupTimeout, DeliveredWork);
                 }
                 catch(OperationCanceledException) when(token.IsCancellationRequested) { break; }
                 catch(OperationCanceledException) when(attempted != null)
