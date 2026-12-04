@@ -46,6 +46,11 @@ public class TemplateLoginReadinessTests
     {
         using var f = new Fixture(family, seedJob: true);
         var worker = f.Connection.Context;
+        if(worker is ZanoWorkerContext)
+        {
+            await f.Request(new JsonRpcRequest(ZanoStratumMethods.Subscribe, new[] { "fixture", "2" }, 0));
+            Assert.Null(f.Read<JsonRpcResponse<object[]>>().Error);
+        }
         var snapshots = 0;
         worker.AfterApplyPendingDifficulty = () =>
         {
@@ -117,6 +122,8 @@ public class TemplateLoginReadinessTests
     {
         using var f = new Fixture(family);
         var worker = f.Connection.Context;
+        if(worker is ZanoWorkerContext zano)
+            zano.ProtocolVersion = method == ZanoStratumMethods.Authorize ? 2 : 1;
         worker.IsSubscribed = true;
         worker.AuthorizeIdentity("previous-miner", "previous-worker");
         // The empty address bypasses the native decoder so the barrier also runs on Windows.
@@ -233,7 +240,7 @@ public class TemplateLoginReadinessTests
                 "Zano" => (typeof(ZanoPool), new ZanoJobManager(container, clock, bus),
                     new ZanoCoinTemplate { AddressPrefix = 18, AddressPrefixIntegrated = 18, AuditableAddressPrefix = 18,
                         AuditableAddressIntegratedPrefix = 18, AddressV2PrefixIntegrated = 18 },
-                    new ZanoWorkerContext { ProtocolVersion = 2, IsSubscribed = true }, ZanoNetworkType.Main),
+                    new ZanoWorkerContext(), ZanoNetworkType.Main),
                 _ => throw new ArgumentOutOfRangeException(nameof(family))
             };
             var (type, manager, coin, worker, network) = familySetup;
