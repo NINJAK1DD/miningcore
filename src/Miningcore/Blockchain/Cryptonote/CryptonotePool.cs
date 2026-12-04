@@ -58,6 +58,12 @@ public class CryptonotePool : PoolBase
         if(string.IsNullOrEmpty(loginRequest?.Login))
             throw new StratumException(StratumError.MinusOne, "missing login");
 
+        var agent = loginRequest.UserAgent?.Trim();
+        var staticDiff = GetStaticDiffFromPassparts(loginRequest.Password?.Split(PasswordControlVarsSeparator));
+        if(!await AdmitDifficultyRequestCoreAsync(connection, request,
+            loginRequestsDifficulty: staticDiff.HasValue || WorkerContextBase.IsNicehashAgent(agent)))
+            return;
+
         // extract worker/miner/paymentid
         var split = loginRequest.Login.Split('.');
         var miner = split[0].Trim();
@@ -85,10 +91,7 @@ public class CryptonotePool : PoolBase
 
         if(result)
         {
-            context.UserAgent = loginRequest.UserAgent?.Trim();
-            // extract control vars from password
-            var passParts = loginRequest.Password?.Split(PasswordControlVarsSeparator);
-            var staticDiff = GetStaticDiffFromPassparts(passParts);
+            context.UserAgent = agent;
 
             // Nicehash support
             var nicehashDiff = await GetNicehashStaticMinDiff(context, manager.Coin.Name, manager.Coin.GetAlgorithmName(), ct);
@@ -422,7 +425,7 @@ public class CryptonotePool : PoolBase
     protected override async Task OnRequestAsync(StratumConnection connection,
         Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
-        if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
+        if(tsRequest.Value.Method != CryptonoteStratumMethods.Login && !await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
         var responseSequence = connection.ResponseSequence;

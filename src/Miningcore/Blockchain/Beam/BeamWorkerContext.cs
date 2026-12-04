@@ -38,6 +38,7 @@ public class BeamWorkerContext : WorkerContextBase
     /// Unique value assigned per worker
     /// </summary>
     public string ExtraNonce1 { get; set; }
+    internal string AnnouncedPrefix { get; set; }
 
     /// <summary>
     /// Current N job(s) assigned to this worker

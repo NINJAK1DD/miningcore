@@ -90,7 +90,7 @@ public class BeamGpuProofTests
     [LinuxNativeTheory]
     [InlineData(2)]
     [InlineData(1000000000)]
-    public void PhysicalProofCandidateCapsCreditAndKeepsDuplicateOwnership(double assignment)
+    public async System.Threading.Tasks.Task PhysicalProofCandidateCapsCreditAndKeepsDuplicateOwnership(double assignment)
     {
         using var stream = typeof(BeamGpuProofTests).Assembly.GetManifestResourceStream("Miningcore.Tests.Fixtures.Beam.gpu-beamhash3.json");
         using var reader = new StreamReader(stream);
@@ -113,5 +113,6 @@ public class BeamGpuProofTests
         Assert.True(accepted.Share.IsBlockCandidate);
         Assert.Equal(1, accepted.Share.Difficulty);
         Assert.Equal(BeamConstants.BeamRpcDuplicateShare, source.ForWorker(context).ProcessShare(worker, nonce, solution).stratumError);
+        await BeamLoginReadinessTests.CheckCandidate(assignment == 2 ? 1 : 2, nonce, solution);
     }
 }

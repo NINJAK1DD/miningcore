@@ -43,6 +43,81 @@ public class BeamLoginReadinessTests
     private const string Prefix = "1234";
 
     [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(null)]
+    public Task CandidateUsesIssuingLoginAndWaitsForCorrelatedResult(int? code) => CheckCandidate(code);
+
+    internal static async Task CheckCandidate(int? code, string physicalNonce = null, string physicalProof = null)
+    {
+        var upstreamPrefix = physicalNonce?[..2] ?? "abc";
+        var suffix = physicalNonce?.Substring(2, 4) ?? Prefix;
+        using var f = new Fixture(suffix: suffix);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, deadline.Token);
+        using var daemon = await listener.AcceptTcpClientAsync(deadline.Token);
+        using var session = new BeamDaemonSession(client);
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pump = session.RunAsync(new { method = "login", id = "login" }, _ => ready.TrySetResult(), deadline.Token);
+        using var reader = new StreamReader(daemon.GetStream(), Encoding.UTF8, leaveOpen: true);
+        Assert.Equal("login", (string)JObject.Parse(await reader.ReadLineAsync(deadline.Token))["method"]);
+        Task Send(string line) => daemon.GetStream().WriteAsync(Encoding.UTF8.GetBytes(line), deadline.Token).AsTask();
+        await Send("{\"id\":\"login\",\"method\":\"result\",\"code\":0,\"nonceprefix\":\"" + upstreamPrefix);
+        await Send("\"}\n{\"id\":\"42\",\"method\":\"job\"}\n");
+        await ready.Task.WaitAsync(deadline.Token);
+        var job = f.Seed("42", 42, session: session);
+        f.Pool.Validated.SetResult(true);
+        await f.Login().WaitAsync(deadline.Token);
+        var prefix = (physicalNonce == null ? "abc0" : upstreamPrefix) + suffix;
+        Assert.Equal(prefix, f.Read<BeamLoginResponse>().Nonceprefix);
+        Assert.Equal(prefix, f.Read<BeamJobResponse>().Nonceprefix);
+        var nonce = physicalNonce ?? prefix + "fedcba98";
+        var proof = physicalProof ?? new string('1', BeamConstants.SolutionSize);
+        var share = new Share { BlockHeight = 42, IsBlockCandidate = true, BlockHash = new string('a',64), Difficulty = 12 };
+        var finds = 0;
+        using var watch = f.Manager.OnFind(() => finds++);
+        async Task Submit()
+        {
+            if(physicalProof == null) await f.Manager.SubmitCandidateAsync(job, share, nonce, proof);
+            else
+            {
+                typeof(StratumConnection).GetProperty(nameof(StratumConnection.RemoteEndpoint))
+                    .SetValue(f.Connection, new IPEndPoint(IPAddress.Loopback, 12345));
+                var result = await f.Manager.SubmitShareAsync(f.Connection, "42", nonce, proof, deadline.Token);
+                Assert.Equal(BeamConstants.BeamRpcShareAccepted, result.stratumError);
+                share = result.share;
+            }
+        }
+        var submit = Submit();
+        var wire = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
+        Assert.Equal("solution", (string)wire["method"]);
+        Assert.Equal("42", (string)wire["id"]);
+        Assert.Equal(nonce, (string)wire["nonce"]);
+        Assert.Equal(proof, (string)wire["output"]);
+        await Send("{\"id\":\"other-job\",\"method\":\"result\",\"code\":1}\n");
+        if(code.HasValue)
+            await Send($"{{\"id\":\"42\",\"method\":\"result\",\"code\":{code.Value}}}\n");
+        // No matching response: let the real submission deadline retire the socket.
+        await submit.WaitAsync(deadline.Token);
+        Assert.Equal(code == 1, share.IsBlockCandidate);
+        Assert.Equal(code == 1 ? 1 : 0, finds);
+        Assert.Equal(physicalProof == null ? 12 : 1, share.Difficulty);
+        Assert.Equal(code == 1 ? proof + nonce : null, share.BlockHash);
+        Assert.Equal(code == 1 ? "42" : null, share.TransactionConfirmationData);
+        if(code == null)
+            f.Bus.Received(1).SendMessage(Arg.Is<Miningcore.Notifications.Messages.AdminNotification>(
+                n => n.Subject.Contains("unknown")));
+        daemon.Dispose();
+        try { await pump.WaitAsync(deadline.Token); }
+        catch(IOException) when(!code.HasValue) { }
+        catch(ObjectDisposedException) when(!code.HasValue) { }
+    }
+
+    [Theory]
     [InlineData("d=64", "miner")]
     [InlineData("x", "NiceHash/1.0")]
     public async Task LoginAdmissionUsesNativePasswordAndAgent(string password, string agent)
@@ -52,11 +127,15 @@ public class BeamLoginReadinessTests
             f.Worker.DifficultyRequests.TryAcquire();
         Task Request(string pass, string ua, string nestedPass, string nestedAgent) =>
             f.Pool.WireRequest(f.Connection, new JsonRpcRequest(BeamStratumMethods.Login,
-                new JObject { ["pass"] = nestedPass, ["agent"] = nestedAgent }, "login")
+                new JObject { ["pass"] = nestedPass, ["agent"] = nestedAgent }, "login-17")
                 { Extra = new Dictionary<string, object> { ["api_key"] = "test-miner.rig", ["pass"] = pass, ["agent"] = ua } }, default);
         await Request(password, agent, "x", "ordinary").WaitAsync(Timeout);
-        var refusal = f.Read<JsonRpcResponse>();
-        Assert.Equal("Too many difficulty requests; retry later", refusal.Error.Message);
+        var refusal = JObject.FromObject(f.Read<BeamLoginResponse>());
+        Assert.Equal("result", (string)refusal["method"]);
+        Assert.Equal("login-17", (string)refusal["id"]);
+        Assert.Equal(BeamConstants.BeamRpcLoginFailure, (short)refusal["code"]);
+        Assert.Equal("Too many difficulty requests; retry later", (string)refusal["description"]);
+        Assert.Null(refusal["error"]);
         Assert.False(f.Pool.Validating.Task.IsCompleted);
         Assert.Equal(0, f.Pool.ProviderLookups);
         Assert.False(f.Worker.IsAuthorized);
@@ -418,8 +497,9 @@ public class BeamLoginReadinessTests
         internal readonly LoginPool Pool;
         internal readonly StratumConnection Connection;
         internal readonly BeamWorkerContext Worker;
+        internal readonly IMessageBus Bus = Substitute.For<IMessageBus>();
 
-        internal Fixture(VarDiffConfig varDiff = null, ILogger log = null, double difficulty = 1)
+        internal Fixture(VarDiffConfig varDiff = null, ILogger log = null, double difficulty = 1, string suffix = Prefix)
         {
             var builder = new ContainerBuilder();
             builder.RegisterInstance(new JsonSerializerSettings());
@@ -427,10 +507,11 @@ public class BeamLoginReadinessTests
             builder.RegisterInstance(Substitute.For<IShareRepository>());
             container = builder.Build();
             var clients = Substitute.For<IHttpClientFactory>();
-            var bus = Substitute.For<IMessageBus>();
+            var bus = Bus;
             var nonce = Substitute.For<IExtraNonceProvider>();
-            nonce.Next().Returns(Prefix);
+            nonce.Next().Returns(suffix);
             Manager = new SeededManager(container, clock, clients, bus, nonce);
+            Manager.Initialize(config);
             Seed("1", 1);
             var streams = new RecyclableMemoryStreamManager();
             Pool = new LoginPool(container, clock, bus, streams, new NicehashService(clients, cache), Manager);
@@ -445,10 +526,10 @@ public class BeamLoginReadinessTests
             Pool.Register(Connection);
         }
 
-        internal BeamJob Seed(string id, ulong height, long packedDifficulty = 0)
+        internal BeamJob Seed(string id, ulong height, long packedDifficulty = 0, BeamDaemonSession session = null)
         {
-            var job = new BeamJob();
-            job.Init(new BeamBlockTemplate { Height = height, Input = new string('0', 64), PackedDifficulty = packedDifficulty },
+            var job = new BeamJob { DaemonSession = session };
+            job.Init(new BeamBlockTemplate { JobId = id, Height = height, Input = new string('0', 64), PackedDifficulty = packedDifficulty, PowType = 2 },
                 id, config, cluster, clock, new BeamHash());
             Manager.Seed(job);
             return job;
@@ -504,6 +585,8 @@ public class BeamLoginReadinessTests
         IMessageBus bus, IExtraNonceProvider nonce) : BeamJobManager(ctx, clock, clients, bus, nonce)
     {
         internal Action BeforeSnapshot, AfterSnapshot;
+        internal void Initialize(PoolConfig config) { poolConfig = config; clusterConfig = new ClusterConfig(); logger = LogManager.GetCurrentClassLogger(); }
+        internal IDisposable OnFind(Action action) => blockFoundSubject.Subscribe(_ => action());
         public void Seed(BeamJob job) => currentJob = job;
 
         public override BeamJob GetJobForStratum()

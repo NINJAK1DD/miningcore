@@ -64,6 +64,12 @@ public class BeamPool : PoolBase
         return null;
     }
 
+    protected override Task RespondDifficultyBudgetRefusalAsync(StratumConnection connection, JsonRpcRequest request) =>
+        request.Method == BeamStratumMethods.Login
+            ? connection.RespondNativeAsync(new BeamLoginResponse { Id = request.Id, Code = BeamConstants.BeamRpcLoginFailure,
+                Description = "Too many difficulty requests; retry later" })
+            : base.RespondDifficultyBudgetRefusalAsync(connection, request);
+
     private async Task OnLoginAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         // Beam stratum API: https://github.com/BeamMW/beam/wiki/Beam-mining-protocol-API-(Stratum)
@@ -101,7 +107,7 @@ public class BeamPool : PoolBase
                 {
                     await connection.RespondNativeAsync(new BeamLoginResponse
                     {
-                        Code = BeamConstants.BeamRpcLoginFailure, Description = "Difficulty outside Beam protocol range"
+                        Id = tsRequest.Value.Id, Code = BeamConstants.BeamRpcLoginFailure, Description = "Difficulty outside Beam protocol range"
                     });
                     logger.Info(() => $"[{connection.ConnectionId}] Login difficulty outside Beam protocol range");
                 }
@@ -145,6 +151,7 @@ public class BeamPool : PoolBase
 
                 // response
                 var loginResponse = new BeamLoginResponse {
+                    Id = tsRequest.Value.Id,
                     Code = BeamConstants.BeamRpcLoginSuccess,
                     Description = "Login successful",
                     Nonceprefix = manager.GetSubscriberData(connection),
@@ -158,17 +165,10 @@ public class BeamPool : PoolBase
                 // A sweep that skips this worker precedes our template snapshot;
                 // a later sweep queues behind the login and first job.
                 context.AuthorizeIdentity(minerName, workerName);
-                var minerJobParams = CreateWorkerJob(connection);
-                logger.Info(() => $"Broadcasting job {minerJobParams[0]}");
-
-                // response
-                var jobResponse = new BeamJobResponse {
-                    Id = (string) minerJobParams[0],
-                    Height = (ulong) minerJobParams[1],
-                    Difficulty = BeamUtils.PackedDifficulty(connection.Context.Difficulty),
-                    Input = (string) minerJobParams[4],
-                    Nonceprefix = context.ExtraNonce1
-                };
+                var jobResponse = CreateWorkerJob(connection);
+                if(jobResponse == null)
+                    return;
+                logger.Info(() => $"Broadcasting job {jobResponse.Id}");
 
                 // respond
                 await connection.NotifyAsync(jobResponse);
@@ -188,6 +188,7 @@ public class BeamPool : PoolBase
                 return;
             // response
             var loginFailureResponse = new BeamLoginResponse {
+                Id = tsRequest.Value.Id,
                 Code = BeamConstants.BeamRpcLoginFailure,
                 Description = "Login failed"
             };
@@ -206,10 +207,19 @@ public class BeamPool : PoolBase
         }
     }
 
-    private object[] CreateWorkerJob(StratumConnection connection, bool onlyIfDifficultyChanged = false)
+    private BeamJobResponse CreateWorkerJob(StratumConnection connection, bool onlyIfDifficultyChanged = false)
     {
         var context = connection.ContextAs<BeamWorkerContext>();
         var template = manager.GetJobForStratum();
+        var prefix = template.DaemonSession?.WorkerPrefix(context.ExtraNonce1) ?? context.ExtraNonce1;
+        if(context.AnnouncedPrefix != null && context.AnnouncedPrefix != prefix)
+        {
+            // Some miners read nonceprefix only at login. Reconnect instead of
+            // silently assigning them work outside their advertised search space.
+            if(connection.TryBeginDisconnect())
+                Disconnect(connection);
+            return null;
+        }
         if(!context.ApplyPendingDifficultyForJob(template) && onlyIfDifficultyChanged)
             return null;
 
@@ -222,7 +232,11 @@ public class BeamPool : PoolBase
             context.AddJob(job, maxActiveJobs);
         }
 
-        return job.GetJobParamsForStratum();
+        return new BeamJobResponse {
+            Id = job.JobId, Height = job.BlockTemplate.Height, Input = job.BlockTemplate.Input,
+            Difficulty = BeamUtils.PackedDifficulty(context.Difficulty),
+            Nonceprefix = prefix
+        };
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -276,7 +290,7 @@ public class BeamPool : PoolBase
                 return;
             }
 
-            var (share, code) = manager.SubmitShare(connection, request.Id, request.Nonce, request.Output, ct, out var rejection);
+            var (share, code, rejection) = await manager.SubmitShareAsync(connection, request.Id, request.Nonce, request.Output, ct);
             if(code != BeamConstants.BeamRpcShareAccepted)
             {
                 var description = code switch
@@ -330,20 +344,9 @@ public class BeamPool : PoolBase
 
         await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
         {
-            var context = connection.ContextAs<BeamWorkerContext>();
-            var minerJobParams = CreateWorkerJob(connection);
-            
-            // response
-            var jobResponse = new BeamJobResponse {
-                Id = (string) minerJobParams[0],
-                Height = (ulong) minerJobParams[1],
-                Difficulty = BeamUtils.PackedDifficulty(context.Difficulty),
-                Input = (string) minerJobParams[4],
-                Nonceprefix = context.ExtraNonce1
-            };
-            
-            // respond
-            await connection.NotifyAsync(jobResponse);
+            var job = CreateWorkerJob(connection);
+            if(job != null)
+                await connection.NotifyAsync(job);
         }));
     }
     
@@ -461,23 +464,9 @@ public class BeamPool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        var context = connection.ContextAs<BeamWorkerContext>();
-
-        var minerJobParams = CreateWorkerJob(connection, onlyIfDifficultyChanged: true);
-        if(minerJobParams != null)
-        {
-            // response
-            var jobResponse = new BeamJobResponse {
-                Id = (string) minerJobParams[0],
-                Height = (ulong) minerJobParams[1],
-                Difficulty = BeamUtils.PackedDifficulty(context.Difficulty),
-                Input = (string) minerJobParams[4],
-                Nonceprefix = context.ExtraNonce1
-            };
-            
-            // respond
+        var jobResponse = CreateWorkerJob(connection, onlyIfDifficultyChanged: true);
+        if(jobResponse != null)
             await connection.NotifyAsync(jobResponse);
-        }
     }    
 
     protected override WorkerContextBase CreateWorkerContext()

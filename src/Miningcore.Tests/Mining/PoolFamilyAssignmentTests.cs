@@ -759,7 +759,25 @@ public class PoolFamilyAssignmentTests : TestBase
         fixture.AssertOneSuccess(1);
         Assert.True(worker.IsAuthorized);
         Assert.Equal(55, worker.Difficulty);
-        if(protocol == ZanoStratumMethods.SubmitLogin)
+        if(protocol == "login")
+        {
+            for(var i = 1; i < Miningcore.Blockchain.BitcoinBlake2b.DifficultyRequestBudget.Capacity; i++)
+                worker.DifficultyRequests.TryAcquire();
+            var id = 2;
+            foreach(var field in new[] { "Pass", "pAsS", "AGENT", "aGeNt" })
+            {
+                var args = new JObject { ["login"] = "invalid-address",
+                    [field] = field.StartsWith("p", StringComparison.OrdinalIgnoreCase) ? "d=100" : "NiceHash" };
+                await fixture.DispatchRequest(new JsonRpcRequest(protocol, args, id));
+                fixture.AssertError(id++, StratumError.Other, "Too many difficulty requests; retry later");
+                Assert.True(worker.IsAuthorized);
+                Assert.Equal(55, worker.Difficulty);
+                Assert.Equal("fixture", worker.UserAgent);
+            }
+            await fixture.DispatchLogin(protocol, null, id);
+            fixture.AssertOneSuccess(id);
+        }
+        else if(protocol == ZanoStratumMethods.SubmitLogin)
         {
             // The first hinted login spent one token. After the rest are spent,
             // admission must reject another hint without revoking the V1 session.
@@ -769,6 +787,8 @@ public class PoolFamilyAssignmentTests : TestBase
             fixture.AssertError(2, StratumError.Other, "Too many difficulty requests; retry later");
             Assert.True(worker.IsAuthorized);
             Assert.Equal(55, worker.Difficulty);
+            await fixture.DispatchRequest(new JsonRpcRequest(protocol, new[] { "invalid-address", "x", "NiceHash" }, 6));
+            fixture.AssertError(6, StratumError.Other, "Too many difficulty requests; retry later");
             await fixture.DispatchLogin(protocol, null, 3);
             fixture.AssertOneSuccess(3);
             Assert.Equal(55, worker.Difficulty);

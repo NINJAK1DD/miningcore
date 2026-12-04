@@ -39,6 +39,7 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
     protected readonly ConcurrentDictionary<string, bool> submissions = new(StringComparer.OrdinalIgnoreCase);
 
     protected BeamHash solver;
+    internal BeamDaemonSession DaemonSession { get; init; }
     protected readonly IHashAlgorithm sha256S = new Sha256S();
 
     private (Share Share, string BlockHex, short stratumError) ProcessShareInternal(StratumConnection worker, string nonce,
@@ -140,7 +141,8 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         var context = worker.ContextAs<BeamWorkerContext>();
 
         // validate nonce
-        if(!ProofHex.IsExact(nonce, BeamConstants.NonceSize))
+        if(!ProofHex.IsExact(nonce, BeamConstants.NonceSize) ||
+            DaemonSession?.Login?.Nonceprefix is { } prefix && !nonce.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             return (new Share {}, null, BeamConstants.BeamRpcShareBadNonce);
 
         // validate solution

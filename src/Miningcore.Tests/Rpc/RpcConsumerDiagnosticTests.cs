@@ -371,7 +371,8 @@ public class RpcConsumerDiagnosticTests
         using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
         var request = await reader.ReadLineAsync(deadline.Token);
         Assert.Equal(Malicious, JObject.Parse(request!)["password"].Value<string>());
-        var job = new JObject { ["id"] = "job", ["secret"] = Malicious }.ToString(Formatting.None);
+        await stream.WriteAsync(Encoding.UTF8.GetBytes("{\"method\":\"result\",\"id\":\"login\",\"code\":0}\n"), deadline.Token);
+        var job = new JObject { ["id"] = "job", ["method"] = "job", ["secret"] = Malicious }.ToString(Formatting.None);
         await stream.WriteAsync(Encoding.UTF8.GetBytes(job + "\n"), deadline.Token);
         Assert.Equal(job, await received.Task.WaitAsync(deadline.Token));
         await stream.WriteAsync(Encoding.UTF8.GetBytes("{\"" + Secret + "\": not-json}\n"), deadline.Token);

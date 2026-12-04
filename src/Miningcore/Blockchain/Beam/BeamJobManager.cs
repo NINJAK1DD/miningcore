@@ -1,23 +1,13 @@
-using static System.Array;
 using System.Globalization;
-using System.Reactive;
-using System.Reactive.Disposables;
 using System.Reactive.Linq;
-using System.Security.Cryptography;
-using System.Text;
-using System.IO;
-using System.Net;
 using System.Net.Sockets;
 using Autofac;
 using Miningcore.Blockchain.Bitcoin;
 using Miningcore.Blockchain.Beam.Configuration;
 using Miningcore.Blockchain.Beam.DaemonRequests;
 using Miningcore.Blockchain.Beam.DaemonResponses;
-using Miningcore.Blockchain.Beam.StratumRequests;
-using Miningcore.Blockchain.Beam.StratumResponses;
 using Miningcore.Configuration;
 using Miningcore.Extensions;
-using Miningcore.JsonRpc;
 using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Native;
@@ -28,7 +18,6 @@ using Miningcore.Stratum;
 using Miningcore.Time;
 using Miningcore.Util;
 using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using NLog;
 using Contract = Miningcore.Contracts.Contract;
 using static Miningcore.Util.ActionUtils;
@@ -68,145 +57,48 @@ public class BeamJobManager : JobManagerBase<BeamJob>
     private BeamPoolConfigExtra extraPoolConfig;
     public ulong? Forkheight;
     public ulong? Forkheight2;
-    protected string PoolNoncePrefix;
     private BeamCoinTemplate coin;
-    
-    protected IObservable<string> BeamSubscribeStratumApiSocketClient(CancellationToken ct, DaemonEndpointConfig endPoint,
-        object request, object payload = null,
-        JsonSerializerSettings payloadJsonSerializerSettings = null)
-    {
-        Contract.RequiresNonNull(request);
-        
-        return Observable.Defer(() => Observable.Create<string>(obs =>
+    private sealed record Work(string Json, BeamDaemonSession Session);
+
+    protected IObservable<string> BeamSubscribeStratumApiSocketClient(CancellationToken ct,
+        DaemonEndpointConfig endpoint, object request) =>
+        SubscribeWork(ct, endpoint, request).Select(work => work.Json);
+
+    private IObservable<Work> SubscribeWork(CancellationToken ct, DaemonEndpointConfig endpoint, object request) =>
+        Observable.Create<Work>(async (observer, stop) =>
         {
-            var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-
-            Task.Run(async () =>
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, stop);
+            var token = lifetime.Token;
+            while(!token.IsCancellationRequested)
             {
-                using(cts)
+                try
                 {
-                    retry:
-                        byte[] receiveBuffer = new byte[1024];
-
-                        try
-                        {
-                            int port = endPoint.Port;
-                            IPAddress[] iPAddress = await Dns.GetHostAddressesAsync(endPoint.Host, AddressFamily.InterNetwork, cts.Token);
-                            IPEndPoint ipEndPoint = new IPEndPoint(iPAddress.First(), port);
-                            using Socket client = new(SocketType.Stream, ProtocolType.Tcp);
-                            client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-                            client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.SendTimeout, 1);
-                            client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReceiveTimeout, 1);
-                            client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.NoDelay, true);
-                            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamJobManager.BeamSubscribeStratumApiSocketClient", stage: RpcConsumerDiagnostics.Stage.Connect);
-                            await client.ConnectAsync(ipEndPoint, cts.Token);
-                            if (client.Connected)
-                                logger.Debug(() => $"Socket connection succesffuly established");
-
-                            using NetworkStream stream = new NetworkStream(client, false);
-                            string json = JsonConvert.SerializeObject(request, payloadJsonSerializerSettings);
-                            byte[] requestData = Encoding.UTF8.GetBytes($"{json}\r\n");
-                            string data = null;
-                            int receivedBytes;
-
-                            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamJobManager.BeamSubscribeStratumApiSocketClient", stage: RpcConsumerDiagnostics.Stage.Request);
-                            // send
-                            await stream.WriteAsync(requestData, 0, requestData.Length, cts.Token);
-
-                            logger.Debug(() => $"Waiting for data");
-                            // receive
-                            while(!cts.IsCancellationRequested && (receivedBytes = await stream.ReadAsync(receiveBuffer, 0, receiveBuffer.Length, cts.Token)) != 0)
-                            {
-                                logger.Debug(() => $"{receivedBytes} byte(s) of data have been received");
-
-                                // Translate data bytes to an UTF8 string.
-                                data = Encoding.UTF8.GetString(receiveBuffer, 0, receivedBytes);
-                                RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamJobManager.BeamSubscribeStratumApiSocketClient", stage: RpcConsumerDiagnostics.Stage.Response);
-
-                                // detect new lines
-                                string[] lines = data.Split(
-                                    new string[] { "\r\n", "\r", "\n" },
-                                    StringSplitOptions.None
-                                );
-                                logger.Debug(() => $"Message contains {lines.Length} line(s)");
-
-                                // digest all the lines
-                                foreach (string line in lines)
-                                {
-                                    if (!string.IsNullOrEmpty(line))
-                                    {
-                                        if (!line.Contains("job"))
-                                        {
-                                            var loginResponse = JsonConvert.DeserializeObject<BeamLoginResponse>(line);
-                                            logger.Debug(() => $"Updating pool Nonceprefix");
-                                            PoolNoncePrefix = loginResponse?.Nonceprefix;
-                                            logger.Debug(() => $"Updating Forkheight values");
-                                            Forkheight = (loginResponse?.Forkheight > 0) ? loginResponse.Forkheight : null;
-                                            Forkheight2 = (loginResponse?.Forkheight2 > 0) ? loginResponse.Forkheight2 : null;
-                                        }
-
-                                        else
-                                        {
-                                            // publish
-                                            obs.OnNext(line);
-                                        }
-                                    }
-                                }
-                            }
-
-                            logger.Debug(() => $"No more data received. Bye!");
-                            client.Shutdown(SocketShutdown.Both);
-                            client.Close();
-                        }
-
-                        catch(OperationCanceledException)
-                        {
-                            // ignored
-                        }
-
-                        catch(Exception ex)
-                        {
-                            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BeamJobManager.BeamSubscribeStratumApiSocketClient", failure: ex);
-                        }
-                        
-                        if(!cts.IsCancellationRequested)
-                        {
-                            await Task.Delay(TimeSpan.FromSeconds(10), cts.Token);
-                            goto retry;
-                        }
+                    using var client = new TcpClient { NoDelay = true };
+                    await client.ConnectAsync(endpoint.Host, endpoint.Port, token);
+                    using var session = new BeamDaemonSession(client);
+                    await session.RunAsync(request, json => observer.OnNext(new Work(json, session)), token);
                 }
-            }, cts.Token);
-            
-            return Disposable.Create(() => { cts.Cancel(); });
-        }));
-    }
+                catch(OperationCanceledException) when(token.IsCancellationRequested) { break; }
+                catch(Exception ex)
+                {
+                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BeamJobManager.BeamSubscribeStratumApiSocketClient", failure: ex);
+                }
+                await Task.Delay(TimeSpan.FromSeconds(10), token);
+            }
+        });
     
-    protected async Task<bool> UpdateJob(CancellationToken ct, string via = null, string json = null)
+    private bool UpdateJob(string via, Work work)
     {
         try
         {
-            var responseExplorerRestClient = await explorerRestClient.Get<GetStatusResponse>(BeamExplorerCommands.GetStatus, ct);
-            BeamBlockTemplate blockTemplate;
-            
-            if (!string.IsNullOrEmpty(json))
-            {
-                blockTemplate = GetBlockTemplateFromJson(json);
-            }
-            
-            else
-            {
-                blockTemplate = new BeamBlockTemplate
-                {
-                    Height = responseExplorerRestClient.Height
-                };
-            }
-            
-            if (Forkheight2 > 0 && blockTemplate.Height >= Forkheight2)
+            var blockTemplate = GetBlockTemplateFromJson(work.Json);
+            var login = work.Session.Login;
+            if (login.Forkheight2 > 0 && blockTemplate.Height >= login.Forkheight2)
             {
                 blockTemplate.PowType = 2;
             }
 
-            else if (Forkheight > 0 && blockTemplate.Height >= Forkheight)
+            else if (login.Forkheight > 0 && blockTemplate.Height >= login.Forkheight)
             {
                 blockTemplate.PowType = 1;
             }
@@ -215,17 +107,20 @@ public class BeamJobManager : JobManagerBase<BeamJob>
 
             var job = currentJob;
 
-            var isNew = job == null || (blockTemplate != null && blockTemplate.Input != null && (blockTemplate.JobId != job.BlockTemplate?.JobId || blockTemplate.Height > job.BlockTemplate?.Height));
+            var isNew = blockTemplate.Input != null && (job == null || job.DaemonSession != work.Session ||
+                blockTemplate.JobId != job.BlockTemplate.JobId || blockTemplate.Height > job.BlockTemplate.Height);
 
             if(isNew)
             {
                 // init job
-                job = new BeamJob();
+                job = new BeamJob { DaemonSession = work.Session };
 
                 job.Init(blockTemplate, blockTemplate.JobId, poolConfig, clusterConfig, clock, solver);
 
                 // Invalid daemon work (including reserved difficulty words) must not advertise a new height.
                 messageBus.NotifyChainHeight(poolConfig.Id, blockTemplate.Height, poolConfig.Template);
+                Forkheight = login.Forkheight;
+                Forkheight2 = login.Forkheight2;
                 currentJob = job;
 
                 if(via != null)
@@ -339,60 +234,36 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         var context = worker.ContextAs<BeamWorkerContext>();
 
         // assign unique ExtraNonce1 to worker (miner)
-        context.ExtraNonce1 = extraNonceProvider.Next();
+        context.ExtraNonce1 ??= extraNonceProvider.Next();
         
-        return context.ExtraNonce1;
+        return context.AnnouncedPrefix = currentJob?.DaemonSession?.WorkerPrefix(context.ExtraNonce1) ?? context.ExtraNonce1;
     }
 
-    private void SubmitBlock(CancellationToken ct, DaemonEndpointConfig endPoint, object request, Share share, object payload = null, JsonSerializerSettings payloadJsonSerializerSettings = null)
+    internal async Task SubmitCandidateAsync(BeamJob job, Share share, string nonce, string solution)
     {
-        Contract.RequiresNonNull(request);
-        Contract.RequiresNonNull(share);
-        
-        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-
-        Task.Run(async () =>
+        var session = job.DaemonSession;
+        var outcome = session == null ? BeamDaemonSession.Outcome.Unknown :
+            await session.SubmitAsync(job.BlockTemplate.JobId, nonce, solution, TimeSpan.FromSeconds(10));
+        if(outcome != BeamDaemonSession.Outcome.Accepted)
         {
-            using(cts)
-            {
-                byte[] receiveBuffer = new byte[1024];
+            // The local proof remains a creditable share. No unacknowledged
+            // candidate may enter block rewards or produce a block-found event.
+            share.IsBlockCandidate = false;
+            logger.Warn(() => $"Beam block {share.BlockHeight} submission {outcome}; proof digest {share.BlockHash}");
+            if(outcome == BeamDaemonSession.Outcome.Unknown)
+                messageBus.SendMessage(new AdminNotification("Beam block submission outcome unknown",
+                    $"Pool {poolConfig.Id}: reconcile height {share.BlockHeight}, proof digest {share.BlockHash}. Do not replay the solution.",
+                    AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id));
+            share.BlockHash = null;
+            return;
+        }
 
-                try
-                {
-                    int port = endPoint.Port;
-                    IPAddress[] iPAddress = await Dns.GetHostAddressesAsync(endPoint.Host, AddressFamily.InterNetwork, cts.Token);
-                    IPEndPoint ipEndPoint = new IPEndPoint(iPAddress.First(), port);
-                    using Socket client = new(SocketType.Stream, ProtocolType.Tcp);
-                    //client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-                    client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.SendTimeout, 1);
-                    client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReceiveTimeout, 1);
-                    client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.NoDelay, true);
-                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamJobManager.SubmitBlock");
-                    await client.ConnectAsync(ipEndPoint, cts.Token);
-                    if (client.Connected)
-                        logger.Debug(() => $"[Submitting block] - Socket connection succesffuly established");
-
-                    using NetworkStream stream = new NetworkStream(client, false);
-                    string json = JsonConvert.SerializeObject(request, payloadJsonSerializerSettings);
-                    byte[] requestData = Encoding.UTF8.GetBytes($"{json}\r\n");
-
-                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamJobManager.SubmitBlock");
-                    // send
-                    await stream.WriteAsync(requestData, 0, requestData.Length, cts.Token);
-
-                    client.Shutdown(SocketShutdown.Both);
-                }
-
-                catch(Exception)
-                {
-                    // We lost that battle
-                    messageBus.SendMessage(new AdminNotification("Block submission failed", $"Pool {poolConfig.Id} {(!string.IsNullOrEmpty(share.Source) ? $"[{share.Source.ToUpper()}] " : string.Empty)}failed to submit block {share.BlockHeight}"));
-                }
-                
-                if(!cts.IsCancellationRequested)
-                    await Task.Delay(TimeSpan.FromSeconds(5), cts.Token);
-            }
-        }, cts.Token);
+        // Match the exact PoW against the wallet header, irrespective of how
+        // the nonce range was allocated. A prefix is not a block identifier.
+        share.TransactionConfirmationData = share.BlockHeight.ToString(CultureInfo.InvariantCulture);
+        share.BlockHash = solution.ToLowerInvariant() + nonce.ToLowerInvariant();
+        logger.Info(() => $"Daemon accepted block {share.BlockHeight} (miner identity withheld)");
+        OnBlockFound();
     }
     
     public object[] GetJobParamsForStratum()
@@ -495,11 +366,14 @@ public class BeamJobManager : JobManagerBase<BeamJob>
     }
 
     public (Share share, short stratumError) SubmitShare(StratumConnection worker,
-        string JobId, string nonce, string solution, CancellationToken ct) =>
-        SubmitShare(worker, JobId, nonce, solution, ct, out _);
+        string JobId, string nonce, string solution, CancellationToken ct)
+    {
+        var (share, code, _) = SubmitShareAsync(worker, JobId, nonce, solution, ct).GetAwaiter().GetResult();
+        return (share, code);
+    }
 
-    internal (Share share, short stratumError) SubmitShare(StratumConnection worker,
-        string JobId, string nonce, string solution, CancellationToken ct, out StratumError rejection)
+    internal async Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
+        string JobId, string nonce, string solution, CancellationToken ct)
     {
         Contract.RequiresNonNull(worker);
         Contract.RequiresNonNull(JobId);
@@ -518,16 +392,14 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         // Beam uses -32008 for both a missing job and an invalid proof.
         if(job == null)
         {
-            rejection = StratumError.JobNotFound;
-            return (new Share {}, BeamConstants.BeamRpcJobNotFound);
+            return (new Share {}, BeamConstants.BeamRpcJobNotFound, StratumError.JobNotFound);
         }
 
         // validate & process
-        rejection = StratumError.Other;
         var (share, blockHex, stratumError) = job.ProcessShare(worker, nonce, solution);
         
         if (stratumError != BeamConstants.BeamRpcShareAccepted)
-            return (share, stratumError);
+            return (share, stratumError, StratumError.Other);
         
         // enrich share with common data
         share.PoolId = poolConfig.Id;
@@ -541,29 +413,9 @@ public class BeamJobManager : JobManagerBase<BeamJob>
 
         // if block candidate, submit & check if accepted by network
         if(share.IsBlockCandidate)
-        {
-            logger.Info(() => $"Submitting block {share.BlockHeight} [{share.BlockHash}]");
-            
-            var shareSubmitRequest = new BeamSubmitRequest
-            {
-                Id = job.BlockTemplate.JobId,
-                Nonce = (!string.IsNullOrEmpty(PoolNoncePrefix)) ? PoolNoncePrefix : nonce,
-                Output = solution
-            };
-            
-            SubmitBlock(ct, daemonEndpoints.First(), shareSubmitRequest, share);
-            
-            logger.Info(() => $"Daemon accepted block {share.BlockHeight} [{share.BlockHash}] (miner identity withheld)");
-                            
-            // persist the coinbase transaction-hash to allow the payment processor
-            // Be aware for BEAM, the block verification and confirmation must be performed with `share.BlockHash` if the socket did not return a `Nonceprefix` after login
-            share.TransactionConfirmationData = (!string.IsNullOrEmpty(PoolNoncePrefix)) ? share.BlockHash : share.BlockHeight.ToString();
-            share.BlockHash = (!string.IsNullOrEmpty(PoolNoncePrefix)) ? null : solution + nonce;
-            
-            OnBlockFound();
-        }
+            await SubmitCandidateAsync(job, share, nonce, solution);
 
-        return (share, stratumError);
+        return (share, stratumError, StratumError.Other);
     }
     
     public BlockchainStats BlockchainStats { get; } = new();
@@ -752,36 +604,14 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         if(string.IsNullOrEmpty(extraDaemonEndpoint?.ApiKey))
             throw new TrustedPoolStartupException("Beam-node daemon `apiKey` not provided", poolConfig.Id);
 
-        var blockFound = blockFoundSubject.Synchronize();
-        
-        var triggers = new List<IObservable<(string Via, string Data)>>
-        {
-            blockFound.Select(_ => (JobRefreshBy.BlockFound, (string) null))
-        };
-        
         var loginRequest = new GetLoginRequest
         {
             ApiKey = extraDaemonEndpoint.ApiKey
         };
         
         // Listen to the stratum API socket
-        var getWorkSocket = BeamSubscribeStratumApiSocketClient(ct, daemonEndpoint, loginRequest)
-            .Publish()
-            .RefCount();
-            
-        triggers.Add(getWorkSocket
-            .Select(json => (JobRefreshBy.Socket, json))
-            .Publish()
-            .RefCount());
-            
-        // get initial blocktemplate
-        triggers.Add(Observable.Interval(TimeSpan.FromMilliseconds(1000))
-            .Select(_ => (JobRefreshBy.Initial, (string) null))
-            .TakeWhile(_ => !hasInitialBlockTemplate));
-
-        Jobs = triggers.Merge()
-            .Select(x => Observable.FromAsync(() => UpdateJob(ct, x.Via, x.Data)))
-            .Concat()
+        Jobs = SubscribeWork(ct, daemonEndpoint, loginRequest)
+            .Select(work => UpdateJob(JobRefreshBy.Socket, work))
             .Where(x => x)
             .Do(x =>
             {

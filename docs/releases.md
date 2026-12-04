@@ -1,5 +1,19 @@
 # Installing a prebuilt Miningcore release
 
+## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
+
+Beam now advertises the node's login-specific nonce prefix as part of each
+worker's nonce range. It sends a candidate's full verified nonce and solution
+back on the connection that issued the job. Only a matching acceptance from
+the node counts as a block find. A rejected or expired candidate still earns
+ordinary share credit. If the connection is lost or the reply times out, the
+pool records an **unknown** submission outcome in the log and sends an operator
+alert with the height and proof digest. Check the node's records before making
+any reward adjustment; do not replay the solution. No configuration change
+is required. Beam miners receive a native `result` when a difficulty request
+is refused. CryptoNote, Conceal and Zano apply the same difficulty limit to
+all property spellings their object-form login already accepts.
+
 ## Unreleased (after v0.4.0-rc.3): Merged-mining reauthorization
 
 On an LTC/DOGE merged-mining port, if the DOGE daemon cannot validate the
