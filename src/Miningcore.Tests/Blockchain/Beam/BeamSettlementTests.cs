@@ -11,6 +11,7 @@ using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.Messaging;
 using Miningcore.Mining;
+using Miningcore.Notifications.Messages;
 using Miningcore.Payments;
 using Miningcore.Payments.PaymentSchemes;
 using Miningcore.Persistence;
@@ -35,8 +36,10 @@ public class BeamSettlementTests
         var balances = new BalanceRepository(mapper);
         using var services = new ContainerBuilder().Build();
         var cluster = new ClusterConfig { PaymentProcessing = new ClusterPaymentProcessingConfig() };
+        var bus = Substitute.For<IMessageBus>();
+        var notices = new ManualTimeProvider();
         var manager = new PayoutManager(services, db.Factory, blocks, shares, balances, cluster,
-            Substitute.For<IMessageBus>(), Substitute.For<IPayoutManagerLease>(), new ProcessStatus());
+            bus, Substitute.For<IPayoutManagerLease>(), new ProcessStatus()) { BeamHoldClock = notices };
         var pool = Substitute.For<IMiningPool>();
         var config = new PoolConfig { Id = "beam", Template = new BeamCoinTemplate(),
             PaymentProcessing = new PoolPaymentProcessingConfig { PayoutScheme = PayoutScheme.PROP } };
@@ -45,17 +48,17 @@ public class BeamSettlementTests
         handler.AdjustShareDifficulty(Arg.Any<double>()).Returns(c => c.Arg<double>());
         handler.UpdateBlockRewardBalancesAsync(Arg.Any<IDbConnection>(), Arg.Any<IDbTransaction>(),
             pool, Arg.Any<Block>(), Arg.Any<CancellationToken>()).Returns(c => Task.FromResult(c.Arg<Block>().Reward));
-        var scheme = new PROPPaymentScheme(db.Factory, shares, blocks, balances);
+        IPayoutScheme scheme = new PROPPaymentScheme(db.Factory, shares, blocks, balances);
         var ct = CancellationToken.None;
         var start = DateTime.UtcNow.AddHours(-2);
-        async Task<Block> Insert(int i, char digit)
+        async Task<Block> Insert(int i, char digit, int? height = null, int? minute = null)
         {
-            var b = new Block { PoolId = config.Id, BlockHeight = (ulong)(100 + i), Miner = "miner-" + i,
+            var b = new Block { PoolId = config.Id, BlockHeight = (ulong)(height ?? (100 + i)), Miner = "miner-" + i,
                 Hash = new string(digit, BeamConstants.SolutionSize + BeamConstants.NonceSize), Status = BlockStatus.Pending,
                 Type = BeamConstants.UncertainBlockType, TransactionConfirmationData = i.ToString(),
-                NetworkDifficulty = 1, Created = start.AddMinutes(i) };
+                NetworkDifficulty = 1, Created = start.AddMinutes(minute ?? i) };
             Assert.True(await blocks.InsertAsync(db.Observer, null, b));
-            var id = await db.Observer.ExecuteScalarAsync<long>("SELECT id FROM blocks WHERE hash=@Hash", b);
+            var id = await db.Observer.ExecuteScalarAsync<long>("SELECT id FROM blocks WHERE poolid=@PoolId AND miner=@Miner", b);
             return await db.Factory.RunTx((c,t) => blocks.GetBlockByIdForUpdateAsync(c,t,id));
         }
         async Task<bool> Classify(Block b, bool available)
@@ -106,5 +109,51 @@ public class BeamSettlementTests
         Assert.Equal(BlockStatus.Quarantined, held.Status);
         Assert.Equal(original, held.Hash);
         Assert.Equal(0m, await Balance(missed));
+        var waiting = await Insert(3, 'd');
+        Assert.True(await Classify(waiting, true));
+        await Settle(waiting);
+        await Settle(waiting);
+        void CheckReminders(int count) => bus.Received(count).SendMessage(Arg.Is<AdminNotification>(n =>
+            n.PoolId == "beam" && n.Importance == AdminNotificationImportance.FinancialOrSecurity &&
+            n.Message.Contains("earlier-quarantined") && n.Message.Contains($"blocking row {missed.Id},")));
+        CheckReminders(1);
+        notices.AdvanceMonotonic(TimeSpan.FromMinutes(15));
+        await Settle(waiting);
+        CheckReminders(2);
+        async Task AddShare(Block b) => await shares.BatchInsertAsync(db.Observer, null, new[] {
+            new Miningcore.Persistence.Model.Share { PoolId = b.PoolId, BlockHeight = b.BlockHeight, Miner = b.Miner,
+                IpAddress = "127.0.0.1", Created = b.Created, Difficulty = 1, NetworkDifficulty = 1 } }, ct);
+        foreach(var mode in new[] { PayoutScheme.PROP, PayoutScheme.SOLO })
+        {
+            config.Id = "beam-duplicate-" + mode;
+            config.PaymentProcessing.PayoutScheme = mode;
+            if(mode == PayoutScheme.SOLO) scheme = new SOLOPaymentScheme(shares, balances);
+            var one = await Insert(3, 'a', 200);
+            var duplicate = await Insert(4, 'a', 200);
+            Assert.NotEqual(one.Id, duplicate.Id);
+            await AddShare(one);
+            await AddShare(duplicate);
+            Assert.True(await Classify(one, true));
+            Assert.True(await Classify(duplicate, true));
+            await Task.WhenAll(Settle(one), Settle(duplicate));
+            // A shared writer may have deferred while its predecessor was pending.
+            await Settle(duplicate);
+            var states = await db.Observer.QueryAsync<string>("SELECT status FROM blocks WHERE poolid=@Id ORDER BY status", config);
+            Assert.Equal(new[] { "confirmed", "quarantined" }, states);
+            Assert.Equal(1m, await db.Observer.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances WHERE poolid=@Id", config));
+            Assert.Equal(1, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id", config));
+            Assert.Equal(1, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id", config));
+        }
+        config.Id = "beam-equal-rounds";
+        config.PaymentProcessing.PayoutScheme = PayoutScheme.PROP;
+        scheme = new PROPPaymentScheme(db.Factory, shares, blocks, balances);
+        var tied = new[] { await Insert(5, 'a'), await Insert(6, 'b', minute:5), await Insert(7, 'c') };
+        foreach(var b in tied) { await AddShare(b); Assert.True(await Classify(b, true)); await Settle(b); }
+        Assert.Equal(3, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id AND status='pending'", config));
+        Assert.Equal(3, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id", config));
+        Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id", config));
+        bus.Received(1).SendMessage(Arg.Is<AdminNotification>(n => n.PoolId == "beam-equal-rounds" &&
+            n.Importance == AdminNotificationImportance.FinancialOrSecurity && n.Message.Contains("equal-round-time") &&
+            n.Message.Contains($"blocking row {tied[1].Id},")));
     }
 }

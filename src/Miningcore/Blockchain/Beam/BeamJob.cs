@@ -25,19 +25,21 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
 {
     double Miningcore.Mining.ICandidateCreditJob.CandidateDifficulty => Difficulty;
 
-    internal BeamJob ForWorker(Miningcore.Mining.WorkerContextBase context, string prefix = null) =>
+    internal BeamJob ForWorker(Miningcore.Mining.WorkerContextBase context, string prefix = null, Func<string> nextId = null) =>
         context.JobForDifficulty(this, (_, id) =>
         {
             var result = (BeamJob) MemberwiseClone();
             result.JobId = id;
             result.issuedPrefix = prefix;
             return result;
-        }, JobId, preserveId: true, workerCopy: true);
+        }, JobId, nextId, workerCopy: true);
 
     protected IMasterClock clock;
     protected BeamCoinTemplate coin;
     
     internal BeamProofHistory ProofHistory { get; init; } = new();
+    private BeamProofHistory.Round proofRound;
+    private string proofInput;
     private string issuedPrefix;
 
     protected BeamHash solver;
@@ -106,6 +108,8 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         this.clock = clock;
         coin = poolConfig.Template.As<BeamCoinTemplate>();
         BlockTemplate = blockTemplate;
+        proofInput = BeamProofHistory.Input(blockTemplate.PowType, blockTemplate.Input);
+        proofRound = ProofHistory.Observe(blockTemplate.Height, proofInput);
         JobId = jobId;
         blockTemplate.Difficulty = BeamUtils.UnpackedDifficulty(blockTemplate.PackedDifficulty);
         Difficulty = blockTemplate.Difficulty;
@@ -137,13 +141,13 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
             return (new Share {}, null, BeamConstants.BeamRpcShareBadSolution);
 
         var key = BeamProofHistory.Key(BlockTemplate.PowType, BlockTemplate.Input, nonce, solution);
-        var admission = ProofHistory.Check(BlockTemplate.Height, key, false);
+        var admission = ProofHistory.Check(proofRound, proofInput, key, false);
         if(admission != BeamConstants.BeamRpcShareAccepted)
             return (new Share {}, null, admission);
         var result = ProcessShareInternal(worker, nonce, solution);
         if(result.stratumError != BeamConstants.BeamRpcShareAccepted)
             return result;
-        admission = ProofHistory.Check(BlockTemplate.Height, key, true);
+        admission = ProofHistory.Check(proofRound, proofInput, key, true, result.Share.IsBlockCandidate);
         return admission == BeamConstants.BeamRpcShareAccepted ? result : (new Share {}, null, admission);
     }
     

@@ -78,10 +78,7 @@ public class IssuedJobSnapshotTests
         Assert.Same(old, Copy());
         worker.SetDifficulty(40);
         var current = Copy();
-        if(typeof(BeamJob).IsAssignableFrom(type))
-            Assert.Equal(idProperty.GetValue(old), idProperty.GetValue(current));
-        else
-            Assert.NotEqual(idProperty.GetValue(old), idProperty.GetValue(current));
+        Assert.NotEqual(idProperty.GetValue(old), idProperty.GetValue(current));
         Assert.Equal("source", idProperty.GetValue(template));
         Assert.Equal(10, worker.ValidateShareDifficulty(50, false, old));
         Assert.Throws<StratumException>(() => worker.ValidateShareDifficulty(20, false, current));

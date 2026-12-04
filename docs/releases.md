@@ -27,9 +27,23 @@ supplies a valid template. Miner-facing job IDs are independent of node IDs.
 Shares received at or after retirement get a native expired-work reply and
 do not count toward a miner ban. A new job ID does not reset duplicate
 protection for identical work. Only the complete advertised worker nonce
-range is accepted. Within one running pool process the proof history retains
-eight heights and up to 65,536 validated proofs per height; older work or a
-full height is refused rather than evicting an already credited proof.
+range is accepted. A miner ignoring the prefix gets an invalid nonce and can
+hit the configured invalid-share ban threshold. Retargets use separate numeric
+miner-facing IDs; use fixed difficulty for clients that ignore same-input updates.
+Retirement uses monotonic socket receipt time, including complete frames queued
+behind another request. A connected upstream that does not supply login and
+usable work within 15 seconds is replaced.
+
+The running pool keeps up to eight active heights and 65,536 ordinary proof
+slots per height. A warning at 80% is a signal to check the pool's share rate
+and difficulty. At capacity, new ordinary credit stops for that height, but
+network-difficulty proofs are still verified, deduplicated and submitted.
+Fresh branch inputs remain usable after a rollback. Old assignments expire;
+the pool does not re-advertise an identical previously credited puzzle once
+its detailed receipts have been pruned. Keep the service's temp directory
+writable: private delete-on-close scratch indexes store proof digests for
+overflow candidates and identifiers of retired credited puzzles, not wallet
+data. They provide process-lifetime replay protection, not a financial ledger.
 
 On mainnet, testnet and masternet the wallet-reported network selects the stock
 BeamHash fork schedule even when the node omits fork heights at login. Conflicting
@@ -46,6 +60,12 @@ PPLNSBF defer allocation while an earlier round is pending or quarantined.
 If a later round already settled, the older allocation is quarantined: retain
 the database and reconcile historical shares and balances before intervening.
 Rounds with identical creation timestamps cannot be safely ordered automatically.
+All schemes, including SOLO, allocate at most one reward per pool and chain
+height. A second row at an already settled height is quarantined, even after
+a reorg: paying a new chain does not reverse balances paid on the old one.
+Financial administrator alerts and warnings identify both the held row and
+the blocking row; repeated holds are rate-limited to one per pool and reason
+per 15 minutes. Do not delete the blocker just to restart payouts.
 
 ## Unreleased (after v0.4.0-rc.3): Merged-mining reauthorization
 

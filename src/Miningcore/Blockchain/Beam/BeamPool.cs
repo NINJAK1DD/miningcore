@@ -247,7 +247,7 @@ public class BeamPool : PoolBase
             return null;
 
         var maxActiveJobs = extraPoolConfig?.MaxActiveJobs ?? 4;
-        var job = template.ForWorker(context, prefix);
+        var job = template.ForWorker(context, prefix, () => manager.NextWorkerJobId("D"));
 
         // update context
         lock(context)
@@ -313,8 +313,7 @@ public class BeamPool : PoolBase
                 return;
             }
 
-            var (share, code, rejection) = await manager.SubmitShareAsync(connection, request.Id, request.Nonce, request.Output, ct,
-                tsRequest.Timestamp.UtcDateTime);
+            var (share, code, rejection) = await manager.SubmitShareAsync(connection, request.Id, request.Nonce, request.Output, ct);
             if(code == BeamConstants.BeamRpcExpired)
             {
                 await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request.Id, Code = code, Description = "work expired" });

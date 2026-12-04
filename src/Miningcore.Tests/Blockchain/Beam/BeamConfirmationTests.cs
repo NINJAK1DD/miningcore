@@ -101,17 +101,27 @@ public class BeamConfirmationTests
     [Fact]
     public void PhysicalProofHistoryIsBoundedAndNeverReopensExpiredWork()
     {
-        var history = new BeamProofHistory(1);
+        var warnings = 0;
+        using var history = new BeamProofHistory(1, _ => warnings++);
         var key = BeamProofHistory.Key(2, "ab", "cd", "ef");
         Assert.Equal(key, BeamProofHistory.Key(2, "AB", "CD", "EF"));
         Assert.NotEqual(key, BeamProofHistory.Key(1, "ab", "cd", "ef"));
-        history.Observe(100);
-        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(100, key, true));
-        Assert.Equal(BeamConstants.BeamRpcExpired, history.Check(100, "other", false));
-        history.Observe(107);
-        Assert.Equal(BeamConstants.BeamRpcDuplicateShare, history.Check(107, key, true));
-        history.Observe(108);
-        Assert.Equal(BeamConstants.BeamRpcExpired, history.Check(100, key, true));
+        var input = BeamProofHistory.Input(2, "ab");
+        var fork = BeamProofHistory.Input(2, "01");
+        var next = BeamProofHistory.Key(2, "ab", "00", "ff");
+        var old = history.Observe(100, input);
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(old, input, key, true));
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(old, input, next, false));
+        Assert.Equal(BeamConstants.BeamRpcExpired, history.Check(old, input, next, true));
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(old, input, next, true, true));
+        Assert.Equal(BeamConstants.BeamRpcDuplicateShare, history.Check(old, input, next, true, true));
+        Assert.Equal(1, warnings);
+        var tip = history.Observe(108, fork);
+        Assert.Equal(BeamConstants.BeamRpcExpired, history.Check(old, input, key, true));
+        Assert.Throws<System.IO.InvalidDataException>(() => history.Observe(100, input));
+        var replacement = history.Observe(100, fork);
+        Assert.Equal(BeamConstants.BeamRpcExpired, history.Check(tip, fork, key, false));
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(replacement, fork, key, true));
     }
 
     [Fact]

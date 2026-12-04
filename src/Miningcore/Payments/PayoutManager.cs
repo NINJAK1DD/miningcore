@@ -528,15 +528,22 @@ public class PayoutManager : ProcessStatusBackgroundService
             now - block.Created < MergedParentShareSettlementDelay;
     }
 
+    // At most one reminder per pool and fixed reason in each interval, not one per waiting block.
+    private readonly ConcurrentDictionary<(string Pool, string Reason), long> beamHoldNotices = new();
+    internal TimeProvider BeamHoldClock { get; init; } = TimeProvider.System;
+
     internal async Task RunBlockUpdateTransactionAsync(PoolConfig poolConfig, Block block,
         Func<IDbConnection, IDbTransaction, Task<bool>> action, Action<Block> notifyAllocationHold = null)
     {
         var allocationHeld = false;
+        BeamSettlementBlocker beamHold = null;
         var updated = await cf.RunTx(async (con, tx) =>
         {
             // Serialize classification and crediting on the persisted block row. A second
             // process that classified the same pending block must wait, then observes the
             // committed terminal status and performs no balance changes or notifications.
+            if(poolConfig.Template is BeamCoinTemplate && block.Status == BlockStatus.Confirmed)
+                await blockRepo.LockBeamSettlementAsync(con, tx, poolConfig.Id);
             var persisted = await blockRepo.GetBlockByIdForUpdateAsync(con, tx, block.Id);
 
             if(persisted == null)
@@ -549,19 +556,22 @@ public class PayoutManager : ProcessStatusBackgroundService
                    (block.CustodialClassificationIdentity ?? CustodialBlockIdentity.Capture(block)) != CustodialBlockIdentity.Capture(persisted))
                     return false;
 
-                if(block.Status == BlockStatus.Confirmed &&
-                    poolConfig.PaymentProcessing.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
+                if(block.Status == BlockStatus.Confirmed)
                 {
                     // Inside the financial writer lease and locked block transaction:
                     // neither missing classifications nor a process restart may skip a round.
-                    if(await blockRepo.HasLaterConfirmedCustodialBlockAsync(con, tx, persisted.PoolId, persisted.Created, persisted.Id))
+                    // A chain pays only one reward at a height. Even a different
+                    // canonical hash after a reorg cannot retroactively undo a prior payout.
+                    beamHold = await blockRepo.GetBeamSettlementBlockerAsync(con, tx, persisted.PoolId,
+                        checked((long)persisted.BlockHeight), persisted.Created, persisted.Id,
+                        poolConfig.PaymentProcessing.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF);
+                    if(beamHold?.Reason is "height-already-settled" or "later-round-settled")
                     {
                         persisted.Status = BlockStatus.Quarantined; // retain the original proof and financial evidence
                         block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
-                        logger.Warn(() => $"Holding Beam block {persisted.BlockHeight} for reconciliation: a later share round has already settled");
                         return await blockRepo.UpdateBlockAsync(con, tx, persisted);
                     }
-                    if(await blockRepo.HasEarlierUnsettledBeamRoundAsync(con, tx, persisted.PoolId, persisted.Created, persisted.Id))
+                    if(beamHold != null)
                         return false;
                 }
             }
@@ -662,6 +672,19 @@ public class PayoutManager : ProcessStatusBackgroundService
             return await action(con, tx);
         });
 
+        if(beamHold != null)
+        {
+            var key = (poolConfig.Id, beamHold.Reason);
+            var now = BeamHoldClock.GetTimestamp();
+            if(beamHoldNotices.TryAdd(key, now) || (beamHoldNotices.TryGetValue(key, out var previous) &&
+                BeamHoldClock.GetElapsedTime(previous, now) >= TimeSpan.FromMinutes(15) && beamHoldNotices.TryUpdate(key, now, previous)))
+            {
+                var detail = $"Beam pool {poolConfig.Id}: reward allocation held for row {block.Id} at height {block.BlockHeight}; blocking row {beamHold.Id}, reason: {beamHold.Reason}. Inspect both rows and settlement history before intervening.";
+                logger.Warn(detail);
+                TryNotifyPostCommit(poolConfig.Id, block, "beam-allocation-hold", () => messageBus.SendMessage(
+                    new AdminNotification("Beam payout hold", detail, AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id)));
+            }
+        }
         if(updated && allocationHeld)
         {
             logger.Warn(() => $"Bitcoin BLAKE2b block {block.BlockHeight}: quarantined for historical share and wallet audit before PROP/PPLNS allocation");

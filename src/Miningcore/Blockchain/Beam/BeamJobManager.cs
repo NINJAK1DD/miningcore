@@ -25,15 +25,17 @@ using static Miningcore.Util.ActionUtils;
 
 namespace Miningcore.Blockchain.Beam;
 
-public class BeamJobManager : JobManagerBase<BeamJob>
+public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
 {
     public BeamJobManager(
         IComponentContext ctx,
         IMasterClock clock,
         IHttpClientFactory httpClientFactory,
         IMessageBus messageBus,
-        IExtraNonceProvider extraNonceProvider) :
-        base(ctx, messageBus)
+        IExtraNonceProvider extraNonceProvider) : this(ctx, clock, httpClientFactory, messageBus, extraNonceProvider, 65536) { }
+
+    internal BeamJobManager(IComponentContext ctx, IMasterClock clock, IHttpClientFactory httpClientFactory,
+        IMessageBus messageBus, IExtraNonceProvider extraNonceProvider, int historyCapacity) : base(ctx, messageBus)
     {
         Contract.RequiresNonNull(ctx);
         Contract.RequiresNonNull(clock);
@@ -43,6 +45,8 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         this.clock = clock;
         this.httpClientFactory = httpClientFactory;
         this.extraNonceProvider = extraNonceProvider;
+        proofHistory = new BeamProofHistory(historyCapacity, height =>
+            logger.Warn(() => $"Beam ordinary share history approaching capacity at height {height}; check pool difficulty and share rate. Network candidates remain eligible."));
     }
 
     private DaemonEndpointConfig[] daemonEndpoints;
@@ -52,7 +56,8 @@ public class BeamJobManager : JobManagerBase<BeamJob>
     private IHttpClientFactory httpClientFactory;
     private SimpleRestClient explorerRestClient;
     private BeamHash solver = new BeamHash();
-    private readonly BeamProofHistory proofHistory = new();
+    private readonly BeamProofHistory proofHistory;
+    public void Dispose() => proofHistory.Dispose();
     private readonly IMasterClock clock;
     private readonly IExtraNonceProvider extraNonceProvider;
     protected int maxActiveJobs = 4;
@@ -81,8 +86,8 @@ public class BeamJobManager : JobManagerBase<BeamJob>
                         await RefreshNetworkAsync(token);
                     using var client = new TcpClient { NoDelay = true };
                     await client.ConnectAsync(endpoint.Host, endpoint.Port, token);
-                    using var session = attempted = new BeamDaemonSession(client, RetireSession, () => clock.Now);
-                    await session.RunAsync(request, json => observer.OnNext(new Work(json, session)), token);
+                    using var session = attempted = new BeamDaemonSession(client, RetireSession);
+                    await session.RunAsync(request, json => observer.OnNext(new Work(json, session)), token, StartupTimeout);
                 }
                 catch(OperationCanceledException) when(token.IsCancellationRequested) { break; }
                 catch(Exception ex)
@@ -100,6 +105,8 @@ public class BeamJobManager : JobManagerBase<BeamJob>
 
     internal static bool CanFastRetry(bool loggedIn, TimeSpan? sinceRetry, TimeSpan backoff) =>
         loggedIn && (!sinceRetry.HasValue || sinceRetry >= backoff);
+
+    internal TimeSpan StartupTimeout { get; set; } = TimeSpan.FromSeconds(15);
 
     private bool warnedNetwork;
     protected virtual async Task<GetVersionResponse> ReadWalletVersionAsync(CancellationToken ct)
@@ -171,7 +178,6 @@ public class BeamJobManager : JobManagerBase<BeamJob>
                 job = new BeamJob { DaemonSession = work.Session, ProofHistory = proofHistory };
 
                 job.Init(blockTemplate, NextJobId("D"), poolConfig, clusterConfig, clock, solver);
-                proofHistory.Observe(blockTemplate.Height);
 
                 Volatile.Write(ref currentJob, job);
                 if(work.Session.IsClosed) { RetireSession(work.Session); return null; }
@@ -447,12 +453,8 @@ public class BeamJobManager : JobManagerBase<BeamJob>
         return (share, code);
     }
 
-    public Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
-        string JobId, string nonce, string solution, CancellationToken ct) =>
-        SubmitShareAsync(worker, JobId, nonce, solution, ct, null);
-
-    internal async Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
-        string JobId, string nonce, string solution, CancellationToken ct, DateTime? received)
+    public async Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
+        string JobId, string nonce, string solution, CancellationToken ct)
     {
         Contract.RequiresNonNull(worker);
         Contract.RequiresNonNull(JobId);
@@ -476,7 +478,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>
 
         // Only the pool supplies a trusted receipt time. Retirement cannot take
         // credit away from an already received proof; later arrivals are stale.
-        if(job.DaemonSession?.Admits(received) == false)
+        if(job.DaemonSession?.Admits(context.TransportShareReceipt) == false)
             return (new Share {}, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
 
         // validate & process

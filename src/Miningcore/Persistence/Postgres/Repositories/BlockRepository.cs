@@ -16,11 +16,21 @@ public class BlockRepository : IBlockRepository
 
     private readonly IMapper mapper;
 
-    public Task<bool> HasEarlierUnsettledBeamRoundAsync(IDbConnection con, IDbTransaction tx,
-        string poolId, DateTime created, long id) =>
-        con.ExecuteScalarAsync<bool>(@"SELECT EXISTS (SELECT 1 FROM blocks WHERE poolid = @poolId
-            AND status IN ('pending', 'quarantined') AND id <> @id AND created <= @created)",
-            new { poolId, created, id }, tx);
+    public Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId) =>
+        con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834957, hashtext(@poolId))", new { poolId }, tx);
+
+    public Task<BeamSettlementBlocker> GetBeamSettlementBlockerAsync(IDbConnection con, IDbTransaction tx,
+        string poolId, long height, DateTime created, long id, bool shared) =>
+        con.QuerySingleOrDefaultAsync<BeamSettlementBlocker>(@"SELECT id, CASE
+            WHEN status = 'confirmed' AND blockheight = @height THEN 'height-already-settled'
+            WHEN status = 'confirmed' THEN 'later-round-settled'
+            WHEN status = 'quarantined' THEN 'earlier-quarantined'
+            WHEN created = @created THEN 'equal-round-time' ELSE 'earlier-pending' END AS reason
+            FROM blocks WHERE poolid = @poolId AND id <> @id AND
+              ((status = 'confirmed' AND (blockheight = @height OR (@shared AND created >= @created)))
+               OR (@shared AND status IN ('pending','quarantined') AND created <= @created))
+            ORDER BY (status = 'confirmed') DESC, (blockheight = @height) DESC, created, id LIMIT 1",
+            new { poolId, height, created, id, shared }, tx);
 
     public Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id)

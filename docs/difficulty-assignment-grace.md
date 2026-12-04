@@ -152,14 +152,12 @@ bounded grace described above.
 Kaspa's numeric compatibility lookup uses inclusive comparison of native source
 IDs and rejects malformed or overflowing submitted IDs without parsing exceptions.
 
-Beam same-input retargets retain the original numeric job ID and resolve that ID
-to the latest assignment. Beam's
-[reference OpenCL miner](https://github.com/BeamMW/beam/blob/master/pow/opencl_pow.cpp)
-parses numeric IDs and ignores repeated inputs; minting a different ID for the
-same input can prevent its stored solutions from being submitted. The stable-ID
-path therefore enforces the latest target and credit, like a header-only protocol.
-Fresh Beam inputs retain their native template ID. Beam candidate submission uses
-the original daemon `BlockTemplate.JobId`.
+Beam assigns a distinct numeric miner-facing ID when it reissues the same input
+at a new target. Buffered shares retain their issued target and receipt-time grace.
+Candidates still go to the issuing daemon socket with its original `BlockTemplate.JobId`.
+Beam's [reference OpenCL miner](https://github.com/BeamMW/beam/blob/90a8be3ba2bed3e3adac748867658e9381b3f462/pow/opencl_pow.cpp)
+ignores a job update if the input is unchanged. Use a fixed-difficulty port for miners
+that cannot adopt same-input target changes; do not assume every client switches IDs.
 
 Accounting receives the original assignment credit with the existing family
 normalization/multiplier. No database schema, recovery format or relay format
@@ -249,12 +247,13 @@ invoked three-minute probe. It sends synthetic immutable inputs, validates real
 BeamHash III GPU solutions through production `BeamJob` and the native verifier,
 requires three accepted ordinary proofs at each of difficulties **8, 32 and 16**,
 and rejects a duplicate of each accepted proof. Stage two retargets the same input
-and numeric ID; stage three issues a fresh input and ID. It does not submit to a
+with a new numeric ID; stage three issues a fresh input and ID. It does not submit to a
 daemon or establish durable accounting/consensus evidence.
 GPU arrivals trigger the production monotonic `VarDiffManager` calculation, with
 bounded lab maximums of 32 then 16, followed by the pending-assignment application.
 The saved JSON identifies that retarget path. The nine captured ordinary proof
-vectors are also replayed against the native verifier in `BeamGpuProofTests`.
+vectors (recorded before same-input reissues had separate IDs) are also replayed
+against the native verifier with the current assignment lookup in `BeamGpuProofTests`.
 
 ```sh
 export LD_LIBRARY_PATH="$PWD/src/Miningcore/bin/Debug/net10.0"

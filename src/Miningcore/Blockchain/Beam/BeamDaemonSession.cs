@@ -6,6 +6,7 @@ using System.Text;
 using Miningcore.Blockchain.Beam.StratumRequests;
 using Miningcore.Blockchain.Beam.StratumResponses;
 using Miningcore.Stratum;
+using Miningcore.Mining;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -14,7 +15,7 @@ namespace Miningcore.Blockchain.Beam;
 // Beam assigns a nonce prefix to a TCP login, and uses the job id (not a unique
 // request id) for solution replies. Never move a solution to a replacement socket.
 internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSession> retire = null,
-    Func<DateTime> utcNow = null) : IDisposable
+    TimeProvider time = null) : IDisposable
 {
     internal enum Outcome { NotSent, Unknown, Rejected, Accepted }
     internal BeamLoginResponse Login { get; private set; }
@@ -25,8 +26,10 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
     private bool closed;
     private long retiredTicks;
     internal bool IsClosed => Volatile.Read(ref closed);
-    internal bool Admits(DateTime? received) => !IsClosed ||
-        (received.HasValue && received.Value.Ticks < Volatile.Read(ref retiredTicks));
+    private readonly TimeProvider time = time ?? TimeProvider.System;
+    internal bool Admits(ShareReceipt? received) => !IsClosed ||
+        (received is { } stamp && ReferenceEquals(stamp.Clock, time) &&
+            stamp.Timestamp < Volatile.Read(ref retiredTicks));
 
     internal string WorkerPrefix(string workerSuffix)
     {
@@ -35,16 +38,18 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
         return prefix + (prefix.Length % 2 == 0 ? "" : "0") + workerSuffix;
     }
 
-    internal async Task RunAsync(object login, Action<string> publish, CancellationToken ct)
+    internal async Task RunAsync(object login, Action<string> publish, CancellationToken ct, TimeSpan? startupTimeout = null)
     {
+        using var startup = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        startup.CancelAfter(startupTimeout ?? TimeSpan.FromSeconds(15));
         var stream = client.GetStream();
-        await WriteAsync(login, ct);
+        await WriteAsync(login, startup.Token);
         var reader = PipeReader.Create(stream, new StreamPipeReaderOptions(leaveOpen: true));
         try
         {
             while(true)
             {
-                var read = await reader.ReadAsync(ct);
+                var read = await reader.ReadAsync(startup.Token);
                 var buffer = read.Buffer;
                 while(buffer.PositionOf((byte)'\n') is { } end)
                 {
@@ -52,7 +57,11 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
                     if(frame.Length > 16384) throw new InvalidDataException("Oversized Beam daemon frame");
                     var text = Encoding.UTF8.GetString(frame.ToArray()).TrimEnd('\r');
                     buffer = buffer.Slice(buffer.GetPosition(1, end));
-                    if(text.Length != 0) Receive(text, publish);
+                    if(text.Length != 0) Receive(text, json =>
+                    {
+                        publish(json); // Invalid work retires this session.
+                        if(!IsClosed) startup.CancelAfter(Timeout.InfiniteTimeSpan);
+                    });
                 }
                 if(buffer.Length > 16384) throw new InvalidDataException("Oversized Beam daemon frame");
                 reader.AdvanceTo(buffer.Start, buffer.End);
@@ -132,7 +141,7 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
         lock(gate)
         {
             if(closed) return;
-            Volatile.Write(ref retiredTicks, (utcNow?.Invoke() ?? DateTime.UtcNow).Ticks);
+            Volatile.Write(ref retiredTicks, time.GetTimestamp());
             Volatile.Write(ref closed, true);
             pending?.TrySetResult(Outcome.Unknown);
         }

@@ -355,6 +355,7 @@ public class WorkerContextBase
     }
 
     internal ShareReceipt CaptureShareReceipt() => new(assignmentTimeProvider, assignmentTimeProvider.GetTimestamp());
+    internal ShareReceipt? TransportShareReceipt => shareReceipt.Value;
 
     internal IDisposable UseShareReceipt(ShareReceipt receipt)
     {
