@@ -39,11 +39,23 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
     
     internal BeamProofHistory ProofHistory { get; init; } = new();
     private BeamProofHistory.Round proofRound;
-    private string proofInput;
+    private BeamProofHistory.Puzzle proofInput;
     private string issuedPrefix;
 
     protected BeamHash solver;
     internal BeamDaemonSession DaemonSession { get; init; }
+    // Shared by all worker clones and all templates issued at this height before retirement.
+    internal sealed class Eligibility
+    {
+        private long until = long.MaxValue;
+        internal void Retire() => Interlocked.CompareExchange(ref until, TimeProvider.System.GetTimestamp(), long.MaxValue);
+        internal bool Admits(Miningcore.Mining.ShareReceipt? receipt)
+        {
+            var cutoff = Volatile.Read(ref until);
+            return cutoff == long.MaxValue || receipt is {} stamp && ReferenceEquals(stamp.Clock, TimeProvider.System) && stamp.Timestamp < cutoff;
+        }
+    }
+    internal Eligibility Admission { get; init; }
     protected readonly IHashAlgorithm sha256S = new Sha256S();
 
     private (Share Share, string BlockHex, short stratumError) ProcessShareInternal(StratumConnection worker, string nonce,
@@ -148,7 +160,8 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         if(result.stratumError != BeamConstants.BeamRpcShareAccepted)
             return result;
         admission = ProofHistory.Check(proofRound, proofInput, key, true, result.Share.IsBlockCandidate, issuedPrefix);
-        return admission == BeamConstants.BeamRpcShareAccepted ? result : (new Share {}, null, admission);
+        return admission == BeamConstants.BeamRpcShareAccepted ? result :
+            (admission == BeamConstants.BeamRpcCapacityRejected ? result.Share : new Share {}, null, admission);
     }
     
     public object[] GetJobParamsForStratum()

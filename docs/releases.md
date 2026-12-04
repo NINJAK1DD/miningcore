@@ -19,7 +19,9 @@ all property spellings their object-form login already accepts.
 The supported upstream prefix is the stock Beam node's zero to six hex
 digits; the pool reserves a separate worker suffix. A nonstandard longer
 prefix is refused, not truncated. If the node assigns a different prefix on
-reconnect, affected miners must log in again to receive their new range. A timeout
+reconnect, affected miners must log in again to receive their new range. Complete
+solution frames already received can finish before disconnect (up to five seconds
+to drain the transport); later frames cannot extend this grace. A timeout
 retires the issuing connection and its work immediately; the first reconnect
 after a successful session is immediate, with backoff for repeated failures.
 During an outage, miners cannot obtain fresh work until the replacement node
@@ -35,7 +37,9 @@ behind another request. A connected upstream that does not supply login and
 usable work within 15 seconds is replaced. TCP keepalive is enabled. Once work is
 available, a quiet connection remains usable until the independently polled explorer
 tip reaches its outstanding candidate height; the pool then retires that stale job
-and reconnects. A newer template is not invalidated by an older poll.
+without advertising it again on a replacement socket. At equal height the node
+can deliver its next job without disconnecting miners. A fresh lower explorer
+tip allows genuinely rolled-back work to be considered again.
 
 The running pool keeps up to eight active heights and 65,536 ordinary proof
 slots per height. A warning at 80% is a signal to check the pool's share rate
@@ -43,13 +47,21 @@ and difficulty. One issued worker nonce prefix can use at most 4,096 of the
 65,536 slots, so a single connection cannot consume the whole ordinary budget.
 At either limit, new ordinary credit stops for the affected prefix or height, but
 network-difficulty proofs are still verified, deduplicated and submitted.
+Capacity refusal is a native rejection, not an expired job or an invalid-share
+penalty. The first capacity refusal at a new height can inform VarDiff; replaying
+an unrecorded proof cannot add more samples for that height.
 Fresh branch inputs remain usable after a rollback. Old assignments expire;
 the pool does not re-advertise an identical previously credited puzzle once
 its detailed receipts have been pruned. Overflow proof digests stay in memory
-only while their height is active. The in-memory archive grows by one identifier
-per distinct retired credited puzzle, not per share. Neither index needs writable
-temp storage. This is process-lifetime replay protection, not a financial ledger.
+only while their height is active. The replay archive holds at most 1,048,576
+distinct 32-byte retired puzzle IDs. If it fills, new rounds requiring eviction
+are refused: check that the node and explorer agree on fresh work before restarting.
+An upstream supplies height separately from the puzzle, so dropping old IDs on
+height alone would let relabelled work earn credit. Neither index needs writable
+temp storage. This protects one process lifetime, not a financial ledger.
 
+Configure a wallet RPC endpoint even on mining-only pools: address validation
+and network discovery need read access; this does not enable payments.
 On mainnet, testnet and masternet the wallet-reported network selects the stock
 BeamHash fork schedule even when the node omits fork heights at login. Conflicting
 heights are refused. Other networks require a complete ordered schedule from
@@ -69,8 +81,10 @@ All schemes, including SOLO, allocate at most one reward per pool and chain
 height. A second row at an already settled height is quarantined, even after
 a reorg: paying a new chain does not reverse balances paid on the old one.
 Conflicting unresolved SOLO recipients at the same height stay pending unless
-the other row records a demonstrably different full proof; neither disputed
-claimant receives funds until ownership is resolved. A routine earlier pending
+the other row records a demonstrably different full proof or legacy solution
+digest; neither disputed claimant receives funds for that height until ownership
+is resolved. A later undisputed SOLO win preserves the earlier claimant shares.
+A routine earlier pending
 round logs a warning before depth 300 and alerts only once overdue. Other
 financial administrator alerts and warnings identify both the held row and
 the blocking row; repeated holds are rate-limited to one per pool and reason
@@ -80,6 +94,8 @@ Custom persistence adapters must implement `IBlockRepository.LockBeamSettlementA
 (transaction-scoped per-pool lock, acquired before locking the block row) and
 `GetBeamSettlementBlockerAsync(con, tx, poolId, height, created, id, shared, solo, miner, winningProof)`.
 Read committed state under that lock; return the blocking row ID, height and reason.
+Implement `IShareRepository.DeleteSettledBeamSoloSharesAsync` in the same transaction:
+preserve future shares and evidence at earlier pending or quarantined claimant heights.
 Check settled heights for all schemes, unresolved conflicting recipients for SOLO,
 and pending/quarantined predecessors or later confirmed rounds for shared allocation.
 Custom Beam subclasses calling `BeamSubscribeStratumApiSocketClient(ct, endpoint, request)`

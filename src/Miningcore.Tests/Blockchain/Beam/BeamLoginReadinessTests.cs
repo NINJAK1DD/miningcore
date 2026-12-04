@@ -253,6 +253,7 @@ public class BeamLoginReadinessTests
 
     internal static async Task CheckSaturatedRetarget(JArray samples)
     {
+        await CheckCapacityIsolation(samples);
         using var f = new Fixture(historyCapacity: 1, suffix:"0001");
         using var deadline = new CancellationTokenSource(Timeout);
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -285,7 +286,19 @@ public class BeamLoginReadinessTests
         var fill = await Submit(ordinary.Id, 0);
         Assert.Equal(BeamConstants.BeamRpcShareAccepted, fill.stratumError);
         Assert.False(fill.share.IsBlockCandidate);
-        Assert.Equal(BeamConstants.BeamRpcExpired, (await Submit(ordinary.Id,1)).stratumError);
+        Assert.Equal(BeamConstants.BeamRpcCapacityRejected, (await Submit(ordinary.Id,1)).stratumError);
+        var wireRequest = new JsonRpcRequest(BeamStratumMethods.Submit, null, ordinary.Id)
+        {
+            Extra = new Dictionary<string, object> { ["nonce"] = samples[1].Value<string>("nonce"),
+                ["output"] = samples[1].Value<string>("solution") }
+        };
+        await f.Pool.WireRequest(f.Connection, wireRequest, deadline.Token);
+        var refused = f.Read<BeamSubmitResponse>();
+        Assert.Equal(BeamConstants.BeamRpcCapacityRejected, refused.Code);
+        Assert.Contains("job remains active", refused.Description);
+        Assert.False(f.Worker.TrySampleCapacity(777777)); // the wire refusal sampled this height exactly once
+        Assert.Equal(0, f.Worker.Stats.InvalidShares);
+        Assert.Equal(0, f.Worker.Stats.ValidShares);
         await Work("issuing", 1);
         var template = f.Manager.GetJobForStratum();
         await f.Pool.Broadcast(template);
@@ -340,6 +353,40 @@ public class BeamLoginReadinessTests
         Assert.Equal(BeamConstants.BeamRpcExpired, (await Submit(fresh.Id, 1)).stratumError);
     }
 
+    private static async Task CheckCapacityIsolation(JArray samples)
+    {
+        // The native vectors have distinct eight-digit prefixes. Seed exactly the first
+        // prefix's allowance, then exercise both peers against the same physical template.
+        using var saturated = new Fixture(suffix: samples[0].Value<string>("nonce")[..8]);
+        using var other = new Fixture(suffix: samples[1].Value<string>("nonce")[..8]);
+        using var history = new BeamProofHistory(16);
+        var source = saturated.Seed("capacity", 777777, BeamUtils.PackedDifficulty(1e9), history: history);
+        other.Manager.Seed(source);
+        var input = BeamProofHistory.Input(2, source.BlockTemplate.Input);
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(history.Observe(777777, input), input, "prior",
+            true, workerPrefix: samples[0].Value<string>("nonce")[..8]));
+        async Task<BeamSubmitResponse> Request(Fixture f, int index)
+        {
+            f.Pool.Validated.SetResult(true);
+            await f.Login();
+            f.Read<BeamLoginResponse>();
+            var job = f.Read<BeamJobResponse>();
+            typeof(StratumConnection).GetProperty(nameof(StratumConnection.RemoteEndpoint))
+                .SetValue(f.Connection, new IPEndPoint(IPAddress.Loopback, 12345));
+            await f.Pool.WireRequest(f.Connection, new JsonRpcRequest(BeamStratumMethods.Submit, null, job.Id)
+            {
+                Extra = new Dictionary<string,object> { ["nonce"] = samples[index].Value<string>("nonce"),
+                    ["output"] = samples[index].Value<string>("solution") }
+            }, default);
+            return f.Read<BeamSubmitResponse>();
+        }
+        Assert.Equal(BeamConstants.BeamRpcCapacityRejected, (await Request(saturated, 0)).Code);
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, (await Request(other, 1)).Code);
+        Assert.Equal(0, saturated.Worker.Stats.ValidShares);
+        Assert.Equal(0, saturated.Worker.Stats.InvalidShares);
+        Assert.Equal(1, other.Worker.Stats.ValidShares);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -352,10 +399,10 @@ public class BeamLoginReadinessTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ready = System.Threading.Channels.Channel.CreateUnbounded<object[]>();
         using var sub = f.Manager.ObserveJobs(deadline.Token,
             new DaemonEndpointConfig { Host = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port },
-            new Miningcore.Blockchain.Beam.DaemonRequests.GetLoginRequest { ApiKey = "fixture" }).Subscribe(_ => ready.TrySetResult());
+            new Miningcore.Blockchain.Beam.DaemonRequests.GetLoginRequest { ApiKey = "fixture" }).Subscribe(j => ready.Writer.TryWrite(j));
         var ack = "{\"method\":\"result\",\"id\":\"login\",\"code\":0}\n";
         using var silent = await listener.AcceptTcpClientAsync(deadline.Token);
         using var reader = new StreamReader(silent.GetStream());
@@ -366,16 +413,34 @@ public class BeamLoginReadinessTests
         using var healthy = await listener.AcceptTcpClientAsync(deadline.Token);
         var frame = JsonConvert.SerializeObject(new { method = "job", id = "healthy", height = 777777, input = new string('0',64), difficulty = 0 });
         await healthy.GetStream().WriteAsync(Encoding.UTF8.GetBytes(ack + frame + "\n"), deadline.Token);
-        await ready.Task.WaitAsync(deadline.Token);
+        await ready.Reader.ReadAsync(deadline.Token);
         Assert.Equal("healthy", f.Manager.GetJobForStratum().BlockTemplate.JobId);
         var job = f.Manager.GetJobForStratum();
         f.Manager.RetireStaleWork(job, 777776);
         Assert.Same(job, f.Manager.GetJobForStratum());
         f.Manager.RetireStaleWork(job, 777777);
         Assert.Null(f.Manager.GetJobForStratum());
+        Assert.False(job.DaemonSession.IsClosed);
+        async Task Work(TcpClient peer, string id, int height) =>
+            await peer.GetStream().WriteAsync(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new {
+                method = "job", id, height, input = new string('1',64), difficulty = 0 }) + "\n"), deadline.Token);
+        // A healthy node need not reconnect just because the explorer got there first.
+        await Work(healthy, "next", 777778);
+        await ready.Reader.ReadAsync(deadline.Token);
+        Assert.Same(job.DaemonSession, f.Manager.GetJobForStratum().DaemonSession);
+        healthy.Close();
+        using var replacement = await listener.AcceptTcpClientAsync(deadline.Token);
+        await replacement.GetStream().WriteAsync(Encoding.UTF8.GetBytes(ack), deadline.Token);
+        await Work(replacement, "obsolete", 777777);
+        await Work(replacement, "usable", 777778);
+        Assert.Equal(777778UL, (ulong)(await ready.Reader.ReadAsync(deadline.Token))[1]);
+        Assert.Equal("usable", f.Manager.GetJobForStratum().BlockTemplate.JobId);
+        f.Manager.RetireStaleWork(f.Manager.GetJobForStratum(), 777776);
+        await Work(replacement, "rollback", 777777);
+        Assert.Equal(777777UL, (ulong)(await ready.Reader.ReadAsync(deadline.Token))[1]);
     }
 
-    internal static async Task CheckRetirementBoundary(string nonce, string solution, bool retarget = false)
+    internal static async Task CheckRetirementBoundary(string nonce, string solution, bool retarget = false, bool prefixChange = false)
     {
         var time = new ReceiptClock();
         using var f = new Fixture(suffix: nonce[..4], time: time, maxActiveJobs: 1);
@@ -398,12 +463,13 @@ public class BeamLoginReadinessTests
         using var reader = new StreamReader(client.GetStream());
         var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handledSolutions = 0;
         var dispatch = f.Connection.DispatchAsync(socket, stop.Token,
             new StratumEndpoint((IPEndPoint)listener.LocalEndpoint, new PoolEndpoint()), (IPEndPoint)socket.RemoteEndPoint, null,
             async (c, req, ct) =>
             {
                 if(req.Method == "barrier") { blocked.TrySetResult(); await release.Task.WaitAsync(ct); }
-                else await f.Pool.WireRequest(c, req, ct);
+                else { Interlocked.Increment(ref handledSolutions); await f.Pool.WireRequest(c, req, ct); }
             }, _ => { }, (_, _) => { });
         Task Send(object frame) => client.GetStream().WriteAsync(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(frame) + "\n"), stop.Token).AsTask();
         var proof = new { method = "solution", id = issued.Id, nonce, output = solution };
@@ -425,19 +491,38 @@ public class BeamLoginReadinessTests
                 Assert.Null(f.Worker.GetJob(issued.Id));
                 Assert.Single(f.Worker.validJobs);
             }
-            else session.Dispose();
+            else
+            {
+                session.Dispose();
+                if(prefixChange)
+                {
+                    using var next = new BeamDaemonSession(new TcpClient(), time: time);
+                    typeof(BeamDaemonSession).GetProperty(nameof(BeamDaemonSession.Login),
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                        .SetValue(next, new BeamLoginResponse { Nonceprefix = "ab" });
+                    await f.Pool.Broadcast(f.Seed("replacement", 777778, session: next));
+                    Assert.True(f.Connection.IsBufferedDisconnectPending);
+                    Assert.False(f.Connection.IsDisconnectRequested);
+                    await Send(proof); // beyond the frozen frame boundary
+                }
+            }
             f.MoveWallClock(TimeSpan.FromMinutes(-5));
             release.TrySetResult();
-            Assert.Equal(BeamConstants.BeamRpcShareAccepted, await Reply());
-            await Send(proof);
-            Assert.Equal(BeamConstants.BeamRpcExpired, await Reply()); // equal monotonic timestamp
-            time.Tick();
-            await Send(proof);
-            Assert.Equal(BeamConstants.BeamRpcExpired, await Reply());
+            if(prefixChange) await dispatch.WaitAsync(stop.Token);
+            else
+            {
+                Assert.Equal(BeamConstants.BeamRpcShareAccepted, await Reply());
+                await Send(proof);
+                Assert.Equal(BeamConstants.BeamRpcExpired, await Reply()); // equal monotonic timestamp
+                time.Tick();
+                await Send(proof);
+                Assert.Equal(BeamConstants.BeamRpcExpired, await Reply());
+            }
         }
         finally { release.TrySetResult(); stop.Cancel(); await dispatch.WaitAsync(Timeout); }
         Assert.Equal(1, f.Worker.Stats.ValidShares);
         Assert.Equal(0, f.Worker.Stats.InvalidShares);
+        Assert.Equal(prefixChange ? 1 : 3, handledSolutions);
     }
 
     private sealed class ReceiptClock : TimeProvider
@@ -838,9 +923,10 @@ public class BeamLoginReadinessTests
             Pool.Register(Connection);
         }
 
-        internal BeamJob Seed(string id, ulong height, long packedDifficulty = 0, BeamDaemonSession session = null)
+        internal BeamJob Seed(string id, ulong height, long packedDifficulty = 0, BeamDaemonSession session = null,
+            BeamProofHistory history = null)
         {
-            var job = new BeamJob { DaemonSession = session };
+            var job = new BeamJob { DaemonSession = session, ProofHistory = history ?? new() };
             job.Init(new BeamBlockTemplate { JobId = id, Height = height, Input = new string('0', 64), PackedDifficulty = packedDifficulty, PowType = 2 },
                 id, config, cluster, clock, new BeamHash());
             Manager.Seed(job);

@@ -80,6 +80,10 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
     public ulong? Forkheight2;
     private BeamCoinTemplate coin;
     private sealed record Work(string Json, BeamDaemonSession Session);
+    private readonly object workGate = new();
+    private ulong explorerTip;
+    private BeamDaemonSession waitingForFreshWork;
+    private readonly Dictionary<ulong, BeamJob.Eligibility> issuedHeights = new();
 
     protected IObservable<string> BeamSubscribeStratumApiSocketClient(CancellationToken ct,
         DaemonEndpointConfig endpoint, object request) =>
@@ -106,8 +110,8 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
                     await session.RunAsync(request, json =>
                     {
                         observer.OnNext(new Work(json, session));
-                        if(!session.IsClosed) warnedNoWork = false;
-                    }, token, StartupTimeout);
+                        if(UsableJob?.DaemonSession == session) warnedNoWork = false;
+                    }, token, StartupTimeout, () => UsableJob?.DaemonSession == session);
                 }
                 catch(OperationCanceledException) when(token.IsCancellationRequested) { break; }
                 catch(OperationCanceledException) when(attempted != null)
@@ -200,12 +204,18 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             if(isNew)
             {
                 // init job
-                job = new BeamJob { DaemonSession = work.Session, ProofHistory = proofHistory };
-
-                lock(work.Session)
+                lock(workGate)
                 {
-                    if(work.Session.IsClosed) return null;
+                    if(work.Session.IsClosed || blockTemplate.Height <= explorerTip) return null;
+                    if(!issuedHeights.TryGetValue(blockTemplate.Height, out var admission))
+                        admission = new BeamJob.Eligibility();
+                    job = new BeamJob { DaemonSession = work.Session, ProofHistory = proofHistory, Admission = admission };
                     job.Init(blockTemplate, NextJobId("D"), poolConfig, clusterConfig, clock, solver);
+                    // ProofHistory has already expired these rounds.
+                    foreach(var h in issuedHeights.Keys.Where(h => h > blockTemplate.Height || blockTemplate.Height - h >= 8).ToArray())
+                        issuedHeights.Remove(h);
+                    issuedHeights[blockTemplate.Height] = admission;
+                    waitingForFreshWork = null;
                     Volatile.Write(ref currentJob, job);
                 }
                 if(work.Session.IsClosed) { RetireSession(work.Session); return null; }
@@ -244,6 +254,11 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             // ignored
         }
 
+        catch(BeamArchiveFullException)
+        {
+            logger.Error("Beam replay archive is full; verify the daemon and explorer agree on fresh work before restarting the pool.");
+            work.Session.Dispose();
+        }
         catch(RetiredBeamPuzzleException)
         {
             logger.Warn("Beam daemon repeated previously retired credited work; waiting for a fresh template.");
@@ -281,13 +296,30 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
 
     internal void RetireStaleWork(BeamJob observed, ulong confirmedTip)
     {
-        if(observed?.DaemonSession is not {} session || confirmedTip < observed.BlockTemplate.Height) return;
-        lock(session)
+        lock(workGate)
         {
-            if(!ReferenceEquals(UsableJob, observed)) return; // A newer job won the poll race.
-            session.Dispose();
+            explorerTip = confirmedTip; // A subsequent independent observation can establish a rollback.
+            foreach(var h in issuedHeights.Keys.Where(h => h <= confirmedTip).ToArray())
+            {
+                issuedHeights[h].Retire();
+                issuedHeights.Remove(h);
+            }
+            var current = Volatile.Read(ref currentJob);
+            if(current == null && waitingForFreshWork != null)
+            {
+                // A whole independently polled interval without usable work: reconnect.
+                waitingForFreshWork.Dispose();
+                waitingForFreshWork = null;
+            }
+            if(current == null || current.BlockTemplate.Height > confirmedTip) return;
+            Interlocked.CompareExchange(ref currentJob, null, current);
+            // At equality the explorer may have beaten a healthy node by milliseconds.
+            // Keep listening for H+1 without advertising or crediting H on any socket.
+            if(confirmedTip > current.BlockTemplate.Height && ReferenceEquals(observed, current))
+                current.DaemonSession?.Dispose();
+            else waitingForFreshWork = current.DaemonSession;
         }
-        logger.Warn("Beam upstream work was overtaken by the explorer tip; reconnecting for a fresh template.");
+        logger.Warn("Beam upstream work was overtaken by the explorer tip; waiting for a fresh template.");
     }
 
     private async Task UpdateNetworkStatsAsync(CancellationToken ct)
@@ -438,23 +470,12 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         if(explorerDaemonEndpoints.Length == 0)
             throw new TrustedPoolStartupException("Explorer-RPC daemon is not configured (Daemon configuration for beam-pools require an additional entry of category \'" + BeamConstants.ExplorerDaemonCategory + "' pointing to the explorer daemon)", pc.Id);
         
-        if(cc.PaymentProcessing?.Enabled == true && pc.PaymentProcessing?.Enabled == true)
-        {
-            // extract wallet daemon endpoints
-            walletDaemonEndpoints = pc.Daemons
-                .Where(x => x.Category?.ToLower() == BeamConstants.WalletDaemonCategory)
-                .Select(x =>
-                {
-                    if(string.IsNullOrEmpty(x.HttpPath))
-                        x.HttpPath = BeamConstants.WalletDaemonRpcLocation;
-
-                    return x;
-                })
-                .ToArray();
-
-            if(walletDaemonEndpoints.Length == 0)
-                throw new TrustedPoolStartupException("Wallet-RPC daemon is not configured (Daemon configuration for beam-pools require an additional entry of category \'" + BeamConstants.WalletDaemonCategory + "' pointing to the wallet daemon)", pc.Id);
-        }
+        walletDaemonEndpoints = pc.Daemons.Where(x =>
+            string.Equals(x.Category, BeamConstants.WalletDaemonCategory, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if(walletDaemonEndpoints.Length == 0)
+            throw new TrustedPoolStartupException("Beam requires a wallet RPC endpoint for address validation, even when payouts are disabled", pc.Id);
+        foreach(var endpoint in walletDaemonEndpoints)
+            if(string.IsNullOrEmpty(endpoint.HttpPath)) endpoint.HttpPath = BeamConstants.WalletDaemonRpcLocation;
 
         ConfigureDaemons();
     }
@@ -475,15 +496,15 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         // Beam wallets come with a lot of flavors
         // I tried to enable payments for most of them but there could be some margin for errors
         // https://github.com/BeamMW/beam/wiki/Beam-wallet-protocol-API-v7.1#create_address
-        if (responseWalletRpc.Response?.IsValid == false)
+        if (responseWalletRpc.Error != null || responseWalletRpc.Response?.IsValid != true)
             return false;
         
-        if (responseWalletRpc.Response?.Type.ToLower() == "max_privacy")
+        if (string.Equals(responseWalletRpc.Response.Type, "max_privacy", StringComparison.OrdinalIgnoreCase))
         {
             logger.Warn(() => $"Worker (identity withheld) uses a 'Max Privacy' wallet, intended to be used only one time");
         }
         
-        else if (responseWalletRpc.Response?.Type.ToLower() == "offline")
+        else if (string.Equals(responseWalletRpc.Response.Type, "offline", StringComparison.OrdinalIgnoreCase))
         {
             logger.Info(() => $"Worker (identity withheld) uses an 'Offline' wallet. Number of offline payments left: {responseWalletRpc.Response?.Payments}");
             return (responseWalletRpc.Response?.Payments > 0);
@@ -527,7 +548,8 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
 
         // Only the pool supplies a trusted receipt time. Retirement cannot take
         // credit away from an already received proof; later arrivals are stale.
-        if(job.DaemonSession?.Admits(context.TransportShareReceipt) == false)
+        if(job.DaemonSession?.Admits(context.TransportShareReceipt) == false ||
+            job.Admission?.Admits(context.TransportShareReceipt) == false)
             return (new Share {}, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
 
         // validate & process
@@ -568,10 +590,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             poolConfig.Id, RpcDiagnostics.EndpointIndex(poolConfig.Daemons, explorerEndpoint));
         RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamJobManager.ConfigureDaemons");
         
-        if(clusterConfig.PaymentProcessing?.Enabled == true && poolConfig.PaymentProcessing?.Enabled == true)
-        {
-            walletRpc = new RpcClient(walletDaemonEndpoints.First(), jsonSerializerSettings, messageBus, poolConfig.Id);
-        }
+        walletRpc = new RpcClient(walletDaemonEndpoints.First(), jsonSerializerSettings, messageBus, poolConfig.Id);
     }
 
     protected override async Task<bool> AreDaemonsHealthyAsync(CancellationToken ct)
@@ -682,18 +701,16 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         
         // address validation
         var responseWalletRpc = await walletRpc.ExecuteAsync<ValidateAddressResponse>(logger, BeamWalletCommands.ValidateAddress, ct, request);
-        if(responseWalletRpc.Response?.IsValid == false)
+        if(responseWalletRpc.Error != null || responseWalletRpc.Response?.IsValid != true)
             throw new TrustedPoolStartupException("Invalid pool address", poolConfig.Id);
         
-        if(responseWalletRpc.Response?.Type.ToLower() != "regular")
+        if(!string.Equals(responseWalletRpc.Response.Type, "regular", StringComparison.OrdinalIgnoreCase))
             throw new TrustedPoolStartupException("Pool address must be {'type': 'regular', 'expiration': 'never'}", poolConfig.Id);
 
         if(clusterConfig.PaymentProcessing?.Enabled == true && poolConfig.PaymentProcessing?.Enabled == true)
         {
-            var responseWalletRpc2 = await walletRpc.ExecuteAsync<ValidateAddressResponse>(logger, BeamWalletCommands.ValidateAddress, ct, request);
-
             // ensure pool owns wallet
-            if(responseWalletRpc2.Response?.IsMine == false)
+            if(!responseWalletRpc.Response.IsMine)
                 throw new TrustedPoolStartupException("Wallet daemon does not own the configured pool address", poolConfig.Id);
         }
 

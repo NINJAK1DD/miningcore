@@ -231,6 +231,7 @@ public class BeamPool : PoolBase
 
     private BeamJobResponse CreateWorkerJob(StratumConnection connection, bool onlyIfDifficultyChanged = false)
     {
+        if(connection.IsBufferedDisconnectPending) return null;
         var context = connection.ContextAs<BeamWorkerContext>();
         var template = manager.GetJobForStratum();
         if(template == null) return null;
@@ -239,8 +240,7 @@ public class BeamPool : PoolBase
         {
             // Some miners read nonceprefix only at login. Reconnect instead of
             // silently assigning them work outside their advertised search space.
-            if(connection.TryBeginDisconnect())
-                Disconnect(connection);
+            connection.DisconnectAfterBufferedFrames();
             return null;
         }
         if(!context.ApplyPendingDifficultyForJob(template) && onlyIfDifficultyChanged)
@@ -314,6 +314,14 @@ public class BeamPool : PoolBase
             }
 
             var (share, code, rejection) = await manager.SubmitShareAsync(connection, request.Id, request.Nonce, request.Output, ct);
+            if(code == BeamConstants.BeamRpcCapacityRejected)
+            {
+                await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request.Id, Code = code,
+                    Description = "ordinary share capacity reached; job remains active for block solutions" });
+                if(context.TrySampleCapacity(share.BlockHeight))
+                    await UpdateVarDiffAsync(connection, false, ct);
+                return;
+            }
             if(code == BeamConstants.BeamRpcExpired)
             {
                 await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request.Id, Code = code, Description = "work expired" });
@@ -444,6 +452,8 @@ public class BeamPool : PoolBase
         Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         // Login classifies the native envelope once, using the same fields as assignment.
+        if(connection.IsBufferedDisconnectPending && tsRequest.Value.Method != BeamStratumMethods.Submit)
+            return;
         if(tsRequest.Value.Method != BeamStratumMethods.Login && !await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
@@ -496,6 +506,12 @@ public class BeamPool : PoolBase
         if(jobResponse != null)
             await connection.NotifyAsync(jobResponse);
     }    
+
+    protected override void OnConnect(StratumConnection connection, System.Net.IPEndPoint ipEndPoint)
+    {
+        connection.TrackBufferedDisconnect = true;
+        base.OnConnect(connection, ipEndPoint);
+    }
 
     protected override WorkerContextBase CreateWorkerContext()
     {

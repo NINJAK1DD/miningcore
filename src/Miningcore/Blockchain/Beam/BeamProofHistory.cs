@@ -1,19 +1,22 @@
 using System.Security.Cryptography;
+using System.Buffers.Binary;
 
 namespace Miningcore.Blockchain.Beam;
 
 internal sealed class RetiredBeamPuzzleException() : Exception("Beam upstream repeated retired credited work") { }
+internal sealed class BeamArchiveFullException() : Exception("Beam replay archive capacity reached") { }
 
 // Active assignments carry the Round reference. Reusing its height or node id
 // after a rollback cannot resurrect an evicted assignment.
 internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> approachingCapacity = null,
-    Action<ulong> prefixExhausted = null) : IDisposable
+    Action<ulong> prefixExhausted = null, int archiveCapacity = 1 << 20) : IDisposable
 {
+    internal readonly record struct Puzzle(ulong A, ulong B, ulong C, ulong D);
     internal sealed class Round(ulong height)
     {
         internal readonly ulong Height = height;
         internal readonly HashSet<string> Proofs = new();
-        internal readonly HashSet<string> CreditedInputs = new();
+        internal readonly HashSet<Puzzle> CreditedInputs = new();
         internal readonly HashSet<string> Overflow = new();
         internal readonly Dictionary<string, int> OrdinaryByPrefix = new(StringComparer.OrdinalIgnoreCase);
         internal bool WarnedPrefix;
@@ -21,15 +24,20 @@ internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> appro
     }
 
     private readonly Dictionary<ulong, Round> rounds = new();
-    private readonly HashSet<string> archivedInputs = new();
+    private readonly HashSet<Puzzle> archivedInputs = new();
     private bool disposed;
 
-    internal static string Input(int variant, string input) =>
-        Convert.ToHexString(SHA256.HashData(Convert.FromHexString($"{variant:x2}{input}")));
+    internal static Puzzle Input(int variant, string input)
+    {
+        Span<byte> digest = stackalloc byte[32];
+        SHA256.HashData(Convert.FromHexString($"{variant:x2}{input}"), digest);
+        return new(BinaryPrimitives.ReadUInt64BigEndian(digest), BinaryPrimitives.ReadUInt64BigEndian(digest[8..]),
+            BinaryPrimitives.ReadUInt64BigEndian(digest[16..]), BinaryPrimitives.ReadUInt64BigEndian(digest[24..]));
+    }
     internal static string Key(int variant, string input, string nonce, string solution) =>
         Convert.ToHexString(SHA256.HashData(Convert.FromHexString($"{variant:x2}{input}{nonce}{solution}")));
 
-    internal Round Observe(ulong height, string input)
+    internal Round Observe(ulong height, Puzzle input)
     {
         lock(rounds)
         {
@@ -37,6 +45,10 @@ internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> appro
             var retiring = rounds.Values.Where(r => r.Height > height || height - r.Height >= 8).ToArray();
             if(archivedInputs.Contains(input) || retiring.Any(r => r.CreditedInputs.Contains(input)))
                 throw new RetiredBeamPuzzleException();
+            // The upstream supplies height separately from the puzzle: silently aging a digest
+            // out would re-open credit if an old puzzle were relabelled. Refuse before mutation.
+            if((long) archivedInputs.Count + retiring.Sum(r => (long) r.CreditedInputs.Count) > archiveCapacity)
+                throw new BeamArchiveFullException();
             foreach(var old in retiring)
             {
                 foreach(var credited in old.CreditedInputs) archivedInputs.Add(credited);
@@ -52,7 +64,7 @@ internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> appro
         }
     }
 
-    internal short Check(Round round, string input, string key, bool commit, bool candidate = false, string workerPrefix = null)
+    internal short Check(Round round, Puzzle input, string key, bool commit, bool candidate = false, string workerPrefix = null)
     {
         lock(rounds)
         {
@@ -75,7 +87,7 @@ internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> appro
                         round.WarnedPrefix = true;
                         prefixExhausted?.Invoke(round.Height);
                     }
-                    return BeamConstants.BeamRpcExpired;
+                    return BeamConstants.BeamRpcCapacityRejected;
                 }
                 round.Overflow.Add(key); // independent of ordinary capacity; only verified winners
             }

@@ -15,11 +15,20 @@ internal static class BeamHistoryProbe
             (false,true), (true,true), (true,true), (false,true) })
         {
             using var history = new BeamProofHistory(slots);
-            var old = history.Observe(1, "old");
-            history.Check(old, "old", keys[0], true);
-            var round = history.Observe(9, "live"); // exercises archival even without writable temp storage
+            var oldPuzzle = BeamProofHistory.Input(2, "00");
+            var live = BeamProofHistory.Input(2, "01");
+            var old = history.Observe(1, oldPuzzle);
+            history.Check(old, oldPuzzle, keys[0], true);
+            for(ulong h = 2; h <= 8; h++)
+            {
+                var p = BeamProofHistory.Input(2, h.ToString("x2"));
+                var r = history.Observe(h, p);
+                for(var i=0; i<slots; i++)
+                    history.Check(r, p, h + keys[i], true, false, (i % 16).ToString());
+            }
+            var round = history.Observe(9, live);
             for(var i = 0; i < slots * (overflow ? 2 : 1); i++)
-                if(history.Check(round, "live", keys[i], true, i >= slots, (i % 16).ToString()) != BeamConstants.BeamRpcShareAccepted)
+                if(history.Check(round, live, keys[i], true, i >= slots, (i % 16).ToString()) != BeamConstants.BeamRpcShareAccepted)
                     return 1;
             var latency = new long[samples];
             var total = Stopwatch.StartNew();
@@ -30,7 +39,7 @@ internal static class BeamHistoryProbe
                     var hit = i % 2 == 0;
                     var key = keys[i % slots + (hit ? (overflow ? slots : 0) : 2 * slots)];
                     var start = Stopwatch.GetTimestamp();
-                    var result = history.Check(round, "live", key, false);
+                    var result = history.Check(round, live, key, false);
                     latency[i] = Stopwatch.GetTimestamp() - start;
                     if(result != (hit ? BeamConstants.BeamRpcDuplicateShare : BeamConstants.BeamRpcShareAccepted))
                         throw new InvalidOperationException("Incorrect history lookup");
@@ -38,7 +47,7 @@ internal static class BeamHistoryProbe
             });
             total.Stop();
             Array.Sort(latency);
-            if(report) Console.WriteLine(FormattableString.Invariant($"overflow={overflow} probes/s={samples / total.Elapsed.TotalSeconds:F0} p99_us={latency[samples * 99 / 100] * 1e6 / Stopwatch.Frequency:F2}"));
+            if(report) Console.WriteLine(FormattableString.Invariant($"active_heights=8 managed_heap_bytes={GC.GetTotalMemory(true)} overflow={overflow} probes/s={samples / total.Elapsed.TotalSeconds:F0} p99_us={latency[samples * 99 / 100] * 1e6 / Stopwatch.Frequency:F2}"));
         }
         return 0;
     }

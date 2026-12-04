@@ -175,6 +175,15 @@ public class BeamSettlementTests
             bus.Received(1).SendMessage(Arg.Is<AdminNotification>(n => n.PoolId == config.Id &&
                 n.Message.Contains("conflicting-solo-recipient") && n.Message.Contains($"row {ordered[0].Id} at") &&
                 n.Message.Contains($"blocking row {ordered[1].Id},")));
+            var later = await Insert(5, 'c', 201, recipient: a.Miner);
+            await AddShare(later);
+            Assert.True(await Classify(later, true));
+            await Settle(later);
+            await Settle(later);
+            Assert.Equal(1, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id", config));
+            Assert.Equal(1m, await db.Observer.QuerySingleAsync<decimal>("SELECT amount FROM balances WHERE poolid=@PoolId AND address=@Miner", a));
+            foreach(var claim in ordered)
+                Assert.Equal(new long[] {200}, await db.Observer.QueryAsync<long>("SELECT blockheight FROM shares WHERE poolid=@PoolId AND miner=@Miner", claim));
         }
         config.Id = "beam-distinct-proofs";
         var known = await Insert(3, 'a', 200);
@@ -185,6 +194,24 @@ public class BeamSettlementTests
         await Settle(known);
         Assert.Equal(1m, await db.Observer.QuerySingleAsync<decimal>("SELECT amount FROM balances WHERE poolid=@PoolId AND address=@Miner", known));
         Assert.Equal(1, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@PoolId AND miner=@Miner", unrelated));
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Convert.FromHexString(known.BeamWinningProof[..BeamConstants.SolutionSize])));
+        foreach(var missing in new string[] { null, "" })
+        foreach(var evidence in new[] {digest, new string('0',64), "unresolved"})
+        {
+            config.Id = $"legacy-{missing == null}-{evidence}";
+            var winner = await Insert(3, 'a', 200);
+            var legacy = await Insert(4, 'b', 200);
+            await db.Observer.ExecuteAsync("UPDATE blocks SET hash=@missing, transactionconfirmationdata=@evidence WHERE id=@Id",
+                new {missing, evidence, legacy.Id});
+            await AddShare(winner);
+            await AddShare(legacy);
+            Assert.True(await Classify(winner,true));
+            await Settle(winner);
+            var distinct = evidence == new string('0',64);
+            Assert.Equal(distinct ? 1 : 0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id", config));
+            if(distinct)
+                bus.DidNotReceive().SendMessage(Arg.Is<AdminNotification>(n => n.PoolId == config.Id && n.Message.Contains("conflicting-solo-recipient")));
+        }
         config.Id = "beam-equal-rounds";
         config.PaymentProcessing.PayoutScheme = PayoutScheme.PROP;
         scheme = new PROPPaymentScheme(db.Factory, shares, blocks, balances);

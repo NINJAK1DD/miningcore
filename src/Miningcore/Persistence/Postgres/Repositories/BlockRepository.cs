@@ -32,10 +32,14 @@ public class BlockRepository : IBlockRepository
                OR (@shared AND status IN ('pending','quarantined') AND created <= @created)
                OR (@solo AND blockheight = @height AND status IN ('pending','quarantined')
                    AND miner IS DISTINCT FROM @miner
-                   AND (CAST(@winningProof AS text) IS NULL OR hash IS NULL OR length(hash) <> length(@winningProof)
-                        OR hash !~ '^[0-9A-Fa-f]+$' OR lower(hash) = @winningProof)))
+                   AND CASE WHEN CAST(@winningProof AS text) IS NULL THEN true
+                       WHEN nullif(hash,'') IS NULL AND transactionconfirmationdata ~ '^[0-9A-Fa-f]{64}$'
+                         THEN lower(transactionconfirmationdata) = encode(sha256(decode(left(@winningProof, @solutionSize), 'hex')), 'hex')
+                       ELSE hash IS NULL OR length(hash) <> length(@winningProof)
+                         OR hash !~ '^[0-9A-Fa-f]+$' OR lower(hash) = @winningProof END))
             ORDER BY (status = 'confirmed') DESC, (blockheight = @height) DESC, created, id LIMIT 1",
-            new { poolId, height, created, id, shared, solo, miner, winningProof }, tx);
+            new { poolId, height, created, id, shared, solo, miner, winningProof,
+                solutionSize = (int) Miningcore.Blockchain.Beam.BeamConstants.SolutionSize }, tx);
 
     public Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id)

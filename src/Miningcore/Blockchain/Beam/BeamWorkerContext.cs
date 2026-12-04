@@ -39,6 +39,15 @@ public class BeamWorkerContext : WorkerContextBase
     /// </summary>
     public string ExtraNonce1 { get; set; }
     internal string AnnouncedPrefix { get; set; }
+    // Request dispatch is serial per miner. A capacity refusal validates physical work
+    // but does not reserve its digest; never let replays inflate the sampling rate.
+    private long sampledCapacityHeight;
+    internal bool TrySampleCapacity(long height)
+    {
+        if(height <= sampledCapacityHeight) return false;
+        sampledCapacityHeight = height;
+        return true;
+    }
 
     /// <summary>
     /// Current N job(s) assigned to this worker

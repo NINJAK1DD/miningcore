@@ -38,7 +38,8 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
         return prefix + (prefix.Length % 2 == 0 ? "" : "0") + workerSuffix;
     }
 
-    internal async Task RunAsync(object login, Action<string> publish, CancellationToken ct, TimeSpan? startupTimeout = null)
+    internal async Task RunAsync(object login, Action<string> publish, CancellationToken ct, TimeSpan? startupTimeout = null,
+        Func<bool> usable = null)
     {
         using var startup = CancellationTokenSource.CreateLinkedTokenSource(ct);
         startup.CancelAfter(startupTimeout ?? TimeSpan.FromSeconds(15));
@@ -60,7 +61,7 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
                     if(text.Length != 0) Receive(text, json =>
                     {
                         publish(json); // Invalid work retires this session.
-                        if(!IsClosed) startup.CancelAfter(Timeout.InfiniteTimeSpan);
+                        if(!IsClosed && (usable?.Invoke() ?? true)) startup.CancelAfter(Timeout.InfiniteTimeSpan);
                     });
                 }
                 if(buffer.Length > 16384) throw new InvalidDataException("Oversized Beam daemon frame");

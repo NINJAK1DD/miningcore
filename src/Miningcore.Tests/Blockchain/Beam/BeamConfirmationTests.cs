@@ -112,7 +112,7 @@ public class BeamConfirmationTests
         var old = history.Observe(100, input);
         Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(old, input, key, true));
         Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(old, input, next, false));
-        Assert.Equal(BeamConstants.BeamRpcExpired, history.Check(old, input, next, true));
+        Assert.Equal(BeamConstants.BeamRpcCapacityRejected, history.Check(old, input, next, true));
         Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(old, input, next, true, true));
         Assert.Equal(BeamConstants.BeamRpcDuplicateShare, history.Check(old, input, next, true, true));
         Assert.Equal(1, warnings);
@@ -138,15 +138,31 @@ public class BeamConfirmationTests
     }
 
     [Fact]
+    public void FullReplayArchiveRefusesEvictionWithoutChangingLiveCredit()
+    {
+        using var history = new BeamProofHistory(archiveCapacity: 1);
+        var a = BeamProofHistory.Input(2, "ab");
+        var b = BeamProofHistory.Input(2, "cd");
+        var c = BeamProofHistory.Input(2, "ef");
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(history.Observe(10, a), a, "1", true));
+        var live = history.Observe(18, b);
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(live, b, "2", true));
+        Assert.Throws<BeamArchiveFullException>(() => history.Observe(26, c));
+        Assert.Throws<RetiredBeamPuzzleException>(() => history.Observe(2000, a));
+        Assert.Equal(BeamConstants.BeamRpcDuplicateShare, history.Check(live, b, "2", false));
+    }
+
+    [Fact]
     public void OrdinaryQuotaIsPerIssuedPrefixButPhysicalDuplicatesAreGlobal()
     {
         using var history = new BeamProofHistory(32);
-        var round = history.Observe(100, "input");
+        var puzzle = BeamProofHistory.Input(2, "ab");
+        var round = history.Observe(100, puzzle);
         short Record(string key, string prefix, bool candidate = false) =>
-            history.Check(round, "input", key, true, candidate, prefix);
+            history.Check(round, puzzle, key, true, candidate, prefix);
         Assert.Equal(BeamConstants.BeamRpcShareAccepted, Record("first","ab"));
         Assert.Equal(BeamConstants.BeamRpcShareAccepted, Record("second","AB"));
-        Assert.Equal(BeamConstants.BeamRpcExpired, Record("third","ab"));
+        Assert.Equal(BeamConstants.BeamRpcCapacityRejected, Record("third","ab"));
         Assert.Equal(BeamConstants.BeamRpcShareAccepted, Record("fourth","cd"));
         Assert.Equal(BeamConstants.BeamRpcShareAccepted, Record("third","ab",true));
         Assert.Equal(BeamConstants.BeamRpcDuplicateShare, Record("third","cd",true));

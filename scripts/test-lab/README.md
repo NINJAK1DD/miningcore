@@ -633,8 +633,9 @@ skips individually; a passing PostgreSQL recovery test does not replace wallet r
 
 After building the Ubuntu lab, run the Beam proof-history contention probe with
 `TMPDIR=/proc DOTNET_EnableDiagnostics=0 dotnet src/Miningcore.Tests.ProcessHost/bin/Debug/net10.0/Miningcore.Tests.ProcessHost.dll beam-history`.
-It archives a credited puzzle and compares four concurrent readers with and without
-4,096 overflow digests. Both modes must work without writable temp storage. The
+It archives a credited puzzle, fills eight active heights and compares four
+concurrent readers with and without 4,096 overflow digests. It reports the live
+managed heap after collection (whole process, not just the index). Both modes must work without writable temp storage. The
 reported throughput and 99th-percentile latency cover index lookups, not native
 proof verification or end-to-end pool throughput; they are not CI timing gates.
 
