@@ -28,7 +28,6 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
         OpenConnectionAsync(() => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connectionString)
         {
             Pooling = false,
-            Multiplexing = false,
         }.ConnectionString), ct);
 
     // Keep construction, opening and failed-open cleanup inside one sanitization boundary.
