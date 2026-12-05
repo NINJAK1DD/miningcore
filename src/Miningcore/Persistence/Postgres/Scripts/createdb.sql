@@ -55,7 +55,8 @@ CREATE TABLE IF NOT EXISTS beam_proof_claims (
 );
 CREATE INDEX IF NOT EXISTS idx_beam_outcome_conflicts ON beam_proof_claims(poolid) WHERE outcomes=3;
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS blockid bigint;
-ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS resolution smallint CHECK(resolution IN (1,2) AND outcomes=3);
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS resolution smallint
+    CHECK(resolution IS NULL OR (resolution IN (1,2) AND outcomes=3));
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS resolutionaudit jsonb
     CHECK ((resolution IS NULL) = (resolutionaudit IS NULL));
 REVOKE ALL ON beam_proof_claims FROM PUBLIC;
