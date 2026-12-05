@@ -9,7 +9,19 @@ namespace Miningcore.Blockchain.Beam;
 internal static class BeamDeferredCredit
 {
     internal const string Prefix = "beam-late-credit-v1:";
+    internal const string ReleasedPrefix = "beam-released-v1:";
     internal static string Encode(double difficulty) => Prefix + difficulty.ToString("R", CultureInfo.InvariantCulture);
+
+    internal static bool IsPending(string data) => data?.StartsWith(Prefix, StringComparison.Ordinal) == true;
+    internal static bool IsReceipt(string data) => IsPending(data) ||
+        data?.StartsWith(ReleasedPrefix, StringComparison.Ordinal) == true;
+
+    // The block's public hash changes on promotion. Keep a compact commitment to
+    // the original proof and weight so recovery remains idempotent even afterwards.
+    // Pool, height, miner, source, network difficulty and creation time are matched separately.
+    internal static string Released(string proof, string marker) => ReleasedPrefix +
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(proof.ToLowerInvariant() + ":" + marker)));
 
     internal static Persistence.Model.Share Restore(Block row)
     {

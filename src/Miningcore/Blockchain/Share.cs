@@ -13,7 +13,7 @@ public enum ShareAccountingRole
 [ProtoContract]
 public class Share
 {
-    private Task persistenceAdmission = Task.CompletedTask;
+    private Task persistenceAdmission;
 
     // Receiver-owned provenance, never accepted from the wire.
     [ProtoIgnore]
@@ -42,7 +42,9 @@ public class Share
     /// from a saturated persistence queue to the bounded emergency journal writer.
     /// </summary>
     [ProtoIgnore]
-    internal Task PersistenceAdmission => Volatile.Read(ref persistenceAdmission);
+    internal Task PersistenceAdmission => Volatile.Read(ref persistenceAdmission) ?? Task.CompletedTask;
+
+    internal bool HasPersistenceAdmission => Volatile.Read(ref persistenceAdmission) != null;
 
     internal void SetPersistenceAdmission(Task completion)
     {

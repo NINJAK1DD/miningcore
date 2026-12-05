@@ -112,6 +112,9 @@ public class AutoMapperProfile : Profile
                 opt => opt.MapFrom(src => src.SharesPerSecond));
 
         CreateMap<Block, Api.Responses.Block>()
+            .ForMember(dest => dest.TransactionConfirmationData, opt => opt.MapFrom(src =>
+                src.TransactionConfirmationData != null && src.TransactionConfirmationData.StartsWith(Blockchain.Beam.BeamDeferredCredit.ReleasedPrefix)
+                    ? src.BlockHeight.ToString() : src.TransactionConfirmationData))
             .ForMember(dest => dest.InfoLink, opt => opt.Ignore())
             .ForMember(dest => dest.DirectRecipientOutputs,
                 opt => opt.MapFrom(src => DeserializeDirectRecipientOutputs(

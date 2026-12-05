@@ -2744,7 +2744,9 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
         BoundedQueueAccounting<QueuedShare> primaryAccounting,
         BoundedQueueAccounting<QueuedShare> emergencyAccounting, Share share)
     {
-        var requiresDurability = ShareAccounting.HasPpsLiability(share);
+        var requiresDurability = ShareAccounting.HasPpsLiability(share) ||
+            (share.BlockOnly && share.IsBlockCandidate && share.BlockType == Blockchain.Beam.BeamConstants.UncertainBlockType &&
+                Blockchain.Beam.BeamDeferredCredit.IsPending(share.TransactionConfirmationData));
         // A mixed-scheme relay sender records PPS envelopes locally. Leave its
         // ordinary statistical traffic to the receiver to avoid duplicate rows.
         if(clusterConfig.ShareRelay != null && !requiresDurability)

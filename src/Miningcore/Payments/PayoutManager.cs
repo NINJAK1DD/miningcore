@@ -2,6 +2,7 @@ using Miningcore.Rpc;
 using System.Collections.Concurrent;
 using System.Data;
 using System.Diagnostics;
+using System.IO;
 using System.Reactive.Concurrency;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
@@ -563,10 +564,25 @@ public class PayoutManager : ProcessStatusBackgroundService
                     // neither missing classifications nor a process restart may skip a round.
                     // A chain pays only one reward at a height. Even a different
                     // canonical hash after a reorg cannot retroactively undo a prior payout.
-                    beamHold = await blockRepo.GetBeamSettlementBlockerAsync(con, tx, persisted.PoolId,
-                        checked((long)persisted.BlockHeight), persisted.Created, persisted.Id,
+                    Persistence.Model.Share credit;
+                    try { credit = BeamDeferredCredit.Restore(persisted); }
+                    catch(InvalidDataException)
+                    {
+                        beamHold = new(persisted.Id, checked((long)persisted.BlockHeight), "invalid-deferred-weight");
+                        persisted.Status = BlockStatus.Quarantined;
+                        block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
+                        return await blockRepo.UpdateBlockAsync(con, tx, persisted);
+                    }
+                    if(credit != null)
+                    {
+                        if(block.BeamWinningProof == null || !string.Equals(block.BeamWinningProof, persisted.Hash, StringComparison.OrdinalIgnoreCase))
+                            return false;
+                        await blockRepo.CollapsePendingBeamReplaysAsync(con, tx, persisted);
+                    }
+                    beamHold = await blockRepo.GetBeamSettlementBlockerAsync(con, tx, persisted,
                         poolConfig.PaymentProcessing.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF,
-                        poolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.SOLO, persisted.Miner, block.BeamWinningProof);
+                        poolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.SOLO,
+                        poolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPLNSBF, block.BeamWinningProof);
                     if(beamHold?.Reason is "height-already-settled" or "later-round-settled")
                     {
                         persisted.Status = BlockStatus.Quarantined; // retain the original proof and financial evidence
@@ -575,16 +591,14 @@ public class PayoutManager : ProcessStatusBackgroundService
                     }
                     if(beamHold != null)
                         return false;
-                    if(BeamDeferredCredit.Restore(persisted) is {} credit)
+                    if(credit != null)
                     {
-                        if(block.BeamWinningProof == null || !string.Equals(block.BeamWinningProof, persisted.Hash, StringComparison.OrdinalIgnoreCase))
-                            return false;
                         // Allocation and effort readers use independent connections. Commit the
                         // recovered share and consume its marker together BEFORE their next scan.
                         // Keep the private block pending for fresh classification; no find or payout yet.
                         if(!await blockRepo.HasOtherBeamProofCreditAsync(con, tx, persisted))
                             await shareRepo.BatchInsertAsync(con, tx, new[] { credit }, CancellationToken.None);
-                        persisted.TransactionConfirmationData = persisted.BlockHeight.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        persisted.TransactionConfirmationData = BeamDeferredCredit.Released(persisted.Hash, persisted.TransactionConfirmationData);
                         persisted.Effort = persisted.MinerEffort = null;
                         if(!await blockRepo.UpdateBlockAsync(con, tx, persisted))
                             throw new InvalidOperationException("Could not consume deferred Beam credit");

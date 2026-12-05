@@ -48,6 +48,18 @@ confirmation of the exact winning proof, settlement first restores the miner's
 original share weight once, then rechecks the block on a later payout pass.
 That recovered row has miner and source attribution, not an inferred worker or
 IP address. Missing evidence leaves it pending; a mismatch releases no credit.
+The retention reply waits for a database commit or a force-flushed recovery
+journal. A PUB relay cannot acknowledge durable receiver storage, so a relay
+sender does not submit candidates for already retired work. Current jobs are unaffected.
+
+Automatic restoration needs the pool's payment processor. With payments disabled,
+the private record remains pending even at maturity and is not included in share
+exports. External accountants must retain the original record and journal, verify
+the exact proof and reward against both the wallet and explorer at maturity, and
+reconcile the original weight once in their own ledger. Do not copy it into
+`shares`, enable wallet payments just to export it, or count it a second time
+if Miningcore settlement is enabled later. An invalid weight is quarantined with
+its original evidence; inspect the pool and row named by the financial alert.
 An incomplete explorer response does
 not reset the last confirmed height. A fresh lower explorer
 tip allows genuinely rolled-back work to be considered again.
@@ -93,7 +105,9 @@ do not replay a send or manually mark the block orphaned. PROP, PPLNS and
 PPLNSBF defer allocation while an earlier round is pending or quarantined.
 If a later round already settled, the older allocation is quarantined: retain
 the database and reconcile historical shares and balances before intervening.
-Rounds with identical creation timestamps cannot be safely ordered automatically.
+An exact replay of the same proof, claimant, source, timestamp and difficulty
+evidence represents one receipt, not a second round. Distinct rounds with
+identical creation timestamps cannot be safely ordered automatically.
 All schemes, including SOLO, allocate at most one reward per pool and chain
 height. A second row at an already settled height is quarantined, even after
 a reorg: paying a new chain does not reverse balances paid on the old one.
@@ -103,6 +117,8 @@ digest; neither disputed claimant receives funds for that height until ownership
 is resolved. A later undisputed SOLO win preserves the earlier claimant's
 effort evidence, including ordinary shares at preceding heights. A newer
 pending win does not prevent cleanup of already settled effort intervals.
+The same ownership hold applies to a PPLNSBF finder bonus or deferred share
+credit under any scheme; arrival order does not establish who earned it.
 A routine earlier pending
 round logs a warning before depth 300 and alerts only once overdue. Other
 financial administrator alerts and warnings identify both the held row and
@@ -111,8 +127,11 @@ per 15 minutes. Do not delete the blocker just to restart payouts.
 
 Custom persistence adapters must implement `IBlockRepository.LockBeamSettlementAsync`
 (transaction-scoped per-pool lock, acquired before locking the block row) and
-`GetBeamSettlementBlockerAsync(con, tx, poolId, height, created, id, shared, solo, miner, winningProof)`.
+`GetBeamSettlementBlockerAsync(con, tx, block, shared, solo, finderBonus, winningProof)`.
 Read committed state under that lock; return the blocking row ID, height and reason.
+Serialize deferred receipt insertion on the same lock. Preserve its identity
+after credit and settlement, and implement `CollapsePendingBeamReplaysAsync`
+for identical unspent pending records created by earlier writers.
 Implement `IShareRepository.DeleteSettledBeamSoloSharesAsync` in the same transaction:
 preserve future shares and evidence at earlier pending or quarantined claimant heights.
 Check settled heights for all schemes, unresolved conflicting recipients for SOLO,

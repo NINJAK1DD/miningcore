@@ -335,6 +335,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
 
     internal async Task UpdateNetworkStatsAsync(CancellationToken ct)
     {
+        double estimate = 0;
         try
         {
             var observed = UsableJob;
@@ -342,10 +343,8 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             RetireStaleWork(observed, latestBlock.Height);
             BlockchainStats.BlockHeight = latestBlock.Height;
             BlockchainStats.ConnectedPeers = latestBlock.PeersCount;
-            BlockchainStats.NetworkHashrate = 0; // No usable estimate until both wallet headers are validated.
             if(latestBlock.Height <= 1)
             {
-                BlockchainStats.NetworkHashrate = 0;
                 return; // No previous block from which to estimate a rate.
             }
             if(walletRpc == null) return;
@@ -374,13 +373,14 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             if(responseSampleBlocks.Error != null || responseSampleBlocks.Response is not {} sample ||
                 sample.Height != sampleBlockNumber || sample.Timestamp == 0 || latest.Timestamp <= sample.Timestamp) return;
             var rate = latest.Difficulty / ((double)(latest.Timestamp - sample.Timestamp) / sampleSize);
-            BlockchainStats.NetworkHashrate = double.IsFinite(rate) ? rate : 0;
+            estimate = double.IsFinite(rate) ? rate : 0;
         }
 
         catch(Exception ex)
         {
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BeamJobManager.UpdateNetworkStatsAsync", failure: ex);
         }
+        finally { BlockchainStats.NetworkHashrate = estimate; }
     }
     
     public string GetSubscriberData(StratumConnection worker)
@@ -580,7 +580,9 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
                 return job.BlockTemplate.Height == explorerTip && job.DaemonSession is { IsClosed: false } issuing &&
                     ReferenceEquals(waitingForFreshWork, issuing);
         }
-        if(candidatesOnly && !CanRaceTip())
+        // A PUB relay cannot acknowledge durable receiver storage. Do not send a
+        // late candidate whose attribution we cannot promise to retain locally.
+        if(candidatesOnly && (clusterConfig.ShareRelay != null || !CanRaceTip()))
             return (new Share {}, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
 
         // validate & process

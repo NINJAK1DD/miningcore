@@ -38,8 +38,10 @@ public class BeamSettlementTests
         var cluster = new ClusterConfig { PaymentProcessing = new ClusterPaymentProcessingConfig() };
         var bus = Substitute.For<IMessageBus>();
         var notices = new ManualTimeProvider();
+        var lease = Substitute.For<IPayoutManagerLease>();
+        lease.TryBeginWalletPayoutAsync(Arg.Any<CancellationToken>(),Arg.Any<WalletPayoutBatch>()).Returns(true);
         var manager = new PayoutManager(services, db.Factory, blocks, shares, balances, cluster,
-            bus, Substitute.For<IPayoutManagerLease>(), new ProcessStatus()) { BeamHoldClock = notices };
+            bus, lease, new ProcessStatus()) { BeamHoldClock = notices };
         var pool = Substitute.For<IMiningPool>();
         var config = new PoolConfig { Id = "beam", Template = new BeamCoinTemplate(),
             PaymentProcessing = new PoolPaymentProcessingConfig { PayoutScheme = PayoutScheme.PROP } };
@@ -71,7 +73,7 @@ public class BeamSettlementTests
         Task Settle(Block b) => manager.RunBlockUpdateTransactionAsync(config, b,
             (c,t) => manager.ApplyConfirmedBlockAsync(c,t,pool,b,handler,scheme,ct));
         Task<int> CountShares() => db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares");
-        Task<decimal> Balance(Block b) => db.Observer.ExecuteScalarAsync<decimal>("SELECT coalesce(sum(amount),0) FROM balances WHERE address=@Miner", b);
+        Task<decimal> Balance(Block b) => balances.GetBalanceAsync(db.Observer,b.PoolId,b.Miner);
 
         var first = await Insert(1, 'a');
         var second = await Insert(2, 'b');
@@ -213,9 +215,17 @@ public class BeamSettlementTests
             outstanding = next;
         }
 
+        foreach(var mode in new[]{ PayoutScheme.PROP, PayoutScheme.PPLNS, PayoutScheme.PPLNSBF, PayoutScheme.SOLO })
         foreach(var matches in new[]{ false, true })
         {
-            config.Id = "beam-deferred-" + matches;
+            config.Id = $"beam-deferred-{mode}-{matches}";
+            config.PaymentProcessing.PayoutScheme = mode;
+            config.PaymentProcessing.PayoutSchemeConfig = Newtonsoft.Json.Linq.JObject.FromObject(new { factor = 0.5m, blockFinderPercentage = 5m });
+            scheme = mode switch {
+                PayoutScheme.PPLNS => new PPLNSPaymentScheme(db.Factory, shares, blocks, balances),
+                PayoutScheme.PPLNSBF => new PPLNSBFPaymentScheme(db.Factory, shares, blocks, balances),
+                PayoutScheme.PROP => new PROPPaymentScheme(db.Factory, shares, blocks, balances),
+                _ => new SOLOPaymentScheme(shares, balances) };
             cluster.Pools = new[] {config};
             using var recorder = new ShareRecorder(db.Factory, mapper, new Newtonsoft.Json.JsonSerializerSettings(),
                 shares, blocks, cluster, bus);
@@ -241,25 +251,109 @@ public class BeamSettlementTests
                 Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id", config));
                 continue;
             }
-            await recorder.PersistSharesAsync(new[]{evidence}); // recovery replay before settlement
+            // External accounting does not start a financial writer: even mature
+            // evidence stays pending while pool payments are disabled.
+            config.Enabled = true;
+            config.PaymentProcessing.Enabled = false;
+            manager.AttachPool(pool);
+            await manager.ProcessPoolsAsync(ct);
+            Assert.Equal(0, await CreditRows());
+            Assert.Equal(evidence.TransactionConfirmationData, (await Load()).TransactionConfirmationData);
+            await Task.WhenAll(recorder.PersistSharesAsync(new[]{evidence}), recorder.PersistSharesAsync(new[]{evidence}));
+            Assert.Equal(pending.Id, (await Load()).Id);
+            // A pre-upgrade writer could already have appended an identical pending row.
+            await db.Observer.ExecuteAsync(@"INSERT INTO blocks (poolid,blockheight,networkdifficulty,status,type,
+                transactionconfirmationdata,miner,reward,source,hash,created)
+                SELECT poolid,blockheight,networkdifficulty,status,type,transactionconfirmationdata,miner,reward,source,hash,created
+                FROM blocks WHERE id=@Id", pending);
             var replayed = (await blocks.GetPendingBlocksForPoolAsync(db.Observer, config.Id)).Single(b => b.Id != pending.Id);
             await Observe(replayed);
             await Task.WhenAll(Settle(pending), Settle(replayed));
             Assert.Equal(1, await CreditRows());
             Assert.Empty(await shares.GetRecentyUsedIpAddressesAsync(db.Observer, null, config.Id, "winner", ct));
             Assert.Equal(2d, await db.Observer.ExecuteScalarAsync<double>("SELECT difficulty FROM shares WHERE poolid=@Id", config));
-            var released = await blocks.GetPendingBlocksForPoolAsync(db.Observer, config.Id);
-            Assert.Equal(2, released.Length);
-            foreach(var row in released)
-            {
-                Assert.Equal("250", row.TransactionConfirmationData);
-                await Observe(row);
-                await Settle(row);
-                await Settle(row);
-            }
-            Assert.Equal(0, await CreditRows()); // SOLO consumed exactly the recovered share
+            await recorder.PersistSharesAsync(new[]{evidence}); // restart after credit commit
+            var row = await Load();
+            Assert.StartsWith(BeamDeferredCredit.ReleasedPrefix, row.TransactionConfirmationData);
+            await Observe(row);
+            await Settle(row);
+            await Settle(row);
+            await recorder.PersistSharesAsync(new[]{evidence}); // replay after reward and cleanup
+            Assert.Empty(await blocks.GetPendingBlocksForPoolAsync(db.Observer, config.Id));
             Assert.Equal(1, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id", config));
+            Assert.Equal(1m, await db.Observer.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances WHERE poolid=@Id", config));
+            var next = await Insert(3,'b',251,recipient:"next");
+            await AddShare(next);
+            Assert.True(await Classify(next,true));
+            await Settle(next);
+            await Settle(next);
+            Assert.Equal(2m, await db.Observer.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances WHERE poolid=@Id", config));
+            Assert.Equal(2, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id AND status='confirmed'", config));
+
+            foreach(var reverse in new[]{false,true})
+            {
+                config.Id = $"conflict-{mode}-{reverse}";
+                evidence.PoolId = config.Id;
+                await recorder.PersistSharesAsync(new[]{evidence});
+                var competitor = await Insert(3,'a',250,minute:reverse ? -1 : 1,recipient:"other");
+                var deferred = (await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id)).Single(b => b.Id != competitor.Id);
+                await Observe(deferred);
+                await Observe(competitor);
+                await Task.WhenAll(Settle(deferred), Settle(competitor));
+                await Task.WhenAll(Settle(competitor), Settle(deferred));
+                Assert.Equal(0, await CreditRows());
+                Assert.Equal(2, (await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id)).Length);
+                Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id", config));
+            }
+            config.Id = "weight-dispute-" + mode;
+            evidence.PoolId = config.Id;
+            await recorder.PersistSharesAsync(new[]{evidence});
+            evidence.TransactionConfirmationData = BeamDeferredCredit.Encode(1);
+            await recorder.PersistSharesAsync(new[]{evidence});
+            var weights = await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id);
+            Assert.Equal(2, weights.Length);
+            foreach(var b in weights) await Observe(b);
+            await Task.WhenAll(weights.Select(Settle));
+            Assert.Equal(0, await CreditRows());
+            Assert.Equal(2, (await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id)).Length);
         }
+        config.PaymentProcessing.PayoutScheme = PayoutScheme.PPLNSBF;
+        scheme = new PPLNSBFPaymentScheme(db.Factory, shares, blocks, balances);
+        foreach(var reverse in new[]{false,true})
+        {
+            config.Id = "beam-finder-dispute-" + reverse;
+            var one = await Insert(3,'a',250,minute:reverse ? 4 : 3);
+            var two = await Insert(4,'a',250,minute:reverse ? 3 : 4);
+            foreach(var b in new[]{one,two}) { await AddShare(b); Assert.True(await Classify(b,true)); }
+            await Task.WhenAll(Settle(one),Settle(two));
+            await Task.WhenAll(Settle(two),Settle(one));
+            Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balances WHERE poolid=@Id",config));
+            Assert.Equal(2, (await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id)).Length);
+        }
+
+        config.Id = "invalid-deferred-marker";
+        var invalid = await Insert(0,'b',190);
+        invalid.TransactionConfirmationData = BeamDeferredCredit.Prefix + "NaN";
+        await blocks.UpdateBlockAsync(db.Observer,null,invalid);
+        Assert.True(await Classify(invalid,true));
+        await Settle(invalid);
+        var preserved = await db.Factory.RunTx((c,t) => blocks.GetBlockByIdForUpdateAsync(c,t,invalid.Id));
+        Assert.Equal(BlockStatus.Quarantined,preserved.Status);
+        Assert.Equal(BeamDeferredCredit.Prefix + "NaN",preserved.TransactionConfirmationData);
+        bus.Received(1).SendMessage(Arg.Is<AdminNotification>(n => n.PoolId == config.Id &&
+            n.Message.Contains("invalid-deferred-weight") && n.Message.Contains($"row {invalid.Id} at")));
+        var laterGood = await Insert(1,'c',191);
+        await AddShare(laterGood);
+        Assert.True(await Classify(laterGood,true));
+        await Settle(laterGood);
+        Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balances WHERE poolid=@Id",config));
+        await db.Factory.RunTx((c,t) => balances.AddAmountAsync(c,t,config.Id,"previously-earned",1m,"earlier round"));
+        await manager.PayoutPoolBalancesAsync(pool,config,handler,ct);
+        await handler.Received(1).PayoutAsync(pool,Arg.Is<Balance[]>(bs => bs.Length==1 && bs[0].Address=="previously-earned"),ct);
+        config.PaymentProcessing.PayoutScheme = PayoutScheme.SOLO;
+        scheme = new SOLOPaymentScheme(shares, balances);
+        await Settle(laterGood);
+        Assert.Equal(1m, await Balance(laterGood));
         config.Id = "beam-distinct-proofs";
         var known = await Insert(3, 'a', 200);
         var unrelated = await Insert(4, 'b', 200);

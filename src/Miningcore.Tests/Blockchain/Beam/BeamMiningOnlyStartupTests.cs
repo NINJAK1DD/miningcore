@@ -43,6 +43,8 @@ public class BeamMiningOnlyStartupTests
         var status = """{"height":1000,"peers_count":1,"timestamp":20000}""";
         var sampled = new ConcurrentQueue<ulong>();
         long failHeight = -1;
+        var headerEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHeader = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var walletAvailable = true;
         api.MapGet("/status", () => Results.Text(Volatile.Read(ref status), "application/json"));
         api.MapPost("/api/wallet", async (HttpRequest request) =>
@@ -55,6 +57,11 @@ public class BeamMiningOnlyStartupTests
             if(method == "block_details")
             {
                 sampled.Enqueue((ulong)h);
+                if(h == 303)
+                {
+                    headerEntered.TrySetResult();
+                    await releaseHeader.Task.WaitAsync(ct);
+                }
                 if(h == 0 || h == Volatile.Read(ref failHeight)) return Results.StatusCode(503);
             }
             if(method == "validate_address" && !Volatile.Read(ref walletAvailable)) return Results.StatusCode(503);
@@ -111,6 +118,11 @@ public class BeamMiningOnlyStartupTests
             Assert.Equal(h <= 1 ? Array.Empty<ulong>() : new[] { h, h - Math.Min(300UL, h - 1) }, sampled.ToArray());
             Assert.Equal(h <= 1 ? 0d : 6d, manager.BlockchainStats.NetworkHashrate);
         }
+        var polling = Poll("""{"height":303}""");
+        await headerEntered.Task.WaitAsync(ct);
+        Assert.Equal(6d, manager.BlockchainStats.NetworkHashrate);
+        releaseHeader.SetResult();
+        await polling;
         foreach(var unavailable in new long[] {302, 2})
         {
             Volatile.Write(ref failHeight, unavailable);

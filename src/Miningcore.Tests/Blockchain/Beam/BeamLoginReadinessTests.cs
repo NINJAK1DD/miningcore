@@ -379,19 +379,54 @@ public class BeamLoginReadinessTests
         await f.Pool.Broadcast(rollback);
         var replay = f.Read<BeamJobResponse>();
         f.Manager.RetireStaleWork(rollback, 777778);
-        var unknown = Wire(replay.Id, 7);
-        var pending = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
-        Assert.Equal("rolled-back", (string)pending["id"]); // never submitted on the old job
-        Assert.Equal(samples[7].Value<string>("solution"), (string)pending["output"]);
-        node.Close(); // node read the frame but gave no answer
-        await unknown.WaitAsync(deadline.Token);
-        var reply = f.Read<BeamSubmitResponse>();
-        Assert.Equal(BeamConstants.BeamRpcExpired, reply.Code);
-        Assert.Contains("do not resubmit", reply.Description);
-        f.Bus.Received(1).SendMessage(Arg.Is<Share>(s => s.BlockOnly && s.IsBlockCandidate &&
-            s.BlockType == BeamConstants.UncertainBlockType && s.TransactionConfirmationData == BeamDeferredCredit.Encode(1)));
-        Assert.Equal(0, f.Worker.Stats.ValidShares);
-        Assert.Equal(1, f.Worker.Stats.InvalidShares);
+        f.Manager.UseRelay(true);
+        Assert.Equal(BeamConstants.BeamRpcExpired, (await Submit(replay.Id, 7)).stratumError);
+        f.Manager.UseRelay(false); // relay refusal must not consume the proof or send it to the node
+        using var stream = new System.Reactive.Subjects.Subject<Share>();
+        f.Bus.Listen<Share>().Returns(stream);
+        f.Bus.When(bus => bus.SendMessage(Arg.Any<Share>())).Do(call => stream.OnNext(call.Arg<Share>()));
+        var db = Substitute.For<IConnectionFactory>();
+        var con = Substitute.For<System.Data.IDbConnection>();
+        var tx = Substitute.For<System.Data.IDbTransaction>();
+        db.OpenConnectionAsync().Returns(Task.FromResult(con));
+        con.BeginTransaction(Arg.Any<System.Data.IsolationLevel>()).Returns(tx);
+        var blocks = Substitute.For<IBlockRepository>();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        blocks.InsertAsync(con, tx, Arg.Any<Miningcore.Persistence.Model.Block>(), Arg.Any<CancellationToken>())
+            .Returns(async _ => { entered.TrySetResult(); await release.Task.WaitAsync(deadline.Token); return true; });
+        var dir = Directory.CreateTempSubdirectory("beam-recorder-");
+        using var recorder = new ShareRecorder(db, AutoMapperFactory.CreateMapper(), new JsonSerializerSettings(),
+            Substitute.For<IShareRepository>(), blocks, new ClusterConfig { Pools = Array.Empty<PoolConfig>(),
+                ShareRecoveryFile = Path.Combine(dir.FullName,"shares.txt") }, f.Bus);
+        await recorder.StartAsync(deadline.Token);
+        try
+        {
+            var unknown = Wire(replay.Id, 7);
+            var pending = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
+            Assert.Equal("rolled-back", (string)pending["id"]); // never submitted on the old job
+            Assert.Equal(samples[7].Value<string>("solution"), (string)pending["output"]);
+            node.Close(); // node read the frame but gave no answer
+            await entered.Task.WaitAsync(deadline.Token);
+            Assert.False(unknown.IsCompleted);
+            Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+            release.SetResult();
+            await unknown.WaitAsync(deadline.Token);
+            tx.Received(1).Commit();
+            var reply = f.Read<BeamSubmitResponse>();
+            Assert.Equal(BeamConstants.BeamRpcExpired, reply.Code);
+            Assert.Contains("do not resubmit", reply.Description);
+            f.Bus.Received(1).SendMessage(Arg.Is<Share>(s => s.BlockOnly && s.IsBlockCandidate &&
+                s.BlockType == BeamConstants.UncertainBlockType && s.TransactionConfirmationData == BeamDeferredCredit.Encode(1)));
+            Assert.Equal(0, f.Worker.Stats.ValidShares);
+            Assert.Equal(1, f.Worker.Stats.InvalidShares);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await recorder.StopAsync(CancellationToken.None);
+            dir.Delete(true);
+        }
         f.Manager.Dispose();
         Assert.Null(f.Manager.GetJobForStratum());
         Assert.Equal(BeamConstants.BeamRpcExpired, (await Submit(fresh.Id, 1)).stratumError);
@@ -1110,6 +1145,7 @@ public class BeamLoginReadinessTests
         internal Action BeforeSnapshot, AfterSnapshot;
         internal Func<int, GetVersionResponse> WalletVersion;
         internal int VersionCalls;
+        internal void UseRelay(bool enabled) => clusterConfig.ShareRelay = enabled ? new ShareRelayConfig() : null;
         protected override Task<GetVersionResponse> ReadWalletVersionAsync(CancellationToken ct) =>
             WalletVersion == null ? base.ReadWalletVersionAsync(ct) : Task.FromResult(WalletVersion(++VersionCalls));
         internal void Initialize(PoolConfig config) { poolConfig = config; clusterConfig = new ClusterConfig(); logger = LogManager.GetCurrentClassLogger(); }

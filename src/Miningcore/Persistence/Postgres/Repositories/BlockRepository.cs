@@ -2,6 +2,7 @@ using System.Data;
 using AutoMapper;
 using Dapper;
 using Miningcore.Blockchain.Bitcoin;
+using Miningcore.Blockchain.Beam;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Repositories;
 
@@ -27,26 +28,48 @@ public class BlockRepository : IBlockRepository
             AND transactionconfirmationdata=CAST(blockheight AS text))",
             new { block.PoolId, BlockHeight = checked((long)block.BlockHeight), block.Id, block.Hash }, tx);
 
+    private const string SameBeamAttribution = @"poolid=@PoolId AND blockheight=@Height
+        AND miner IS NOT DISTINCT FROM @Miner AND source IS NOT DISTINCT FROM @Source
+        AND created=@Created AND networkdifficulty=@NetworkDifficulty";
+    private const string SamePendingProof = @"type='beam-submission-uncertain'
+        AND lower(hash)=lower(@Hash) AND transactionconfirmationdata=@TransactionConfirmationData";
+    private static object ReceiptParameters(Block b) => new { b.Id, b.PoolId, Height = checked((long)b.BlockHeight),
+        b.Miner, b.Source, b.Created, b.NetworkDifficulty, b.Hash, b.TransactionConfirmationData,
+        released = BeamDeferredCredit.Released(b.Hash, b.TransactionConfirmationData) };
+
+    // Older writers could append the very same journal record twice. Only collapse
+    // unspent, pending copies, inside the settlement lock, before checking chronology.
+    public Task CollapsePendingBeamReplaysAsync(IDbConnection con, IDbTransaction tx, Block block) =>
+        con.ExecuteAsync($"DELETE FROM blocks WHERE id<>@Id AND status='pending' AND {SameBeamAttribution} AND {SamePendingProof}",
+            ReceiptParameters(block), tx);
+
     public Task<BeamSettlementBlocker> GetBeamSettlementBlockerAsync(IDbConnection con, IDbTransaction tx,
-        string poolId, long height, DateTime created, long id, bool shared, bool solo, string miner, string winningProof) =>
+        Block block, bool shared, bool solo, bool finderBonus, string winningProof) =>
         con.QuerySingleOrDefaultAsync<BeamSettlementBlocker>(@"SELECT id, blockheight AS height, CASE
             WHEN status = 'confirmed' AND blockheight = @height THEN 'height-already-settled'
             WHEN status = 'confirmed' THEN 'later-round-settled'
-            WHEN @solo THEN 'conflicting-solo-recipient'
+            WHEN claim.conflict THEN CASE WHEN @solo THEN 'conflicting-solo-recipient' ELSE 'conflicting-beam-claim' END
             WHEN status = 'quarantined' THEN 'earlier-quarantined'
             WHEN created = @created THEN 'equal-round-time' ELSE 'earlier-pending' END AS reason
-            FROM blocks WHERE poolid = @poolId AND id <> @id AND
-              ((status = 'confirmed' AND (blockheight = @height OR (@shared AND created >= @created)))
-               OR (@shared AND status IN ('pending','quarantined') AND created <= @created)
-               OR (@solo AND blockheight = @height AND status IN ('pending','quarantined')
-                   AND miner IS DISTINCT FROM @miner
+            FROM blocks CROSS JOIN LATERAL (SELECT
+                   starts_with(transactionconfirmationdata, @pendingPrefix) OR
+                   starts_with(transactionconfirmationdata, @releasedPrefix) AS receipt) sibling
+                CROSS JOIN LATERAL (SELECT blockheight = @height AND status IN ('pending','quarantined')
+                   AND ((miner IS DISTINCT FROM @miner AND (@solo OR @finderBonus OR @deferred OR sibling.receipt))
+                        OR (@deferred AND sibling.receipt))
                    AND CASE WHEN CAST(@winningProof AS text) IS NULL THEN true
                        WHEN nullif(hash,'') IS NULL AND transactionconfirmationdata ~ '^[0-9A-Fa-f]{64}$'
                          THEN lower(transactionconfirmationdata) = encode(sha256(decode(left(@winningProof, @solutionSize), 'hex')), 'hex')
                        ELSE hash IS NULL OR length(hash) <> length(@winningProof)
-                         OR hash !~ '^[0-9A-Fa-f]+$' OR lower(hash) = @winningProof END))
+                         OR hash !~ '^[0-9A-Fa-f]+$' OR lower(hash) = @winningProof END AS conflict) claim
+            WHERE poolid = @poolId AND id <> @id AND
+              ((status = 'confirmed' AND (blockheight = @height OR (@shared AND created >= @created)))
+               OR (@shared AND status IN ('pending','quarantined') AND created <= @created)
+               OR claim.conflict)
             ORDER BY (status = 'confirmed') DESC, (blockheight = @height) DESC, created, id LIMIT 1",
-            new { poolId, height, created, id, shared, solo, miner, winningProof,
+            new { block.PoolId, height = checked((long) block.BlockHeight), block.Created, block.Id, shared, solo,
+                finderBonus, block.Miner, winningProof, deferred = BeamDeferredCredit.IsReceipt(block.TransactionConfirmationData),
+                pendingPrefix = BeamDeferredCredit.Prefix, releasedPrefix = BeamDeferredCredit.ReleasedPrefix,
                 solutionSize = (int) Miningcore.Blockchain.Beam.BeamConstants.SolutionSize }, tx);
 
     public Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
@@ -78,6 +101,17 @@ public class BlockRepository : IBlockRepository
         Block block, CancellationToken ct = default)
     {
         var mapped = mapper.Map<Entities.Block>(block);
+
+        if(block.Type == BeamConstants.UncertainBlockType && BeamDeferredCredit.IsPending(block.TransactionConfirmationData) &&
+            Stratum.ProofHex.IsExact(block.Hash, BeamConstants.SolutionSize + BeamConstants.NonceSize))
+        {
+            ArgumentNullException.ThrowIfNull(tx);
+            await LockBeamSettlementAsync(con, tx, block.PoolId);
+            if(await con.ExecuteScalarAsync<bool>(new CommandDefinition(
+                $"SELECT EXISTS (SELECT FROM blocks WHERE {SameBeamAttribution} AND (({SamePendingProof}) OR transactionconfirmationdata=@released))",
+                ReceiptParameters(block), tx, cancellationToken: ct)))
+                return false;
+        }
 
         const string legacyQuery =
             @"INSERT INTO blocks(poolid, blockheight, networkdifficulty, status, type, transactionconfirmationdata,
