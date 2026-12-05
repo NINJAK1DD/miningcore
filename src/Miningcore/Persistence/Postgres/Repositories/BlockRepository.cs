@@ -192,12 +192,13 @@ public class BlockRepository : IBlockRepository
         var saved=await con.ExecuteAsync("UPDATE beam_journal_receipts SET accepted=@accepted,outcomepending=false WHERE poolid=@PoolId AND receipt=@receipt AND accepted IS NULL",
             new {claim.PoolId,receipt,accepted},tx);
         if(saved==0 && !await con.ExecuteScalarAsync<bool>($@"SELECT EXISTS(SELECT FROM blocks WHERE {SameBeamAttribution}
-                AND ((lower(hash)=lower(@Hash) AND transactionconfirmationdata=@TransactionConfirmationData)
+                AND ((lower(hash)=lower(@Hash) AND (transactionconfirmationdata=@TransactionConfirmationData OR transactionconfirmationdata=@ready))
                     OR transactionconfirmationdata=@released))
             OR EXISTS(SELECT FROM beam_proof_claims WHERE poolid=@PoolId AND proofkey=@proof AND claimkey=@key)
             OR EXISTS(SELECT FROM beam_journal_receipts WHERE poolid=@PoolId AND receipt=@digest AND claimkey=@key)",
             new {claim.PoolId, Height=checked((long)claim.BlockHeight),claim.Miner,claim.Source,claim.Created,claim.NetworkDifficulty,
-                claim.TransactionConfirmationData,released=BeamDeferredCredit.Released(claim.Hash,claim.TransactionConfirmationData),
+                claim.TransactionConfirmationData,ready=BeamDeferredCredit.IsPending(claim.TransactionConfirmationData) ? BeamDeferredCredit.Ready(claim.TransactionConfirmationData) : null,
+                released=BeamDeferredCredit.Released(claim.Hash,claim.TransactionConfirmationData),
                 digest=receipt,key=ClaimKey(claim),claim.Hash,proof=BeamDeferredCredit.ProofKey(claim.BlockHeight,claim.Hash)},tx))
             throw new InvalidDataException("Beam submission outcome has no matching receipt; retain the recovery record for reconciliation");
         // Never resolve contradictory journal notes by their order. The inbox
@@ -219,7 +220,8 @@ public class BlockRepository : IBlockRepository
                     transactionconfirmationdata IN (@TransactionConfirmationData,@ready)) OR
                     transactionconfirmationdata=@released OR (@accepted AND transactionconfirmationdata=@TransactionConfirmationData))
                 HAVING count(*)=1)
-                WHERE poolid=@PoolId AND proofkey=@proof AND claimkey=@claim AND blockid IS NULL", ReceiptParameters(claim),tx);
+                WHERE poolid=@PoolId AND proofkey=@proof AND claimkey=@claim
+                AND NOT EXISTS(SELECT FROM blocks WHERE id=beam_proof_claims.blockid)", ReceiptParameters(claim),tx);
             await con.ExecuteAsync($@"UPDATE blocks SET status='quarantined',type='beam-submission-uncertain',reward=0
                 WHERE {SameBeamAttribution} AND lower(hash)=lower(@Hash)
                 AND (transactionconfirmationdata=@TransactionConfirmationData OR transactionconfirmationdata=@ready)

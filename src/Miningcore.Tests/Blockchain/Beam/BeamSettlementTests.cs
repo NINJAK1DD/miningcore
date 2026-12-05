@@ -362,6 +362,8 @@ public class BeamSettlementTests
             var ready=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id));
             Assert.StartsWith(BeamDeferredCredit.ReadyPrefix,ready.TransactionConfirmationData);
             Assert.True(await Classify(ready,true));
+            // Pre-claims development deployments can have only the staged block.
+            await db.Observer.ExecuteAsync("DELETE FROM beam_proof_claims WHERE poolid=@Id",config);
             var negative=receipt.SnapshotForBeamReceipt();
             negative.BeamJournalOutcome=false;
             await File.WriteAllTextAsync(cfg.ShareRecoveryFile,Newtonsoft.Json.JsonConvert.SerializeObject(negative)+Environment.NewLine);
@@ -1055,6 +1057,16 @@ public class BeamSettlementTests
         await db.Observer.ExecuteAsync("UPDATE blocks SET transactionconfirmationdata=@released WHERE id=@Id",
             new {oldCandidate.Id,released=BeamDeferredCredit.Released(oldCandidate.Hash,BeamDeferredCredit.Encode(1))});
         Assert.True(await blocks.HasAmbiguousLegacyBeamWeightAsync(db.Observer,config.Id));
+        using(var importer=new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),
+            shares,blocks,new ClusterConfig {Pools=[config]},bus))
+        {
+            var replay=new Miningcore.Blockchain.Share {PoolId=config.Id,Miner=oldCandidate.Miner,IpAddress="",
+                BlockHeight=oldCandidate.BlockHeight,Created=oldCandidate.Created,NetworkDifficulty=1,Difficulty=1,
+                BlockOnly=true,IsBlockCandidate=true,BlockHash=oldCandidate.Hash,BlockType=BeamConstants.UncertainBlockType,
+                TransactionConfirmationData=BeamDeferredCredit.Encode(1)};
+            await Assert.ThrowsAsync<InvalidDataException>(()=>importer.PersistSharesAsync([replay]));
+            Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_proof_claims WHERE poolid=@Id",config));
+        }
         await db.Observer.ExecuteAsync("UPDATE shares SET beamproof='independently-reconciled' WHERE poolid=@Id AND miner=@Miner",
             new {config.Id,oldCandidate.Miner});
         Assert.False(await blocks.HasAmbiguousLegacyBeamWeightAsync(db.Observer,config.Id));

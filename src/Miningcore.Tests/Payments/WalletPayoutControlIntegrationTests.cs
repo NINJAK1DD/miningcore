@@ -136,6 +136,8 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         }
         Assert.True(await db.Admin.ExecuteScalarAsync<bool>(@"SELECT outcomes=3 AND resolution=1 AND resolutionaudit->>'decision'='accepted'
             FROM beam_proof_claims WHERE poolid=@Id",config));
+        Assert.False(await db.Factory.RunTx((c,t)=>blocks.RecordBeamOutcomeAsync(c,t,claim,"receipt",false)));
+        Assert.False(await blocks.HasBeamOutcomeConflictAsync(db.Admin,null,config.Id));
         Assert.Null(await db.Factory.RunTx((c,t)=>blocks.GetBeamSettlementBlockerAsync(c,t,
             new Block {PoolId=config.Id,BlockHeight=13,Created=DateTime.UtcNow,Miner="next"},false,true,false,null)));
         await Pay();
