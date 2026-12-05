@@ -1,5 +1,10 @@
 using System;
 using System.Data;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,6 +31,39 @@ namespace Miningcore.Tests.Blockchain.Beam;
 
 public class BeamSettlementTests
 {
+    private static async Task CrashAfterFrameAsync(BitcoinBlake2bLedgerProbe db, Miningcore.Blockchain.Share evidence)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        using var node = new TcpListener(IPAddress.Loopback,0);
+        node.Start();
+        var dir = Directory.CreateTempSubdirectory("beam-intent-");
+        var start = new ProcessStartInfo("dotnet") { UseShellExecute=false, CreateNoWindow=true };
+        foreach(var arg in new[]{Path.Combine(AppContext.BaseDirectory,"Miningcore.Tests.ProcessHost.dll"),"beam-intent",
+            ((IPEndPoint)node.LocalEndpoint).Port.ToString(),dir.FullName}) start.ArgumentList.Add(arg);
+        start.Environment["MININGCORE_TEST_POSTGRES"] = new Npgsql.NpgsqlConnectionStringBuilder(
+            Environment.GetEnvironmentVariable("MININGCORE_TEST_POSTGRES")) {
+            SearchPath = await db.Observer.QuerySingleAsync<string>("SELECT current_schema()") + ",public" }.ConnectionString;
+        start.Environment["MININGCORE_TEST_BEAM_RECEIPT"] = Newtonsoft.Json.JsonConvert.SerializeObject(evidence);
+        using var child = Process.Start(start);
+        try
+        {
+            using var peer = await node.AcceptTcpClientAsync(limit.Token);
+            using var reader = new StreamReader(peer.GetStream());
+            Assert.NotNull(await reader.ReadLineAsync(limit.Token));
+            await peer.GetStream().WriteAsync(Encoding.UTF8.GetBytes("{\"method\":\"result\",\"id\":\"login\",\"code\":0}\n{\"method\":\"job\",\"id\":\"work\"}\n"),limit.Token);
+            var frame = Newtonsoft.Json.Linq.JObject.Parse(await reader.ReadLineAsync(limit.Token));
+            Assert.Equal(evidence.BlockHash,(string)frame["output"] + (string)frame["nonce"]);
+            child.Kill();
+            await child.WaitForExitAsync(limit.Token);
+            Assert.False(node.Pending());
+        }
+        finally
+        {
+            if(!child.HasExited) { child.Kill(); await child.WaitForExitAsync(); }
+            dir.Delete(true);
+        }
+    }
+
     [PostgresIntegrationFact]
     public async Task MissingFirstProofRetainsBothRoundsUntilOrderedSettlement()
     {
@@ -233,7 +271,8 @@ public class BeamSettlementTests
             var evidence = new Miningcore.Blockchain.Share { PoolId = config.Id, BlockHeight = 250, Miner = "winner",
                 Difficulty = 2, NetworkDifficulty = 4, Created = start, BlockOnly = true, IsBlockCandidate = true,
                 BlockHash = proof, BlockType = BeamConstants.UncertainBlockType, TransactionConfirmationData = BeamDeferredCredit.Encode(2) };
-            await recorder.PersistSharesAsync(new[]{evidence});
+            if(mode == PayoutScheme.SOLO) await CrashAfterFrameAsync(db,evidence);
+            else await recorder.PersistSharesAsync(new[]{evidence});
             Task<int> CreditRows() => db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id", config);
             async Task<Block> Load() => Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Observer, config.Id));
             var pending = await Load();
@@ -269,13 +308,19 @@ public class BeamSettlementTests
             var replayed = (await blocks.GetPendingBlocksForPoolAsync(db.Observer, config.Id)).Single(b => b.Id != pending.Id);
             await Observe(replayed);
             await Task.WhenAll(Settle(pending), Settle(replayed));
-            Assert.Equal(1, await CreditRows());
-            Assert.Empty(await shares.GetRecentyUsedIpAddressesAsync(db.Observer, null, config.Id, "winner", ct));
-            Assert.Equal(2d, await db.Observer.ExecuteScalarAsync<double>("SELECT difficulty FROM shares WHERE poolid=@Id", config));
-            await recorder.PersistSharesAsync(new[]{evidence}); // restart after credit commit
+            Assert.Equal(0, await CreditRows()); // provisional weight is not public
+            await recorder.PersistSharesAsync(new[]{evidence}); // restart after private observation
             var row = await Load();
-            Assert.StartsWith(BeamDeferredCredit.ReleasedPrefix, row.TransactionConfirmationData);
+            Assert.StartsWith(BeamDeferredCredit.ReadyPrefix, row.TransactionConfirmationData);
             await Observe(row);
+            // Inside the financial transaction the share exists; an external exporter
+            // still sees none. A failed allocation rolls back the share and marker together.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => manager.RunBlockUpdateTransactionAsync(config,row,async (c,t) =>
+            {
+                Assert.Equal(2d, await c.QuerySingleAsync<double>("SELECT difficulty FROM shares WHERE poolid=@Id",config,t));
+                Assert.Equal(0,await CreditRows());
+                return false;
+            }));
             await Settle(row);
             await Settle(row);
             await recorder.PersistSharesAsync(new[]{evidence}); // replay after reward and cleanup
@@ -295,6 +340,10 @@ public class BeamSettlementTests
                 config.Id = $"conflict-{mode}-{reverse}";
                 evidence.PoolId = config.Id;
                 await recorder.PersistSharesAsync(new[]{evidence});
+                var provisional = await Load();
+                await Observe(provisional);
+                await Settle(provisional);
+                Assert.Equal(0, await CreditRows());
                 var competitor = await Insert(3,'a',250,minute:reverse ? -1 : 1,recipient:"other");
                 var deferred = (await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id)).Single(b => b.Id != competitor.Id);
                 await Observe(deferred);
@@ -316,6 +365,49 @@ public class BeamSettlementTests
             await Task.WhenAll(weights.Select(Settle));
             Assert.Equal(0, await CreditRows());
             Assert.Equal(2, (await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id)).Length);
+            config.Id = "ordinary-replay-" + mode;
+            evidence.PoolId = config.Id;
+            evidence.BlockOnly = false;
+            evidence.BlockType = null;
+            evidence.IpAddress = "127.0.0.1";
+            evidence.TransactionConfirmationData = "250";
+            var recovery = Directory.CreateTempSubdirectory("beam-receipt-recovery-");
+            var recoveryConfig = new ClusterConfig { Pools = [config], ShareRecoveryFile = Path.Combine(recovery.FullName,"shares.txt"),
+                ShareRecoveryStateDirectory = Path.Combine(recovery.FullName,"state") };
+            using var ordinaryRecorder = new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),
+                shares,blocks,recoveryConfig,bus);
+            try
+            {
+                await ordinaryRecorder.PersistSharesAsync(new[]{evidence,evidence});
+                // A contended retry must reach durable fallback without waiting
+                // for this transaction to release the writer lock.
+                await db.Factory.RunTx(async (c,t) =>
+                {
+                    await blocks.LockBeamSettlementAsync(c,t,config.Id);
+                    await ordinaryRecorder.PersistSharesAsync(new[]{evidence}).WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert.True(File.Exists(recoveryConfig.ShareRecoveryFile));
+                });
+                Assert.True(File.Exists(await ordinaryRecorder.RecoverSharesAsync(recoveryConfig.ShareRecoveryFile)));
+            }
+            finally { recovery.Delete(true); }
+            Assert.Equal(1,await CreditRows());
+            var ordinary = await Load();
+            await Observe(ordinary);
+            await Settle(ordinary);
+            await ordinaryRecorder.PersistSharesAsync(new[]{evidence});
+            Assert.Empty(await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id));
+            var following = await Insert(3,'b',251,recipient:"next");
+            await AddShare(following);
+            Assert.True(await Classify(following,true));
+            await Settle(following);
+            Assert.Equal(2m, await db.Observer.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances WHERE poolid=@Id",config));
+            Assert.Equal("250",mapper.Map<Miningcore.Api.Responses.Block>(ordinary).TransactionConfirmationData);
+            // Removing the original weight/proof commitment simulates a promoted
+            // legacy row. Its overlapping recovery record cannot safely be credited.
+            await db.Observer.ExecuteAsync("UPDATE blocks SET transactionconfirmationdata='250' WHERE id=@Id",ordinary);
+            var beforeLegacyReplay = await CreditRows();
+            await Assert.ThrowsAsync<InvalidDataException>(() => ordinaryRecorder.PersistSharesAsync(new[]{evidence}));
+            Assert.Equal(beforeLegacyReplay,await CreditRows());
         }
         config.PaymentProcessing.PayoutScheme = PayoutScheme.PPLNSBF;
         scheme = new PPLNSBFPaymentScheme(db.Factory, shares, blocks, balances);

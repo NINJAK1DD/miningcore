@@ -314,9 +314,18 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
     {
         var context = new Dictionary<string, object> { { PolicyContextKeyShares, shares } };
 
-        await faultPolicy.ExecuteAsync((ctx, token) =>
+        try
+        {
+            await faultPolicy.ExecuteAsync((ctx, token) =>
                 PersistSharesCoreAsync((IList<Share>) ctx[PolicyContextKeyShares], token),
-            context, ct);
+                context, ct);
+        }
+        catch(Blockchain.Beam.BeamReceiptBusyException ex)
+        {
+            // The whole transaction rolled back. Do not retry on the single
+            // recorder lane while a shared payout scans its window.
+            await ExecuteRecoveryFallbackAsync(shares, ex);
+        }
     }
 
     public Task PersistBlockCandidateAsync(Share share)
@@ -699,10 +708,23 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
         // share row or distorting hashrate, effort, and share statistics.
         var ordinary = new List<Persistence.Model.Share>();
         var accounted = new List<ShareAccountingBatch>();
+        var recordedBeam = new HashSet<Share>();
 
         foreach(var envelope in shares.Where(x => !x.BlockOnly))
         {
             var projections = ShareAccounting.ValidateAndFlatten(envelope, pools);
+            if(envelope.IsBlockCandidate && !envelope.BlockRecordEmitted &&
+                pools.TryGetValue(envelope.PoolId, out var owner) && owner.Template is BeamCoinTemplate &&
+                Stratum.ProofHex.IsExact(envelope.BlockHash, Blockchain.Beam.BeamConstants.SolutionSize + Blockchain.Beam.BeamConstants.NonceSize) &&
+                envelope.TransactionConfirmationData == envelope.BlockHeight.ToString(CultureInfo.InvariantCulture))
+            {
+                var candidate = mapper.Map<Block>(envelope);
+                candidate.Status = BlockStatus.Pending;
+                candidate.TransactionConfirmationData = Blockchain.Beam.BeamDeferredCredit.Accepted(envelope.BlockHash,envelope.Difficulty);
+                recordedBeam.Add(envelope);
+                if(!await blockRepo.InsertAsync(con,tx,candidate,ct)) continue;
+                if(!IsUncertainBlockType(candidate.Type)) blocks.Add((candidate.PoolId,candidate));
+            }
             if(string.IsNullOrEmpty(envelope.AccountingId))
             {
                 ordinary.AddRange(projections.Select(
@@ -765,7 +787,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
         // Insert blocks
         foreach(var share in shares)
         {
-            if(!share.IsBlockCandidate || share.BlockRecordEmitted)
+            if(!share.IsBlockCandidate || share.BlockRecordEmitted || recordedBeam.Contains(share))
                 continue;
 
             var blockEntity = mapper.Map<Block>(share);

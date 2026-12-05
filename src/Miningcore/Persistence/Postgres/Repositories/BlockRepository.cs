@@ -34,8 +34,10 @@ public class BlockRepository : IBlockRepository
     private const string SamePendingProof = @"type='beam-submission-uncertain'
         AND lower(hash)=lower(@Hash) AND transactionconfirmationdata=@TransactionConfirmationData";
     private static object ReceiptParameters(Block b) => new { b.Id, b.PoolId, Height = checked((long)b.BlockHeight),
-        b.Miner, b.Source, b.Created, b.NetworkDifficulty, b.Hash, b.TransactionConfirmationData,
-        released = BeamDeferredCredit.Released(b.Hash, b.TransactionConfirmationData) };
+        b.Miner, b.Source, b.Created, b.NetworkDifficulty, b.Hash, accepted = BeamDeferredCredit.IsAccepted(b.TransactionConfirmationData),
+        TransactionConfirmationData = BeamDeferredCredit.PendingMarker(b.TransactionConfirmationData),
+        ready = BeamDeferredCredit.IsPending(b.TransactionConfirmationData) ? BeamDeferredCredit.Ready(b.TransactionConfirmationData) : null,
+        released = BeamDeferredCredit.Released(b.Hash, BeamDeferredCredit.PendingMarker(b.TransactionConfirmationData)) };
 
     // Older writers could append the very same journal record twice. Only collapse
     // unspent, pending copies, inside the settlement lock, before checking chronology.
@@ -53,6 +55,7 @@ public class BlockRepository : IBlockRepository
             WHEN created = @created THEN 'equal-round-time' ELSE 'earlier-pending' END AS reason
             FROM blocks CROSS JOIN LATERAL (SELECT
                    starts_with(transactionconfirmationdata, @pendingPrefix) OR
+                   starts_with(transactionconfirmationdata, @readyPrefix) OR starts_with(transactionconfirmationdata, @acceptedPrefix) OR
                    starts_with(transactionconfirmationdata, @releasedPrefix) AS receipt) sibling
                 CROSS JOIN LATERAL (SELECT blockheight = @height AND status IN ('pending','quarantined')
                    AND ((miner IS DISTINCT FROM @miner AND (@solo OR @finderBonus OR @deferred OR sibling.receipt))
@@ -70,6 +73,7 @@ public class BlockRepository : IBlockRepository
             new { block.PoolId, height = checked((long) block.BlockHeight), block.Created, block.Id, shared, solo,
                 finderBonus, block.Miner, winningProof, deferred = BeamDeferredCredit.IsReceipt(block.TransactionConfirmationData),
                 pendingPrefix = BeamDeferredCredit.Prefix, releasedPrefix = BeamDeferredCredit.ReleasedPrefix,
+                readyPrefix = BeamDeferredCredit.ReadyPrefix, acceptedPrefix = BeamDeferredCredit.AcceptedPrefix,
                 solutionSize = (int) Miningcore.Blockchain.Beam.BeamConstants.SolutionSize }, tx);
 
     public Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
@@ -102,15 +106,33 @@ public class BlockRepository : IBlockRepository
     {
         var mapped = mapper.Map<Entities.Block>(block);
 
-        if(block.Type == BeamConstants.UncertainBlockType && BeamDeferredCredit.IsPending(block.TransactionConfirmationData) &&
+        if(((block.Type == BeamConstants.UncertainBlockType && BeamDeferredCredit.IsPending(block.TransactionConfirmationData)) ||
+            BeamDeferredCredit.IsAccepted(block.TransactionConfirmationData)) &&
             Stratum.ProofHex.IsExact(block.Hash, BeamConstants.SolutionSize + BeamConstants.NonceSize))
         {
             ArgumentNullException.ThrowIfNull(tx);
-            await LockBeamSettlementAsync(con, tx, block.PoolId);
-            if(await con.ExecuteScalarAsync<bool>(new CommandDefinition(
-                $"SELECT EXISTS (SELECT FROM blocks WHERE {SameBeamAttribution} AND (({SamePendingProof}) OR transactionconfirmationdata=@released))",
-                ReceiptParameters(block), tx, cancellationToken: ct)))
+            var start = System.Diagnostics.Stopwatch.GetTimestamp();
+            while(!await con.ExecuteScalarAsync<bool>(new CommandDefinition(
+                "SELECT pg_try_advisory_xact_lock(1111834957, hashtext(@PoolId))", block, tx, cancellationToken: ct)))
+            {
+                if(System.Diagnostics.Stopwatch.GetElapsedTime(start) >= TimeSpan.FromMilliseconds(250))
+                    throw new BeamReceiptBusyException();
+                await Task.Delay(20, ct);
+            }
+            var receipt = ReceiptParameters(block);
+            if(await con.ExecuteScalarAsync<bool>(new CommandDefinition($@"SELECT EXISTS (
+                    SELECT FROM blocks WHERE {SameBeamAttribution} AND (({SamePendingProof})
+                        OR transactionconfirmationdata=@released OR (lower(hash)=lower(@Hash) AND transactionconfirmationdata=@ready)
+                        OR (@accepted AND transactionconfirmationdata=@TransactionConfirmationData)))",
+                receipt, tx, cancellationToken: ct)))
                 return false;
+            // A pre-upgrade height-only record has no binding to the original
+            // assigned weight; after promotion it no longer has the proof either.
+            if(BeamDeferredCredit.IsAccepted(block.TransactionConfirmationData) &&
+                await con.ExecuteScalarAsync<bool>(new CommandDefinition($@"SELECT EXISTS (SELECT FROM blocks
+                    WHERE {SameBeamAttribution} AND transactionconfirmationdata=CAST(blockheight AS text)
+                    AND (lower(hash)=lower(@Hash) OR status='confirmed'))", receipt, tx, cancellationToken: ct)))
+                throw new InvalidDataException("Legacy Beam candidate overlaps an existing record without a weight receipt; reconcile the journal against the block and share ledger before importing");
         }
 
         const string legacyQuery =

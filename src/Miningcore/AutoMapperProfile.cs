@@ -113,8 +113,8 @@ public class AutoMapperProfile : Profile
 
         CreateMap<Block, Api.Responses.Block>()
             .ForMember(dest => dest.TransactionConfirmationData, opt => opt.MapFrom(src =>
-                src.TransactionConfirmationData != null && src.TransactionConfirmationData.StartsWith(Blockchain.Beam.BeamDeferredCredit.ReleasedPrefix)
-                    ? src.BlockHeight.ToString() : src.TransactionConfirmationData))
+                Blockchain.Beam.BeamDeferredCredit.IsReleased(src.TransactionConfirmationData) || Blockchain.Beam.BeamDeferredCredit.IsAccepted(src.TransactionConfirmationData)
+                    ? src.BlockHeight.ToString(System.Globalization.CultureInfo.InvariantCulture) : src.TransactionConfirmationData))
             .ForMember(dest => dest.InfoLink, opt => opt.Ignore())
             .ForMember(dest => dest.DirectRecipientOutputs,
                 opt => opt.MapFrom(src => DeserializeDirectRecipientOutputs(

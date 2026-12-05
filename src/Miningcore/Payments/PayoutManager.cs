@@ -399,10 +399,10 @@ public class PayoutManager : ProcessStatusBackgroundService
                             return await blockRepo.UpdateBlockAsync(con, tx, block);
 
                         if(!block.Effort.HasValue)  // fill block effort if empty
-                            await CalculateBlockEffortAsync(pool, poolConfig, block, handler, ct);
+                            await CalculateBlockEffortAsync(pool, poolConfig, block, handler, ct, con, tx);
 
                         if(!block.MinerEffort.HasValue)  // fill block miner effort if empty
-                            await CalculateMinerEffortAsync(pool, poolConfig, block, handler, ct);
+                            await CalculateMinerEffortAsync(pool, poolConfig, block, handler, ct, con, tx);
 
                         switch(block.Status)
                         {
@@ -593,16 +593,23 @@ public class PayoutManager : ProcessStatusBackgroundService
                         return false;
                     if(credit != null)
                     {
-                        // Allocation and effort readers use independent connections. Commit the
-                        // recovered share and consume its marker together BEFORE their next scan.
-                        // Keep the private block pending for fresh classification; no find or payout yet.
+                        // First pass records a private observation, never an exportable share.
+                        // Recheck claims under the same lock as credit, allocation and pruning.
+                        if(!BeamDeferredCredit.IsReady(persisted.TransactionConfirmationData))
+                        {
+                            persisted.TransactionConfirmationData = BeamDeferredCredit.Ready(persisted.TransactionConfirmationData);
+                            if(!await blockRepo.UpdateBlockAsync(con, tx, persisted))
+                                throw new InvalidOperationException("Could not stage deferred Beam credit");
+                            return false;
+                        }
                         if(!await blockRepo.HasOtherBeamProofCreditAsync(con, tx, persisted))
                             await shareRepo.BatchInsertAsync(con, tx, new[] { credit }, CancellationToken.None);
-                        persisted.TransactionConfirmationData = BeamDeferredCredit.Released(persisted.Hash, persisted.TransactionConfirmationData);
-                        persisted.Effort = persisted.MinerEffort = null;
-                        if(!await blockRepo.UpdateBlockAsync(con, tx, persisted))
-                            throw new InvalidOperationException("Could not consume deferred Beam credit");
-                        return false;
+                        block.TransactionConfirmationData = BeamDeferredCredit.Released(persisted.Hash,
+                            BeamDeferredCredit.PendingMarker(persisted.TransactionConfirmationData));
+                        block.Effort = block.MinerEffort = null;
+                        if(!await action(con, tx))
+                            throw new InvalidOperationException("Could not finalize deferred Beam credit");
+                        return true;
                     }
                 }
             }
@@ -1055,7 +1062,7 @@ public class PayoutManager : ProcessStatusBackgroundService
         return Task.CompletedTask;
     }
 
-    private async Task CalculateBlockEffortAsync(IMiningPool pool, PoolConfig poolConfig, Block block, IPayoutHandler handler, CancellationToken ct)
+    private async Task CalculateBlockEffortAsync(IMiningPool pool, PoolConfig poolConfig, Block block, IPayoutHandler handler, CancellationToken ct, IDbConnection writer, IDbTransaction tx)
     {
         // get share date-range
         var from = DateTime.MinValue;
@@ -1073,14 +1080,16 @@ public class PayoutManager : ProcessStatusBackgroundService
         if(lastBlock != null)
             from = lastBlock.Created;
 
-        block.Effort = await cf.Run(con =>
+        block.Effort = block.BeamWinningProof != null
+            ? await shareRepo.GetEffectiveAccumulatedShareDifficultyBetweenAsync(writer, pool.Config.Id, from, to, ct, tx)
+            : await cf.Run(con =>
             shareRepo.GetEffectiveAccumulatedShareDifficultyBetweenAsync(con, pool.Config.Id, from, to, ct));
 
         if(block.Effort.HasValue)
             block.Effort = handler.AdjustBlockEffort(block.Effort.Value);
     }
 
-    private async Task CalculateMinerEffortAsync(IMiningPool pool, PoolConfig poolConfig, Block block, IPayoutHandler handler, CancellationToken ct)
+    private async Task CalculateMinerEffortAsync(IMiningPool pool, PoolConfig poolConfig, Block block, IPayoutHandler handler, CancellationToken ct, IDbConnection writer, IDbTransaction tx)
     {
         // get share date-range
         var from = DateTime.MinValue;
@@ -1100,7 +1109,9 @@ public class PayoutManager : ProcessStatusBackgroundService
         if(lastBlock != null)
             from = lastBlock.Created;
 
-	block.MinerEffort = await cf.Run(con => shareRepo.GetMinerShareDifficultyBetweenAsync(con, pool.Config.Id, miner, from, to, ct));
+        block.MinerEffort = block.BeamWinningProof != null
+            ? await shareRepo.GetMinerShareDifficultyBetweenAsync(writer, pool.Config.Id, miner, from, to, ct, tx)
+            : await cf.Run(con => shareRepo.GetMinerShareDifficultyBetweenAsync(con, pool.Config.Id, miner, from, to, ct));
 
         if(block.MinerEffort.HasValue)
             block.MinerEffort = handler.AdjustBlockEffort(block.MinerEffort.Value);

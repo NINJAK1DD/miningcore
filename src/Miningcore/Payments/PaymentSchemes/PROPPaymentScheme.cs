@@ -62,7 +62,7 @@ public class PROPPaymentScheme : IPayoutScheme
         var poolConfig = pool.Config;
         var shares = new Dictionary<string, double>();
         var rewards = new Dictionary<string, decimal>();
-        var shareCutOffDate = await CalculateRewardsAsync(pool, payoutHandler, block, blockReward, shares, rewards, ct);
+        var shareCutOffDate = await CalculateRewardsAsync(con, tx, pool, payoutHandler, block, blockReward, shares, rewards, ct);
 
         // update balances
         foreach(var address in rewards.Keys)
@@ -150,7 +150,7 @@ public class PROPPaymentScheme : IPayoutScheme
 
     #endregion // IPayoutScheme
 
-    private async Task<DateTime?> CalculateRewardsAsync(IMiningPool pool, IPayoutHandler payoutHandler, Block block, decimal blockReward,
+    private async Task<DateTime?> CalculateRewardsAsync(IDbConnection con, IDbTransaction tx, IMiningPool pool, IPayoutHandler payoutHandler, Block block, decimal blockReward,
         Dictionary<string, double> shares, Dictionary<string, decimal> rewards, CancellationToken ct)
     {
         var poolConfig = pool.Config;
@@ -167,8 +167,10 @@ public class PROPPaymentScheme : IPayoutScheme
         {
             logger.Info(() => $"Fetching page {currentPage} of shares for pool {poolConfig.Id}, block {block.BlockHeight}");
 
-            var page = await shareReadFaultPolicy.ExecuteAsync(() =>
-                cf.Run(con => shareRepo.ReadSharesBeforeAsync(con, poolConfig.Id, before, inclusive, pageSize, ct)));
+            var page = block.BeamWinningProof != null
+                ? await shareRepo.ReadSharesBeforeAsync(con, poolConfig.Id, before, inclusive, pageSize, ct, tx)
+                : await shareReadFaultPolicy.ExecuteAsync(() =>
+                    cf.Run(reader => shareRepo.ReadSharesBeforeAsync(reader, poolConfig.Id, before, inclusive, pageSize, ct)));
 
             inclusive = false;
             currentPage++;

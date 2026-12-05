@@ -309,7 +309,6 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         lock(workGate)
         {
             explorerTip = confirmedTip; // A subsequent independent observation can establish a rollback.
-            proofHistory.ObserveExplorerTip(confirmedTip);
             foreach(var h in issuedHeights.Keys.Where(h => h <= confirmedTip).ToArray())
             {
                 issuedHeights[h].Retire();
@@ -360,6 +359,10 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             var latestBlockHeight = latestBlock.Height;
             if(responseWalletRpc.Error != null || responseWalletRpc.Response is not {} latest ||
                 latest.Height != latestBlockHeight || !double.IsFinite(latest.Difficulty) || latest.Difficulty <= 0) return;
+            // Stale jobs can be suspended immediately; forgetting a credited puzzle
+            // is irreversible. Ignore delayed wallet replies for a superseded tip.
+            lock(workGate)
+                if(explorerTip == latestBlockHeight) proofHistory.ObserveExplorerTip(latestBlockHeight);
 
             var sampleSize = Math.Min(300UL, latestBlockHeight - 1);
             var sampleBlockNumber = latestBlockHeight - sampleSize;
@@ -398,18 +401,26 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
     }
 
     internal async Task<BeamDaemonSession.Outcome> SubmitCandidateAsync(BeamJob job, Share share, string nonce, string solution,
-        Func<bool> admitWrite = null)
+        Func<bool> admitWrite = null, Func<bool> stillWritable = null)
     {
         var session = job.DaemonSession;
-        var outcome = session == null ? BeamDaemonSession.Outcome.NotSent :
-            await session.SubmitAsync(job.BlockTemplate.JobId, nonce, solution, TimeSpan.FromSeconds(10),
-                admitWrite != null ? workGate : null, admitWrite);
+        var outcome = session == null ? BeamDaemonSession.Outcome.NotSent : admitWrite == null
+            ? await session.SubmitAsync(job.BlockTemplate.JobId, nonce, solution, TimeSpan.FromSeconds(10))
+            : await session.SubmitLateAsync(job.BlockTemplate.JobId, nonce, solution, TimeSpan.FromSeconds(10),
+                workGate, admitWrite, stillWritable, messageBus, share);
         RpcConsumerDiagnostics.Write(logger, LogLevel.Debug, "BeamJobManager.SubmitBlock", stage: outcome switch
         {
             BeamDaemonSession.Outcome.Accepted => RpcConsumerDiagnostics.Stage.Response,
             BeamDaemonSession.Outcome.Rejected => RpcConsumerDiagnostics.Stage.Rejected,
             _ => RpcConsumerDiagnostics.Stage.Unavailable,
         });
+        if(admitWrite != null)
+        {
+            // The immutable private record is the sole accounting owner, even
+            // if the node replies positively. Never publish a second share.
+            if(outcome == BeamDaemonSession.Outcome.Accepted) OnBlockFound();
+            return outcome;
+        }
         if(outcome is BeamDaemonSession.Outcome.NotSent or BeamDaemonSession.Outcome.Rejected)
         {
             // The local proof remains a creditable share. No unacknowledged
@@ -424,6 +435,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         // the nonce range was allocated. A prefix is not a block identifier.
         share.TransactionConfirmationData = share.BlockHeight.ToString(CultureInfo.InvariantCulture);
         share.BlockHash = solution.ToLowerInvariant() + nonce.ToLowerInvariant();
+        share.PreserveCreated = true; // stable ordinary-candidate identity across relay retries
         if(outcome == BeamDaemonSession.Outcome.Unknown)
         {
             share.BlockType = BeamConstants.UncertainBlockType;
@@ -607,11 +619,9 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             short admission = BeamConstants.BeamRpcExpired;
             bool AdmitLateWrite() => CanRaceTip() &&
                 (admission = job.AdmitLateWrite(nonce, solution)) == BeamConstants.BeamRpcShareAccepted;
-            var outcome = await SubmitCandidateAsync(job, share, nonce, solution, candidatesOnly ? AdmitLateWrite : null);
+            var outcome = await SubmitCandidateAsync(job, share, nonce, solution, candidatesOnly ? AdmitLateWrite : null, CanRaceTip);
             if(candidatesOnly && outcome == BeamDaemonSession.Outcome.Unknown)
             {
-                share.BlockOnly = true;
-                share.TransactionConfirmationData = BeamDeferredCredit.Encode(share.Difficulty);
                 return (share, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
             }
             if(candidatesOnly && outcome != BeamDaemonSession.Outcome.Accepted)

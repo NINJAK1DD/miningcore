@@ -255,6 +255,9 @@ public class BeamLoginReadinessTests
     {
         await CheckCapacityIsolation(samples);
         using var f = new Fixture(historyCapacity: 1, suffix:"0001");
+        // Earlier cases exercise socket ordering only; the final case below
+        // replaces this acknowledgment with the real recorder and commit barrier.
+        f.Bus.When(bus => bus.SendMessage(Arg.Any<Share>())).Do(c => c.Arg<Share>().SetPersistenceAdmission(Task.CompletedTask));
         using var deadline = new CancellationTokenSource(Timeout);
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -403,20 +406,21 @@ public class BeamLoginReadinessTests
         try
         {
             var unknown = Wire(replay.Id, 7);
+            await entered.Task.WaitAsync(deadline.Token);
+            Assert.False(unknown.IsCompleted);
+            Assert.False(node.GetStream().DataAvailable);
+            Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+            release.SetResult();
             var pending = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
             Assert.Equal("rolled-back", (string)pending["id"]); // never submitted on the old job
             Assert.Equal(samples[7].Value<string>("solution"), (string)pending["output"]);
             node.Close(); // node read the frame but gave no answer
-            await entered.Task.WaitAsync(deadline.Token);
-            Assert.False(unknown.IsCompleted);
-            Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
-            release.SetResult();
             await unknown.WaitAsync(deadline.Token);
             tx.Received(1).Commit();
             var reply = f.Read<BeamSubmitResponse>();
             Assert.Equal(BeamConstants.BeamRpcExpired, reply.Code);
             Assert.Contains("do not resubmit", reply.Description);
-            f.Bus.Received(1).SendMessage(Arg.Is<Share>(s => s.BlockOnly && s.IsBlockCandidate &&
+            f.Bus.Received(1).SendMessage(Arg.Is<Share>(s => s.BlockHash == (string)pending["output"] + (string)pending["nonce"] && s.BlockOnly && s.IsBlockCandidate &&
                 s.BlockType == BeamConstants.UncertainBlockType && s.TransactionConfirmationData == BeamDeferredCredit.Encode(1)));
             Assert.Equal(0, f.Worker.Stats.ValidShares);
             Assert.Equal(1, f.Worker.Stats.InvalidShares);

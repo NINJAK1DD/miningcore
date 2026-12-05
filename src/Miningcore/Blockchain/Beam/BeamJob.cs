@@ -164,7 +164,7 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         {
             if(result.stratumError == BeamConstants.BeamRpcInvalidShare) return result;
             if(!result.Share.IsBlockCandidate) return (new Share {}, null, BeamConstants.BeamRpcExpired);
-            return result; // Late candidate: reserve only at the serialized socket write boundary.
+            return result; // Reserve in the serialized sender slot before journalling the intent.
         }
         if(result.stratumError != BeamConstants.BeamRpcShareAccepted)
             return result;

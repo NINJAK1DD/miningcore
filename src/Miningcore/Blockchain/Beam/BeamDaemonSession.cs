@@ -100,19 +100,43 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
     private Task WriteAsync(object request, CancellationToken ct) => client.GetStream().WriteAsync(
         Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(request) + "\n"), ct).AsTask();
 
-    internal async Task<Outcome> SubmitAsync(string id, string nonce, string solution, TimeSpan timeout,
-        object workGate = null, Func<bool> admitWrite = null)
+    internal Task<Outcome> SubmitAsync(string id, string nonce, string solution, TimeSpan timeout) =>
+        SubmitCoreAsync(id, nonce, solution, timeout);
+
+    internal Task<Outcome> SubmitLateAsync(string id, string nonce, string solution, TimeSpan timeout,
+        object workGate, Func<bool> admitWrite, Func<bool> stillWritable, Messaging.IMessageBus bus, Share share) =>
+        SubmitCoreAsync(id, nonce, solution, timeout, workGate, admitWrite,
+            () => BeamDeferredCredit.PersistIntentAsync(bus, share, nonce, solution), stillWritable);
+
+    private async Task<Outcome> SubmitCoreAsync(string id, string nonce, string solution, TimeSpan timeout,
+        object workGate = null, Func<bool> admitWrite = null, Func<Task> prepare = null, Func<bool> stillWritable = null)
     {
         using var limit = new CancellationTokenSource(timeout);
         try { await sender.WaitAsync(limit.Token); }
         catch(OperationCanceledException) { return Outcome.NotSent; }
         var writeAttempted = false;
+        var preparing = false;
         try
         {
             var reply = new TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously);
             // Upstream compares the prefix as text. Preserve its casing without
             // changing any of the eight nonce bytes validated by BeamHash.
             ValueTask write;
+            if(prepare != null)
+            {
+                lock(workGate ?? gate)
+                lock(gate)
+                {
+                    if(closed || Login == null || limit.IsCancellationRequested ||
+                       !nonce.StartsWith(Login.Nonceprefix ?? "", StringComparison.OrdinalIgnoreCase) ||
+                       admitWrite?.Invoke() != true) return Outcome.NotSent;
+                }
+                // Keep the sender slot, never a monitor, across durable intent
+                // admission. No byte can reach the node before this completes.
+                preparing = true;
+                await prepare();
+                preparing = false;
+            }
             // Same order as job publication. Never hold either lock while waiting for the peer.
             lock(workGate ?? gate)
             lock(gate)
@@ -123,7 +147,7 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
                 var data = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new BeamSubmitRequest {
                     Id = id, Nonce = prefix + nonce[prefix.Length..], Output = solution }) + "\n");
                 var stream = client.GetStream();
-                if(admitWrite != null && !admitWrite()) return Outcome.NotSent;
+                if(prepare != null && stillWritable?.Invoke() != true) return Outcome.NotSent;
                 pending = reply;
                 pendingId = id;
                 writeAttempted = true; // even a failed write may have sent a partial frame
@@ -132,7 +156,7 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
             await write;
             return await reply.Task.WaitAsync(limit.Token);
         }
-        catch(Exception ex) when(ex is IOException or SocketException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
+        catch(Exception ex) when(!preparing && ex is (IOException or SocketException or ObjectDisposedException or InvalidOperationException or OperationCanceledException))
         {
             // A late reply for this job id must never acknowledge a later candidate.
             Dispose();

@@ -43,14 +43,28 @@ can deliver its next job without disconnecting miners. While waiting on that sam
 connection, a competing network proof can still be submitted; a rejected late
 candidate earns no ordinary share credit. If the node read the late proof but
 its reply was lost, the miner receives an expired response: **do not resubmit**.
-Only private block evidence is recorded. After mature wallet and explorer
-confirmation of the exact winning proof, settlement first restores the miner's
-original share weight once, then rechecks the block on a later payout pass.
+Before sending any late solution, the pool commits its private proof and
+attribution to PostgreSQL or force-flushes the recovery journal. This is an
+intent, not proof the node received the frame. Never resend it after a crash.
+Even a positive late reply does not export a statistical share immediately.
+Mature wallet/explorer agreement stages only a private observation. A later
+pass checks ownership again and commits the restored share, reward and cleanup
+in one transaction; an intervening dispute exports no weight or finder bonus.
 That recovered row has miner and source attribution, not an inferred worker or
 IP address. Missing evidence leaves it pending; a mismatch releases no credit.
 The retention reply waits for a database commit or a force-flushed recovery
 journal. A PUB relay cannot acknowledge durable receiver storage, so a relay
 sender does not submit candidates for already retired work. Current jobs are unaffected.
+
+Ordinary node-accepted candidates record the statistical share and its
+proof receipt together. Exact recovery replays are no-ops before and after
+payout. If a financial writer holds the pool lock beyond a short retry window,
+the recorder journals the batch rather than stalling the share queue. Preserve
+the journal and import it using the documented recovery procedure; check for
+outstanding evidence before resuming payments.
+An overlapping pre-upgrade height-only record cannot prove the original weight.
+Import stops rather than guessing: retain the journal and reconcile the original
+block, shares and any recorded payment before retrying.
 
 Automatic restoration needs the pool's payment processor. With payments disabled,
 the private record remains pending even at maturity and is not included in share
@@ -80,7 +94,7 @@ the pool does not re-advertise an identical previously credited puzzle inside
 its protected replay window. Overflow proof digests stay in memory
 only while their height is active. The replay archive holds at most 1,048,576
 distinct 32-byte retired puzzle IDs. At 80% check explorer progress and template
-churn. Only the independently observed explorer tip ages out IDs, more than
+churn. Only an explorer tip corroborated by the wallet header ages out IDs, more than
 1,440 blocks past their latest credited height. If the protected window itself
 fills, the pool raises an administrator alert once per suspension. New rounds
 needing extra space wait until eligible entries age out; no
@@ -134,6 +148,10 @@ after credit and settlement, and implement `CollapsePendingBeamReplaysAsync`
 for identical unspent pending records created by earlier writers.
 Implement `IShareRepository.DeleteSettledBeamSoloSharesAsync` in the same transaction:
 preserve future shares and evidence at earlier pending or quarantined claimant heights.
+The share-page and effort reads (`ReadSharesBeforeAsync`,
+`GetEffectiveAccumulatedShareDifficultyBetweenAsync` and
+`GetMinerShareDifficultyBetweenAsync`) must honor their optional transaction:
+Beam settlement needs to see its own restored share before committing it.
 Check settled heights for all schemes, unresolved conflicting recipients for SOLO,
 and pending/quarantined predecessors or later confirmed rounds for shared allocation.
 Custom Beam subclasses calling `BeamSubscribeStratumApiSocketClient(ct, endpoint, request)`

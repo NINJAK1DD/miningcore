@@ -159,6 +159,14 @@ public class BeamMiningOnlyStartupTests
         await Poll("""{"height":1000}""");
         await replacement.GetStream().WriteAsync(Encoding.UTF8.GetBytes(frames.Split('\n')[1] + "\n"), ct);
         Assert.Equal(1001UL, (ulong)(await work.Reader.ReadAsync(ct))[1]);
+        var archive = retired.ProofHistory;
+        var puzzle = BeamProofHistory.Input(2,"ab");
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted,archive.Check(archive.Observe(1001,puzzle),puzzle,"proof",true));
+        archive.Observe(1009,BeamProofHistory.Input(2,"cd"));
+        Volatile.Write(ref failHeight,10000);
+        await Poll("""{"height":10000}""");
+        await Poll("""{"height":1001}""");
+        Assert.Throws<RetiredBeamPuzzleException>(() => archive.Observe(1001,puzzle));
         Assert.Contains("validate_address", calls);
         Assert.Contains("get_version", calls);
         Assert.All(calls, method => Assert.Contains(method, new[] {"validate_address", "get_version", "block_details"}));
