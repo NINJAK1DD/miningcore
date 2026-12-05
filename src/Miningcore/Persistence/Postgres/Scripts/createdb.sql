@@ -54,6 +54,9 @@ CREATE TABLE IF NOT EXISTS beam_proof_claims (
     PRIMARY KEY(poolid,proofkey,claimkey)
 );
 CREATE INDEX IF NOT EXISTS idx_beam_outcome_conflicts ON beam_proof_claims(poolid) WHERE outcomes=3;
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS blockid bigint;
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS resolution smallint CHECK(resolution IN (1,2) AND outcomes=3);
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS resolutionaudit jsonb;
 REVOKE ALL ON beam_proof_claims FROM PUBLIC;
 CREATE INDEX IDX_SHARES_POOL_CREATED ON shares(poolid, created);
 CREATE INDEX IDX_SHARES_POOL_MINER_DIFFICULTY on shares(poolid, miner, difficulty);

@@ -56,9 +56,11 @@ On a restored copy, inventory each affected height for the configured pool:
 ```sql
 SELECT b.id, b.blockheight, b.status, count(*) AS untagged
 FROM blocks b JOIN shares s ON s.poolid=b.poolid AND s.blockheight=b.blockheight AND s.miner=b.miner
-WHERE b.poolid=:'beam_pool' AND b.status IN ('pending','quarantined') AND s.beamproof IS NULL
-  AND (b.transactionconfirmationdata=b.blockheight::text
-       OR b.transactionconfirmationdata ~ '^[0-9a-fA-F]{64}$')
+WHERE b.poolid=:'beam_pool' AND s.beamproof IS NULL AND
+  ((b.status IN ('pending','quarantined') AND (b.transactionconfirmationdata=b.blockheight::text
+       OR b.transactionconfirmationdata ~ '^[0-9a-fA-F]{64}$')) OR
+   (b.status='confirmed' AND starts_with(b.transactionconfirmationdata,'beam-released-v1:')
+       AND s.created=b.created AND s.networkdifficulty=b.networkdifficulty AND s.source IS NOT DISTINCT FROM b.source))
 GROUP BY b.id,b.blockheight,b.status ORDER BY b.blockheight,b.id;
 ```
 
@@ -69,7 +71,10 @@ matching difficulty alone does not identify a statistical row. Preserve
 ambiguous evidence and leave the affected pool disabled; do not bulk-delete
 shares, mint replacement credit, or invent proof keys to clear this gate.
 Historical settled blocks or shares from other miners at that height do not
-by themselves prevent startup. Recovery is deliberately stricter: if RC.3
+by themselves prevent startup. An earlier development build could leave a confirmed
+released receipt beside untagged restored credit. The migration stops before committing,
+and startup and overlapping replay refuse it, rather than issuing a second share.
+Recovery is deliberately stricter: if RC.3
 orphaned a matching record and cleared its proof hash, an empty share ledger
 does not prove the weight was never paid. Keep the overlapping journal for
 reconciliation. The lookup uses the existing pool/miner index; no extra
@@ -114,12 +119,55 @@ delete the claim, or use the lost-reply override to choose between the notes.
 An operator can check the count without printing finder data:
 
 ```sql
-SELECT poolid, count(*) FROM beam_proof_claims WHERE outcomes=3 GROUP BY poolid;
+SELECT poolid, count(*) FROM beam_proof_claims WHERE outcomes=3 AND resolution IS NULL GROUP BY poolid;
+SELECT relname,n_live_tup AS estimated_rows,pg_size_pretty(pg_total_relation_size(relid)) AS storage
+FROM pg_stat_user_tables WHERE schemaname='public' AND relname IN ('beam_proof_claims','beam_receipt_windows');
 ```
 
 Keep the evidence for manual reconciliation; the importer never reverses
 posted balances. Proof claims and per-height revision windows are durable
 records, not a cache: monitor their storage and do not prune them by age.
+
+The hold also refuses **new wallet batches** for that pool on every host.
+It cannot recall a batch admitted before the conflict. Stop all origins,
+importers, exporters and payout writers. Preserve backups, both original
+node responses, wallet and explorer records, the exact receipt and wallet batch history.
+Reconcile any outstanding sends and posted balances independently; never replay a send.
+If proof, recipient, or money movement remains uncertain, leave the hold in place.
+
+For a single verified claim on the standard public schema, use the packaged
+`scripts/ops/resolve-beam-outcome.sql` as a database administrator, first on a restored
+copy. Retain the reviewed evidence manifest and its SHA-256 in a private case file.
+Use `psql -X -v ON_ERROR_STOP=1` on the intended database with the following transaction.
+Replace every placeholder, including the script's absolute path. Review the dry run;
+only after independent approval repeat the transaction with `COMMIT` instead of `ROLLBACK`.
+
+```sql
+BEGIN;
+SET LOCAL search_path=pg_catalog;
+SET LOCAL beam_case.database='EXPECTED_DATABASE';
+SET LOCAL beam_case.pool='POOL_ID';
+SET LOCAL beam_case.proof='EXACT_PROOF_KEY';
+SET LOCAL beam_case.claim='EXACT_CLAIM_KEY';
+SET LOCAL beam_case.block_id='BLOCK_ID';
+SET LOCAL beam_case.case_id='CASE_UUID';
+SET LOCAL beam_case.evidence_sha256='LOWERCASE_SHA256';
+SET LOCAL beam_case.decision='accepted-or-rejected';
+SET LOCAL beam_case.ledger_review='all origins, balances and wallet batches reconciled';
+\i /absolute/path/scripts/ops/resolve-beam-outcome.sql
+SELECT outcomes,resolution,resolutionaudit FROM public.beam_proof_claims
+WHERE poolid=current_setting('beam_case.pool') AND proofkey=current_setting('beam_case.proof')
+  AND claimkey=current_setting('beam_case.claim');
+ROLLBACK;
+```
+
+Use exactly `accepted` or `rejected`. The command retains both original outcomes,
+does not pay, reverse balances or alter confirmed blocks, and only releases an
+exact, materialized claim. An accepted unsettled claim must pass normal maturity
+checks again. A rejection orphans the unsettled block. Missing/ambiguous block
+identity, competing claims and outstanding wallet batches require further
+investigation, not a broader UPDATE. Verify the decision, remaining holds and
+wallet state before restarting writers.
 
 Use [the recovery importer](#inspect-and-import-a-recovery-journal) first for
 intact journals; successful receipt import clears the matching hold in the

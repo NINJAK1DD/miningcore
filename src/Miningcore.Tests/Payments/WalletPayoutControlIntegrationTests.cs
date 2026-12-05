@@ -8,6 +8,7 @@ using Autofac;
 using AutoMapper;
 using Dapper;
 using Miningcore.Blockchain.Bitcoin;
+using Miningcore.Blockchain.Beam;
 using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.JsonRpc;
@@ -82,6 +83,63 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         Assert.DoesNotContain("private-recipient", Newtonsoft.Json.JsonConvert.SerializeObject(active));
         await lease.CompleteWalletPayoutAsync(CancellationToken.None);
         Assert.Equal(0, (await controller.GetWalletPayoutControl(CancellationToken.None)).Value.OutstandingBatches);
+        await CheckBeamWalletHoldAsync(db,lease);
+    }
+
+    private static async Task CheckBeamWalletHoldAsync(Database db, PostgresPayoutManagerLease lease)
+    {
+        var mapper=AutoMapperFactory.CreateMapper();
+        var blocks=new BlockRepository(mapper);
+        var balances=new BalanceRepository(mapper);
+        var config=new PoolConfig {Id="beam-wallet",Template=new BeamCoinTemplate(),
+            PaymentProcessing=new PoolPaymentProcessingConfig {MinimumPayment=1}};
+        var pool=Substitute.For<IMiningPool>();
+        pool.Config.Returns(config);
+        var handler=Substitute.For<IPayoutHandler>();
+        var hash=new string('a',BeamConstants.NonceSize+BeamConstants.SolutionSize);
+        var claim=new Block {PoolId=config.Id,Miner="finder",Created=DateTime.UtcNow,BlockHeight=12,
+            NetworkDifficulty=2,Hash=hash,Type=BeamConstants.UncertainBlockType,Status=BlockStatus.Pending,
+            TransactionConfirmationData=BeamDeferredCredit.Accepted(hash,1)};
+        await db.Factory.RunTx((c,t)=>blocks.InsertAsync(c,t,claim));
+        await db.Factory.RunTx((c,t)=>blocks.RecordBeamOutcomeAsync(c,t,claim,"receipt",true));
+        await db.Admin.ExecuteAsync("UPDATE blocks SET status='confirmed' WHERE poolid=@Id",config);
+        await db.Factory.RunTx((c,t)=>balances.AddAmountAsync(c,t,config.Id,"finder",3m,"settled"));
+        using var services=new ContainerBuilder().Build();
+        var manager=new PayoutManager(services,db.Factory,blocks,new ShareRepository(mapper),balances,
+            new ClusterConfig {PaymentProcessing=new ClusterPaymentProcessingConfig()},new MessageBus(),lease,new ProcessStatus());
+        Task Pay() => manager.PayoutPoolBalancesAsync(pool,config,handler,default);
+        await using(var intake=await db.Admin.BeginTransactionAsync())
+        {
+            await blocks.RecordBeamOutcomeAsync(db.Admin,intake,claim,"receipt",false);
+            await Pay().WaitAsync(TimeSpan.FromSeconds(5)); // uncommitted import owns admission fence
+            await intake.CommitAsync();
+        }
+        await Pay(); // remote writer now sees the durable hold
+        await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
+        Assert.Equal(3m,await balances.GetBalanceAsync(db.Admin,config.Id,"finder"));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@Id",config));
+        var resolve=await File.ReadAllTextAsync(PostgresTestScripts.OperatorPathFor("resolve-beam-outcome.sql"));
+        foreach(var commit in new[]{false,true})
+        {
+            await using var tx=await db.Admin.BeginTransactionAsync();
+            await db.Admin.ExecuteAsync(@"SET LOCAL search_path TO pg_catalog;
+                SELECT set_config('beam_case.database',current_database(),true),
+                    set_config('beam_case.pool',poolid,true),set_config('beam_case.proof',proofkey,true),
+                    set_config('beam_case.claim',claimkey,true),set_config('beam_case.block_id',blockid::text,true),
+                    set_config('beam_case.evidence_sha256',repeat('a',64),true),set_config('beam_case.decision','accepted',true),
+                    set_config('beam_case.ledger_review','all origins, balances and wallet batches reconciled',true),
+                    set_config('beam_case.case_id',gen_random_uuid()::text,true)
+                FROM public.beam_proof_claims WHERE poolid=@Id",config,tx);
+            await db.Admin.ExecuteAsync(resolve,transaction:tx);
+            if(commit) await tx.CommitAsync(); else await tx.RollbackAsync();
+            Assert.Equal(!commit,await blocks.HasBeamOutcomeConflictAsync(db.Admin,null,config.Id));
+        }
+        Assert.True(await db.Admin.ExecuteScalarAsync<bool>(@"SELECT outcomes=3 AND resolution=1 AND resolutionaudit->>'decision'='accepted'
+            FROM beam_proof_claims WHERE poolid=@Id",config));
+        Assert.Null(await db.Factory.RunTx((c,t)=>blocks.GetBeamSettlementBlockerAsync(c,t,
+            new Block {PoolId=config.Id,BlockHeight=13,Created=DateTime.UtcNow,Miner="next"},false,true,false,null)));
+        await Pay();
+        await handler.ReceivedWithAnyArgs(1).PayoutAsync(default,default,default);
     }
 
     [WalletControlFact]

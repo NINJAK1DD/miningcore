@@ -3,6 +3,7 @@ using System.Data;
 using Dapper;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Postgres;
+using Miningcore.Persistence.Postgres.Repositories;
 using NLog;
 using Npgsql;
 
@@ -54,9 +55,23 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
             var token = Guid.NewGuid();
             try
             {
+                // The lock, fresh READ COMMITTED snapshot and durable batch admission
+                // share one transaction. Never hold an intake lock across a wallet RPC.
+                using var tx = batch.CheckBeamOutcomes ? connection.BeginTransaction(IsolationLevel.ReadCommitted) : null;
+                if(tx != null && (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
+                    "SELECT pg_try_advisory_xact_lock_shared(@ns,hashtext(@PoolId))",new { ns=BlockRepository.BeamWalletFence,batch.PoolId },tx,cancellationToken:ct)) ||
+                    await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.BeamConflictSql,
+                        new { batch.PoolId },tx,cancellationToken:ct))))
+                {
+                    tx.Rollback();
+                    CompleteFinancialOperation();
+                    logger.Warn("Beam wallet batch not admitted: intake is busy or conflicting outcomes require reconciliation");
+                    return false;
+                }
                 var admitted = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
                     "SELECT miningcore_payout_control.begin_batch(@token, @ownerId, @generation, @PoolId, @Digest)",
-                    new { token, ownerId, generation, batch.PoolId, batch.Digest }, commandTimeout: 5, cancellationToken: ct));
+                    new { token, ownerId, generation, batch.PoolId, batch.Digest }, tx, commandTimeout: 5, cancellationToken: ct));
+                tx?.Commit();
                 if(!admitted)
                 {
                     CompleteFinancialOperation();

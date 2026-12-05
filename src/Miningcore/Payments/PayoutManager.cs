@@ -606,6 +606,13 @@ public class PayoutManager : ProcessStatusBackgroundService
                         block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
                         return await blockRepo.UpdateBlockAsync(con, tx, persisted);
                     }
+                    if(beamHold?.Reason == "node-rejected")
+                    {
+                        persisted.Status = BlockStatus.Orphaned;
+                        persisted.Reward = 0;
+                        block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
+                        return await blockRepo.UpdateBlockAsync(con, tx, persisted);
+                    }
                     if(beamHold != null)
                         return false;
                     if(credit != null)
@@ -948,7 +955,8 @@ public class PayoutManager : ProcessStatusBackgroundService
             // Admission is serialized with the database stop. A successful durable
             // admission permits this entire handler batch, including later requests.
             // Pause cannot recall it; the outstanding batch blocks resume until resolved.
-            if(!await payoutLease.TryBeginWalletPayoutAsync(ct, WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum)))
+            var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes = config.Template is BeamCoinTemplate };
+            if(!await payoutLease.TryBeginWalletPayoutAsync(ct, batch))
                 return;
 
             try

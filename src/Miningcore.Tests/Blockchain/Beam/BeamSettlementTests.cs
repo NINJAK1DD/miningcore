@@ -339,6 +339,48 @@ public class BeamSettlementTests
         Task<int> CountShares() => db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares");
         Task<decimal> Balance(Block b) => balances.GetBalanceAsync(db.Observer,b.PoolId,b.Miner);
 
+        config.Id="beam-rejection-between-passes";
+        var stagingDir=Directory.CreateTempSubdirectory("beam-staged-negative-");
+        try
+        {
+            var cfg=new ClusterConfig { Pools=[config], PaymentProcessing=new ClusterPaymentProcessingConfig(),
+                ShareRecoveryFile=Path.Combine(stagingDir.FullName,"shares.txt"),
+                ShareRecoveryStateDirectory=Path.Combine(stagingDir.FullName,"state") };
+            var observationBus=new MessageBus();
+            int found=0;
+            using var observer=observationBus.Listen<BlockFoundNotification>().Subscribe(_=>found++);
+            using var recovery=new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),
+                shares,blocks,cfg,observationBus);
+            var receipt=new Miningcore.Blockchain.Share {PoolId=config.Id,Miner="finder",IpAddress="",Created=start,
+                BlockHeight=250,IsBlockCandidate=true,BlockOnly=true,Difficulty=2,NetworkDifficulty=4,
+                BlockHash=new string('a',BeamConstants.NonceSize+BeamConstants.SolutionSize),
+                BlockType=BeamConstants.UncertainBlockType,TransactionConfirmationData=BeamDeferredCredit.Encode(2)};
+            await recovery.PersistSharesAsync([receipt]);
+            var pending=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id));
+            Assert.True(await Classify(pending,true));
+            await Settle(pending);
+            var ready=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id));
+            Assert.StartsWith(BeamDeferredCredit.ReadyPrefix,ready.TransactionConfirmationData);
+            Assert.True(await Classify(ready,true));
+            var negative=receipt.SnapshotForBeamReceipt();
+            negative.BeamJournalOutcome=false;
+            await File.WriteAllTextAsync(cfg.ShareRecoveryFile,Newtonsoft.Json.JsonConvert.SerializeObject(negative)+Environment.NewLine);
+            await recovery.RecoverSharesAsync(cfg.ShareRecoveryFile);
+            Assert.Equal("orphaned",await db.Observer.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@Id",config));
+            var restarted=new PayoutManager(services,db.Factory,blocks,shares,balances,cfg,observationBus,lease,new ProcessStatus());
+            Task Retry() => restarted.RunBlockUpdateTransactionAsync(config,ready,
+                (c,t)=>restarted.ApplyConfirmedBlockAsync(c,t,pool,ready,handler,scheme,ct));
+            await Retry();
+            // Even a ready row left by an older writer cannot bypass the durable outcome.
+            await db.Observer.ExecuteAsync("UPDATE blocks SET status='pending' WHERE poolid=@Id",config);
+            await Retry();
+            Assert.Equal("orphaned",await db.Observer.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@Id",config));
+            Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id",config));
+            Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id",config));
+            Assert.Equal(0,found);
+        }
+        finally { stagingDir.Delete(true); }
+
         foreach(var sent in new[]{true,false})
         {
             config.Id="late-negative-"+sent;
@@ -1009,6 +1051,12 @@ public class BeamSettlementTests
         Assert.False(await blocks.HasAmbiguousLegacyBeamWeightAsync(db.Observer,config.Id));
         await db.Observer.ExecuteAsync("UPDATE blocks SET status='confirmed' WHERE poolid=@Id",config);
         await AddShare(oldCandidate);
+        Assert.False(await blocks.HasAmbiguousLegacyBeamWeightAsync(db.Observer,config.Id));
+        await db.Observer.ExecuteAsync("UPDATE blocks SET transactionconfirmationdata=@released WHERE id=@Id",
+            new {oldCandidate.Id,released=BeamDeferredCredit.Released(oldCandidate.Hash,BeamDeferredCredit.Encode(1))});
+        Assert.True(await blocks.HasAmbiguousLegacyBeamWeightAsync(db.Observer,config.Id));
+        await db.Observer.ExecuteAsync("UPDATE shares SET beamproof='independently-reconciled' WHERE poolid=@Id AND miner=@Miner",
+            new {config.Id,oldCandidate.Miner});
         Assert.False(await blocks.HasAmbiguousLegacyBeamWeightAsync(db.Observer,config.Id));
 
         config.Id="beam-solo-late-lower-height";

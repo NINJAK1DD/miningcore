@@ -4,6 +4,9 @@ using System.Threading.Tasks;
 using AutoMapper;
 using Dapper;
 using Miningcore.Persistence.Postgres.Repositories;
+using Miningcore.Configuration;
+using Miningcore.Mining;
+using Miningcore.Persistence.Postgres;
 using Npgsql;
 using Miningcore.Tests.Util.Postgres;
 using Xunit;
@@ -79,8 +82,22 @@ public class SharePartitionIntegrationTests
             var beamMigration=(await System.IO.File.ReadAllTextAsync(PostgresTestScripts.PathFor("add_beam_receipts.sql")))
                 .Replace("\\set ON_ERROR_STOP on",string.Empty,StringComparison.Ordinal);
             await connection.ExecuteAsync("CREATE INDEX idx_shares_beam_legacy_finder ON shares(poolid,blockheight,miner) WHERE beamproof IS NULL");
+            await connection.ExecuteAsync(@"CREATE TABLE blocks(poolid text,blockheight bigint,miner text,created timestamptz,
+                    source text,networkdifficulty double precision,status text,transactionconfirmationdata text);
+                CREATE TABLE shares_old PARTITION OF shares FOR VALUES IN ('old-beam');
+                INSERT INTO shares(poolid,blockheight,miner,ipaddress,difficulty,networkdifficulty,created)
+                    VALUES('old-beam',10,'finder','',1,2,now());
+                INSERT INTO blocks SELECT poolid,blockheight,miner,created,source,networkdifficulty,'confirmed','beam-released-v1:old'
+                    FROM shares WHERE poolid='old-beam'");
+            var stopped=await Assert.ThrowsAsync<PostgresException>(()=>connection.ExecuteAsync(beamMigration));
+            Assert.Equal("55000",stopped.SqlState);
+            await connection.ExecuteAsync("ROLLBACK");
+            Assert.True(await connection.ExecuteScalarAsync<bool>("SELECT to_regclass('beam_receipt_gate') IS NULL"));
+            // Simulate reconciliation from independent evidence, not an automatic backfill.
+            await connection.ExecuteAsync("UPDATE shares SET beamproof='verified-fixture' WHERE poolid='old-beam'");
             await connection.ExecuteAsync(beamMigration);
             Assert.True(await connection.ExecuteScalarAsync<bool>("SELECT to_regclass('idx_shares_beam_legacy_finder') IS NULL"));
+            await connection.ExecuteAsync("DROP TABLE shares_old");
             await connection.ExecuteAsync("RESET ROLE");
             await connection.ExecuteAsync(script);
             Assert.Equal(1, await connection.ExecuteScalarAsync<int>(@"
@@ -98,6 +115,16 @@ public class SharePartitionIntegrationTests
             Assert.True(await connection.ExecuteScalarAsync<bool>(@"SELECT indisvalid AND indisready FROM pg_index
                 WHERE indexrelid='idx_shares_beamproof'::regclass"));
             Assert.True(await connection.ExecuteScalarAsync<bool>("SELECT to_regclass('idx_shares_beam_legacy_finder') IS NULL"));
+            var mixed=new ClusterConfig {Persistence=new PersistenceConfig {Postgres=new PostgresConfig()},
+                ShareRelay=new ShareRelayConfig {PersistBeamCandidates=true},
+                Pools=[new PoolConfig {Id="beam",Enabled=true,Template=new BeamCoinTemplate()},
+                    new PoolConfig {Id="remote-only",Enabled=true,Template=new BitcoinTemplate()}]};
+            var factory=new PgConnectionFactory(new NpgsqlConnectionStringBuilder(connectionString) {SearchPath=schema+",public"}.ConnectionString);
+            await Program.EnsureSharePartitionsAsync(false,mixed,factory,repository,default);
+            await connection.ExecuteAsync("ALTER TABLE shares DETACH PARTITION shares_beam");
+            var missing=await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureSharePartitionsAsync(false,mixed,factory,repository,default));
+            Assert.Contains("\"beam\"",missing.Message);
+            Assert.DoesNotContain("remote-only",missing.Message);
         }
         finally
         {

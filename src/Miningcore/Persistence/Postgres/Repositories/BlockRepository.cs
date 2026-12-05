@@ -44,9 +44,13 @@ public class BlockRepository : IBlockRepository
 
     private const string LegacyWeightOverlap = @"SELECT EXISTS(SELECT FROM blocks b WHERE b.poolid=@poolId
             AND (CAST(@height AS bigint) IS NULL OR b.blockheight=@height)
-            AND (b.transactionconfirmationdata=b.blockheight::text OR b.transactionconfirmationdata ~ '^[0-9a-fA-F]{64}$')
-            AND b.status IN ('pending','quarantined') AND EXISTS(SELECT FROM shares s WHERE s.poolid=b.poolid
-                AND s.blockheight=b.blockheight AND s.miner=b.miner AND s.beamproof IS NULL))";
+            AND (((b.transactionconfirmationdata=b.blockheight::text OR b.transactionconfirmationdata ~ '^[0-9a-fA-F]{64}$')
+                AND b.status IN ('pending','quarantined')) OR
+                 (b.status='confirmed' AND starts_with(b.transactionconfirmationdata,'beam-released-v1:')))
+            AND EXISTS(SELECT FROM shares s WHERE s.poolid=b.poolid
+                AND s.blockheight=b.blockheight AND s.miner=b.miner AND s.beamproof IS NULL
+                AND (b.status<>'confirmed' OR (s.created=b.created AND s.source IS NOT DISTINCT FROM b.source
+                    AND s.networkdifficulty=b.networkdifficulty))))";
 
     public Task<bool> HasAmbiguousLegacyBeamWeightAsync(IDbConnection con, string poolId) =>
         con.ExecuteScalarAsync<bool>(LegacyWeightOverlap,new {poolId,height=(long?)null});
@@ -167,16 +171,19 @@ public class BlockRepository : IBlockRepository
             AND observed IS NOT NULL AND claimkey=@key AND EXISTS(SELECT FROM shares WHERE poolid=@PoolId AND beamproof=@proof)",
             new {claim.PoolId,claim.Miner,receipt,key=ClaimKey(claim),proof=BeamDeferredCredit.ProofKey(claim.BlockHeight,claim.Hash)},tx);
 
+    internal const string BeamConflictSql = "SELECT EXISTS(SELECT FROM beam_proof_claims WHERE poolid=@poolId AND outcomes=3 AND resolution IS NULL)";
+    internal const int BeamWalletFence = 1111834959;
     public Task<bool> HasBeamOutcomeConflictAsync(IDbConnection con, IDbTransaction tx,string poolId) =>
-        con.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM beam_proof_claims WHERE poolid=@poolId AND outcomes=3)",new {poolId},tx);
+        con.ExecuteScalarAsync<bool>(BeamConflictSql,new {poolId},tx);
 
     // If the inbox is still the sole recovery owner, retain it and its node result.
     public Task ReleaseMaterializedBeamReservationAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt) =>
         con.ExecuteAsync($@"DELETE FROM beam_journal_receipts WHERE poolid=@PoolId AND receipt=@receipt
             AND EXISTS(SELECT FROM blocks WHERE {SameBeamAttribution} AND lower(hash)=lower(@Hash)
-                AND transactionconfirmationdata=@TransactionConfirmationData)",
+                AND (transactionconfirmationdata=@TransactionConfirmationData OR transactionconfirmationdata=@ready))",
             new {claim.PoolId,Height=checked((long)claim.BlockHeight),claim.Miner,claim.Source,claim.Created,
-                claim.NetworkDifficulty,claim.Hash,claim.TransactionConfirmationData,receipt},tx);
+                claim.NetworkDifficulty,claim.Hash,claim.TransactionConfirmationData,receipt,
+                ready=BeamDeferredCredit.IsPending(claim.TransactionConfirmationData) ? BeamDeferredCredit.Ready(claim.TransactionConfirmationData) : null},tx);
 
     public async Task<bool> RecordBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt, bool accepted)
     {
@@ -199,27 +206,40 @@ public class BlockRepository : IBlockRepository
             VALUES(@PoolId,@proof,@key,(@bit | coalesce((SELECT CASE accepted WHEN true THEN 1 WHEN false THEN 2 ELSE 0 END
                 FROM beam_journal_receipts WHERE poolid=@PoolId AND receipt=@receipt),0))::smallint)
             ON CONFLICT(poolid,proofkey,claimkey) DO UPDATE SET outcomes=beam_proof_claims.outcomes | excluded.outcomes
-            RETURNING outcomes",new {claim.PoolId,proof=BeamDeferredCredit.ProofKey(claim.BlockHeight,claim.Hash),
+            RETURNING coalesce(resolution,outcomes)",new {claim.PoolId,proof=BeamDeferredCredit.ProofKey(claim.BlockHeight,claim.Hash),
                 key=ClaimKey(claim),bit=accepted ? 1 : 2,receipt},tx);
         if(mask==3)
         {
+            await con.ExecuteAsync("SELECT pg_advisory_xact_lock(@ns,hashtext(@PoolId))",new {ns=BeamWalletFence,claim.PoolId},tx);
             await AdvanceBeamRevisionAsync(con,tx,claim.PoolId,null);
+            // Older versions did not retain the block id. Bind only one exact
+            // receipt match, including its commitment if the public hash changed.
+            await con.ExecuteAsync($@"UPDATE beam_proof_claims SET blockid=(SELECT min(id) FROM blocks
+                WHERE {SameBeamAttribution} AND ((lower(hash)=lower(@Hash) AND
+                    transactionconfirmationdata IN (@TransactionConfirmationData,@ready)) OR
+                    transactionconfirmationdata=@released OR (@accepted AND transactionconfirmationdata=@TransactionConfirmationData))
+                HAVING count(*)=1)
+                WHERE poolid=@PoolId AND proofkey=@proof AND claimkey=@claim AND blockid IS NULL", ReceiptParameters(claim),tx);
             await con.ExecuteAsync($@"UPDATE blocks SET status='quarantined',type='beam-submission-uncertain',reward=0
                 WHERE {SameBeamAttribution} AND lower(hash)=lower(@Hash)
-                AND transactionconfirmationdata=@TransactionConfirmationData AND status<>'confirmed'",ReceiptParameters(claim),tx);
+                AND (transactionconfirmationdata=@TransactionConfirmationData OR transactionconfirmationdata=@ready)
+                AND status<>'confirmed'",ReceiptParameters(claim),tx);
             return false; // Commit the hold. Throwing here would roll it back.
         }
         var disputed = await IsBeamProofDisputedAsync(con,tx,claim);
         await ReleaseMaterializedBeamReservationAsync(con,tx,claim,receipt);
-        if(accepted && (disputed || BeamDeferredCredit.IsPending(claim.TransactionConfirmationData))) return false;
-        var transition = accepted ? "type=NULL" : "status='orphaned', reward=0";
-        return await con.ExecuteAsync($@"UPDATE blocks SET {transition} WHERE {SameBeamAttribution} AND {SamePendingProof}
-            AND status='pending'",ReceiptParameters(claim),tx) == 1;
+        var effectiveAccepted = mask == 1;
+        if(effectiveAccepted && (disputed || BeamDeferredCredit.IsPending(claim.TransactionConfirmationData))) return false;
+        var transition = effectiveAccepted ? "type=NULL" : "status='orphaned', reward=0";
+        return await con.ExecuteAsync($@"UPDATE blocks SET {transition} WHERE {SameBeamAttribution} AND
+            type='beam-submission-uncertain' AND lower(hash)=lower(@Hash)
+            AND (transactionconfirmationdata=@TransactionConfirmationData OR transactionconfirmationdata=@ready)
+            AND status='pending'",ReceiptParameters(claim),tx) == 1 && accepted == effectiveAccepted;
     }
 
     public Task<bool> IsBeamProofDisputedAsync(IDbConnection con, IDbTransaction tx, Block candidate) =>
         con.ExecuteScalarAsync<bool>(@"SELECT count(*)>1
-            OR EXISTS(SELECT FROM beam_proof_claims WHERE poolid=@PoolId AND proofkey=@proof AND (claimkey<>@claim OR outcomes=3))
+            OR EXISTS(SELECT FROM beam_proof_claims WHERE poolid=@PoolId AND proofkey=@proof AND (claimkey<>@claim OR (outcomes=3 AND resolution IS NULL)))
             OR EXISTS(SELECT FROM beam_journal_receipts WHERE poolid=@PoolId AND proofkey=@proof AND claimkey<>@claim)
             FROM blocks WHERE poolid=@PoolId AND blockheight=@Height AND lower(hash)=lower(@Hash)",
             new {candidate.PoolId, Height=checked((long)candidate.BlockHeight),candidate.Hash,
@@ -252,7 +272,8 @@ public class BlockRepository : IBlockRepository
         claim=ClaimKey(b),
         accepted = BeamDeferredCredit.IsAccepted(b.TransactionConfirmationData),
         TransactionConfirmationData = BeamDeferredCredit.PendingMarker(b.TransactionConfirmationData),
-        ready = BeamDeferredCredit.IsPending(b.TransactionConfirmationData) ? BeamDeferredCredit.Ready(b.TransactionConfirmationData) : null,
+        ready = BeamDeferredCredit.IsPending(BeamDeferredCredit.PendingMarker(b.TransactionConfirmationData))
+            ? BeamDeferredCredit.Ready(BeamDeferredCredit.PendingMarker(b.TransactionConfirmationData)) : null,
         released = BeamDeferredCredit.Released(b.Hash, BeamDeferredCredit.PendingMarker(b.TransactionConfirmationData)) };
 
     // Older writers could append the very same journal record twice. Only collapse
@@ -266,6 +287,12 @@ public class BlockRepository : IBlockRepository
     {
         if(await HasBeamOutcomeConflictAsync(con,tx,block.PoolId))
             return new(block.Id, checked((long)block.BlockHeight), "conflicting-node-outcomes");
+        if(BeamDeferredCredit.IsReceipt(block.TransactionConfirmationData) &&
+            Stratum.ProofHex.IsExact(block.Hash,BeamConstants.SolutionSize+BeamConstants.NonceSize) &&
+            await con.ExecuteScalarAsync<bool>(@"SELECT EXISTS(SELECT FROM beam_proof_claims
+                WHERE poolid=@PoolId AND proofkey=@proof AND claimkey=@claim AND coalesce(resolution,outcomes)=2)",
+                ReceiptParameters(block),tx))
+            return new(block.Id,checked((long)block.BlockHeight),"node-rejected");
         if(await con.ExecuteScalarAsync<bool>(@"SELECT EXISTS(SELECT FROM beam_journal_receipts WHERE poolid=@PoolId
             AND (height IS NULL OR observed IS NULL OR height=@height OR
                 ((NOT @solo OR materializedminer IS NULL OR materializedminer=@Miner)
@@ -421,8 +448,18 @@ public class BlockRepository : IBlockRepository
             ? query + persistenceRule.ConflictClause
             : query;
 
-        var inserted = await con.ExecuteAsync(new CommandDefinition(command, mapped, tx,
-            cancellationToken: ct)) > 0;
+        bool inserted;
+        if(BeamDeferredCredit.IsReceipt(block.TransactionConfirmationData) &&
+            Stratum.ProofHex.IsExact(block.Hash,BeamConstants.SolutionSize+BeamConstants.NonceSize))
+        {
+            var id=await con.QuerySingleOrDefaultAsync<long?>(new CommandDefinition(command+" RETURNING id",mapped,tx,cancellationToken:ct));
+            inserted=id.HasValue;
+            if(inserted)
+                await con.ExecuteAsync(@"UPDATE beam_proof_claims SET blockid=@id
+                    WHERE poolid=@PoolId AND proofkey=@proof AND claimkey=@claim AND blockid IS NULL",
+                    new {id,block.PoolId,proof=BeamDeferredCredit.ProofKey(block.BlockHeight,block.Hash),claim=ClaimKey(block)},tx);
+        }
+        else inserted=await con.ExecuteAsync(new CommandDefinition(command, mapped, tx,cancellationToken:ct))>0;
         if(inserted && BeamDeferredCredit.IsReceipt(block.TransactionConfirmationData) &&
             await IsBeamProofDisputedAsync(con,tx,block))
             await WithdrawUnsettledBeamShareAsync(con,tx,block);

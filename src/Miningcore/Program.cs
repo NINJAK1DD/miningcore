@@ -662,6 +662,11 @@ public class Program : ProcessStatusBackgroundService
                 requireAssignedTemplates: true);
             ValidateBitcoinDirectSoloDeployment(clusterConfig,
                 requireAssignedTemplates: true);
+            // A mixed relay's local destinations depend on the resolved coin
+            // families. Still validate before reserving any listener.
+            if(clusterConfig.ShareRelay?.PersistBeamCandidates == true)
+                await EnsureSharePartitionsAsync(false, clusterConfig, container.Resolve<IConnectionFactory>(),
+                    container.Resolve<IShareRepository>(), ct);
             if(enabledPools.Any(p => p.Template is BeamCoinTemplate))
             {
                 if(clusterConfig.Persistence?.Postgres == null ||
@@ -672,6 +677,8 @@ public class Program : ProcessStatusBackgroundService
                     to_regclass('beam_receipt_gate') IS NOT NULL AND to_regclass('beam_journal_receipts') IS NOT NULL
                     AND to_regclass('beam_receipt_windows') IS NOT NULL
                     AND to_regclass('beam_proof_claims') IS NOT NULL
+                    AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('beam_proof_claims')
+                        AND attname IN ('blockid','resolution','resolutionaudit') AND NOT attisdropped)=3
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_journal_receipts') AND attname='outcomepending' AND NOT attisdropped)
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid='shares'::regclass AND attname='beamproof' AND NOT attisdropped)")))
                     throw new PoolStartupException("Apply add_beam_receipts.sql to the Beam pool database before startup");
@@ -2310,9 +2317,10 @@ public class Program : ProcessStatusBackgroundService
 
         await ConfigurePostgresCompatibilityOptions(services);
 
-        await EnsureSharePartitionsAsync(isShareRecoveryMode, clusterConfig,
-            services.GetService<IConnectionFactory>(),
-            services.GetService<IShareRepository>(), CancellationToken.None);
+        if(isShareRecoveryMode || clusterConfig.ShareRelay?.PersistBeamCandidates != true)
+            await EnsureSharePartitionsAsync(isShareRecoveryMode, clusterConfig,
+                services.GetService<IConnectionFactory>(),
+                services.GetService<IShareRepository>(), CancellationToken.None);
 
         await EnsureShareRecoverySchemaAsync(isShareRecoveryMode, clusterConfig,
             services.GetService<IConnectionFactory>(),
@@ -2454,6 +2462,25 @@ public class Program : ProcessStatusBackgroundService
             .Where(x => recoveryMode || x.Enabled)
             .Select(x => x.Id)
             .ToArray() ?? Array.Empty<string>();
+        if(!recoveryMode && config.ShareRelay != null)
+        {
+            var enabled = config.Pools.Where(x => x.Enabled).ToArray();
+            var local = enabled.Where(x => ShareAccounting.UsesPps(x) ||
+                    config.ShareRelay.PersistBeamCandidates && x.Template is BeamCoinTemplate)
+                .Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
+            foreach(var parent in enabled)
+            {
+                var pair = MergedMiningConfigLoader.GetNormalizedConfig(parent);
+                if(pair?.Enabled == true && enabled.FirstOrDefault(x => x.Id == pair.AuxPoolId) is {} aux &&
+                    (ShareAccounting.UsesPps(parent) || ShareAccounting.UsesPps(aux)))
+                {
+                    local.Add(parent.Id);
+                    local.Add(aux.Id);
+                }
+            }
+            poolIds = poolIds.Where(local.Contains).ToArray();
+            if(poolIds.Length == 0) return;
+        }
 
         var missing = await cf.Run(con =>
             shareRepo.GetMissingSharePartitionsAsync(con, poolIds, ct)) ??

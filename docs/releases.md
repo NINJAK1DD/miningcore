@@ -78,6 +78,13 @@ in both time and height need not invalidate an older payout. If intake can affec
 the writer rolls back and retries. If PostgreSQL cannot reserve the claim, no
 frame is sent. If final recording fails after reservation, the durable hold
 survives a restart. Follow the [Beam database upgrade and recovery procedure](database.md#beam-receipt-storage).
+
+A recovered rejection between maturity checks prevents both deferred credit and
+reward. Contradictory node outcomes also hold new wallet batches, without
+reversing balances or recalling previously admitted sends. Reapply the Beam
+migration when upgrading earlier development builds; it refuses ambiguous
+untagged restored credit. Mixed relay senders need local share partitions
+only for locally persisted Beam and PPS work, including paired PPS shares.
 If the node gives a definitive result while the ledger is unavailable, the
 origin journals that result for import against the original receipt, not as a
 second share. The database hold remains visible to a separate payout writer

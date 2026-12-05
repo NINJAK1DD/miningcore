@@ -8,6 +8,7 @@ namespace Miningcore.Payments;
 /// <summary>Non-secret identity of the selected liability snapshot, not a payment receipt.</summary>
 public sealed record WalletPayoutBatch(string PoolId, string Digest)
 {
+    internal bool CheckBeamOutcomes { get; init; }
     public static WalletPayoutBatch Create(string poolId, Balance[] balances)
     {
         if(string.IsNullOrWhiteSpace(poolId) || poolId.Length > 200)
