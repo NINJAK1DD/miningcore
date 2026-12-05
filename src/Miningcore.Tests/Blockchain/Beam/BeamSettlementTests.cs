@@ -1061,7 +1061,7 @@ public class BeamSettlementTests
             shares,blocks,new ClusterConfig {Pools=[config]},bus))
         {
             var replay=new Miningcore.Blockchain.Share {PoolId=config.Id,Miner=oldCandidate.Miner,IpAddress="",
-                BlockHeight=oldCandidate.BlockHeight,Created=oldCandidate.Created,NetworkDifficulty=1,Difficulty=1,
+                BlockHeight=checked((long)oldCandidate.BlockHeight),Created=oldCandidate.Created,NetworkDifficulty=1,Difficulty=1,
                 BlockOnly=true,IsBlockCandidate=true,BlockHash=oldCandidate.Hash,BlockType=BeamConstants.UncertainBlockType,
                 TransactionConfirmationData=BeamDeferredCredit.Encode(1)};
             await Assert.ThrowsAsync<InvalidDataException>(()=>importer.PersistSharesAsync([replay]));
