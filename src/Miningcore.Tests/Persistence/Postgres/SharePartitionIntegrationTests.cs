@@ -46,7 +46,7 @@ public class SharePartitionIntegrationTests
                 SELECT count(*)
                 FROM pg_inherits
                 WHERE inhparent = to_regclass('shares')"));
-            Assert.Equal(11, await connection.ExecuteScalarAsync<int>(@"
+            Assert.Equal(10, await connection.ExecuteScalarAsync<int>(@"
                 SELECT count(*)
                 FROM pg_indexes
                 WHERE schemaname = current_schema()
@@ -78,7 +78,9 @@ public class SharePartitionIntegrationTests
             }
             var beamMigration=(await System.IO.File.ReadAllTextAsync(PostgresTestScripts.PathFor("add_beam_receipts.sql")))
                 .Replace("\\set ON_ERROR_STOP on",string.Empty,StringComparison.Ordinal);
+            await connection.ExecuteAsync("CREATE INDEX idx_shares_beam_legacy_finder ON shares(poolid,blockheight,miner) WHERE beamproof IS NULL");
             await connection.ExecuteAsync(beamMigration);
+            Assert.True(await connection.ExecuteScalarAsync<bool>("SELECT to_regclass('idx_shares_beam_legacy_finder') IS NULL"));
             await connection.ExecuteAsync("RESET ROLE");
             await connection.ExecuteAsync(script);
             Assert.Equal(1, await connection.ExecuteScalarAsync<int>(@"

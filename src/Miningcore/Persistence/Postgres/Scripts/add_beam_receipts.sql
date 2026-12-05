@@ -26,5 +26,11 @@ REVOKE ALL ON beam_receipt_gate, beam_journal_receipts, beam_receipt_windows FRO
 ALTER TABLE shares ADD COLUMN IF NOT EXISTS beamproof text;
 CREATE INDEX IF NOT EXISTS idx_shares_beamproof ON shares(poolid, beamproof) WHERE beamproof IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_beam_windows_earliest ON beam_receipt_windows(poolid,earliest);
-DROP INDEX IF EXISTS idx_shares_beam_legacy_finder;
+-- Do not resolve a same-named index on a different table via search_path.
+DO $$ DECLARE obsolete regclass;
+BEGIN
+    SELECT i.indexrelid INTO obsolete FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+    WHERE i.indrelid='shares'::regclass AND c.relname='idx_shares_beam_legacy_finder';
+    IF obsolete IS NOT NULL THEN EXECUTE format('DROP INDEX %s',obsolete); END IF;
+END $$;
 COMMIT;
