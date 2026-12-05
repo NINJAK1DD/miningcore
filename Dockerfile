@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/dotnet/sdk:10.0.404-resolute@sha256:2d64f50ba64d62b05c0154d81a219f18f0dc5e71cb6c852199d4022edf4daec9 AS build-dependencies
+FROM mcr.microsoft.com/dotnet/sdk:10.0.404-resolute@sha256:d203e2986fa0c251d9b8b67d2b8863e1305ed2f5609b79c9fa7c5e9191b9b990 AS build-dependencies
 ARG MININGCORE_CONTAINER_APT_TIMEOUT_SECONDS=1800
 WORKDIR /app
 ENV DOTNET_CLI_UI_LANGUAGE=en \
