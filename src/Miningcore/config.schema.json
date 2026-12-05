@@ -1019,14 +1019,14 @@
         "connect": {
           "type": "boolean"
         },
+        "persistBeamCandidates": {
+          "type": "boolean"
+        },
         "publishUrl": {
           "type": [
             "string",
             "null"
           ]
-        },
-        "persistBeamCandidates": {
-          "type": "boolean"
         },
         "sharedEncryptionKey": {
           "type": [
