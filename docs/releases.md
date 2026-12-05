@@ -64,8 +64,10 @@ their normal journal fallback.
 Ordinary submissions are batched per Beam pool and acknowledged only after
 commit; candidates have separate admission capacity. After sustained intake
 refusals for 30 seconds the affected pool alerts the administrator and
-disconnects miners for failover. New work resumes only after a database write
-probe commits. Configure a backup pool on miners before maintenance.
+disconnects miners for failover. Work resumes after three consecutive successful
+admission probes, including a rolled-back insert through the pool's share partition.
+Probes start ten seconds apart; repeated pauses within ten minutes double the
+interval, up to two minutes. Configure a backup pool on miners before maintenance.
 
 An undisputed valid current-job proof earns one ordinary share even if the
 node rejects the block. Exact replays do not earn another. Competing claims
@@ -78,9 +80,13 @@ frame is sent. If final recording fails after reservation, the durable hold
 survives a restart. Follow the [Beam database upgrade and recovery procedure](database.md#beam-receipt-storage).
 If the node gives a definitive result while the ledger is unavailable, the
 origin journals that result for import against the original receipt, not as a
-second share. A failed submission does not settle a dispute over who owns its
-proof. SOLO cleanup also respects pending receipts from lower heights, even
-when their timestamps are later than the winner's.
+second share. The database hold remains visible to a separate payout writer
+even when the candidate and ordinary share were committed before the outage.
+A conflicting receipt withdraws tagged weight from future reward windows,
+including when another proof at that height already paid; it does not reverse
+posted balances. SOLO cleanup covers only shares through both the winning
+height and receipt time. Later arrivals survive whether or not a later claim
+has already been imported.
 An overlapping pre-upgrade height-only record cannot prove the original weight.
 Import stops rather than guessing: retain the journal and reconcile the original
 block, shares and any recorded payment before retrying.

@@ -72,8 +72,9 @@ Historical settled blocks or shares from other miners at that height do not
 by themselves prevent startup. Recovery is deliberately stricter: if RC.3
 orphaned a matching record and cleared its proof hash, an empty share ledger
 does not prove the weight was never paid. Keep the overlapping journal for
-reconciliation. When rerunning the Beam migration, allow space and maintenance
-time for the finder/height index on untagged shares, including partitions.
+reconciliation. The lookup uses the existing pool/miner index; no extra
+all-coin index on untagged shares is needed. Rerunning the migration removes
+the superseded index from earlier development builds.
 
 **If settlement reports `journal-awaiting-import`:** a short-lived reservation
 is normal during a submission. If it persists after all writers stop, preserve
@@ -83,6 +84,19 @@ printing the private records:
 ```sql
 SELECT poolid, count(*) FROM beam_journal_receipts GROUP BY poolid;
 ```
+
+After stopping all origins and payout writers, collect the original journal
+and any outcome records from each origin. Import those **before** recovering
+inbox-only records: a local negative outcome rules out a reward even if the
+wallet reports an exact proof match. If an origin or its journal cannot be
+accounted for, leave settlement stopped. Do not clear the inbox with SQL.
+A genuinely lost reply can proceed to wallet/explorer reconciliation after
+the operator imports the exact inbox record with `-rs <source> --reconcile-lost-beam-replies`.
+Ordinary imports, including replays, cannot clear an unresolved node-outcome
+hold. For a previously imported source use a private copy with its original
+basename. Use the override only for records you have verified have no retained
+definitive outcome. Import uses a bounded lock per
+Beam pool, not one set of advisory locks for every height in the file.
 
 Use [the recovery importer](#inspect-and-import-a-recovery-journal) first for
 intact journals; successful receipt import clears the matching hold in the

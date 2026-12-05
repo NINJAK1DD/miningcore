@@ -1094,19 +1094,21 @@ public class ShareRepository : IShareRepository
     }
 
     public Task<int> DeleteSettledBeamSoloSharesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
-        long height, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition($@"
+        long height, DateTime through, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition($@"
             WITH protected AS MATERIALIZED (
                 SELECT b.blockheight, b.created, (SELECT max(created) FROM blocks
                     WHERE poolid=b.poolid AND created < b.created
                       AND status IN ('pending','confirmed','orphaned','quarantined')
                       AND {BlockRepository.PublicBlockTypesFilter}) AS preceding
                 FROM blocks b WHERE b.poolid=@poolId AND b.miner=@miner AND b.blockheight <> @height
+                  AND (b.created<=@through OR b.blockheight<=@height)
                   AND b.status IN ('pending','quarantined'))
-            DELETE FROM shares s WHERE s.poolid = @poolId AND s.miner = @miner AND s.blockheight <= @height
+            DELETE FROM shares s WHERE s.poolid = @poolId AND s.miner = @miner
+               AND s.blockheight <= @height AND s.created <= @through
                AND NOT EXISTS (
                     SELECT FROM protected b WHERE s.blockheight = b.blockheight OR
                        (s.created <= b.created AND (b.preceding IS NULL OR s.created > b.preceding)))",
-            new { poolId, miner, height }, tx, cancellationToken: ct));
+            new { poolId, miner, height, through }, tx, cancellationToken: ct));
 
     public async Task DeleteSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct)
     {

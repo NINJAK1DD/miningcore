@@ -95,8 +95,7 @@ public class SharePartitionIntegrationTests
                 VALUES ('beam',1,1,1,'finder','',now(),'proof-key') RETURNING beamproof"));
             Assert.True(await connection.ExecuteScalarAsync<bool>(@"SELECT indisvalid AND indisready FROM pg_index
                 WHERE indexrelid='idx_shares_beamproof'::regclass"));
-            Assert.True(await connection.ExecuteScalarAsync<bool>(@"SELECT indisvalid AND indisready FROM pg_index
-                WHERE indexrelid='idx_shares_beam_legacy_finder'::regclass"));
+            Assert.True(await connection.ExecuteScalarAsync<bool>("SELECT to_regclass('idx_shares_beam_legacy_finder') IS NULL"));
         }
         finally
         {

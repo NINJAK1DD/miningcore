@@ -48,7 +48,8 @@ public class BeamPool : PoolBase
     private BeamPoolConfigExtra extraPoolConfig;
     private BeamCoinTemplate coin;
     private readonly object intakeGate = new();
-    private long? firstRefusal, lastProbe;
+    private long? firstRefusal, lastProbe, lastResume;
+    private int probeDelaySeconds = 10, consecutiveProbes;
     private volatile bool intakePaused;
     private bool probing;
 
@@ -62,6 +63,9 @@ public class BeamPool : PoolBase
             firstRefusal ??= now;
             if(VarDiffTimeProvider.GetElapsedTime(firstRefusal.Value,now)<TimeSpan.FromSeconds(30)) return false;
             intakePaused=true;
+            probeDelaySeconds = lastResume.HasValue && VarDiffTimeProvider.GetElapsedTime(lastResume.Value,now)<TimeSpan.FromMinutes(10)
+                ? Math.Min(120, probeDelaySeconds * 2) : 10;
+            consecutiveProbes=0;
             lastProbe=now;
             return true;
         }
@@ -74,23 +78,42 @@ public class BeamPool : PoolBase
         {
             if(!intakePaused) return true;
             var now=VarDiffTimeProvider.GetTimestamp();
-            if(probing || (lastProbe.HasValue && VarDiffTimeProvider.GetElapsedTime(lastProbe.Value,now)<TimeSpan.FromSeconds(10)))
+            if(probing || (lastProbe.HasValue && VarDiffTimeProvider.GetElapsedTime(lastProbe.Value,now)<TimeSpan.FromSeconds(probeDelaySeconds)))
                 return false;
             lastProbe=now;
             probing=true;
         }
         try
         {
-            // Prove the origin database can commit a write. Never submit a proof
-            // or manufacture statistical weight as a health check.
+            // Exercise the runtime role, routing and insert/update paths, not just
+            // an already-existing gate row. No observer can see the probe share.
             await cf.RunTx((c,t) => c.ExecuteAsync(new CommandDefinition(
-                "INSERT INTO beam_receipt_gate(poolid) VALUES(@Id) ON CONFLICT(poolid) DO NOTHING",
+                @"INSERT INTO beam_receipt_gate(poolid) VALUES(@Id) ON CONFLICT(poolid) DO NOTHING;
+                  SAVEPOINT beam_probe;
+                  UPDATE beam_receipt_gate SET revision=revision+1 WHERE poolid=@Id;
+                  INSERT INTO beam_receipt_windows(poolid,height,earliest,revision) VALUES(@Id,-1,now(),0)
+                    ON CONFLICT(poolid,height) DO UPDATE SET revision=excluded.revision;
+                  INSERT INTO beam_journal_receipts(poolid,receipt,record,height,observed)
+                    VALUES(@Id,'intake-probe','',0,now());
+                  UPDATE beam_journal_receipts SET accepted=false WHERE poolid=@Id AND receipt='intake-probe';
+                  DELETE FROM beam_journal_receipts WHERE poolid=@Id AND receipt='intake-probe';
+                  INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,ipaddress,created,beamproof)
+                    VALUES(@Id,0,'intake-probe',1,1,'',now(),NULL);
+                  ROLLBACK TO SAVEPOINT beam_probe; RELEASE SAVEPOINT beam_probe",
                 new {poolConfig.Id},t,commandTimeout:5,cancellationToken:ct)),ct:ct);
-            lock(intakeGate) { firstRefusal=null; intakePaused=false; }
+            lock(intakeGate)
+            {
+                if(++consecutiveProbes<3) return false;
+                firstRefusal=null; lastResume=VarDiffTimeProvider.GetTimestamp(); intakePaused=false;
+            }
             logger.Info("Beam durable intake available; resuming work");
             return true;
         }
-        catch(Exception) when(!ct.IsCancellationRequested) { return false; }
+        catch(Exception) when(!ct.IsCancellationRequested)
+        {
+            lock(intakeGate) consecutiveProbes=0;
+            return false;
+        }
         finally { lock(intakeGate) probing=false; }
     }
     

@@ -179,6 +179,9 @@ public class Program : ProcessStatusBackgroundService
             AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException;
             var app = ParseCommandLine(args);
 
+            if(reconcileLostBeamRepliesOption.HasValue() && !shareRecoveryOption.HasValue())
+                throw new PoolStartupException("--reconcile-lost-beam-replies requires -rs and an offline, reconciled recovery source.");
+
             if(recoverPayoutOwnershipOption.HasValue() &&
                (shareRecoveryOption.HasValue() || verifyShareRecoveryStateOption.HasValue() ||
                 acknowledgeShareRecoveryStateOption.HasValue() || versionOption.HasValue() ||
@@ -552,6 +555,7 @@ public class Program : ProcessStatusBackgroundService
     private static CommandOption versionOption;
     private static CommandOption configFileOption;
     private static CommandOption shareRecoveryOption;
+    private static CommandOption reconcileLostBeamRepliesOption;
     private static CommandOption verifyShareRecoveryStateOption;
     private static CommandOption acknowledgeShareRecoveryStateOption;
     private static CommandOption recoverPayoutOwnershipOption;
@@ -667,6 +671,7 @@ public class Program : ProcessStatusBackgroundService
                 if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
                     to_regclass('beam_receipt_gate') IS NOT NULL AND to_regclass('beam_journal_receipts') IS NOT NULL
                     AND to_regclass('beam_receipt_windows') IS NOT NULL
+                    AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_journal_receipts') AND attname='outcomepending' AND NOT attisdropped)
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid='shares'::regclass AND attname='beamproof' AND NOT attisdropped)")))
                     throw new PoolStartupException("Apply add_beam_receipts.sql to the Beam pool database before startup");
                 var blocks = container.Resolve<IBlockRepository>();
@@ -1286,7 +1291,7 @@ public class Program : ProcessStatusBackgroundService
     private Task RecoverSharesAsync(string recoveryFilename)
     {
         var shareRecorder = container.Resolve<ShareRecorder>();
-        return shareRecorder.RecoverSharesAsync(recoveryFilename);
+        return shareRecorder.RecoverSharesAsync(recoveryFilename,reconcileLostBeamRepliesOption.HasValue());
     }
 
     private static void LogRuntimeInfo()
@@ -1611,6 +1616,7 @@ public class Program : ProcessStatusBackgroundService
         // Handled early in Main; registered here for help text and parse acceptance.
         app.Option("-dc|--dumpconfig", "Dump a safe, lossy diagnostic projection of -c <configfile>; omits credential values, paths and extension data (not a configuration export)", CommandOptionType.NoValue);
         shareRecoveryOption = app.Option("-rs", "Import lost shares using existing recovery file", CommandOptionType.SingleValue);
+        reconcileLostBeamRepliesOption = app.Option("--reconcile-lost-beam-replies", "With -rs only: release matching Beam outcome holds after offline reconciliation of all origin journals", CommandOptionType.NoValue);
         verifyShareRecoveryStateOption = app.Option("--verify-share-recovery-state",
             "Read-only verification of fatal share-recovery incidents and exact-share sidecars",
             CommandOptionType.NoValue);

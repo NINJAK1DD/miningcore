@@ -23,7 +23,7 @@ public class Share
     internal bool BeamReceiptPublished { get; set; }
     internal bool BeamOriginReceipt { get; set; }
     internal Action ReleaseUnadmittedBeamProof;
-    internal Func<bool,Task> RecordBeamOutcome { get; set; }
+    internal Func<bool?,Task> RecordBeamOutcome { get; set; }
     internal string ImportedRecordDigest { get; set; }
     // Private recovery record, not a Stratum or protobuf field. An outcome is
     // applied to a previous reservation only; it is never new share weight.

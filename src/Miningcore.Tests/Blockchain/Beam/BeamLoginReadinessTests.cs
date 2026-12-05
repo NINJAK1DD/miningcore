@@ -10,6 +10,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Autofac;
+using Dapper;
 using AutoMapper;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.IO;
@@ -67,11 +68,34 @@ public class BeamLoginReadinessTests
         time.AdvanceMonotonic(TimeSpan.FromSeconds(31));
         Assert.True(f.Pool.ObserveIntake(false));
         Assert.False(await f.Pool.IntakeAvailableAsync(default));
+        using var con=await database.OpenConnectionAsync();
+        await con.ExecuteAsync(@"INSERT INTO beam_receipt_gate(poolid) VALUES('beam-first-login') ON CONFLICT DO NOTHING;
+            ALTER TABLE shares RENAME TO original_probe_shares;
+            CREATE TABLE shares (LIKE original_probe_shares INCLUDING DEFAULTS) PARTITION BY LIST(poolid)");
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
+        Assert.False(await f.Pool.IntakeAvailableAsync(default)); // parent exists, partition missing
+        await con.ExecuteAsync("CREATE TABLE probe_partition PARTITION OF shares FOR VALUES IN ('beam-first-login')");
+        for(var i=0;i<2;i++)
+        {
+            time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
+            Assert.False(await f.Pool.IntakeAvailableAsync(default));
+        }
         time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
         Assert.True(await f.Pool.IntakeAvailableAsync(default));
+        Assert.Equal(0,await con.ExecuteScalarAsync<int>("SELECT count(*) FROM shares"));
+        Assert.Equal(0,await con.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_receipt_windows WHERE poolid='beam-first-login'"));
+        await con.ExecuteAsync("DROP TABLE shares; ALTER TABLE original_probe_shares RENAME TO shares");
         f.Pool.Validated.SetResult(true);
         await f.Login().WaitAsync(Timeout);
         Assert.Equal(BeamConstants.BeamRpcLoginSuccess,f.Read<BeamLoginResponse>().Code);
+        Assert.False(f.Pool.ObserveIntake(false));
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(30));
+        Assert.True(f.Pool.ObserveIntake(false));
+        for(var i=1;i<=6;i++)
+        {
+            time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
+            Assert.Equal(i==6,await f.Pool.IntakeAvailableAsync(default));
+        }
     }
 
     [Theory]

@@ -141,19 +141,36 @@ public class BlockRepository : IBlockRepository
             WHERE poolid=@PoolId AND blockheight=@Height AND lower(hash)=lower(@Hash)
             AND status IN ('pending','quarantined','orphaned') AND NOT (({SameBeamAttribution}) AND
                 (transactionconfirmationdata IS NOT DISTINCT FROM @TransactionConfirmationData OR
-                  (@ready IS NOT NULL AND transactionconfirmationdata=@ready))))",ReceiptParameters(claim),tx);
+                  (@ready IS NOT NULL AND transactionconfirmationdata=@ready))))
+            OR (EXISTS(SELECT FROM blocks WHERE poolid=@PoolId AND blockheight=@Height AND status='confirmed')
+                AND EXISTS(SELECT FROM shares WHERE poolid=@PoolId AND beamproof=@proof)
+                AND NOT EXISTS(SELECT FROM blocks WHERE {SameBeamAttribution} AND
+                    (transactionconfirmationdata=@released OR transactionconfirmationdata=@TransactionConfirmationData
+                        AND (status='confirmed' OR lower(hash)=lower(@Hash)))))",ReceiptParameters(claim),tx);
 
     public Task ClearBeamJournalAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt) =>
-        con.ExecuteAsync("DELETE FROM beam_journal_receipts WHERE poolid=@poolId AND receipt=@receipt", new { poolId, receipt }, tx);
+        con.ExecuteAsync("DELETE FROM beam_journal_receipts WHERE poolid=@poolId AND receipt=@receipt AND NOT outcomepending", new { poolId, receipt }, tx);
+
+    public Task SetBeamOutcomePendingAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt, bool pending) =>
+        con.ExecuteAsync("UPDATE beam_journal_receipts SET outcomepending=@pending WHERE poolid=@poolId AND receipt=@receipt AND accepted IS NULL",
+            new {poolId,receipt,pending},tx);
 
     public Task<bool?> ReadBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt) =>
         con.QuerySingleOrDefaultAsync<bool?>("SELECT accepted FROM beam_journal_receipts WHERE poolid=@poolId AND receipt=@receipt FOR UPDATE",new {poolId,receipt},tx);
+
+    // If the inbox is still the sole recovery owner, retain it and its node result.
+    public Task ReleaseMaterializedBeamReservationAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt) =>
+        con.ExecuteAsync($@"DELETE FROM beam_journal_receipts WHERE poolid=@PoolId AND receipt=@receipt
+            AND EXISTS(SELECT FROM blocks WHERE {SameBeamAttribution} AND lower(hash)=lower(@Hash)
+                AND transactionconfirmationdata=@TransactionConfirmationData)",
+            new {claim.PoolId,Height=checked((long)claim.BlockHeight),claim.Miner,claim.Source,claim.Created,
+                claim.NetworkDifficulty,claim.Hash,claim.TransactionConfirmationData,receipt},tx);
 
     public async Task<bool> RecordBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt, bool accepted)
     {
         await LockIntakeAsync(con,tx,claim.PoolId);
         // The inbox may be the only durable owner while import is pending.
-        var saved=await con.ExecuteAsync("UPDATE beam_journal_receipts SET accepted=@accepted WHERE poolid=@PoolId AND receipt=@receipt AND accepted IS NULL",
+        var saved=await con.ExecuteAsync("UPDATE beam_journal_receipts SET accepted=@accepted,outcomepending=false WHERE poolid=@PoolId AND receipt=@receipt AND accepted IS NULL",
             new {claim.PoolId,receipt,accepted},tx);
         if(saved==0 && !await con.ExecuteScalarAsync<bool>($@"SELECT EXISTS(SELECT FROM blocks WHERE {SameBeamAttribution}
                 AND (transactionconfirmationdata=@TransactionConfirmationData OR transactionconfirmationdata=@released))
@@ -162,7 +179,9 @@ public class BlockRepository : IBlockRepository
                 claim.TransactionConfirmationData,released=BeamDeferredCredit.Released(claim.Hash,claim.TransactionConfirmationData),
                 digest=receipt,outcome=accepted},tx))
             throw new InvalidDataException("Beam submission outcome has no matching receipt; retain the recovery record for reconciliation");
-        if(await IsBeamProofDisputedAsync(con,tx,claim)) return false;
+        var disputed = await IsBeamProofDisputedAsync(con,tx,claim);
+        await ReleaseMaterializedBeamReservationAsync(con,tx,claim,receipt);
+        if(disputed) return false;
         var transition = accepted ? "type=NULL" : "status='orphaned', reward=0";
         return await con.ExecuteAsync($@"UPDATE blocks SET {transition} WHERE {SameBeamAttribution} AND {SamePendingProof}
             AND status='pending'",ReceiptParameters(claim),tx) == 1;
@@ -176,9 +195,10 @@ public class BlockRepository : IBlockRepository
                 proof=BeamDeferredCredit.ProofKey(candidate.BlockHeight,candidate.Hash),claim=ClaimKey(candidate)},tx);
 
     private static Task WithdrawUnsettledBeamShareAsync(IDbConnection con, IDbTransaction tx, Block block) =>
-        con.ExecuteAsync(@"DELETE FROM shares WHERE poolid=@PoolId AND beamproof=@proof
-            AND NOT EXISTS(SELECT FROM blocks WHERE poolid=@PoolId AND blockheight=@height AND status='confirmed')",
-            new { block.PoolId, height=checked((long)block.BlockHeight), proof=BeamDeferredCredit.ProofKey(block.BlockHeight,block.Hash) },tx);
+        // Only withdraw the tagged row from future reward windows. A confirmed
+        // reward (possibly for another proof at this height) is never reversed.
+        con.ExecuteAsync("DELETE FROM shares WHERE poolid=@PoolId AND beamproof=@proof",
+            new { block.PoolId, proof=BeamDeferredCredit.ProofKey(block.BlockHeight,block.Hash) },tx);
 
     public Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId) =>
         con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834957, hashtext(@poolId))", new { poolId }, tx);
@@ -197,7 +217,8 @@ public class BlockRepository : IBlockRepository
     private const string SamePendingProof = @"type='beam-submission-uncertain'
         AND lower(hash)=lower(@Hash) AND transactionconfirmationdata=@TransactionConfirmationData";
     private static object ReceiptParameters(Block b) => new { b.Id, b.PoolId, Height = checked((long)b.BlockHeight),
-        b.Miner, b.Source, b.Created, b.NetworkDifficulty, b.Hash, accepted = BeamDeferredCredit.IsAccepted(b.TransactionConfirmationData),
+        b.Miner, b.Source, b.Created, b.NetworkDifficulty, b.Hash, proof=BeamDeferredCredit.ProofKey(b.BlockHeight,b.Hash),
+        accepted = BeamDeferredCredit.IsAccepted(b.TransactionConfirmationData),
         TransactionConfirmationData = BeamDeferredCredit.PendingMarker(b.TransactionConfirmationData),
         ready = BeamDeferredCredit.IsPending(b.TransactionConfirmationData) ? BeamDeferredCredit.Ready(b.TransactionConfirmationData) : null,
         released = BeamDeferredCredit.Released(b.Hash, BeamDeferredCredit.PendingMarker(b.TransactionConfirmationData)) };
@@ -272,8 +293,20 @@ public class BlockRepository : IBlockRepository
     private const string BlockReplayColumns = BlockMetadataColumns +
         ", directsubmissionblock";
 
-    public async Task<bool> InsertAsync(IDbConnection con, IDbTransaction tx,
-        Block block, CancellationToken ct = default)
+    public async Task BeginBeamRecoveryAsync(IDbConnection con, IDbTransaction tx, string poolId)
+    {
+        await LockIntakeAsync(con,tx,poolId);
+        await AdvanceBeamRevisionAsync(con,tx,poolId,null);
+    }
+
+    public Task<bool> InsertAsync(IDbConnection con, IDbTransaction tx, Block block, CancellationToken ct = default) =>
+        InsertCoreAsync(con,tx,block,false,ct);
+
+    public Task<bool> InsertFencedRecoveryBlockAsync(IDbConnection con, IDbTransaction tx, Block block, CancellationToken ct) =>
+        InsertCoreAsync(con,tx,block,true,ct);
+
+    private async Task<bool> InsertCoreAsync(IDbConnection con, IDbTransaction tx,
+        Block block, bool recoveryFenced, CancellationToken ct)
     {
         var mapped = mapper.Map<Entities.Block>(block);
 
@@ -291,7 +324,7 @@ public class BlockRepository : IBlockRepository
                         OR (@accepted AND transactionconfirmationdata=@TransactionConfirmationData)))",
                 receipt, tx, cancellationToken: ct)))
                 return false;
-            await AdvanceBeamRevisionAsync(con,tx,block.PoolId,
+            if(!recoveryFenced) await AdvanceBeamRevisionAsync(con,tx,block.PoolId,
                 await HasCompetingBeamRecordAsync(con,tx,block) ? null : block);
         }
 

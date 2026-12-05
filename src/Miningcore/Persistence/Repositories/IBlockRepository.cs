@@ -16,6 +16,8 @@ public interface IBlockRepository
     Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id);
     Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId);
+    Task BeginBeamRecoveryAsync(IDbConnection con, IDbTransaction tx, string poolId);
+    Task<bool> InsertFencedRecoveryBlockAsync(IDbConnection con, IDbTransaction tx, Block block, CancellationToken ct);
     Task<long> BeamRevisionAsync(IDbConnection con, IDbTransaction tx, Block block, bool seal, bool solo = false);
     Task FenceBeamShareBatchAsync(IDbConnection con, IDbTransaction tx, Block earliest);
     Task<bool> HasBeamJournalAsync(IDbConnection con, IDbTransaction tx);
@@ -23,6 +25,8 @@ public interface IBlockRepository
     Task<bool> HasAmbiguousLegacyBeamWeightAsync(IDbConnection con, string poolId);
     Task FenceBeamJournalAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt, string record, Block claim);
     Task ClearBeamJournalAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt);
+    Task SetBeamOutcomePendingAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt, bool pending);
+    Task ReleaseMaterializedBeamReservationAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt);
     Task<bool> RecordBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt, bool accepted);
     Task<bool?> ReadBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt);
     Task<bool> IsBeamProofDisputedAsync(IDbConnection con, IDbTransaction tx, Block candidate);

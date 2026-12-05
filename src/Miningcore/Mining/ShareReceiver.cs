@@ -299,7 +299,7 @@ public class ShareReceiver : BackgroundService
         }
     }
 
-    private void ProcessMessage(string url, ZMessage msg)
+    internal void ProcessMessage(string url, ZMessage msg)
     {
         if(msg.Count != 3 || msg[1].Length != sizeof(uint))
             throw new InvalidDataException("Invalid share relay frame count or flags");
@@ -380,6 +380,12 @@ public class ShareReceiver : BackgroundService
         if(share == null)
         {
             logger.Error(() => $"Unable to deserialize share received from {url}/{topic}");
+            return;
+        }
+
+        if(share.BeamJournalOutcome.HasValue)
+        {
+            logger.Warn("Refusing private recovery metadata on a share relay");
             return;
         }
 

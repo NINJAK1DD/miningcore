@@ -423,10 +423,10 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             if(outcome == BeamDaemonSession.Outcome.Accepted) OnBlockFound();
             return outcome;
         }
-        if(share.RecordBeamOutcome != null && outcome != BeamDaemonSession.Outcome.Unknown)
+        if(share.RecordBeamOutcome != null)
         {
             await share.PersistenceAdmission;
-            await share.RecordBeamOutcome(outcome == BeamDaemonSession.Outcome.Accepted);
+            await share.RecordBeamOutcome(outcome == BeamDaemonSession.Outcome.Unknown ? null : outcome == BeamDaemonSession.Outcome.Accepted);
         }
         if(outcome is BeamDaemonSession.Outcome.NotSent or BeamDaemonSession.Outcome.Rejected)
         {
