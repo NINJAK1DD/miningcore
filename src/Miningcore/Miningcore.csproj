@@ -96,21 +96,21 @@
         <PackageReference Include="Isopoh.Cryptography.Argon2" Version="2.0.0" />
         <PackageReference Include="Microsoft.IO.RecyclableMemoryStream" Version="4.0.1" />
         <PackageReference Include="Newtonsoft.Json.Schema" Version="4.0.2" />
-        <PackageReference Include="Npgsql" Version="10.0.3" />
-        <PackageReference Include="NSwag.AspNetCore" Version="14.7.1" />
+        <PackageReference Include="Npgsql" Version="11.0.0" />
+        <PackageReference Include="NSwag.AspNetCore" Version="14.8.0" />
         <PackageReference Include="NSwag.CodeGeneration.CSharp" Version="14.7.1" />
         <PackageReference Include="NSwag.MSBuild" Version="14.7.1">
             <PrivateAssets>all</PrivateAssets>
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
         </PackageReference>
-        <PackageReference Include="NLog.Extensions.Hosting" Version="5.3.8" />
+        <PackageReference Include="NLog.Extensions.Hosting" Version="6.3.0" />
         <PackageReference Include="AutoMapper" Version="17.0.0" />
         <PackageReference Include="Dapper" Version="2.1.100" />
         <PackageReference Include="FluentValidation" Version="12.2.0" />
         <PackageReference Include="FluentValidation.AspNetCore" Version="11.3.1" />
         <PackageReference Include="FluentValidation.DependencyInjectionExtensions" Version="12.2.0" />
         <PackageReference Include="JetBrains.Annotations" Version="2026.2.0" />
-        <PackageReference Include="MailKit" Version="4.18.2" />
+        <PackageReference Include="MailKit" Version="5.0.0" />
         <!-- Security floor: Pkcs >= 10.0.13 (CVE-2026-84008, CVE-2026-70162).
              Follow the servicing-baseline policy in docs/dependency-security.md;
              remove only when restore/audit shows every transitive path meets both
@@ -125,8 +125,9 @@
         <PackageReference Include="NBitcoin.Zcash" Version="3.0.0" />
         <PackageReference Include="NBitcoin.Secp256k1" Version="4.0.4" />
         <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
-        <PackageReference Include="NLog" Version="5.4.0" />
-        <PackageReference Include="NLog.Extensions.Logging" Version="5.4.0" />
+        <PackageReference Include="NLog" Version="6.2.2" />
+        <PackageReference Include="NLog.Extensions.Logging" Version="6.3.0" />
+        <PackageReference Include="NLog.Targets.ConcurrentFile" Version="6.2.2" />
         <PackageReference Include="Polly" Version="8.9.1" />
         <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
         <!-- NBitcoin.Zcash still requires the legacy BouncyCastle.Crypto assembly at runtime. Restricting
