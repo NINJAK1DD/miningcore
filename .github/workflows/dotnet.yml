@@ -230,7 +230,13 @@ jobs:
           libboost-all-dev libsodium-dev libzmq3-dev libgmp-dev qemu-user
 
     - name: Verify offline SV2 certificates against the released client
-      run: cargo test --release --locked --target-dir "$RUNNER_TEMP/sv2-wire" --manifest-path scripts/test-lab/sv2-wire/Cargo.toml
+      run: |
+        export CARGO_TARGET_DIR="$RUNNER_TEMP/sv2-wire"
+        cargo test --release --locked --manifest-path scripts/test-lab/sv2-wire/Cargo.toml
+        cargo test --workspace --release --locked --manifest-path src/Miningcore.StratumV2/Cargo.toml
+        cargo build --release --locked --manifest-path scripts/test-lab/sv2-wire/Cargo.toml
+        cargo build --workspace --release --locked --manifest-path src/Miningcore.StratumV2/Cargo.toml
+        echo "MININGCORE_TEST_SV2_TOOLS=$CARGO_TARGET_DIR/release" >> "$GITHUB_ENV"
 
     - name: Install isolated PostgreSQL TLS test dependency
       shell: bash
@@ -501,6 +507,14 @@ jobs:
         dotnet test --logger:"console;verbosity=detailed" --logger:"trx;LogFileName=linux-full.trx" \
           --results-directory "$GITHUB_WORKSPACE/build/ci-tests" --no-build --verbosity normal src
         python3 scripts/release/test-native-family-evidence.py --self-test "$GITHUB_WORKSPACE/build/ci-tests/linux-full.trx"
+        python3 - <<'PY'
+        import xml.etree.ElementTree as ET
+        tree = ET.parse("build/ci-tests/linux-full.trx")
+        name = "ReleasedClientChecksOfflineAuthorityAndReceivesAuthenticatedSetupOverManagedSocket"
+        results = tree.findall(f".//{{*}}UnitTestResult[@testName='{name}']")
+        if [case.get("outcome") for case in results] != ["Passed"]:
+            raise SystemExit("Linux must execute and pass the live SV2 transport test")
+        PY
 
     - name: Report captured floating-point diagnostics
       if: ${{ always() && steps.linux_full_suite.outcome != 'skipped' }}

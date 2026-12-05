@@ -1846,6 +1846,11 @@
       "case": "RunAsync_InvalidTlsHandshake_AllowsImmediateExclusiveRestart"
     },
     {
+      "class": "Miningcore.Tests.Stratum.Sv2TransportTests",
+      "method": "ReleasedClientChecksOfflineAuthorityAndReceivesAuthenticatedSetupOverManagedSocket",
+      "case": "ReleasedClientChecksOfflineAuthorityAndReceivesAuthenticatedSetupOverManagedSocket"
+    },
+    {
       "class": "Miningcore.Tests.StratumListenerConfigurationTests",
       "method": "DistinctSpecificAddresses_MatchRealLinuxSocketBinding",
       "case": "DistinctSpecificAddresses_MatchRealLinuxSocketBinding"
