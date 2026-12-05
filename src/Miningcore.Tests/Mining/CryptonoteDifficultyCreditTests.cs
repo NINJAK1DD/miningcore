@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Linq;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.IO;
@@ -175,7 +174,8 @@ public class CryptonoteDifficultyCreditTests : TestBase
             var persisted = new[] { mapper.Map<Miningcore.Persistence.Model.Share>(accepted), mapper.Map<Miningcore.Persistence.Model.Share>(peer) };
             repo.ReadSharesBeforeAsync(Arg.Any<IDbConnection>(), Arg.Any<string>(), Arg.Any<DateTime>(),
                 Arg.Any<bool>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(persisted);
-            var scheme = Activator.CreateInstance(type, factory, repo, Substitute.For<IBlockRepository>(), Substitute.For<IBalanceRepository>());
+            var blocks = Substitute.For<IBlockRepository>();
+            var balances = Substitute.For<IBalanceRepository>();
             var pool = Substitute.For<IMiningPool>();
             pool.Config.Returns(new PoolConfig { Id = accepted.PoolId });
             var handler = Substitute.For<IPayoutHandler>();
@@ -183,11 +183,13 @@ public class CryptonoteDifficultyCreditTests : TestBase
             var shares = new Dictionary<string, double>();
             var rewards = new Dictionary<string, decimal>();
             var block = new Miningcore.Persistence.Model.Block { Created = DateTime.UnixEpoch.AddSeconds(20) };
-            var method = type.GetMethod("CalculateRewardsAsync", BindingFlags.Instance | BindingFlags.NonPublic);
-            var args = type == typeof(PROPPaymentScheme)
-                ? new object[] { pool, handler, block, 10m, shares, rewards, CancellationToken.None }
-                : new object[] { pool, handler, (decimal) (2 * expectedCredit / 1000), block, 10m, shares, rewards, CancellationToken.None };
-            await ((Task) method.Invoke(scheme, args)).WaitAsync(TimeSpan.FromSeconds(10));
+            // These families use an independent reader, not the Beam settlement transaction.
+            var calculation = type == typeof(PROPPaymentScheme)
+                ? new PROPPaymentScheme(factory, repo, blocks, balances).CalculateRewardsAsync(null, null,
+                    pool, handler, block, 10m, shares, rewards, CancellationToken.None)
+                : new PPLNSPaymentScheme(factory, repo, blocks, balances).CalculateRewardsAsync(null, null,
+                    pool, handler, (decimal) (2 * expectedCredit / 1000), block, 10m, shares, rewards, CancellationToken.None);
+            await calculation.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.Equal(expectedCredit, shares["accepted"]);
             Assert.Equal(5m, rewards["accepted"]);
             Assert.Equal(5m, rewards["peer"]);
