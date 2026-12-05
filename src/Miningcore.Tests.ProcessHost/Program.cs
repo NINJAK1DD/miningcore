@@ -152,7 +152,10 @@ if(args.Length is 3 or 4 && args[0] == "payout-timestamp-probe")
         await command.ExecuteScalarAsync();
         return legacy ? 0 : 1;
     }
-    catch(ArgumentException) when(!legacy) { return 0; }
+    catch(InvalidCastException ex) when(!legacy && ex.InnerException is ArgumentException { ParamName: "value" })
+    {
+        return 0;
+    }
 }
 
 if(args.Length > 0 && string.Equals(args[0], "api",
