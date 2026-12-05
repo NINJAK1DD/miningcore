@@ -134,10 +134,7 @@ internal static class ConfigurationDiagnosticProjection
                 nameof(EmailSenderConfig.Password), nameof(EmailSenderConfig.FromAddress), nameof(EmailSenderConfig.FromName)),
             [typeof(PushoverConfig)] = Fields<PushoverConfig>(nameof(PushoverConfig.User), nameof(PushoverConfig.Token)),
             [typeof(AdminNotifications)] = Fields<AdminNotifications>(nameof(AdminNotifications.EmailAddress)),
-            // The Beam opt-in identifies a relay with a financial writer database.
-            // Keep that deployment detail out of the public diagnostic format.
-            [typeof(ShareRelayConfig)] = Fields<ShareRelayConfig>(nameof(ShareRelayConfig.PublishUrl),
-                nameof(ShareRelayConfig.SharedEncryptionKey), nameof(ShareRelayConfig.PersistBeamCandidates)),
+            [typeof(ShareRelayConfig)] = Fields<ShareRelayConfig>(nameof(ShareRelayConfig.PublishUrl), nameof(ShareRelayConfig.SharedEncryptionKey)),
             [typeof(ShareRelayEndpointConfig)] = Fields<ShareRelayEndpointConfig>(nameof(ShareRelayEndpointConfig.Url), nameof(ShareRelayEndpointConfig.SharedEncryptionKey)),
             [typeof(RewardRecipient)] = Fields<RewardRecipient>(nameof(RewardRecipient.Address), nameof(RewardRecipient.Type)),
             [typeof(ClusterPaymentProcessingConfig)] = Fields<ClusterPaymentProcessingConfig>(nameof(ClusterPaymentProcessingConfig.CoinbaseString)),
@@ -184,6 +181,8 @@ internal static class ConfigurationDiagnosticProjection
     private static readonly IReadOnlyDictionary<Type, PropertyInfo[]> ExcludedMembers =
         new Dictionary<Type, PropertyInfo[]>
         {
+            // This identifies a relay with a financial writer database.
+            [typeof(ShareRelayConfig)] = Fields<ShareRelayConfig>(nameof(ShareRelayConfig.PersistBeamCandidates)),
             [typeof(PoolConfig)] = Fields<PoolConfig>(nameof(PoolConfig.Extra), nameof(PoolConfig.Template)),
             [typeof(DaemonEndpointConfig)] = Fields<DaemonEndpointConfig>(nameof(DaemonEndpointConfig.Extra)),
             [typeof(PoolPaymentProcessingConfig)] = Fields<PoolPaymentProcessingConfig>(
