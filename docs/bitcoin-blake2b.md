@@ -517,7 +517,9 @@ but does not make the request a notification; replying to that shape is permitte
 
 Admission precedes inherited acknowledgments, VarDiff/difficulty changes and work issuance.
 Static-difficulty authorization is parsed once with the inherited parser and passed to the
-authorization handler, including semicolon-separated and legacy embedded `d=` syntax,
+authorization handler. Use a complete semicolon-separated field (for example
+`x;d=0.000000001`); embedded strings such as `password=64` and malformed
+values such as `d=64junk` are ordinary password text. Admission runs
 before any authorization RPC or identity change. Duplicate, below-base and malformed
 suggestions with request IDs still consume admission. Parseable static-difficulty
 authorizations count even when the requested value would leave difficulty unchanged.

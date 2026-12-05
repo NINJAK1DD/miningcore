@@ -127,7 +127,7 @@ public class JobNotificationSnapshotTests : TestBase
         }
     }
 
-    internal static ProgpowJob CreateProgpowJob(string family)
+    internal static ProgpowJob CreateProgpowJob(string family, uint height = 101, char parent = '0', string id = "progpow-snapshot")
     {
         ProgpowJob job = family switch
         {
@@ -141,17 +141,17 @@ public class JobNotificationSnapshotTests : TestBase
         var block = new BlockTemplate
         {
             Version = 0x20000000,
-            PreviousBlockhash = new string('0', 64),
+            PreviousBlockhash = new string(parent, 64),
             CoinbaseValue = 5_000_000_000,
             Target = "7" + new string('f', 63),
             CurTime = 1_700_000_000,
             Bits = "207fffff",
-            Height = 101,
+            Height = height,
             Transactions = Array.Empty<BitcoinBlockTransaction>(),
         };
         var hasher = Substitute.For<IProgpowCache>();
         hasher.SeedHash.Returns(new byte[32]);
-        job.Init(block, "progpow-snapshot", new PoolConfig
+        job.Init(block, id, new PoolConfig
         {
             Coin = "snapshot",
             Template = ModuleInitializer.CoinTemplates["ravencoin"],
@@ -251,7 +251,8 @@ public class JobNotificationSnapshotTests : TestBase
             };
             Assert.Equal(BitcoinStratumMethods.MiningNotify, method);
             var snapshot = Assert.IsType<object[]>(parameters);
-            Assert.False(Assert.IsType<bool>(snapshot[flagIndex]));
+            // These are fresh workers: for tip-aware publishers the reissue is their first work.
+            Assert.Equal(family is "equihash" or "verus" or "ergo" or "satoshicash", Assert.IsType<bool>(snapshot[flagIndex]));
             Assert.NotSame(template, snapshot);
             if(family == "ergo")
             {
@@ -293,8 +294,7 @@ public class JobNotificationSnapshotTests : TestBase
         var pool = CreatePool("progpow", scope, clock, streams,
             new NicehashService(Substitute.For<IHttpClientFactory>(), memoryCache));
         FindField(typeof(ProgpowPool), "manager").SetValue(pool, manager);
-        FindField(typeof(ProgpowPool), "coin").SetValue(pool, ModuleInitializer.CoinTemplates["ravencoin"]);
-        FindField(typeof(PoolBase), "poolConfig").SetValue(pool, new PoolConfig());
+        pool.Configure(new PoolConfig { Id = "progpow-subscribe", Template = ModuleInitializer.CoinTemplates["ravencoin"] }, new ClusterConfig());
         if(broadcast.HasValue)
             await (Task) FindMethod(typeof(ProgpowPool), "OnNewJobAsync", typeof(object))
                 .Invoke(pool, new[] { job.GetJobParams(broadcast.Value) });
@@ -338,6 +338,209 @@ public class JobNotificationSnapshotTests : TestBase
         Assert.NotSame(snapshot, updated);
         Assert.Equal(initialJson, JsonConvert.SerializeObject(snapshot));
         Assert.False(connection.TryReceiveQueuedMessage(out _));
+    }
+
+    [Fact]
+    public async Task ProgpowQueuedBroadcast_CleansNewHeightAndSameHeightReorgButNotSameTipRefresh()
+    {
+        var clock = MockMasterClock.FromTicks(DateTime.UtcNow.Ticks);
+        var streams = container.Resolve<RecyclableMemoryStreamManager>();
+        using var scope = container.BeginLifetimeScope(builder =>
+        {
+            builder.RegisterInstance(Substitute.For<Miningcore.Persistence.Repositories.IBlockRepository>());
+            builder.RegisterInstance(Substitute.For<IShareRepository>());
+        });
+        var manager = new ProgpowJobManager(scope, clock, Substitute.For<IMessageBus>(), Substitute.For<IExtraNonceProvider>());
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var pool = CreatePool("progpow", scope, clock, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), cache));
+        FindField(typeof(ProgpowPool), "manager").SetValue(pool, manager);
+        pool.Configure(new PoolConfig { Id = "queued-progpow", Template = ModuleInitializer.CoinTemplates["ravencoin"] }, new ClusterConfig());
+        var worker = new ProgpowWorkerContext();
+        worker.Init(1, null, clock);
+        worker.ExtraNonce1 = "00000001";
+        worker.IsSubscribed = worker.IsAuthorized = true;
+        var connection = new StratumConnection(NLog.LogManager.GetCurrentClassLogger(), streams, clock, "queued-progpow", false) { IsAlive = true };
+        connection.SetContext(worker);
+        FindMethod(typeof(StratumServer), "RegisterConnection", typeof(StratumConnection)).Invoke(pool, new object[] { connection });
+
+        var current = FindField(typeof(ProgpowJobManager), "currentJob");
+        var fanout = FindMethod(typeof(ProgpowPool), "OnNewJobAsync", typeof(object));
+        var timeout = TimeSpan.FromSeconds(5);
+        var a = CreateProgpowJob("progpow");
+        var b = CreateProgpowJob("progpow", 102, '1', "new");
+        var refresh = CreateProgpowJob("progpow", 102, '1', "refresh");
+        var reorg = CreateProgpowJob("progpow", 102, '2', "reorg");
+        current.SetValue(manager, a);
+        await Issue(a.GetJobParams(true), a, true);
+        await Issue(a.GetJobParams(false), b, true);
+        await Issue(b.GetJobParams(true), refresh, false);
+        await Issue(refresh.GetJobParams(false), reorg, true);
+
+        async Task Issue(object notice, ProgpowJob selected, bool clean)
+        {
+            Assert.True(await worker.AssignmentGate.WaitAsync(timeout));
+            Task queued;
+            try
+            {
+                queued = (Task) fanout.Invoke(pool, new[] { notice });
+                Assert.False(queued.IsCompleted);
+                current.SetValue(manager, selected);
+            }
+            finally { worker.AssignmentGate.Release(); }
+            await queued.WaitAsync(timeout);
+            Assert.True(connection.TryReceiveQueuedMessage(out var message));
+            var notify = Assert.IsType<JsonRpcRequest<object>>(message);
+            Assert.Equal(ProgpowStratumMethods.MiningNotify, notify.Method);
+            var args = Assert.IsType<object[]>(notify.Params);
+            var issued = worker.GetJob(Assert.IsType<string>(args[0]));
+            Assert.Same(selected, issued.Job);
+            selected.PrepareWorkerJob(new ProgpowWorkerJob(issued.Id, worker.ExtraNonce1), out var header);
+            Assert.Equal(header, args[1]);
+            Assert.Equal(clean, args[4]);
+            Assert.Equal(selected.BlockTemplate.Height, args[5]);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+        }
+    }
+
+    [Theory]
+    [InlineData("equihash")]
+    [InlineData("verus")]
+    [InlineData("ergo")]
+    [InlineData("satoshicash")]
+    public async Task QueuedBroadcastAndDifficultyReissue_CleanOnlyTheFirstJobForEachTip(string family)
+    {
+        (Type managerType, WorkerContextBase worker) = family switch
+        {
+            "ergo" => (typeof(ErgoJobManager), (WorkerContextBase) new ErgoWorkerContext()),
+            "satoshicash" => (typeof(SatoshicashJobManager), (WorkerContextBase) new SatoshicashWorkerContext()),
+            _ => (typeof(EquihashJobManager), (WorkerContextBase) new EquihashWorkerContext()),
+        };
+        var clock = MockMasterClock.FromTicks(DateTime.UtcNow.Ticks);
+        var streams = container.Resolve<RecyclableMemoryStreamManager>();
+        using var scope = container.BeginLifetimeScope(builder =>
+        {
+            builder.RegisterInstance(Substitute.For<IHttpClientFactory>());
+            builder.RegisterInstance(Substitute.For<Miningcore.Persistence.Repositories.IBlockRepository>());
+            builder.RegisterInstance(Substitute.For<IShareRepository>());
+        });
+        var manager = scope.Resolve(managerType, new TypedParameter(typeof(IExtraNonceProvider), Substitute.For<IExtraNonceProvider>()));
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var pool = CreatePool(family, scope, clock, streams, new NicehashService(Substitute.For<IHttpClientFactory>(), cache));
+        var poolType = pool.GetType();
+        FindField(poolType, "manager").SetValue(pool, manager);
+        FindField(typeof(PoolBase), "poolConfig").SetValue(pool, new PoolConfig());
+        if(manager is EquihashJobManager)
+        {
+            var zcash = Assert.IsType<EquihashCoinTemplate>(ModuleInitializer.CoinTemplates["zcash"]);
+            FindProperty(managerType, nameof(EquihashJobManager.ChainConfig)).SetValue(manager, zcash.GetNetwork(ChainName.Mainnet));
+            FindField(poolType, "coin").SetValue(pool, new EquihashCoinTemplate { Symbol = family == "verus" ? "VRSC" : "ZEC" });
+        }
+
+        worker.Init(1, null, clock);
+        worker.IsSubscribed = worker.IsAuthorized = true;
+        var connection = new StratumConnection(NLog.LogManager.GetCurrentClassLogger(), streams, clock, "queued-tip", false) { IsAlive = true };
+        connection.SetContext(worker);
+        FindMethod(typeof(StratumServer), "RegisterConnection", typeof(StratumConnection)).Invoke(pool, new object[] { connection });
+        var current = FindField(managerType, "currentJob");
+        var fanout = FindMethod(poolType, "OnNewJobAsync", family == "ergo" ? typeof(object[]) : typeof(object));
+        var update = FindMethod(poolType, "OnVarDiffUpdateAsync", typeof(StratumConnection), typeof(double), typeof(CancellationToken));
+        var timeout = TimeSpan.FromSeconds(5);
+
+        var a = Template("A", 101, 'a');
+        var b = Template("B", 102, 'a'); // Height alone advances.
+        var refresh = Template("refresh", 102, 'a'); // New job ID, same tip.
+        var reorg = Template("reorg", 102, 'b'); // Different parent (Ergo: different Msg) at the same height.
+        current.SetValue(manager, a.Job);
+        await Broadcast(a.Get(false), a.Job, true);
+        await Broadcast(a.Get(false), b.Job, true);      // First wire job for B, from a stale refresh.
+        await Broadcast(b.Get(true), refresh.Job, false); // Delayed new-tip event cannot clean B twice.
+
+        current.SetValue(manager, reorg.Job);
+        var firstId = await Retarget(2, reorg.Job, true);
+        var nextId = await Retarget(4, reorg.Job, false);
+        Assert.NotEqual(firstId, nextId);
+        await Broadcast(reorg.Get(true), reorg.Job, false);
+
+        (object Job, Func<bool, object[]> Get) Template(string id, uint height, char tip)
+        {
+            var identity = new string(tip, 64);
+            if(family == "ergo")
+            {
+                var job = new ErgoJob();
+                job.Init(new WorkMessage { Height = height, Msg = identity, B = 1000000 }, 2, 4, id);
+                return (job, job.GetJobParams);
+            }
+
+            var (get, wire, _, source) = CreateArrayJob(family);
+            BlockTemplate block = source is EquihashJob ? new Miningcore.Blockchain.Equihash.DaemonResponses.EquihashBlockTemplate() : new BlockTemplate();
+            block.Height = height;
+            block.PreviousBlockhash = identity;
+            Miningcore.Tests.Mining.NonBitcoinCandidateCreditTests.Set(source, "BlockTemplate", block);
+            Miningcore.Tests.Mining.NonBitcoinCandidateCreditTests.Set(source, "JobId", id);
+            Miningcore.Tests.Mining.NonBitcoinCandidateCreditTests.ConfigurePolicy(source);
+            wire[0] = id;
+            return (source, get);
+        }
+
+        async Task Broadcast(object[] notice, object selected, bool clean)
+        {
+            Assert.True(await worker.AssignmentGate.WaitAsync(timeout));
+            Task queued;
+            try
+            {
+                queued = (Task) fanout.Invoke(pool, new object[] { notice });
+                Assert.False(queued.IsCompleted);
+                current.SetValue(manager, selected);
+            }
+            finally { worker.AssignmentGate.Release(); }
+            await queued.WaitAsync(timeout);
+            ReadJob(selected, clean, expectDifficulty: family == "ergo");
+        }
+
+        async Task<string> Retarget(double difficulty, object selected, bool clean)
+        {
+            Assert.True(await worker.AssignmentGate.WaitAsync(timeout));
+            try
+            {
+                await ((Task) update.Invoke(pool, new object[] { connection, difficulty, CancellationToken.None })).WaitAsync(timeout);
+            }
+            finally { worker.AssignmentGate.Release(); }
+            return ReadJob(selected, clean, expectDifficulty: true);
+        }
+
+        string ReadJob(object selected, bool clean, bool expectDifficulty)
+        {
+            if(expectDifficulty)
+            {
+                Assert.True(connection.TryReceiveQueuedMessage(out var diff));
+                Assert.Equal(worker is EquihashWorkerContext ? EquihashStratumMethods.SetTarget : BitcoinStratumMethods.SetDifficulty,
+                    Assert.IsType<JsonRpcRequest<object[]>>(diff).Method);
+            }
+            Assert.True(connection.TryReceiveQueuedMessage(out var message));
+            var (method, args) = message switch
+            {
+                JsonRpcRequest<object[]> notify => (notify.Method, (object[]) notify.Params),
+                JsonRpcRequest<object> notify => (notify.Method, (object[]) notify.Params),
+                _ => throw new InvalidOperationException("Expected a job notification"),
+            };
+            Assert.Equal(BitcoinStratumMethods.MiningNotify, method);
+            var id = Assert.IsType<string>(args[0]);
+            object issued = worker switch
+            {
+                ErgoWorkerContext ergo => ergo.GetJob(id),
+                EquihashWorkerContext eq => eq.GetJob(id),
+                SatoshicashWorkerContext scash => scash.GetJob(id),
+                _ => throw new InvalidOperationException(),
+            };
+            Assert.NotNull(issued);
+            var block = FindProperty(selected.GetType(), "BlockTemplate");
+            Assert.Same(block.GetValue(selected), block.GetValue(issued));
+            Assert.Equal(clean, Assert.IsType<bool>(args[family == "verus" ? ^2 : ^1]));
+            if(family == "verus")
+                Assert.Equal("solution", args[^1]);
+            Assert.False(connection.TryReceiveQueuedMessage(out _));
+            return id;
+        }
     }
 
     private PoolBase CreatePool(string family, IComponentContext scope, IMasterClock clock,

@@ -134,7 +134,10 @@ internal static class ConfigurationDiagnosticProjection
                 nameof(EmailSenderConfig.Password), nameof(EmailSenderConfig.FromAddress), nameof(EmailSenderConfig.FromName)),
             [typeof(PushoverConfig)] = Fields<PushoverConfig>(nameof(PushoverConfig.User), nameof(PushoverConfig.Token)),
             [typeof(AdminNotifications)] = Fields<AdminNotifications>(nameof(AdminNotifications.EmailAddress)),
-            [typeof(ShareRelayConfig)] = Fields<ShareRelayConfig>(nameof(ShareRelayConfig.PublishUrl), nameof(ShareRelayConfig.SharedEncryptionKey)),
+            // The Beam opt-in identifies a relay with a financial writer database.
+            // Keep that deployment detail out of the public diagnostic format.
+            [typeof(ShareRelayConfig)] = Fields<ShareRelayConfig>(nameof(ShareRelayConfig.PublishUrl),
+                nameof(ShareRelayConfig.SharedEncryptionKey), nameof(ShareRelayConfig.PersistBeamCandidates)),
             [typeof(ShareRelayEndpointConfig)] = Fields<ShareRelayEndpointConfig>(nameof(ShareRelayEndpointConfig.Url), nameof(ShareRelayEndpointConfig.SharedEncryptionKey)),
             [typeof(RewardRecipient)] = Fields<RewardRecipient>(nameof(RewardRecipient.Address), nameof(RewardRecipient.Type)),
             [typeof(ClusterPaymentProcessingConfig)] = Fields<ClusterPaymentProcessingConfig>(nameof(ClusterPaymentProcessingConfig.CoinbaseString)),

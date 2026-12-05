@@ -62,7 +62,7 @@ public class PROPPaymentScheme : IPayoutScheme
         var poolConfig = pool.Config;
         var shares = new Dictionary<string, double>();
         var rewards = new Dictionary<string, decimal>();
-        var shareCutOffDate = await CalculateRewardsAsync(pool, payoutHandler, block, blockReward, shares, rewards, ct);
+        var shareCutOffDate = await CalculateRewardsAsync(con, tx, pool, payoutHandler, block, blockReward, shares, rewards, ct);
 
         // update balances
         foreach(var address in rewards.Keys)
@@ -150,27 +150,24 @@ public class PROPPaymentScheme : IPayoutScheme
 
     #endregion // IPayoutScheme
 
-    private async Task<DateTime?> CalculateRewardsAsync(IMiningPool pool, IPayoutHandler payoutHandler, Block block, decimal blockReward,
+    internal async Task<DateTime?> CalculateRewardsAsync(IDbConnection con, IDbTransaction tx, IMiningPool pool, IPayoutHandler payoutHandler, Block block, decimal blockReward,
         Dictionary<string, double> shares, Dictionary<string, decimal> rewards, CancellationToken ct)
     {
         var poolConfig = pool.Config;
         var done = false;
-        var before = block.Created;
-        var inclusive = true;
+        var cursor = Guid.NewGuid();
         var pageSize = 100000;
         var currentPage = 0;
         var blockRewardRemaining = blockReward;
         DateTime? shareCutOffDate = null;
         var scores = new ProportionalRewardWeights();
 
-        while(!done && !ct.IsCancellationRequested)
+        while(!done)
         {
             logger.Info(() => $"Fetching page {currentPage} of shares for pool {poolConfig.Id}, block {block.BlockHeight}");
 
-            var page = await shareReadFaultPolicy.ExecuteAsync(() =>
-                cf.Run(con => shareRepo.ReadSharesBeforeAsync(con, poolConfig.Id, before, inclusive, pageSize, ct)));
-
-            inclusive = false;
+            ct.ThrowIfCancellationRequested();
+            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, currentPage == 0, pageSize, ct);
             currentPage++;
 
             for(var i = 0; i < page.Length; i++)
@@ -199,7 +196,6 @@ public class PROPPaymentScheme : IPayoutScheme
                 break;
             }
 
-            before = page[^1].Created;
             done = page.Length <= 0;
         }
 

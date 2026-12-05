@@ -20,6 +20,14 @@ namespace Miningcore.Blockchain.Bitcoin;
 
 public class BitcoinJob
 {
+    // Compare the work the miner actually received, not the event that woke a queued
+    // fanout. Transaction refreshes keep the same tip; height alone misses reorgs.
+    internal virtual bool RequiresCleanJobsAfter(BitcoinJob previous) =>
+        previous == null || DirectPayoutGeneration != previous.DirectPayoutGeneration ||
+        BlockTemplate?.Height != previous.BlockTemplate?.Height ||
+        !string.Equals(BlockTemplate?.PreviousBlockhash, previous.BlockTemplate?.PreviousBlockhash,
+            StringComparison.OrdinalIgnoreCase);
+
     internal BitcoinJob ForWorker(Miningcore.Mining.WorkerContextBase context, Func<string> nextJobId = null, bool preserveId = false) =>
         context.JobForDifficulty(this, (_, id) =>
         {

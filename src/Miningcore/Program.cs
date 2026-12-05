@@ -658,6 +658,17 @@ public class Program : ProcessStatusBackgroundService
                 requireAssignedTemplates: true);
             ValidateBitcoinDirectSoloDeployment(clusterConfig,
                 requireAssignedTemplates: true);
+            if(enabledPools.Any(p => p.Template is BeamCoinTemplate))
+            {
+                if(clusterConfig.Persistence?.Postgres == null ||
+                   clusterConfig.ShareRelay is { PersistBeamCandidates: false })
+                    throw new PoolStartupException("Beam submission requires PostgreSQL on the payout database; on a relay sender set shareRelay.persistBeamCandidates=true");
+                var cf = container.Resolve<IConnectionFactory>();
+                if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
+                    to_regclass('beam_receipt_gate') IS NOT NULL AND to_regclass('beam_journal_receipts') IS NOT NULL
+                    AND EXISTS(SELECT FROM pg_attribute WHERE attrelid='shares'::regclass AND attname='beamproof' AND NOT attisdropped)")))
+                    throw new PoolStartupException("Apply add_beam_receipts.sql to the Beam pool database before startup");
+            }
             // Freeze all proxy trust before any pool can accept or automatically ban.
             _ = StratumClusterProxyPolicy.For(clusterConfig);
             var listenerCoordinator = new StratumListenerReservationCoordinator(
@@ -787,7 +798,7 @@ public class Program : ProcessStatusBackgroundService
         {
             // PPS acceptance must not depend on best-effort PUB/SUB delivery. The
             // sender commits the same immutable receipts used by the receiver.
-            if(RequiresLocalPpsRecorder(config))
+            if(RequiresLocalPpsRecorder(config) || config.ShareRelay.PersistBeamCandidates)
                 ConfigureShareRecorderHostedService(services);
             services.AddHostedService(sp => sp.GetRequiredService<ShareRelay>());
             services.TryAddSingleton<IShareRelayQueueMetricsProvider>(sp => sp.GetRequiredService<ShareRelay>());
@@ -2407,7 +2418,7 @@ public class Program : ProcessStatusBackgroundService
         ClusterConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
-        return recoveryMode || config.ShareRelay == null ||
+        return recoveryMode || config.ShareRelay == null || config.ShareRelay.PersistBeamCandidates ||
             RequiresSynchronousBlockCandidatePersistence(config);
     }
 
@@ -2417,7 +2428,7 @@ public class Program : ProcessStatusBackgroundService
     {
         // Statistical relay senders may have PostgreSQL solely for payouts. PPS
         // senders also record their financial envelopes before acknowledging them.
-        var writesSharesLocally = recoveryMode || config?.ShareRelay == null ||
+        var writesSharesLocally = recoveryMode || config?.ShareRelay == null || config.ShareRelay.PersistBeamCandidates ||
             RequiresLocalPpsRecorder(config);
 
         if(config?.Persistence?.Postgres == null || !writesSharesLocally)

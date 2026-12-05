@@ -23,6 +23,11 @@ public class XelisJob : Miningcore.Mining.ICandidateCreditJob
     internal bool IsRetired => epoch.IsRetired;
     internal void BindEpoch(XelisWorkEpoch value) => epoch = value;
     internal void EnsureActive() => epoch.EnsureActive();
+    internal bool MatchesWork(string headerWorkHash, BigInteger difficulty, string algorithm) =>
+        PrevHash == headerWorkHash && ExactDifficulty == difficulty && Algorithm == algorithm;
+
+    internal bool HasSameWorkAs(XelisJob previous) => ReferenceEquals(epoch, previous.epoch) &&
+        previous.MatchesWork(PrevHash, ExactDifficulty, Algorithm);
     double Miningcore.Mining.ICandidateCreditJob.CandidateDifficulty =>
         (double) new BigRational(XelisConstants.Diff1Target, new System.Numerics.BigInteger(blockTargetValue.ToBytes(), isUnsigned: true)) * shareMultiplier;
 

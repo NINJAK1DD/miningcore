@@ -61,6 +61,8 @@ public class Block
     // Internal, runtime-only input identity. Never projected from API/database
     // data; retain it across legitimate pending-marker normalization by the handler.
     internal CustodialBlockIdentity CustodialClassificationIdentity { get; set; }
+    internal ulong? BeamObservedTip { get; set; }
+    internal string BeamWinningProof { get; set; }
 }
 
 internal sealed record CustodialBlockIdentity(long Id, string PoolId, ulong Height,

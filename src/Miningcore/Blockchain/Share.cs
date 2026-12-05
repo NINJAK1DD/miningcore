@@ -13,11 +13,17 @@ public enum ShareAccountingRole
 [ProtoContract]
 public class Share
 {
-    private Task persistenceAdmission = Task.CompletedTask;
+    private Task persistenceAdmission;
 
     // Receiver-owned provenance, never accepted from the wire.
     [ProtoIgnore]
     internal bool IsRelayed { get; set; }
+
+    // The recorder owns an immutable snapshot, not the later node-result projection.
+    internal bool BeamReceiptPublished { get; set; }
+    internal bool BeamOriginReceipt { get; set; }
+    internal string ImportedRecordDigest { get; set; }
+    internal Share SnapshotForBeamReceipt() => (Share) MemberwiseClone();
 
     internal Share CreateRelaySnapshot(string source)
     {
@@ -42,7 +48,9 @@ public class Share
     /// from a saturated persistence queue to the bounded emergency journal writer.
     /// </summary>
     [ProtoIgnore]
-    internal Task PersistenceAdmission => Volatile.Read(ref persistenceAdmission);
+    internal Task PersistenceAdmission => Volatile.Read(ref persistenceAdmission) ?? Task.CompletedTask;
+
+    internal bool HasPersistenceAdmission => Volatile.Read(ref persistenceAdmission) != null;
 
     internal void SetPersistenceAdmission(Task completion)
     {

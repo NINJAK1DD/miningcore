@@ -299,7 +299,29 @@ public class DifficultyReviewHardeningTests
     }
 
     [Fact]
-    public void BeamStableInputKeepsNumericEchoAndLatestTarget()
+    public void BeamDownwardRetargetDoesNotApplyToEarlierReceipts()
+    {
+        var time = new ManualTimeProvider();
+        var worker = new BeamWorkerContext();
+        worker.Init(32, null, new MockMasterClock(), time);
+        var template = new BeamJob();
+        NonBitcoinCandidateCreditTests.ConfigurePolicy(template);
+        var old = template.ForWorker(worker);
+        var receipt = worker.CaptureShareReceipt();
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(1));
+        worker.SetDifficulty(8);
+        var current = template.ForWorker(worker, nextId: () => "2");
+        using(worker.UseShareReceipt(receipt))
+        {
+            Assert.Throws<StratumException>(() => worker.ValidateShareDifficulty(12, false, old));
+            Assert.Throws<StratumException>(() => worker.ValidateShareDifficulty(12, false, current));
+        }
+        using(worker.UseShareReceipt(worker.CaptureShareReceipt()))
+            Assert.Equal(8d, worker.ValidateShareDifficulty(12, false, current));
+    }
+
+    [Fact]
+    public void BeamStableInputKeepsSeparateNumericEchoesAndIssuedTargets()
     {
         var worker = new BeamWorkerContext();
         worker.Init(10, null, new MockMasterClock());
@@ -309,11 +331,14 @@ public class DifficultyReviewHardeningTests
         var old = template.ForWorker(worker);
         worker.AddJob(old, 4);
         worker.SetDifficulty(40);
-        var current = template.ForWorker(worker);
+        var current = template.ForWorker(worker, nextId: () => "12346");
         worker.AddJob(current, 4);
-        Assert.Equal("12345", current.JobId);
+        Assert.Equal("12345", old.JobId);
+        Assert.Equal("12346", current.JobId);
+        Assert.Same(old, worker.GetJob(long.Parse(old.JobId).ToString()));
         Assert.Same(current, worker.GetJob(long.Parse(current.JobId).ToString()));
-        Assert.Throws<StratumException>(() => worker.ValidateShareDifficulty(20, false, worker.GetJob("12345")));
-        Assert.Equal(40, worker.ValidateShareDifficulty(40, false, worker.GetJob("12345")));
+        Assert.Equal(10, worker.ValidateShareDifficulty(20, true, worker.GetJob(old.JobId)));
+        Assert.Throws<StratumException>(() => worker.ValidateShareDifficulty(20, false, worker.GetJob(current.JobId)));
+        Assert.Equal(40, worker.ValidateShareDifficulty(40, false, worker.GetJob(current.JobId)));
     }
 }

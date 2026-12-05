@@ -26,6 +26,45 @@ do not improvise SQL from another section during an incident.
 
 Start with [Troubleshooting](troubleshooting.md) when the failing boundary is not yet known.
 
+### Beam receipt storage
+
+This is a **post-RC.3** requirement for Beam, including mining-only pools. Fresh
+databases created with this revision already have the inbox. For an existing
+Beam pool, stop every recorder, relay sender and payout writer sharing the
+database, take a verified backup, and reconcile outstanding legacy journals
+before enabling the new writers. Older binaries do not honor inbox holds;
+do not mix versions or switch the writer back with unresolved receipts.
+
+Use the migration from the same revision as the new executable, not from an
+RC.3 archive. Connect to the intended database as the non-superuser owner of
+`shares` and run `psql -X -v ON_ERROR_STOP=1 -f /absolute/path/to/add_beam_receipts.sql`.
+Allow a maintenance window for the partial index on existing shares. The Beam
+origin and payout process must use this same database; a relay sender must
+set `shareRelay.persistBeamCandidates` to `true`. Its ordinary noncandidate
+traffic still goes to the receiver. Keep the inbox private: its records can
+contain miner addresses and connection metadata.
+
+**If settlement reports `journal-awaiting-import`:** a short-lived reservation
+is normal during a submission. If it persists after all writers stop, preserve
+the database, recovery files and their state directories. Check counts without
+printing the private records:
+
+```sql
+SELECT poolid, count(*) FROM beam_journal_receipts GROUP BY poolid;
+```
+
+Use [the recovery importer](#inspect-and-import-a-recovery-journal) first for
+intact journals; successful receipt import clears the matching hold in the
+same transaction. If the origin stopped after the inbox commit but before
+creating a file, the `record` column retains the exact JSON line. On a
+private filesystem, reconstruct only verified outstanding records from that
+database backup using unaligned, tuples-only psql output (one `record` per
+line, without JSON reformatting); use a separate recovery source, not a live
+journal. Check pool IDs, source overlap and existing manifests before import,
+especially for ordinary shares without a proof identity. Do not copy records
+to public reports, resend a proof, delete a reservation, or edit balances to
+clear the warning. Keep genuinely competing claims for reconciliation.
+
 This guide expands the beginner database steps in the root README. Commands assume PostgreSQL is on
 the local Linux host; adjust host names and access controls for a private database server.
 Fresh-install and partitioning commands use the active prebuilt-release path under

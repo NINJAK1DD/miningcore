@@ -4,7 +4,7 @@ namespace Miningcore.Blockchain.Beam.DaemonResponses;
 
 public class ValidateAddressResponse
 {
-    [JsonProperty("is_valid")]
+    [JsonProperty("is_valid", Required = Required.Always)]
     public bool IsValid { get; set; }
     [JsonProperty("is_mine")]
     public bool IsMine { get; set; }

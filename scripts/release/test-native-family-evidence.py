@@ -18,6 +18,8 @@ FIXED_PROOF = "NativeProof_FixedIncreaseAfterDynamicAssignmentKeepsOriginalCredi
 KASPA_CREDIT = "ProductionValidator_CreditsIssuedAssignmentAndExpiresOnlyRetiredWork"
 KASPA_PRECISION = "FullWidthProofJustAboveCompactTargetRemainsOrdinary"
 ZANO_PUBLICATION = "ZanoTemplateUpdateBetweenApplyAndSnapshotCannotSilentlyRetarget"
+LOGIN_SNAPSHOT = "FirstJob_ReadyBeforeTemplateSnapshot_FailureRevokesReadiness"
+ZANO_LOGIN_ONLY = "ZanoV1_LoginAcknowledgesWithoutTakingTemplateSnapshot"
 KASPA_VALIDATORS = ("KaspaJob", "AstrixJob", "KarlsencoinJob", "SpectreJob", "WagLaylaJob", "PyrinJob")
 ERGO_FACTS = (
     "FullWidthProofAndStrictCandidateBoundaryUseExactDifficulty",
@@ -26,6 +28,7 @@ ERGO_FACTS = (
     "ErgoExactNetworkDifficultyPersistsReplaysAndScoresPartialPplnsWindows",
 )
 LIVE_FACTS = ERGO_FACTS + (
+    "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
     "SettlementAudit_DetectsSpecialAndInvalidLegacyRowsWithoutChangingData",
     "StaticDifficulty_RealInFlightProofKeepsOriginalExactlyOnceCredit",
     "MinimumDifficulty_RealInFlightProofKeepsOriginalExactlyOnceCredit",
@@ -60,6 +63,9 @@ EXPECTED |= {(method, None, None) for method in LIVE_FACTS}
 EXPECTED |= {(KASPA_CREDIT, validator, proof) for validator in KASPA_VALIDATORS for proof in ("2.0", "2000.0")}
 EXPECTED |= {(KASPA_PRECISION, validator, None) for validator in KASPA_VALIDATORS}
 EXPECTED |= {(ZANO_PUBLICATION, None, case) for case in (("1", "False"), ("1", "True"), ("2", "False"))}
+EXPECTED |= {(LOGIN_SNAPSHOT, family, protocol) for family, protocol in
+             (("Conceal", "login"), ("Cryptonote", "login"), ("Zano", "mining.authorize"))}
+EXPECTED |= {(ZANO_LOGIN_ONLY, None, protocol) for protocol in ("login", "eth_submitLogin")}
 
 
 def validate(root):
@@ -67,12 +73,15 @@ def validate(root):
     for result in root.iter(f"{{{NAMESPACE}}}UnitTestResult"):
         name = result.get("testName", "")
         method = name.split("(", 1)[0]
-        if method not in (CONTENTION, CANCELLATION, REQUEST, PROOF, HINT, WAIT, FRACTIONAL, FRACTIONAL_PROOF, FIXED_PROOF, KASPA_CREDIT, KASPA_PRECISION, ZANO_PUBLICATION, *LIVE_FACTS):
+        if method not in (CONTENTION, CANCELLATION, REQUEST, PROOF, HINT, WAIT, FRACTIONAL, FRACTIONAL_PROOF, FIXED_PROOF, KASPA_CREDIT, KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, *LIVE_FACTS):
             continue
         family = re.search(r'\bfamily:\s*"([^"\r\n]+)"', name)
         ordering = re.search(r"\binvalid:\s*([0-9.]+)\b", name) if method in (REQUEST, PROOF) else \
             re.search(r"\bidleOwnsGate:\s*(True|False)\b", name)
         value = ordering.group(1) if ordering else None
+        if method in (LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY):
+            protocol = re.search(r'\bmethod:\s*"([^"\r\n]+)"', name)
+            value = protocol.group(1) if protocol else None
         if method in (KASPA_CREDIT, KASPA_PRECISION):
             family = re.search(r'\bvalidator:\s*"([^"\r\n]+)"', name)
             proof = re.search(r"\bproofDifficulty:\s*([0-9.]+)\b", name)
@@ -126,6 +135,11 @@ def fixture():
             ET.SubElement(root, f"{{{NAMESPACE}}}UnitTestResult",
                           testName=f"{method}(protocol: {protocol}, getJob: {get_job})", outcome="Passed")
             continue
+        if method in (LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY):
+            args = f'family: "{family}", ' if family else ""
+            ET.SubElement(root, f"{{{NAMESPACE}}}UnitTestResult",
+                          testName=f'{method}({args}method: "{ordering}")', outcome="Passed")
+            continue
         name = f'{method}(family: "{family}"'
         if method == HINT:
             protocol, nicehash, oversized = ordering
@@ -167,7 +181,7 @@ def self_test():
     renamed.set("testName", renamed.get("testName").replace("Conceal", "RenamedFamily"))
     invalid.append(root)
     invalid.append(ET.Element("TestRun"))
-    for marker in ("PyrinJob", KASPA_PRECISION, ZANO_PUBLICATION, *ERGO_FACTS):
+    for marker in ("PyrinJob", KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, *ERGO_FACTS):
         for outcome in (None, "NotExecuted", "Failed"):
             root = fixture()
             result = next(item for item in root if marker in item.get("testName"))

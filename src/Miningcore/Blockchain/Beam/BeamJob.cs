@@ -25,20 +25,37 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
 {
     double Miningcore.Mining.ICandidateCreditJob.CandidateDifficulty => Difficulty;
 
-    internal BeamJob ForWorker(Miningcore.Mining.WorkerContextBase context) =>
+    internal BeamJob ForWorker(Miningcore.Mining.WorkerContextBase context, string prefix = null, Func<string> nextId = null) =>
         context.JobForDifficulty(this, (_, id) =>
         {
             var result = (BeamJob) MemberwiseClone();
             result.JobId = id;
+            result.issuedPrefix = prefix;
             return result;
-        }, JobId, preserveId: true);
+        }, JobId, nextId, workerCopy: true);
 
     protected IMasterClock clock;
     protected BeamCoinTemplate coin;
     
-    protected readonly ConcurrentDictionary<string, bool> submissions = new(StringComparer.OrdinalIgnoreCase);
+    internal BeamProofHistory ProofHistory { get; init; } = new();
+    private BeamProofHistory.Round proofRound;
+    private BeamProofHistory.Puzzle proofInput;
+    private string issuedPrefix;
 
     protected BeamHash solver;
+    internal BeamDaemonSession DaemonSession { get; init; }
+    // Shared by all worker clones and all templates issued at this height before retirement.
+    internal sealed class Eligibility
+    {
+        private long until = long.MaxValue;
+        internal void Retire() => Interlocked.CompareExchange(ref until, TimeProvider.System.GetTimestamp(), long.MaxValue);
+        internal bool Admits(Miningcore.Mining.ShareReceipt? receipt)
+        {
+            var cutoff = Volatile.Read(ref until);
+            return cutoff == long.MaxValue || receipt is {} stamp && ReferenceEquals(stamp.Clock, TimeProvider.System) && stamp.Timestamp < cutoff;
+        }
+    }
+    internal Eligibility Admission { get; init; }
     protected readonly IHashAlgorithm sha256S = new Sha256S();
 
     private (Share Share, string BlockHex, short stratumError) ProcessShareInternal(StratumConnection worker, string nonce,
@@ -87,20 +104,6 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         return (result, null, BeamConstants.BeamRpcShareAccepted);
     }
 
-    private bool RegisterSubmit(string nonce, string solution)
-    {
-        var key = nonce + solution;
-
-        return submissions.TryAdd(key, true);
-    }
-
-    private bool IsDuplicateSubmit(string nonce, string solution)
-    {
-        var key = nonce + solution;
-
-        return submissions.ContainsKey(key);
-    }
-
     #region API-Surface
 
     public void Init(BeamBlockTemplate blockTemplate, string jobId,
@@ -117,6 +120,7 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         this.clock = clock;
         coin = poolConfig.Template.As<BeamCoinTemplate>();
         BlockTemplate = blockTemplate;
+        proofInput = BeamProofHistory.Input(blockTemplate.PowType, blockTemplate.Input);
         JobId = jobId;
         blockTemplate.Difficulty = BeamUtils.UnpackedDifficulty(blockTemplate.PackedDifficulty);
         Difficulty = blockTemplate.Difficulty;
@@ -124,6 +128,7 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         // Misc
         this.solver = solver;
         Miningcore.Mining.CandidateShareCredit.Initialize(this);
+        proofRound = ProofHistory.Observe(blockTemplate.Height, proofInput);
     }
 
     public BeamBlockTemplate BlockTemplate { get; protected set; }
@@ -131,32 +136,45 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
 
     public string JobId { get; protected set; }
 
-    public (Share Share, string BlockHex, short stratumError) ProcessShare(StratumConnection worker, string nonce, string solution)
+    public (Share Share, string BlockHex, short stratumError) ProcessShare(StratumConnection worker, string nonce, string solution) =>
+        ProcessShare(worker, nonce, solution, false);
+
+    internal (Share Share, string BlockHex, short stratumError) ProcessShare(StratumConnection worker, string nonce, string solution, bool candidatesOnly)
     {
         Contract.RequiresNonNull(worker);
         Contract.Requires<ArgumentException>(!string.IsNullOrEmpty(nonce));
         Contract.Requires<ArgumentException>(!string.IsNullOrEmpty(solution));
 
-        var context = worker.ContextAs<BeamWorkerContext>();
-
         // validate nonce
-        if(!ProofHex.IsExact(nonce, BeamConstants.NonceSize))
+        if(!ProofHex.IsExact(nonce, BeamConstants.NonceSize) ||
+            (issuedPrefix ?? DaemonSession?.Login?.Nonceprefix) is { } prefix &&
+            !nonce.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             return (new Share {}, null, BeamConstants.BeamRpcShareBadNonce);
 
         // validate solution
         if(!ProofHex.IsExact(solution, BeamConstants.SolutionSize))
             return (new Share {}, null, BeamConstants.BeamRpcShareBadSolution);
 
-        if(IsDuplicateSubmit(nonce, solution))
-            return (new Share {}, null, BeamConstants.BeamRpcDuplicateShare);
+        var key = BeamProofHistory.Key(BlockTemplate.PowType, BlockTemplate.Input, nonce, solution);
+        var admission = ProofHistory.Check(proofRound, proofInput, key, false);
+        if(admission != BeamConstants.BeamRpcShareAccepted)
+            return (new Share {}, null, admission);
         var result = ProcessShareInternal(worker, nonce, solution);
+        if(candidatesOnly)
+        {
+            if(result.stratumError == BeamConstants.BeamRpcInvalidShare) return result;
+            if(!result.Share.IsBlockCandidate) return (new Share {}, null, BeamConstants.BeamRpcExpired);
+            return result; // Reserve in the serialized sender slot before journalling the intent.
+        }
         if(result.stratumError != BeamConstants.BeamRpcShareAccepted)
             return result;
-        if(!RegisterSubmit(nonce, solution))
-            return (new Share {}, null, BeamConstants.BeamRpcDuplicateShare);
-
-        return result;
+        admission = ProofHistory.Check(proofRound, proofInput, key, true, result.Share.IsBlockCandidate, issuedPrefix);
+        return admission == BeamConstants.BeamRpcShareAccepted ? result :
+            (admission == BeamConstants.BeamRpcCapacityRejected ? result.Share : new Share {}, null, admission);
     }
+
+    internal short AdmitLateWrite(string nonce, string solution) => ProofHistory.Check(proofRound, proofInput,
+        BeamProofHistory.Key(BlockTemplate.PowType, BlockTemplate.Input, nonce, solution), true, true, issuedPrefix);
     
     public object[] GetJobParamsForStratum()
     {

@@ -30,6 +30,11 @@ public class MergedMiningBitcoinJob : BitcoinJob
     public AuxBlockTemplate AuxiliaryBlockTemplate { get; protected set; }
     public double AuxiliaryDifficulty { get; private set; }
 
+    internal override bool RequiresCleanJobsAfter(BitcoinJob previous) =>
+        base.RequiresCleanJobsAfter(previous) || previous is not MergedMiningBitcoinJob merged ||
+        MergedMiningBitcoinJobManager.ClassifyAuxiliaryTemplateChange(merged.AuxiliaryBlockTemplate,
+            AuxiliaryBlockTemplate) != AuxiliaryTemplateChange.None;
+
     public void InitMerged(BlockTemplate blockTemplate, AuxBlockTemplate auxiliaryBlockTemplate, string jobId,
         PoolConfig pc, BitcoinPoolConfigExtra extraPoolConfig, ClusterConfig cc, IMasterClock clock,
         IDestination poolAddressDestination, Network network, bool isPoS, double shareMultiplier,

@@ -131,7 +131,7 @@ public partial class MergedMiningPayoutRegtestTests
         shareRepository.CountSharesBeforeAsync(writeConnection, transaction,
                 poolId, Arg.Any<DateTime>(), Arg.Any<CancellationToken>())
             .Returns(0L);
-        shareRepository.ReadSharesBeforeAsync(readConnection, poolId, created,
+        shareRepository.ReadRewardPageAsync(writeConnection, transaction, Arg.Any<Guid>(), poolId, created,
                 true, Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(new[]
             {

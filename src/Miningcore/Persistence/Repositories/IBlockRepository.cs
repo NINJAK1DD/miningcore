@@ -4,6 +4,8 @@ using Miningcore.Blockchain.Bitcoin;
 
 namespace Miningcore.Persistence.Repositories;
 
+public sealed record BeamSettlementBlocker(long Id, long Height, string Reason);
+
 public interface IBlockRepository
 {
     Task<bool> InsertAsync(IDbConnection con, IDbTransaction tx, Block block,
@@ -13,6 +15,15 @@ public interface IBlockRepository
     Task<Block> GetBlockByIdForUpdateAsync(IDbConnection con, IDbTransaction tx, long id);
     Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id);
+    Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId);
+    Task<long> BeamRevisionAsync(IDbConnection con, IDbTransaction tx, string poolId, bool seal);
+    Task FenceBeamJournalAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt, string record, Block claim);
+    Task ClearBeamJournalAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt);
+    Task<bool> IsBeamProofDisputedAsync(IDbConnection con, IDbTransaction tx, Block candidate);
+    Task<bool> HasOtherBeamProofCreditAsync(IDbConnection con, IDbTransaction tx, Block block);
+    Task CollapsePendingBeamReplaysAsync(IDbConnection con, IDbTransaction tx, Block block);
+    Task<BeamSettlementBlocker> GetBeamSettlementBlockerAsync(IDbConnection con, IDbTransaction tx,
+        Block block, bool shared, bool solo, bool finderBonus, string winningProof);
 
     Task<Block[]> PageBlocksAsync(IDbConnection con, string poolId, BlockStatus[] status, int page, int pageSize, CancellationToken ct);
     Task<Block[]> PageBlocksAsync(IDbConnection con, BlockStatus[] status, int page, int pageSize, CancellationToken ct);

@@ -73,7 +73,8 @@ public abstract class PoolBase : StratumServer,
     protected BlockchainStats blockchainStats;
     protected static readonly TimeSpan maxShareAge = TimeSpan.FromSeconds(6);
     protected static readonly TimeSpan loginFailureBanTimeout = TimeSpan.FromSeconds(10);
-    protected static readonly Regex regexStaticDiff = new(@";?d=(\d*(\.\d+)?)", RegexOptions.Compiled);
+    private static readonly Regex regexStaticDiff = new(@"\Ad=(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\z",
+        RegexOptions.Compiled | RegexOptions.NonBacktracking);
     protected const string PasswordControlVarsSeparator = ";";
     private StratumListenerReservationSession stratumListenerReservations;
     internal TimeProvider VarDiffTimeProvider { get; set; } = TimeProvider.System;
@@ -86,22 +87,18 @@ public abstract class PoolBase : StratumServer,
     }
     protected abstract WorkerContextBase CreateWorkerContext();
 
-    protected double? GetStaticDiffFromPassparts(string[] parts)
+    protected virtual double? GetStaticDiffFromPassparts(string[] parts)
     {
         if(parts == null || parts.Length == 0)
             return null;
 
         foreach(var part in parts)
         {
-            var m = regexStaticDiff.Match(part);
-
-            if(m.Success)
-            {
-                var str = m.Groups[1].Value.Trim();
-                if(double.TryParse(str, NumberStyles.Float, CultureInfo.InvariantCulture, out var diff) &&
-                   !double.IsNaN(diff) && !double.IsInfinity(diff))
-                    return diff;
-            }
+            var field = part.AsSpan().Trim();
+            if(regexStaticDiff.IsMatch(field) &&
+                double.TryParse(field[2..], NumberStyles.Float, CultureInfo.InvariantCulture, out var diff) &&
+                double.IsFinite(diff))
+                return diff;
         }
 
         return null;
@@ -115,15 +112,18 @@ public abstract class PoolBase : StratumServer,
         var varDiff = poolConfig.EnableInternalStratum == true ? poolEndpoint.VarDiff : null;
 
         context.Init(poolEndpoint.Difficulty, varDiff, clock, VarDiffTimeProvider, poolEndpoint.DifficultyGraceSeconds);
-        connection.SetContext(context);
         if(UsesCandidateDifficultyPolicy)
         {
-            context.BeforeApplyPendingDifficulty = () => EnforceCandidateDifficultyCeiling(connection);
-            context.AfterApplyPendingDifficulty = () => WarnAboveCandidateTarget(connection);
+            context.BeforeApplyPendingDifficulty = () => EnforceCandidateDifficultyCeiling(connection, context);
+            context.AfterApplyPendingDifficulty = () => WarnAboveCandidateTarget(connection, context,
+                context.SelectedCandidateLimit ?? CandidateAssignmentLimit);
             // Establish the endpoint seed before exposing the connection. Bitcoin
             // and BLAKE2b retain their separate, existing assignment policies.
             context.ApplyPendingDifficulty();
         }
+
+        // The socket is already registered for shutdown. Publish worker state only after setup succeeds.
+        connection.SetContext(context);
 
         // StratumConnection bounds TLS, PROXY framing and the first complete request with
         // a relative startup deadline; partial bytes no longer defeat the silence check.
@@ -140,10 +140,9 @@ public abstract class PoolBase : StratumServer,
     private sealed class CandidateWarning { internal double? Difficulty; internal bool IncompatibleFloor; }
 
     // Runs under the existing assignment gate (or before OnConnect publication).
-    private void EnforceCandidateDifficultyCeiling(StratumConnection connection)
+    private void EnforceCandidateDifficultyCeiling(StratumConnection connection, WorkerContextBase context)
     {
-        var context = connection.Context;
-        var limit = CandidateAssignmentLimit;
+        var limit = context.SelectedCandidateLimit ?? CandidateAssignmentLimit;
         var compatible = CandidateShareCredit.BoundAutomaticAssignment(context, limit);
         var state = candidateWarnings.GetValue(context, static _ => new());
         if(!compatible && !state.IncompatibleFloor)
@@ -155,15 +154,17 @@ public abstract class PoolBase : StratumServer,
             PublishTelemetry(TelemetryCategory.DifficultyAssignment, networkIncompatible ? "vardiff-floor-above-network" : "vardiff-floor-incompatible", TimeSpan.Zero);
         }
         state.IncompatibleFloor = !compatible;
-        WarnAboveCandidateTarget(connection, limit);
+        WarnAboveCandidateTarget(connection, context, limit);
     }
 
     protected void WarnAboveCandidateTarget(StratumConnection connection) =>
-        WarnAboveCandidateTarget(connection, CandidateAssignmentLimit);
+        WarnAboveCandidateTarget(connection, connection.Context, CandidateAssignmentLimit);
 
-    private void WarnAboveCandidateTarget(StratumConnection connection, double limit)
+    protected void WarnAboveCandidateTarget(StratumConnection connection, object template) =>
+        WarnAboveCandidateTarget(connection, connection.Context, CandidateShareCredit.Limit(template));
+
+    private void WarnAboveCandidateTarget(StratumConnection connection, WorkerContextBase context, double limit)
     {
-        var context = connection.Context;
         var state = candidateWarnings.GetValue(context, static _ => new());
         if(context.Difficulty <= limit || context.VarDiff != null && context.PendingDifficulty <= limit)
         {
@@ -187,6 +188,8 @@ public abstract class PoolBase : StratumServer,
     protected async Task UpdateVarDiffCoreAsync(StratumConnection connection, bool idle, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if(idle && !CanPublishBackgroundAssignment(connection))
+            return;
         var context = connection.Context;
 
         if(context.VarDiff != null)
@@ -208,22 +211,19 @@ public abstract class PoolBase : StratumServer,
         }
     }
 
-    private async Task RunVardiffIdleUpdaterAsync(int interval, CancellationToken ct)
+    private async Task RunIdleSweepsAsync(int interval, Func<CancellationToken, Task> sweep, CancellationToken ct)
     {
         await Guard(async () =>
         {
-            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(interval));
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(interval), VarDiffTimeProvider);
 
             while(await timer.WaitForNextTickAsync(ct))
             {
-                logger.Debug(() => "Vardiff Idle Update pass begins");
+                logger.Debug(() => "Worker idle sweep begins");
 
-                await Guard(() => ForEachMinerAsync(async (connection, _ct) =>
-                {
-                    await UpdateIdleVarDiffAsync(connection, _ct);
-                }, ct));
+                await Guard(() => sweep(ct));
 
-                logger.Debug(() => "Vardiff Idle Update pass ends");
+                logger.Debug(() => "Worker idle sweep ends");
             }
         }, ex =>
         {
@@ -238,6 +238,12 @@ public abstract class PoolBase : StratumServer,
 
         return Task.CompletedTask;
     }
+
+    internal Task RunIdleVarDiffPassAsync(CancellationToken ct) =>
+        ForEachMinerAsync(UpdateIdleVarDiffAsync, ct);
+
+    internal Task RunIdleExpiryPassAsync(CancellationToken ct) =>
+        ForEachMinerAsync(null, ct);
 
     internal Task UpdateIdleVarDiffAsync(StratumConnection connection, CancellationToken ct) =>
         Guard(() => UpdateVarDiffAsync(connection, true, ct), ex =>
@@ -290,6 +296,38 @@ public abstract class PoolBase : StratumServer,
         finally { gate.Release(); }
     }
 
+    // Login requests are serial per socket, but a job or idle update may already own
+    // its assignment gate. Close eligibility first; drain that owner before replying
+    // to the rejected login. Callers already inside the gate clear the flag directly.
+    protected async Task<bool> SetWorkerUnauthorizedAsync(StratumConnection connection, CancellationToken ct)
+    {
+        var worker = connection.Context;
+        if(worker.IsAuthorized)
+        {
+            worker.IsAuthorized = false;
+            var gate = await EnterAssignmentAsync(connection, ct);
+            gate.Release();
+        }
+        ct.ThrowIfCancellationRequested();
+        return CanCompleteWorkerRequest(connection);
+    }
+
+    protected bool CanCompleteWorkerRequest(StratumConnection connection) =>
+        connection.IsAlive && !connection.IsDisconnectRequested && !connection.IsTransportStopping && IsConnectionAdmissionOpen;
+
+    // A queued denial does not own teardown. Only the first live claimant may
+    // apply the login ban and disconnect; a competing owner keeps that responsibility.
+    protected bool TryClaimLoginFailureDisconnect(StratumConnection connection, CancellationToken ct) =>
+        clusterConfig?.Banning?.BanOnLoginFailure != false && CanCompleteWorkerRequest(connection) &&
+        !ct.IsCancellationRequested && connection.TryBeginDisconnect();
+
+    protected virtual bool IsWorkerReadyForSweep(StratumConnection connection) =>
+        connection.Context?.IsAuthorized == true;
+
+    protected bool CanPublishBackgroundAssignment(StratumConnection connection) =>
+        connection.IsAlive && !connection.IsDisconnectRequested && !connection.IsTransportStopping &&
+        IsWorkerReadyForSweep(connection);
+
     // Invoked while still owning the assignment gate. No later producer or
     // buffered submission may reuse a partially published assignment.
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<StratumConnection, object> assignmentFailureReports = new();
@@ -310,27 +348,57 @@ public abstract class PoolBase : StratumServer,
     }
 
     protected virtual bool UsesSharedDifficultyRequestBudget => true;
+    protected virtual int AuthorizationPasswordIndex => 1;
+
+    // A reply already attempted by this request cannot be replaced with a denial.
+    // In contrast, a pre-reply rejection that triggered an auto-ban is a normal close.
+    private protected static bool CloseAfterStartedResponse(StratumConnection connection, long responseSequence)
+    {
+        if(connection.ResponseSequence == responseSequence)
+            return false;
+
+        Guard(connection.Disconnect);
+        return true;
+    }
+
+    private protected async Task HandleRequestDenialAsync(StratumConnection connection, long responseSequence,
+        object requestId, StratumException failure, bool revokeAuthorization = false, CancellationToken ct = default)
+    {
+        if(CloseAfterStartedResponse(connection, responseSequence))
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+
+        if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+            return;
+        if(revokeAuthorization && !await SetWorkerUnauthorizedAsync(connection, ct))
+            return;
+        await connection.RespondErrorAsync(failure.Code, failure.Message, requestId, false);
+    }
 
     protected Task<bool> AdmitDifficultyRequestAsync(StratumConnection connection, Miningcore.JsonRpc.JsonRpcRequest request) =>
         AdmitDifficultyRequestCoreAsync(connection, request);
 
+    protected virtual bool IsDifficultyLogin(string method) => method is "mining.authorize" or "login";
+
     protected async Task<bool> AdmitDifficultyRequestCoreAsync(StratumConnection connection, Miningcore.JsonRpc.JsonRpcRequest request,
-        bool? configureRequestsMinimum = null)
+        bool? configureRequestsMinimum = null, bool? loginRequestsDifficulty = null)
     {
         if(!UsesSharedDifficultyRequestBudget)
             return true;
         if(connection.IsDisconnectRequested)
             return false;
-        if(request.Method is not ("mining.suggest_difficulty" or "mining.authorize" or "login" or "eth_submitLogin" or "mining.configure"))
+        var suggestion = request.Method is Blockchain.Bitcoin.BitcoinStratumMethods.SuggestDifficulty or
+            Blockchain.Equihash.EquihashStratumMethods.SuggestTarget;
+        var login = IsDifficultyLogin(request.Method);
+        if(!suggestion && !login && request.Method != "mining.configure")
             return true;
-        var controlled = request.Method == "mining.suggest_difficulty";
-        var parameters = request.Method == "mining.suggest_difficulty" || request.Params == null || configureRequestsMinimum.HasValue ? null :
+        var controlled = suggestion || login && loginRequestsDifficulty == true;
+        var parameters = suggestion || request.Params == null || configureRequestsMinimum.HasValue || loginRequestsDifficulty.HasValue ? null :
             request.Params as Newtonsoft.Json.Linq.JToken ?? Newtonsoft.Json.Linq.JToken.FromObject(request.Params);
-        if(request.Method is "mining.authorize" or "login" or "eth_submitLogin")
+        if(login && !loginRequestsDifficulty.HasValue)
         {
             // Authorization itself is not a difficulty producer. Inspect only
             // protocol hint fields, including Beam's top-level login fields.
-            var password = parameters is Newtonsoft.Json.Linq.JArray array ? array.ElementAtOrDefault(1) :
+            var password = parameters is Newtonsoft.Json.Linq.JArray array ? array.ElementAtOrDefault(AuthorizationPasswordIndex) :
                 (parameters as Newtonsoft.Json.Linq.JObject)?["pass"];
             var agent = (parameters as Newtonsoft.Json.Linq.JObject)?["agent"];
             if(request.Extra != null)
@@ -343,7 +411,8 @@ public abstract class PoolBase : StratumServer,
             controlled = connection.Context.IsNicehash ||
                 agent?.Type == Newtonsoft.Json.Linq.JTokenType.String && agent.ToObject<string>()
                     .Contains(Miningcore.Nicehash.API.NicehashConstants.NicehashUA, StringComparison.OrdinalIgnoreCase) ||
-                password?.Type == Newtonsoft.Json.Linq.JTokenType.String && regexStaticDiff.IsMatch(password.ToObject<string>());
+                password?.Type == Newtonsoft.Json.Linq.JTokenType.String &&
+                GetStaticDiffFromPassparts(password.ToObject<string>().Split(PasswordControlVarsSeparator)).HasValue;
         }
         if(request.Method == "mining.configure")
             controlled = configureRequestsMinimum ?? (parameters is Newtonsoft.Json.Linq.JArray config && config.First is Newtonsoft.Json.Linq.JArray extensions &&
@@ -382,7 +451,8 @@ public abstract class PoolBase : StratumServer,
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "PoolBase.NestedAssignmentBroadcast", failure: ex);
             throw;
         }
-        return ForEachMinerAsync((connection, ct) => RunAssignmentAsync(connection, () => func(connection, ct), ct));
+        return ForEachMinerAsync((connection, ct) => RunAssignmentAsync(connection,
+            () => CanPublishBackgroundAssignment(connection) ? func(connection, ct) : Task.CompletedTask, ct));
     }
 
     protected Task ForEachMinerAsync(Func<StratumConnection, CancellationToken, Task> func)
@@ -398,29 +468,36 @@ public abstract class PoolBase : StratumServer,
 
             try
             {
-                if(CanContinueSweep() && connection.Context.IsAuthorized)
+                if(!CanCheckIdle())
+                    return;
+
+                // Idle expiry protects transport capacity, including a worker whose
+                // reauthorization failed. Only an authorized identity has effort or work.
+                // A static-only timer checks expiry without doing effort lookups or retargets.
+                var checkWorker = func != null && connection.Context.IsAuthorized;
+                if(checkWorker)
                 {
                     await SuspiciousMinerEffortCheck(connection, _ct);
-                    // The effort lookup may have yielded during cancellation or transport drain.
-                    if(!CanContinueSweep())
+                    if(!CanCheckIdle())
                         return;
-
-                    if(IsIdleTimeoutExceeded(connection))
-                    {
-                        // The claim deduplicates sweeps; the activity and transport-state
-                        // samples are not atomic with it (peer EOF can still race this point).
-                        if(CanContinueSweep() && connection.TryBeginDisconnect())
-                        {
-                            Disconnect(connection);
-                            logger.Info(() => $"[{connection.ConnectionId}] Worker disconnected: idle timeout exceeded");
-                            GuardPublicationCleanup(connection, () =>
-                                PublishTelemetry(TelemetryCategory.StratumAdmission, "idle-timeout", TimeSpan.Zero));
-                        }
-                        return;
-                    }
-
-                    await func(connection, _ct);
                 }
+
+                if(IsIdleTimeoutExceeded(connection))
+                {
+                    // The claim deduplicates sweeps; the activity and transport-state
+                    // samples are not atomic with it (peer EOF can still race this point).
+                    if(CanCheckIdle() && connection.TryBeginDisconnect())
+                    {
+                        Disconnect(connection);
+                        logger.Info(() => $"[{connection.ConnectionId}] Worker disconnected: idle timeout exceeded");
+                        GuardPublicationCleanup(connection, () =>
+                            PublishTelemetry(TelemetryCategory.StratumAdmission, "idle-timeout", TimeSpan.Zero));
+                    }
+                    return;
+                }
+
+                if(checkWorker && !_ct.IsCancellationRequested && CanPublishBackgroundAssignment(connection))
+                    await func(connection, _ct);
             }
 
             catch(OperationCanceledException) when(_ct.IsCancellationRequested)
@@ -436,8 +513,8 @@ public abstract class PoolBase : StratumServer,
                 Disconnect(connection);
             }
 
-            bool CanContinueSweep() => !_ct.IsCancellationRequested && connection.IsAlive &&
-                !connection.IsDisconnectRequested && !connection.IsTransportStopping;
+            bool CanCheckIdle() => !_ct.IsCancellationRequested && connection.IsAlive &&
+                !connection.IsDisconnectRequested && !connection.IsTransportStopping && connection.Context != null;
         });
     }
 
@@ -455,20 +532,46 @@ public abstract class PoolBase : StratumServer,
     {
         if(poolConfig.Banning?.Enabled == true && poolConfig.Banning?.MinerEffortPercent.HasValue == true && poolConfig.Banning?.MinerEffortTime.HasValue == true)
         {
+            var worker = connection.Context;
+            var miner = worker.Miner;
             var lastBlockTime = await cf.Run(con => blocksRepo.GetLastPoolBlockTimeAsync(con, poolConfig.Id, ct));
-            DateTime dateStart = (lastBlockTime.HasValue) ? lastBlockTime.Value : connection.Context.Created;
-            var minerEffort = await cf.Run(con => shareRepo.GetMinerEffortBetweenCreatedAsync(con, poolConfig.Id, connection.Context.Miner, dateStart, clock.Now, ct));
-            if(minerEffort.HasValue)
+            var dateStart = lastBlockTime ?? worker.Created;
+            var minerEffort = await cf.Run(con => shareRepo.GetMinerEffortBetweenCreatedAsync(con, poolConfig.Id, miner, dateStart, clock.Now, ct));
+            // A completed lookup describes the sampled identity, not a later login.
+            if(minerEffort.HasValue && !ct.IsCancellationRequested && connection.IsAlive &&
+                !connection.IsDisconnectRequested && !connection.IsTransportStopping && worker.IsAuthorized &&
+                string.Equals(miner, worker.Miner, StringComparison.Ordinal))
             {
                 logger.Debug(() => $"[{connection.ConnectionId}] Checking effort for worker: {minerEffort.Value}%");
 
                 if(minerEffort.Value >= poolConfig.Banning.MinerEffortPercent.Value)
                 {
-                    var banned = BanClient(connection, TimeSpan.FromSeconds(poolConfig.Banning.MinerEffortTime.Value));
-                    if(banned)
-                        logger.Info(() => $"[{connection.ConnectionId}] Banning worker for suspicious effort for {poolConfig.Banning.MinerEffortTime.Value} sec");
+                    // Login publishes its identity under this gate. Keep database I/O and
+                    // external ban callbacks outside; only the final check and close claim
+                    // must be indivisible with respect to a successful re-login.
+                    var gate = await EnterAssignmentAsync(connection, ct);
+                    try
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if(!CanCompleteWorkerRequest(connection) || !worker.IsAuthorized ||
+                            !string.Equals(miner, worker.Miner, StringComparison.Ordinal) || !connection.TryBeginDisconnect())
+                            return;
+                    }
+                    finally { gate.Release(); }
 
-                    throw new Exception($"Detected suspicious over-sharing-worker: Current effort over {poolConfig.Banning.MinerEffortPercent.Value}%; automatic ban applied: {banned}");
+                    try
+                    {
+                        if(BanClient(connection, TimeSpan.FromSeconds(poolConfig.Banning.MinerEffortTime.Value)))
+                            logger.Info(() => $"[{connection.ConnectionId}] Banning worker for suspicious effort for {poolConfig.Banning.MinerEffortTime.Value} sec");
+                        else
+                            logger.Info(() => $"[{connection.ConnectionId}] Worker disconnected: suspicious effort threshold reached; no address ban applied");
+                    }
+                    finally
+                    {
+                        // This sweep owns the disconnect, including when policy suppresses
+                        // an address ban. Only a genuine failure belongs in the error path.
+                        Disconnect(connection);
+                    }
                 }
             }
         }
@@ -543,21 +646,42 @@ public abstract class PoolBase : StratumServer,
         }
     }
 
-    private async Task RunStratum(CancellationToken ct,
+    internal async Task RunStratum(CancellationToken ct,
         StratumListenerReservation[] listeners)
     {
         var varDiffEnabled = listeners.Any(x =>
             x.Endpoint.PoolEndpoint.VarDiff != null);
 
-        var tasks = new List<Task>
+        var server = base.RunAsync(ct, listeners);
+        if(server.IsCompleted || (!varDiffEnabled && poolConfig.ClientConnectionTimeout <= 0))
         {
-            base.RunAsync(ct, listeners)
-        };
+            await server;
+            return;
+        }
 
-        if(varDiffEnabled)
-            tasks.Add(RunVardiffIdleUpdaterAsync(poolConfig.VardiffIdleSweepInterval ?? 30, ct));
+        // A failed or stopped listener must not leave the periodic sweep keeping the pool alive.
+        using var stopSweeps = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var sweeps = varDiffEnabled
+            ? RunIdleSweepsAsync(poolConfig.VardiffIdleSweepInterval ?? 30, RunIdleVarDiffPassAsync, stopSweeps.Token)
+            : RunIdleSweepsAsync(30, RunIdleExpiryPassAsync, stopSweeps.Token);
+        try { await server; }
+        finally
+        {
+            stopSweeps.Cancel();
+            await sweeps;
+        }
+    }
 
-        await Task.WhenAll(tasks);
+    // Validate a miner-supplied difficulty before acknowledging its login. A
+    // provider failure after the required NiceHash early ACK is terminal instead.
+    protected async Task<bool> RejectUnrepresentableLoginDifficultyAsync(StratumConnection connection, object requestId,
+        double? difficulty, CancellationToken ct)
+    {
+        if(!(difficulty > connection.Context.WireTargetMaximumDifficulty))
+            return false;
+        if(await SetWorkerUnauthorizedAsync(connection, ct))
+            await connection.RespondErrorAsync(StratumError.Other, "Difficulty exceeds the protocol target range", requestId, false);
+        return true;
     }
 
     protected virtual async Task<double?> GetNicehashStaticMinDiff(WorkerContextBase context, string coinName, string algoName,
