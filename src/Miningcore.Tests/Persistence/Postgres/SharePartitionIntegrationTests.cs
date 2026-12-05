@@ -46,7 +46,7 @@ public class SharePartitionIntegrationTests
                 SELECT count(*)
                 FROM pg_inherits
                 WHERE inhparent = to_regclass('shares')"));
-            Assert.Equal(10, await connection.ExecuteScalarAsync<int>(@"
+            Assert.Equal(11, await connection.ExecuteScalarAsync<int>(@"
                 SELECT count(*)
                 FROM pg_indexes
                 WHERE schemaname = current_schema()
@@ -95,6 +95,8 @@ public class SharePartitionIntegrationTests
                 VALUES ('beam',1,1,1,'finder','',now(),'proof-key') RETURNING beamproof"));
             Assert.True(await connection.ExecuteScalarAsync<bool>(@"SELECT indisvalid AND indisready FROM pg_index
                 WHERE indexrelid='idx_shares_beamproof'::regclass"));
+            Assert.True(await connection.ExecuteScalarAsync<bool>(@"SELECT indisvalid AND indisready FROM pg_index
+                WHERE indexrelid='idx_shares_beam_legacy_finder'::regclass"));
         }
         finally
         {

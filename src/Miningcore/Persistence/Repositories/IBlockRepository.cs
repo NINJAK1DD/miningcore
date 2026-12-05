@@ -16,7 +16,8 @@ public interface IBlockRepository
     Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id);
     Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId);
-    Task<long> BeamRevisionAsync(IDbConnection con, IDbTransaction tx, Block block, bool seal);
+    Task<long> BeamRevisionAsync(IDbConnection con, IDbTransaction tx, Block block, bool seal, bool solo = false);
+    Task FenceBeamShareBatchAsync(IDbConnection con, IDbTransaction tx, Block earliest);
     Task<bool> HasBeamJournalAsync(IDbConnection con, IDbTransaction tx);
     Task<HashSet<string>> FindBeamReservationsAsync(IDbConnection con, IDbTransaction tx, string[] poolIds, string[] digests);
     Task<bool> HasAmbiguousLegacyBeamWeightAsync(IDbConnection con, string poolId);

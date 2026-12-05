@@ -56,6 +56,7 @@ $$;
 
 CREATE INDEX IDX_SHARES_CREATED ON shares(created);
 CREATE INDEX idx_shares_beamproof ON shares(poolid, beamproof) WHERE beamproof IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_shares_beam_legacy_finder ON shares(poolid, blockheight, miner) WHERE beamproof IS NULL;
 CREATE INDEX IDX_SHARES_MINER_DIFFICULTY ON shares(miner, difficulty);
 CREATE INDEX IDX_SHARES_MINER_SHAREDIFFICULTY ON shares(miner, sharedifficulty);
 CREATE INDEX IDX_SHARES_MINER_ACTUALDIFFICULTY ON shares(miner, actualdifficulty);

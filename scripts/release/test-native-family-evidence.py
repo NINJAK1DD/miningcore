@@ -29,6 +29,7 @@ ERGO_FACTS = (
 )
 LIVE_FACTS = ERGO_FACTS + (
     "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
+    "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart",
     "SettlementAudit_DetectsSpecialAndInvalidLegacyRowsWithoutChangingData",
     "StaticDifficulty_RealInFlightProofKeepsOriginalExactlyOnceCredit",
     "MinimumDifficulty_RealInFlightProofKeepsOriginalExactlyOnceCredit",

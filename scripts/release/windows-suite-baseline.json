@@ -722,6 +722,11 @@
     },
     {
       "class": "Miningcore.Tests.Blockchain.Beam.BeamSettlementTests",
+      "method": "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart",
+      "case": "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart"
+    },
+    {
+      "class": "Miningcore.Tests.Blockchain.Beam.BeamSettlementTests",
       "method": "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
       "case": "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement"
     },

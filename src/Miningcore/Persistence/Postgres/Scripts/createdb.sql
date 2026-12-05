@@ -42,6 +42,7 @@ ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS accepted boolean;
 REVOKE ALL ON beam_receipt_gate, beam_journal_receipts, beam_receipt_windows FROM PUBLIC;
 ALTER TABLE shares ADD COLUMN IF NOT EXISTS beamproof text;
 CREATE INDEX IF NOT EXISTS idx_shares_beamproof ON shares(poolid, beamproof) WHERE beamproof IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_shares_beam_legacy_finder ON shares(poolid, blockheight, miner) WHERE beamproof IS NULL;
 CREATE INDEX IDX_SHARES_POOL_CREATED ON shares(poolid, created);
 CREATE INDEX IDX_SHARES_POOL_MINER_DIFFICULTY on shares(poolid, miner, difficulty);
 CREATE INDEX IDX_SHARES_POOL_MINER_SHAREDIFFICULTY on shares(poolid, miner, sharedifficulty);

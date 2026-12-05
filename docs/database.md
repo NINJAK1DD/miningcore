@@ -55,8 +55,8 @@ On a restored copy, inventory each affected height for the configured pool:
 
 ```sql
 SELECT b.id, b.blockheight, b.status, count(*) AS untagged
-FROM blocks b JOIN shares s ON s.poolid=b.poolid AND s.blockheight=b.blockheight
-WHERE b.poolid=:'beam_pool' AND s.beamproof IS NULL
+FROM blocks b JOIN shares s ON s.poolid=b.poolid AND s.blockheight=b.blockheight AND s.miner=b.miner
+WHERE b.poolid=:'beam_pool' AND b.status IN ('pending','quarantined') AND s.beamproof IS NULL
   AND (b.transactionconfirmationdata=b.blockheight::text
        OR b.transactionconfirmationdata ~ '^[0-9a-fA-F]{64}$')
 GROUP BY b.id,b.blockheight,b.status ORDER BY b.blockheight,b.id;
@@ -68,6 +68,12 @@ the solution rather than the nonce and solution. A height, miner name or
 matching difficulty alone does not identify a statistical row. Preserve
 ambiguous evidence and leave the affected pool disabled; do not bulk-delete
 shares, mint replacement credit, or invent proof keys to clear this gate.
+Historical settled blocks or shares from other miners at that height do not
+by themselves prevent startup. Recovery is deliberately stricter: if RC.3
+orphaned a matching record and cleared its proof hash, an empty share ledger
+does not prove the weight was never paid. Keep the overlapping journal for
+reconciliation. When rerunning the Beam migration, allow space and maintenance
+time for the finder/height index on untagged shares, including partitions.
 
 **If settlement reports `journal-awaiting-import`:** a short-lived reservation
 is normal during a submission. If it persists after all writers stop, preserve

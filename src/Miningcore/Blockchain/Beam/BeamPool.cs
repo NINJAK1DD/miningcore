@@ -5,6 +5,7 @@ using System.Reactive;
 using System.Reactive.Linq;
 using System.Reactive.Threading.Tasks;
 using Autofac;
+using Dapper;
 using AutoMapper;
 using Microsoft.IO;
 using Miningcore.Blockchain.Beam.StratumRequests;
@@ -46,6 +47,52 @@ public class BeamPool : PoolBase
     protected BeamJobManager manager;
     private BeamPoolConfigExtra extraPoolConfig;
     private BeamCoinTemplate coin;
+    private readonly object intakeGate = new();
+    private long? firstRefusal, lastProbe;
+    private volatile bool intakePaused;
+    private bool probing;
+
+    internal bool ObserveIntake(bool success)
+    {
+        lock(intakeGate)
+        {
+            if(intakePaused) return false; // only a fresh database probe reopens admission
+            if(success) { firstRefusal=null; return false; }
+            var now=VarDiffTimeProvider.GetTimestamp();
+            firstRefusal ??= now;
+            if(VarDiffTimeProvider.GetElapsedTime(firstRefusal.Value,now)<TimeSpan.FromSeconds(30)) return false;
+            intakePaused=true;
+            lastProbe=now;
+            return true;
+        }
+    }
+
+    internal async Task<bool> IntakeAvailableAsync(CancellationToken ct)
+    {
+        if(!intakePaused) return true;
+        lock(intakeGate)
+        {
+            if(!intakePaused) return true;
+            var now=VarDiffTimeProvider.GetTimestamp();
+            if(probing || (lastProbe.HasValue && VarDiffTimeProvider.GetElapsedTime(lastProbe.Value,now)<TimeSpan.FromSeconds(10)))
+                return false;
+            lastProbe=now;
+            probing=true;
+        }
+        try
+        {
+            // Prove the origin database can commit a write. Never submit a proof
+            // or manufacture statistical weight as a health check.
+            await cf.RunTx((c,t) => c.ExecuteAsync(new CommandDefinition(
+                "INSERT INTO beam_receipt_gate(poolid) VALUES(@Id) ON CONFLICT(poolid) DO NOTHING",
+                new {poolConfig.Id},t,commandTimeout:5,cancellationToken:ct)),ct:ct);
+            lock(intakeGate) { firstRefusal=null; intakePaused=false; }
+            logger.Info("Beam durable intake available; resuming work");
+            return true;
+        }
+        catch(Exception) when(!ct.IsCancellationRequested) { return false; }
+        finally { lock(intakeGate) probing=false; }
+    }
     
     internal virtual Task<bool?> ValidateLoginAddressAsync(string address, CancellationToken ct) =>
         manager.CheckLoginAddressAsync(address, ct);
@@ -84,6 +131,13 @@ public class BeamPool : PoolBase
         
         var context = connection.ContextAs<BeamWorkerContext>();
         var workerValue = request?.Login;
+        if(!await IntakeAvailableAsync(ct))
+        {
+            await connection.RespondNativeAsync(new BeamLoginResponse { Id=tsRequest.Value.Id,
+                Code=BeamConstants.BeamRpcLoginFailure,Description="Durable intake paused; use backup pool" });
+            Disconnect(connection);
+            return;
+        }
         if(!manager.HasUsableWork)
         {
             if(await SetWorkerUnauthorizedAsync(connection, ct))
@@ -239,7 +293,7 @@ public class BeamPool : PoolBase
 
     private BeamJobResponse CreateWorkerJob(StratumConnection connection, bool onlyIfDifficultyChanged = false)
     {
-        if(connection.IsBufferedDisconnectPending) return null;
+        if(intakePaused || connection.IsBufferedDisconnectPending) return null;
         var context = connection.ContextAs<BeamWorkerContext>();
         var template = manager.GetJobForStratum();
         if(template == null) return null;
@@ -378,6 +432,7 @@ public class BeamPool : PoolBase
                     throw;
                 }
             }
+            ObserveIntake(true);
             await PublishShareAndAcknowledgeAsync(share, () => connection.RespondNativeAsync(accepted),
                 publishShare: false);
 
@@ -390,6 +445,16 @@ public class BeamPool : PoolBase
         }
         catch(BeamAdmissionRefusedException) when(connection.ResponseSequence == responseSequence)
         {
+            if(ObserveIntake(false))
+            {
+                logger.Warn("Beam durable intake paused; disconnecting miners for failover");
+                try { messageBus.SendMessage(new AdminNotification("Beam intake paused",
+                    "Durable share admission has failed for at least 30 seconds. Check database connectivity and capacity; miners may fail over.",
+                    AdminNotificationImportance.FinancialOrSecurity,poolConfig.Id)); }
+                catch(Exception) { logger.Warn("Beam intake pause notification unavailable"); }
+                foreach(var miner in connections.Values) Disconnect(miner);
+                return;
+            }
             await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request?.Id,
                 Code = BeamConstants.BeamRpcCapacityRejected, Description = "durable intake unavailable; retry while job remains active" });
         }
@@ -423,6 +488,7 @@ public class BeamPool : PoolBase
 
     protected async Task OnNewJobAsync(object[] jobParams)
     {
+        if(!await IntakeAvailableAsync(CancellationToken.None)) return;
         logger.Info(() => $"Broadcasting job {jobParams[0]}");
 
         await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>

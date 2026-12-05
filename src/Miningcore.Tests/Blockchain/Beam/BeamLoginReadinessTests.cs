@@ -42,6 +42,37 @@ public class BeamLoginReadinessTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private const string Prefix = "1234";
 
+    [Fact]
+    public async Task SustainedDurabilityRefusalPausesOnlyThisBeamPool()
+    {
+        var time=new ManualTimeProvider();
+        using var a=new Fixture(time:time);
+        using var b=new Fixture(time:time);
+        Assert.False(a.Pool.ObserveIntake(false));
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(29));
+        Assert.False(a.Pool.ObserveIntake(true));
+        Assert.False(a.Pool.ObserveIntake(false));
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(30));
+        Assert.True(a.Pool.ObserveIntake(false));
+        Assert.False(a.Pool.ObserveIntake(false)); // one alert for the outage
+        Assert.False(await a.Pool.IntakeAvailableAsync(default));
+        Assert.True(await b.Pool.IntakeAvailableAsync(default));
+    }
+
+    internal static async Task CheckRecoveryProbeAsync(IConnectionFactory database)
+    {
+        var time=new ManualTimeProvider();
+        using var f=new Fixture(time:time,database:database);
+        Assert.False(f.Pool.ObserveIntake(false));
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(31));
+        Assert.True(f.Pool.ObserveIntake(false));
+        Assert.False(await f.Pool.IntakeAvailableAsync(default));
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
+        Assert.True(await f.Pool.IntakeAvailableAsync(default));
+        await f.Login();
+        Assert.Equal(0,f.Read<BeamLoginResponse>().Code);
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
@@ -452,17 +483,6 @@ public class BeamLoginReadinessTests
         await recorder.StartAsync(deadline.Token);
         try
         {
-            var capacity = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            blocks.LockBeamSettlementAsync(con,tx,"held").Returns(capacity.Task);
-            var held = Enumerable.Range(0,16).Select(_ => new Share { PoolId="held", BeamOriginReceipt=true }).ToArray();
-            foreach(var s in held) f.Bus.SendMessage(s);
-            Assert.All(held,s => Assert.False(s.PersistenceAdmission.IsCompleted));
-            await Wire(replay.Id,7);
-            var full = f.Read<BeamSubmitResponse>();
-            Assert.Equal(BeamConstants.BeamRpcCapacityRejected,full.Code);
-            Assert.False(node.GetStream().DataAvailable);
-            capacity.SetResult();
-            await Task.WhenAll(held.Select(s => s.PersistenceAdmission)).WaitAsync(deadline.Token);
             tx.ClearReceivedCalls();
             db.OpenConnectionAsync().Returns(Task.FromException<System.Data.IDbConnection>(new TimeoutException("offline")));
             await Wire(replay.Id,7);
@@ -470,6 +490,12 @@ public class BeamLoginReadinessTests
             Assert.False(node.GetStream().DataAvailable);
             Assert.False(File.Exists(Path.Combine(dir.FullName,"shares.txt")));
             db.OpenConnectionAsync().Returns(Task.FromResult(con));
+            var capacity = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            blocks.FenceBeamShareBatchAsync(con,tx,Arg.Is<Miningcore.Persistence.Model.Block>(b=>b.PoolId=="held"))
+                .Returns(capacity.Task);
+            var held = Enumerable.Range(0,100).Select(_ => new Share { PoolId="held", BeamOriginReceipt=true }).ToArray();
+            foreach(var s in held) f.Bus.SendMessage(s);
+            Assert.All(held,s => Assert.False(s.PersistenceAdmission.IsCompleted));
             var unknown = Wire(replay.Id, 7);
             await entered.Task.WaitAsync(deadline.Token);
             Assert.False(unknown.IsCompleted);
@@ -490,6 +516,8 @@ public class BeamLoginReadinessTests
             await unknown.WaitAsync(deadline.Token);
             tx.Received(1).Commit();
             tx.Received(1).Rollback();
+            capacity.SetResult();
+            await Task.WhenAll(held.Select(s => s.PersistenceAdmission)).WaitAsync(deadline.Token);
             Assert.True(File.Exists(Path.Combine(dir.FullName,"shares.txt")));
             var reply = f.Read<BeamSubmitResponse>();
             Assert.Equal(BeamConstants.BeamRpcExpired, reply.Code);
@@ -1134,7 +1162,7 @@ public class BeamLoginReadinessTests
 
         internal void MoveWallClock(TimeSpan delta) => clock.CurrentTime += delta;
         internal Fixture(VarDiffConfig varDiff = null, ILogger log = null, double difficulty = 1, string suffix = Prefix,
-            TimeProvider time = null, int historyCapacity = 65536, int maxActiveJobs = 4)
+            TimeProvider time = null, int historyCapacity = 65536, int maxActiveJobs = 4, IConnectionFactory database = null)
         {
             var builder = new ContainerBuilder();
             builder.RegisterInstance(new JsonSerializerSettings());
@@ -1151,7 +1179,7 @@ public class BeamLoginReadinessTests
             Manager.Initialize(config);
             Seed("1", 1);
             var streams = new RecyclableMemoryStreamManager();
-            Pool = new LoginPool(container, clock, bus, streams, new NicehashService(clients, cache), Manager);
+            Pool = new LoginPool(container, clock, bus, streams, new NicehashService(clients, cache), Manager,database);
             // Only the TCP test starts a transport sender.
             Connection = new StratumConnection(log ?? LogManager.GetCurrentClassLogger(), streams, clock, "first-login", false) { IsAlive = true };
             const int port = 1234;
@@ -1247,8 +1275,8 @@ public class BeamLoginReadinessTests
     private sealed class LoginPool : BeamPool
     {
         public LoginPool(IComponentContext ctx, IMasterClock clock, IMessageBus bus, RecyclableMemoryStreamManager streams,
-            NicehashService nicehash, BeamJobManager jobs) : base(ctx, new JsonSerializerSettings(),
-            Substitute.For<IConnectionFactory>(), Substitute.For<IStatsRepository>(), Substitute.For<IMapper>(),
+            NicehashService nicehash, BeamJobManager jobs, IConnectionFactory database) : base(ctx, new JsonSerializerSettings(),
+            database ?? Substitute.For<IConnectionFactory>(), Substitute.For<IStatsRepository>(), Substitute.For<IMapper>(),
             clock, bus, streams, nicehash) => manager = jobs;
 
         internal void Register(StratumConnection connection) => RegisterConnection(connection);

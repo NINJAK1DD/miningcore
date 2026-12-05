@@ -12,6 +12,25 @@ namespace Miningcore.Tests.Blockchain.Beam;
 public class BeamConfirmationTests
 {
     [Theory]
+    [InlineData(false,false)]
+    [InlineData(false,true)]
+    [InlineData(true,false)]
+    [InlineData(true,true)]
+    public void OnlyCreditedOrUnresolvedProofsProtectRetiredPuzzle(bool releaseAfterRetirement,bool keepOther)
+    {
+        using var history=new BeamProofHistory();
+        var puzzle=BeamProofHistory.Input(2,"ab");
+        var round=history.Observe(100,puzzle);
+        Assert.Equal(BeamConstants.BeamRpcShareAccepted,history.Check(round,puzzle,"refused",true));
+        if(keepOther) Assert.Equal(BeamConstants.BeamRpcShareAccepted,history.Check(round,puzzle,"credited",true));
+        if(!releaseAfterRetirement) history.ReleaseUnadmitted(round,puzzle,"refused",null);
+        history.Observe(108,BeamProofHistory.Input(2,"cd"));
+        if(releaseAfterRetirement) history.ReleaseUnadmitted(round,puzzle,"refused",null);
+        if(keepOther) Assert.Throws<RetiredBeamPuzzleException>(()=>history.Observe(100,puzzle));
+        else Assert.Equal(BeamConstants.BeamRpcShareAccepted,history.Check(history.Observe(100,puzzle),puzzle,"refused",true));
+    }
+
+    [Theory]
     [InlineData("match", BlockStatus.Confirmed, 1)]
     [InlineData("different", BlockStatus.Orphaned, 1)]
     [InlineData("missing", BlockStatus.Pending, 0)]

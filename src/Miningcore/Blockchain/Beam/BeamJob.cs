@@ -183,7 +183,7 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         int released = 0;
         return () =>
         {
-            if(Interlocked.Exchange(ref released,1)==0) ProofHistory.ReleaseUnadmitted(proofRound,key,issuedPrefix);
+            if(Interlocked.Exchange(ref released,1)==0) ProofHistory.ReleaseUnadmitted(proofRound,proofInput,key,issuedPrefix);
         };
     }
 

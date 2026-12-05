@@ -61,6 +61,11 @@ and use the same PostgreSQL database as the financial writer for **every** Beam
 share. During an outage new Beam credit is refused, not acknowledged into a
 local-only journal invisible to a remote payout writer. Other coins retain
 their normal journal fallback.
+Ordinary submissions are batched per Beam pool and acknowledged only after
+commit; candidates have separate admission capacity. After sustained intake
+refusals for 30 seconds the affected pool alerts the administrator and
+disconnects miners for failover. New work resumes only after a database write
+probe commits. Configure a backup pool on miners before maintenance.
 
 An undisputed valid current-job proof earns one ordinary share even if the
 node rejects the block. Exact replays do not earn another. Competing claims
@@ -71,6 +76,11 @@ in both time and height need not invalidate an older payout. If intake can affec
 the writer rolls back and retries. If PostgreSQL cannot reserve the claim, no
 frame is sent. If final recording fails after reservation, the durable hold
 survives a restart. Follow the [Beam database upgrade and recovery procedure](database.md#beam-receipt-storage).
+If the node gives a definitive result while the ledger is unavailable, the
+origin journals that result for import against the original receipt, not as a
+second share. A failed submission does not settle a dispute over who owns its
+proof. SOLO cleanup also respects pending receipts from lower heights, even
+when their timestamps are later than the winner's.
 An overlapping pre-upgrade height-only record cannot prove the original weight.
 Import stops rather than guessing: retain the journal and reconcile the original
 block, shares and any recorded payment before retrying.
