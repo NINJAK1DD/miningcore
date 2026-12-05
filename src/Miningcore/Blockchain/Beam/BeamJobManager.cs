@@ -416,17 +416,17 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             BeamDaemonSession.Outcome.Rejected => RpcConsumerDiagnostics.Stage.Rejected,
             _ => RpcConsumerDiagnostics.Stage.Unavailable,
         });
+        if(share.RecordBeamOutcome != null)
+        {
+            await share.PersistenceAdmission;
+            await share.RecordBeamOutcome(outcome == BeamDaemonSession.Outcome.Unknown ? null : outcome == BeamDaemonSession.Outcome.Accepted);
+        }
         if(admitWrite != null)
         {
             // The immutable private record is the sole accounting owner, even
             // if the node replies positively. Never publish a second share.
             if(outcome == BeamDaemonSession.Outcome.Accepted) OnBlockFound();
             return outcome;
-        }
-        if(share.RecordBeamOutcome != null)
-        {
-            await share.PersistenceAdmission;
-            await share.RecordBeamOutcome(outcome == BeamDaemonSession.Outcome.Unknown ? null : outcome == BeamDaemonSession.Outcome.Accepted);
         }
         if(outcome is BeamDaemonSession.Outcome.NotSent or BeamDaemonSession.Outcome.Rejected)
         {

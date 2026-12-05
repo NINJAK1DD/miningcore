@@ -26,6 +26,8 @@ public interface IBlockRepository
     Task FenceBeamJournalAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt, string record, Block claim);
     Task ClearBeamJournalAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt);
     Task SetBeamOutcomePendingAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt, bool pending);
+    Task MarkBeamCreditMaterializedAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt);
+    Task<bool> HasBeamOutcomeConflictAsync(IDbConnection con, IDbTransaction tx, string poolId);
     Task ReleaseMaterializedBeamReservationAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt);
     Task<bool> RecordBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt, bool accepted);
     Task<bool?> ReadBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt);

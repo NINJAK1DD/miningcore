@@ -671,6 +671,7 @@ public class Program : ProcessStatusBackgroundService
                 if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
                     to_regclass('beam_receipt_gate') IS NOT NULL AND to_regclass('beam_journal_receipts') IS NOT NULL
                     AND to_regclass('beam_receipt_windows') IS NOT NULL
+                    AND to_regclass('beam_proof_claims') IS NOT NULL
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_journal_receipts') AND attname='outcomepending' AND NOT attisdropped)
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid='shares'::regclass AND attname='beamproof' AND NOT attisdropped)")))
                     throw new PoolStartupException("Apply add_beam_receipts.sql to the Beam pool database before startup");

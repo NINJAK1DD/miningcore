@@ -98,6 +98,29 @@ basename. Use the override only for records you have verified have no retained
 definitive outcome. Import uses a bounded lock per
 Beam pool, not one set of advisory locks for every height in the file.
 
+The same rules apply to retired-job candidates. A definitive rejection or a
+post-reservation failure to send prevents both deferred share credit and the
+block reward. An accepted late candidate still needs independent wallet and
+explorer confirmation. A materialized current-job share awaiting its reply
+does not hold a different SOLO finder at a different height. Shared schemes
+still need chronological settlement; otherwise an earlier round could change
+the allocation or consume the shares used by the later one.
+
+**If settlement reports `conflicting-node-outcomes`:** the same immutable
+claim has both a definitive acceptance and a definitive rejection. Settlement
+stays stopped for that Beam pool, including on other payout hosts. Preserve the
+database, journals and node evidence from all origins. Do not retry a send,
+delete the claim, or use the lost-reply override to choose between the notes.
+An operator can check the count without printing finder data:
+
+```sql
+SELECT poolid, count(*) FROM beam_proof_claims WHERE outcomes=3 GROUP BY poolid;
+```
+
+Keep the evidence for manual reconciliation; the importer never reverses
+posted balances. Proof claims and per-height revision windows are durable
+records, not a cache: monitor their storage and do not prune them by age.
+
 Use [the recovery importer](#inspect-and-import-a-recovery-journal) first for
 intact journals; successful receipt import clears the matching hold in the
 same transaction. If the origin stopped after the inbox commit but before

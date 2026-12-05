@@ -959,6 +959,18 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
 
     private static string RecordDigest(string line) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(line)));
 
+    private static bool ValidBeamOutcomeMarker(Share s) => s.BlockOnly
+        ? s.BlockType == Blockchain.Beam.BeamConstants.UncertainBlockType &&
+          s.TransactionConfirmationData == Blockchain.Beam.BeamDeferredCredit.Encode(s.Difficulty)
+        : s.TransactionConfirmationData == s.BlockHeight.ToString(CultureInfo.InvariantCulture);
+
+    private Block BeamOutcomeClaim(Share s)
+    {
+        var claim=mapper.Map<Block>(s);
+        if(!s.BlockOnly) claim.TransactionConfirmationData=Blockchain.Beam.BeamDeferredCredit.Accepted(s.BlockHash,s.Difficulty);
+        return claim;
+    }
+
     private Task FenceRecordAsync(IDbConnection con,IDbTransaction tx,Share s,string record,string receipt)
     {
         var claim = s.IsBlockCandidate && Stratum.ProofHex.IsExact(s.BlockHash,
@@ -1000,11 +1012,10 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
             if(startLane != null) _ = DrainBeamLaneAsync(share.PoolId,startLane);
             return;
         }
-        if(share.IsBlockCandidate && !share.BlockOnly)
+        if(share.IsBlockCandidate)
             share.RecordBeamOutcome = async accepted =>
             {
-                var claim = mapper.Map<Block>(share);
-                claim.TransactionConfirmationData = Blockchain.Beam.BeamDeferredCredit.Accepted(share.BlockHash,share.Difficulty);
+                var claim = BeamOutcomeClaim(share);
                 var digest = RecordDigest(JsonConvert.SerializeObject(share,jsonSerializerSettings));
                 bool changed;
                 try
@@ -1031,7 +1042,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                     NotifyAdminOnPolicyFallbackSafely();
                     return;
                 }
-                if(changed && accepted == true)
+                if(changed && accepted == true && !share.BlockOnly)
                 {
                     claim.Type=null;
                     NotifyPersistedBlocks(new[]{(share.PoolId,claim)});
@@ -1095,15 +1106,15 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
             // may acknowledge admission of a new source-side candidate.
             await RunBeamAdmissionAsync(() => cf.RunTx(async(c,t) => {
                 await FenceRecordAsync(c,t,share,record,receipt);
-                if(!share.BlockOnly) await blockRepo.SetBeamOutcomePendingAsync(c,t,share.PoolId,receipt,true);
+                await blockRepo.SetBeamOutcomePendingAsync(c,t,share.PoolId,receipt,true);
             },classifyCommitOutcome:true));
             try
             {
                 var result=await cf.RunTx(async (c,t) =>
                 {
                     var persisted=await PersistSharesBatchAsync(c,t,new[]{share});
-                    if(share.BlockOnly)
-                        await blockRepo.ClearBeamJournalAsync(c,t,share.PoolId,receipt);
+                    if(!share.BlockOnly)
+                        await blockRepo.MarkBeamCreditMaterializedAsync(c,t,BeamOutcomeClaim(share),receipt);
                     return persisted;
                 },classifyCommitOutcome:true);
                 NotifyPersistedBlocks(result.Blocks);
@@ -2215,10 +2226,9 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                                         var original=outcome.SnapshotForBeamReceipt();
                                         original.BeamJournalOutcome=null;
                                         var digest=RecordDigest(JsonConvert.SerializeObject(original,jsonSerializerSettings));
-                                        var claim=mapper.Map<Block>(original);
-                                        claim.TransactionConfirmationData=Blockchain.Beam.BeamDeferredCredit.Accepted(original.BlockHash,original.Difficulty);
+                                        var claim=BeamOutcomeClaim(original);
                                         if(await blockRepo.RecordBeamOutcomeAsync(con,tx,claim,digest,outcome.BeamJournalOutcome.Value)
-                                            && outcome.BeamJournalOutcome.Value)
+                                            && outcome.BeamJournalOutcome.Value && !original.BlockOnly)
                                         {
                                             claim.Type=null;
                                             result.Add((claim.PoolId,claim));
@@ -2240,23 +2250,21 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                                     }
                                     foreach(var s in shares.Where(s => reservations.Contains(s.ImportedRecordDigest)))
                                     {
-                                        if(s.IsBlockCandidate && !s.BlockOnly && IsBeamEnvelope(s) &&
+                                        if(s.IsBlockCandidate && IsBeamEnvelope(s) &&
                                             await blockRepo.ReadBeamOutcomeAsync(con,tx,s.PoolId,s.ImportedRecordDigest) is {} accepted)
                                         {
-                                            var claim = mapper.Map<Block>(s);
-                                            claim.TransactionConfirmationData = Blockchain.Beam.BeamDeferredCredit.Accepted(s.BlockHash,s.Difficulty);
-                                            if(await blockRepo.RecordBeamOutcomeAsync(con,tx,claim,s.ImportedRecordDigest,accepted) && accepted)
+                                            var claim = BeamOutcomeClaim(s);
+                                            if(await blockRepo.RecordBeamOutcomeAsync(con,tx,claim,s.ImportedRecordDigest,accepted) && accepted && !s.BlockOnly)
                                             {
                                                 claim.Type=null;
                                                 result.Add((s.PoolId,claim));
                                             }
                                         }
-                                        if(reconcileLostBeamReplies && s.IsBlockCandidate && !s.BlockOnly && IsBeamEnvelope(s) &&
+                                        if(reconcileLostBeamReplies && s.IsBlockCandidate && IsBeamEnvelope(s) &&
                                             Stratum.ProofHex.IsExact(s.BlockHash,Blockchain.Beam.BeamConstants.SolutionSize + Blockchain.Beam.BeamConstants.NonceSize) &&
-                                            s.TransactionConfirmationData==s.BlockHeight.ToString(CultureInfo.InvariantCulture))
+                                            ValidBeamOutcomeMarker(s))
                                         {
-                                            var claim=mapper.Map<Block>(s);
-                                            claim.TransactionConfirmationData=Blockchain.Beam.BeamDeferredCredit.Accepted(claim.Hash,s.Difficulty);
+                                            var claim=BeamOutcomeClaim(s);
                                             await blockRepo.ReleaseMaterializedBeamReservationAsync(con,tx,claim,s.ImportedRecordDigest);
                                         }
                                         await blockRepo.ClearBeamJournalAsync(con,tx,s.PoolId,s.ImportedRecordDigest);
@@ -2270,6 +2278,13 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                                StringComparison.OrdinalIgnoreCase))
                             throw new InvalidDataException(
                                 "Recovery source changed between validation and import");
+
+                        foreach(var id in recoveryFences)
+                            if(await blockRepo.HasBeamOutcomeConflictAsync(con,tx,id))
+                            {
+                                result.RemoveAll(x=>x.PoolId==id);
+                                logger.Error("Beam recovery found conflicting node outcomes; keep settlement on hold and reconcile the original receipts");
+                            }
 
                         return (Blocks: result, Accounting: accounting,
                             Inserted: registered);
@@ -2656,9 +2671,9 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
             if(requireConfiguredPool)
             {
                 if(share.BeamJournalOutcome.HasValue && (pools[share.PoolId].Template is not BeamCoinTemplate ||
-                   !share.IsBlockCandidate || share.BlockOnly || !string.IsNullOrEmpty(share.AccountingId) ||
+                   !share.IsBlockCandidate || !string.IsNullOrEmpty(share.AccountingId) ||
                    !Stratum.ProofHex.IsExact(share.BlockHash,Blockchain.Beam.BeamConstants.SolutionSize + Blockchain.Beam.BeamConstants.NonceSize) ||
-                   share.TransactionConfirmationData != share.BlockHeight.ToString(CultureInfo.InvariantCulture)))
+                   !ValidBeamOutcomeMarker(share)))
                     throw new InvalidDataException("Invalid Beam recovery outcome: retain the journal for reconciliation");
                 if(share.IsBlockCandidate && string.IsNullOrEmpty(share.BlockHash) &&
                     Stratum.ProofHex.IsExact(share.TransactionConfirmationData,64) &&

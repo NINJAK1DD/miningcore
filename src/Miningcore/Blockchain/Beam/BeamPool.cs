@@ -97,6 +97,8 @@ public class BeamPool : PoolBase
                     VALUES(@Id,'intake-probe','',0,now());
                   UPDATE beam_journal_receipts SET accepted=false WHERE poolid=@Id AND receipt='intake-probe';
                   DELETE FROM beam_journal_receipts WHERE poolid=@Id AND receipt='intake-probe';
+                  INSERT INTO beam_proof_claims(poolid,proofkey,claimkey) VALUES(@Id,'probe','probe');
+                  UPDATE beam_proof_claims SET outcomes=1 WHERE poolid=@Id AND proofkey='probe' AND claimkey='probe';
                   INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,ipaddress,created,beamproof)
                     VALUES(@Id,0,'intake-probe',1,1,'',now(),NULL);
                   ROLLBACK TO SAVEPOINT beam_probe; RELEASE SAVEPOINT beam_probe",
@@ -556,6 +558,11 @@ public class BeamPool : PoolBase
 
         if(poolConfig.EnableInternalStratum == true)
         {
+            // A paused pool may have no miners left to trigger the next probe.
+            disposables.Add(Observable.Interval(TimeSpan.FromSeconds(10))
+                .SelectMany(_ => Observable.FromAsync(IntakeAvailableAsync))
+                .Subscribe(_ => { }, ex => RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug,
+                    "BeamPool.SetupJobManager",failure:ex)));
             disposables.Add(manager.Jobs
                 .Select(job => Observable.FromAsync(() =>
                     Guard(()=> OnNewJobAsync(job),

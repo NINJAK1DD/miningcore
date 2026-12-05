@@ -66,7 +66,7 @@ commit; candidates have separate admission capacity. After sustained intake
 refusals for 30 seconds the affected pool alerts the administrator and
 disconnects miners for failover. Work resumes after three consecutive successful
 admission probes, including a rolled-back insert through the pool's share partition.
-Probes start ten seconds apart; repeated pauses within ten minutes double the
+Background probes do not require a miner to reconnect. Probes start ten seconds apart; repeated pauses within ten minutes double the
 interval, up to two minutes. Configure a backup pool on miners before maintenance.
 
 An undisputed valid current-job proof earns one ordinary share even if the
@@ -87,6 +87,10 @@ including when another proof at that height already paid; it does not reverse
 posted balances. SOLO cleanup covers only shares through both the winning
 height and receipt time. Later arrivals survive whether or not a later claim
 has already been imported.
+Restored retired-job shares carry the same proof identity as current-job
+credit. A paid height cannot pay a second block reward, but does not by itself
+dispute ordinary credit for a different proof. Opposite definitive node
+outcomes hold settlement for operator reconciliation regardless of import order.
 An overlapping pre-upgrade height-only record cannot prove the original weight.
 Import stops rather than guessing: retain the journal and reconcile the original
 block, shares and any recorded payment before retrying.

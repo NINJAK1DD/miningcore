@@ -260,6 +260,38 @@ public class BeamLoginReadinessTests
         Assert.False(f.Connection.IsDisconnectRequested);
     }
 
+    internal static async Task ExerciseLateNegativeAsync(Share share,IMessageBus bus,bool send,Func<Task> beforeResult)
+    {
+        using var f=new Fixture();
+        f.Bus.When(b=>b.SendMessage(Arg.Is<Share>(s=>s.BeamOriginReceipt && s.BlockOnly)))
+            .Do(call=>bus.SendMessage(call.Arg<Share>()));
+        using var limit=new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        using var listener=new TcpListener(IPAddress.Loopback,0);
+        listener.Start();
+        using var client=new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback,((IPEndPoint)listener.LocalEndpoint).Port,limit.Token);
+        using var peer=await listener.AcceptTcpClientAsync(limit.Token);
+        using var lines=new StreamReader(peer.GetStream());
+        using var session=new BeamDaemonSession(client);
+        var ready=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receive=session.RunAsync(new {method="login",id="login"},_=>ready.TrySetResult(),limit.Token);
+        Assert.NotNull(await lines.ReadLineAsync(limit.Token));
+        await peer.GetStream().WriteAsync(Encoding.UTF8.GetBytes("{\"method\":\"result\",\"id\":\"login\",\"code\":0}\n{\"method\":\"job\",\"id\":\"work\"}\n"),limit.Token);
+        await ready.Task.WaitAsync(limit.Token);
+        var job=f.Seed("work",(ulong)share.BlockHeight,session:session);
+        var submit=f.Manager.SubmitCandidateAsync(job,share,new string('0',BeamConstants.NonceSize),
+            new string('a',BeamConstants.SolutionSize),()=>true,()=>send);
+        if(send)
+        {
+            Assert.NotNull(await lines.ReadLineAsync(limit.Token));
+            await beforeResult();
+            await peer.GetStream().WriteAsync(Encoding.UTF8.GetBytes("{\"method\":\"result\",\"id\":\"work\",\"code\":2}\n"),limit.Token);
+        }
+        Assert.Equal(send ? BeamDaemonSession.Outcome.Rejected : BeamDaemonSession.Outcome.NotSent,await submit.WaitAsync(limit.Token));
+        peer.Close();
+        await receive.WaitAsync(limit.Token);
+    }
+
     [Theory]
     [InlineData("d=64", "miner")]
     [InlineData("x", "NiceHash/1.0")]

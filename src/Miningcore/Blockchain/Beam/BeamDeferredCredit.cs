@@ -73,10 +73,11 @@ internal static class BeamDeferredCredit
         if(row.Type != BeamConstants.UncertainBlockType || !IsPending(marker)) return null;
         if(!double.TryParse(marker.AsSpan(Prefix.Length), NumberStyles.Float,
                CultureInfo.InvariantCulture, out var weight) || !BeamUtils.IsInRange(weight) ||
-           !BeamUtils.IsInRange(row.NetworkDifficulty) || weight > row.NetworkDifficulty)
+           !BeamUtils.IsInRange(row.NetworkDifficulty) || weight > row.NetworkDifficulty ||
+           !Stratum.ProofHex.IsExact(row.Hash, BeamConstants.SolutionSize + BeamConstants.NonceSize))
             throw new InvalidDataException("Invalid deferred Beam share weight");
         return new Persistence.Model.Share { PoolId = row.PoolId, Miner = row.Miner, BlockHeight = row.BlockHeight,
             Difficulty = weight, NetworkDifficulty = row.NetworkDifficulty, Created = row.Created, Source = row.Source,
-            IpAddress = string.Empty }; // No synthetic worker or network attribution.
+            BeamProof = ProofKey(row.BlockHeight,row.Hash), IpAddress = string.Empty };
     }
 }

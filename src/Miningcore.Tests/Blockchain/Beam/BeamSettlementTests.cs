@@ -42,6 +42,7 @@ public class BeamSettlementTests
         var mapper=AutoMapperFactory.CreateMapper();
         var blocks=new BlockRepository(mapper);
         var shares=new ShareRepository(mapper);
+        await CheckHistoricalWindowsAsync(db,blocks);
         foreach(var accepted in new[]{true,false})
         foreach(var successfulWrites in new[]{1,2})
         {
@@ -71,6 +72,9 @@ public class BeamSettlementTests
                         var pending=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Observer,pool.Id));
                         var hold=await db.Factory.RunTx((c,t)=>blocks.GetBeamSettlementBlockerAsync(c,t,pending,false,true,false,pending.Hash));
                         Assert.Equal("journal-awaiting-import",hold.Reason);
+                        var unrelated=new Block {PoolId=pool.Id,BlockHeight=251,Miner="other",Created=pending.Created.AddMinutes(1)};
+                        Assert.Null(await db.Factory.RunTx((c,t)=>blocks.GetBeamSettlementBlockerAsync(c,t,unrelated,false,true,false,null)));
+                        Assert.NotNull(await db.Factory.RunTx((c,t)=>blocks.GetBeamSettlementBlockerAsync(c,t,unrelated,true,false,false,null)));
                         var hash=new string('b',64);
                         Assert.True(await BeamPayoutHandler.ClassifyCandidateAsync(pending,1000,new GetBlockHeaderResponse {
                             Height=250,BlockHash=hash,Pow=pending.Hash+"00000000"},
@@ -112,9 +116,45 @@ public class BeamSettlementTests
                 await recovery.RecoverSharesAsync(outcomeOnly);
                 Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id",pool));
                 Assert.Equal(accepted ? 1 : 0,notifications);
+                var opposite=Newtonsoft.Json.Linq.JObject.Parse(note);
+                opposite.Properties().Single(p=>p.Name.Equals("BeamJournalOutcome",StringComparison.OrdinalIgnoreCase)).Value=!accepted;
+                var conflictFile=Path.Combine(Directory.CreateDirectory(Path.Combine(dir.FullName,"conflict")).FullName,"shares.txt");
+                await File.WriteAllLinesAsync(conflictFile,successfulWrites==1
+                    ? new[]{note,opposite.ToString(Newtonsoft.Json.Formatting.None)}
+                    : new[]{opposite.ToString(Newtonsoft.Json.Formatting.None)});
+                await recovery.RecoverSharesAsync(conflictFile);
+                Assert.Equal(3,await db.Observer.QuerySingleAsync<int>("SELECT outcomes FROM beam_proof_claims WHERE poolid=@Id",pool));
+                Assert.Equal("quarantined",await db.Observer.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@Id",pool));
+                var future=new Block {PoolId=pool.Id,BlockHeight=251,Created=DateTime.UtcNow.AddMinutes(1),Miner="unrelated"};
+                var conflict=await db.Factory.RunTx((c,t)=>blocks.GetBeamSettlementBlockerAsync(c,t,future,false,true,false,null));
+                Assert.Equal("conflicting-node-outcomes",conflict.Reason);
             }
             finally { dir.Delete(true); }
         }
+    }
+
+    private static async Task CheckHistoricalWindowsAsync(BitcoinBlake2bLedgerProbe db,BlockRepository blocks)
+    {
+        const string id="history-probe";
+        var epoch=new DateTime(2026,1,1,0,0,0,DateTimeKind.Utc);
+        await db.Observer.ExecuteAsync(@"INSERT INTO beam_receipt_gate VALUES(@id,100000);
+            INSERT INTO beam_receipt_windows(poolid,height,earliest,revision)
+            SELECT @id,i,@epoch + i * interval '1 minute',i FROM generate_series(1,100000) i;
+            ANALYZE beam_receipt_windows",new {id,epoch});
+        var b=new Block {PoolId=id,BlockHeight=99500,Created=epoch.AddMinutes(99500)};
+        var baseline=await db.Factory.RunTx((c,t)=>blocks.BeamRevisionAsync(c,t,b,false));
+        Assert.Equal(99500L,baseline);
+        await db.Factory.RunTx((c,t)=>blocks.FenceBeamShareBatchAsync(c,t,new Block {
+            PoolId=id,BlockHeight=100001,Created=epoch.AddMinutes(16)}));
+        var plan=string.Join("\n",await db.Observer.QueryAsync<string>("EXPLAIN (ANALYZE, BUFFERS) "+BlockRepository.BeamWindowRevisionSql,
+            new {b.PoolId,height=(long)b.BlockHeight,b.Created,solo=false}));
+        Console.WriteLine(plan);
+        Assert.Contains("idx_beam_windows_revision",plan);
+        using var tx=db.Observer.BeginTransaction();
+        var sw=Stopwatch.StartNew();
+        Assert.Equal(100001L,await blocks.BeamRevisionAsync(db.Observer,tx,b,true));
+        tx.Commit();
+        Console.WriteLine($"100,001 Beam heights, final seal through commit: {sw.Elapsed.TotalMilliseconds:F3} ms");
     }
 
     private static async Task CheckRelayRecoveryBoundaryAsync(BitcoinBlake2bLedgerProbe db)
@@ -299,6 +339,37 @@ public class BeamSettlementTests
         Task<int> CountShares() => db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares");
         Task<decimal> Balance(Block b) => balances.GetBalanceAsync(db.Observer,b.PoolId,b.Miner);
 
+        foreach(var sent in new[]{true,false})
+        {
+            config.Id="late-negative-"+sent;
+            var originBus=new MessageBus();
+            var noticesSeen=0;
+            using var subscription=originBus.Listen<BlockFoundNotification>().Subscribe(_=>noticesSeen++);
+            using var recorder=new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),
+                shares,blocks,new ClusterConfig {Pools=[config]},originBus);
+            await recorder.StartAsync(ct);
+            var candidate=new Miningcore.Blockchain.Share {PoolId=config.Id,Miner="late",Created=start,BlockHeight=250,
+                IsBlockCandidate=true,Difficulty=1,NetworkDifficulty=2,IpAddress=""};
+            await BeamLoginReadinessTests.ExerciseLateNegativeAsync(candidate,originBus,sent,async()=>{
+                var b=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id));
+                Assert.True(await Classify(b,true));
+                await Settle(b);
+                Assert.Equal(0m,await Balance(b));
+            });
+            var id=await db.Observer.QuerySingleAsync<long>("SELECT id FROM blocks WHERE poolid=@Id",config);
+            var stale=await db.Factory.RunTx((c,t)=>blocks.GetBlockByIdForUpdateAsync(c,t,id));
+            Assert.Equal(BlockStatus.Orphaned,stale.Status);
+            stale.Status=BlockStatus.Pending; // remote writer's stale snapshot before the local negative
+            Assert.True(await Classify(stale,true));
+            await Settle(stale);
+            await Settle(stale);
+            Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id",config));
+            Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id",config));
+            Assert.Equal(0,noticesSeen);
+            await recorder.StopAsync(ct);
+        }
+        config.Id="beam";
+
         var first = await Insert(1, 'a');
         var second = await Insert(2, 'b');
         await shares.BatchInsertAsync(db.Observer, null, new[] { first, second }.Select(b => new Miningcore.Persistence.Model.Share {
@@ -460,7 +531,11 @@ public class BeamSettlementTests
             var evidence = new Miningcore.Blockchain.Share { PoolId = config.Id, BlockHeight = 250, Miner = "winner",
                 Difficulty = 2, NetworkDifficulty = 4, Created = start, BlockOnly = true, IsBlockCandidate = true,
                 BlockHash = proof, BlockType = BeamConstants.UncertainBlockType, TransactionConfirmationData = BeamDeferredCredit.Encode(2) };
-            if(mode == PayoutScheme.SOLO) await CrashAfterFrameAsync(db,evidence);
+            if(mode == PayoutScheme.SOLO)
+            {
+                await CrashAfterFrameAsync(db,evidence);
+                await ImportCrashReceiptAsync(db,config,mapper,shares,blocks,bus);
+            }
             else await recorder.PersistSharesAsync(new[]{evidence});
             Task<int> CreditRows() => db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id", config);
             async Task<Block> Load() => Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Observer, config.Id));
@@ -507,6 +582,8 @@ public class BeamSettlementTests
             await Assert.ThrowsAsync<InvalidOperationException>(() => manager.RunBlockUpdateTransactionAsync(config,row,async (c,t) =>
             {
                 Assert.Equal(2d, await c.QuerySingleAsync<double>("SELECT difficulty FROM shares WHERE poolid=@Id",config,t));
+                Assert.Equal(BeamDeferredCredit.ProofKey(250,proof),await c.QuerySingleAsync<string>(
+                    "SELECT beamproof FROM shares WHERE poolid=@Id",config,t));
                 Assert.Equal(0,await CreditRows());
                 return false;
             }));
@@ -516,6 +593,16 @@ public class BeamSettlementTests
             Assert.Empty(await blocks.GetPendingBlocksForPoolAsync(db.Observer, config.Id));
             Assert.Equal(1, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id", config));
             Assert.Equal(1m, await db.Observer.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances WHERE poolid=@Id", config));
+            if(mode is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
+            {
+                var rival=evidence.SnapshotForBeamReceipt();
+                rival.Miner="late-rival"; rival.Created=start.AddMinutes(5);
+                var claim=mapper.Map<Block>(rival);
+                await db.Factory.RunTx((c,t)=>blocks.FenceBeamJournalAsync(c,t,config.Id,"rival","fixture",claim));
+                Assert.Equal(0,await CreditRows());
+                await recorder.PersistSharesAsync(new[]{rival});
+                await db.Factory.RunTx((c,t)=>blocks.ClearBeamJournalAsync(c,t,config.Id,"rival"));
+            }
             var next = await Insert(3,'b',251,recipient:"next");
             await AddShare(next);
             Assert.True(await Classify(next,true));
@@ -523,6 +610,15 @@ public class BeamSettlementTests
             await Settle(next);
             Assert.Equal(2m, await db.Observer.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances WHERE poolid=@Id", config));
             Assert.Equal(2, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id AND status='confirmed'", config));
+            if(mode is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
+            {
+                Assert.Equal(1m,await balances.GetBalanceAsync(db.Observer,config.Id,evidence.Miner));
+                var distinct=evidence.SnapshotForBeamReceipt();
+                distinct.BlockOnly=false; distinct.BlockType=null; distinct.BlockHash=new string('d',proof.Length);
+                distinct.TransactionConfirmationData="250"; distinct.Miner="new-finder"; distinct.IpAddress="";
+                await recorder.PersistSharesAsync(new[]{distinct,distinct});
+                Assert.Equal(1,await db.Observer.QuerySingleAsync<int>("SELECT count(*) FROM shares WHERE poolid=@PoolId AND miner=@Miner",distinct));
+            }
 
             foreach(var reverse in new[]{false,true})
             {
