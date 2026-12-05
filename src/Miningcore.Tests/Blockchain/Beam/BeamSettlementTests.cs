@@ -982,10 +982,16 @@ public class BeamSettlementTests
         Assert.True(await Classify(recovered,true));
         await Settle(recovered);
         Assert.Equal(0m,await Balance(recovered)); // the crashed origin cannot report its outcome
+        var independentSolo=await Insert(1,'b',251,recipient:"independent-solo");
+        await AddShare(independentSolo);
+        Assert.True(await Classify(independentSolo,true));
+        await Settle(independentSolo);
+        Assert.Equal(1m,await Balance(independentSolo));
+        Assert.Equal(0m,await Balance(recovered)); // unrelated SOLO cleanup cannot spend the held claim
         await ImportCrashReceiptAsync(db,config,mapper,shares,blocks,bus);
         await Settle(recovered);
         Assert.Equal(1m,await balances.GetBalanceAsync(db.Observer,config.Id,"crash-finder"));
-        Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id",config));
+        Assert.Equal(2,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id",config));
         config.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
         scheme=new PROPPaymentScheme(db.Factory,shares,blocks,balances);
 

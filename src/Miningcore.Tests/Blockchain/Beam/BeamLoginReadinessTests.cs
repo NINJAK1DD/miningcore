@@ -530,6 +530,7 @@ public class BeamLoginReadinessTests
                 ShareRecoveryFile = Path.Combine(dir.FullName,"shares.txt") }, f.Bus);
         var flushing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var allowFlush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var capacity = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var flush = recorder.RecoveryJournalFlush;
         recorder.RecoveryJournalFlush = async output =>
         {
@@ -547,7 +548,6 @@ public class BeamLoginReadinessTests
             Assert.False(node.GetStream().DataAvailable);
             Assert.False(File.Exists(Path.Combine(dir.FullName,"shares.txt")));
             db.OpenConnectionAsync().Returns(Task.FromResult(con));
-            var capacity = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             blocks.FenceBeamShareBatchAsync(con,tx,Arg.Is<Miningcore.Persistence.Model.Block>(b=>b.PoolId=="held"))
                 .Returns(capacity.Task);
             var held = Enumerable.Range(0,100).Select(_ => new Share { PoolId="held", BeamOriginReceipt=true }).ToArray();
@@ -571,7 +571,10 @@ public class BeamLoginReadinessTests
             Assert.Equal(samples[7].Value<string>("solution"), (string)pending["output"]);
             node.Close(); // node read the frame but gave no answer
             await unknown.WaitAsync(deadline.Token);
-            tx.Received(1).Commit();
+            // Reservation committed first; after the socket closed without a
+            // reply a second transaction recorded the unknown-outcome release.
+            await blocks.Received(1).SetBeamOutcomePendingAsync(con,tx,Arg.Any<string>(),Arg.Any<string>(),false);
+            tx.Received(2).Commit();
             tx.Received(1).Rollback();
             capacity.SetResult();
             await Task.WhenAll(held.Select(s => s.PersistenceAdmission)).WaitAsync(deadline.Token);
@@ -590,6 +593,7 @@ public class BeamLoginReadinessTests
         {
             release.TrySetResult();
             allowFlush.TrySetResult();
+            capacity.TrySetResult();
             await recorder.StopAsync(CancellationToken.None);
             dir.Delete(true);
         }
