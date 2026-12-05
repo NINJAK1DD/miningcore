@@ -69,7 +69,8 @@ public class BeamLoginReadinessTests
         Assert.False(await f.Pool.IntakeAvailableAsync(default));
         time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
         Assert.True(await f.Pool.IntakeAvailableAsync(default));
-        await f.Login();
+        f.Pool.Validated.SetResult(true);
+        await f.Login().WaitAsync(Timeout);
         Assert.Equal(BeamConstants.BeamRpcLoginSuccess,f.Read<BeamLoginResponse>().Code);
     }
 
