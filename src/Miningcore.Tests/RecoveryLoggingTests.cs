@@ -29,7 +29,7 @@ public class RecoveryLoggingTests
             ApiLogFile = "api.log",
             PerPoolLogFile = true,
         }, true, new[] { new PoolConfig { Id = "pool" } });
-        Assert.DoesNotContain(config.AllTargets, target => target is FileTarget);
+        Assert.DoesNotContain(config.AllTargets, target => target is FileTarget or ConcurrentFileTarget);
         var console = config.FindTargetByName("console");
         Assert.NotNull(console);
         // Exercise NLog's real filtering without redirecting the process-global console.
