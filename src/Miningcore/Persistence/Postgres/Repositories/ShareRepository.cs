@@ -998,6 +998,28 @@ public class ShareRepository : IShareRepository
             .ToArray();
     }
 
+    // Equal timestamps must yield the same per-miner allocation after a restore or
+    // table rewrite. Rows tied on these fields have identical economic weight.
+    private const string RewardOrder = "created DESC, miner COLLATE \"C\", difficulty, networkdifficulty";
+
+    private sealed class RewardRow : Entities.Share
+    {
+        public long? Relation { get; set; }
+        public string Tuple { get; set; }
+    }
+
+    public async Task OpenPropRewardCursorAsync(IDbConnection con, IDbTransaction tx, Guid cursor,
+        string poolId, DateTime through, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(tx);
+        // Consume and score exactly the same rows at READ COMMITTED. Anything arriving
+        // later stays in shares; rollback restores the entire round, including its credits.
+        await con.ExecuteAsync(new CommandDefinition($@"DECLARE reward_{cursor:N} NO SCROLL CURSOR FOR
+            SELECT s.*,tableoid::bigint AS relation,ctid::text AS tuple FROM shares s
+            WHERE poolid=@poolId AND created<=@through ORDER BY {RewardOrder} FOR UPDATE",
+            new {poolId,through},tx,cancellationToken:ct));
+    }
+
     public async Task<Share[]> ReadRewardPageAsync(IDbConnection con, IDbTransaction tx, Guid cursor,
         string poolId, DateTime through, bool first, int pageSize, CancellationToken ct)
     {
@@ -1005,13 +1027,24 @@ public class ShareRepository : IShareRepository
         if(pageSize is <= 0 or > 100000) throw new ArgumentOutOfRangeException(nameof(pageSize));
         var name = $"reward_{cursor:N}";
         // A non-holdable cursor retains the query snapshot and position until
-        // transaction end. Physical tuple IDs are only tie breakers INSIDE it.
+        // transaction end.
         if(first)
             await con.ExecuteAsync(new CommandDefinition($@"DECLARE {name} NO SCROLL CURSOR FOR
                 SELECT * FROM shares WHERE poolid=@poolId AND created<=@through
-                ORDER BY created DESC, tableoid DESC, ctid DESC", new {poolId,through},tx,cancellationToken:ct));
-        var page = await con.QueryAsync<Entities.Share>(new CommandDefinition(
-            $"FETCH FORWARD {pageSize} FROM {name}", transaction:tx,cancellationToken:ct));
+                ORDER BY {RewardOrder}", new {poolId,through},tx,cancellationToken:ct));
+        var page = (await con.QueryAsync<RewardRow>(new CommandDefinition(
+            $"FETCH FORWARD {pageSize} FROM {name}", transaction:tx,cancellationToken:ct))).AsList();
+        if(page.Count > 0 && page[0].Relation.HasValue)
+        {
+            // Locators identify only these locked tuples within this transaction; they
+            // never determine payout order and are not persisted across rewrites.
+            var deleted = await con.ExecuteAsync(new CommandDefinition(@"DELETE FROM shares s
+                USING unnest(@relations,@tuples) AS picked(rel,loc) WHERE s.poolid=@poolId
+                AND s.tableoid=picked.rel::oid AND s.ctid=picked.loc::tid",
+                new {poolId,relations=page.Select(x => x.Relation.Value).ToArray(),tuples=page.Select(x => x.Tuple).ToArray()},
+                tx,cancellationToken:ct));
+            if(deleted != page.Count) throw new InvalidOperationException("PROP allocation did not consume its exact reward page");
+        }
         return page.Select(mapper.Map<Share>).ToArray();
     }
 

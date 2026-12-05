@@ -169,8 +169,22 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         if(result.stratumError != BeamConstants.BeamRpcShareAccepted)
             return result;
         admission = ProofHistory.Check(proofRound, proofInput, key, true, result.Share.IsBlockCandidate, issuedPrefix);
+        if(admission == BeamConstants.BeamRpcShareAccepted)
+            result.Share.ReleaseUnadmittedBeamProof = ReleaseOnce(key);
         return admission == BeamConstants.BeamRpcShareAccepted ? result :
             (admission == BeamConstants.BeamRpcCapacityRejected ? result.Share : new Share {}, null, admission);
+    }
+
+    internal Action ReleaseUnadmitted(string nonce, string solution) =>
+        ReleaseOnce(BeamProofHistory.Key(BlockTemplate.PowType, BlockTemplate.Input, nonce, solution));
+
+    private Action ReleaseOnce(string key)
+    {
+        int released = 0;
+        return () =>
+        {
+            if(Interlocked.Exchange(ref released,1)==0) ProofHistory.ReleaseUnadmitted(proofRound,key,issuedPrefix);
+        };
     }
 
     internal short AdmitLateWrite(string nonce, string solution) => ProofHistory.Check(proofRound, proofInput,

@@ -550,7 +550,7 @@ public class PayoutManager : ProcessStatusBackgroundService
             if(poolConfig.Template is BeamCoinTemplate && block.Status == BlockStatus.Confirmed)
             {
                 await blockRepo.LockBeamSettlementAsync(con, tx, poolConfig.Id);
-                revision = await blockRepo.BeamRevisionAsync(con,tx,poolConfig.Id,false);
+                revision = await blockRepo.BeamRevisionAsync(con,tx,block,false);
             }
             async Task<bool> Allocate()
             {
@@ -558,7 +558,7 @@ public class PayoutManager : ProcessStatusBackgroundService
                 // Roll back balances, share cleanup and the block transition if
                 // intake committed during the scan. Hold this short gate to COMMIT.
                 if(applied && revision.HasValue &&
-                    await blockRepo.BeamRevisionAsync(con,tx,poolConfig.Id,true) != revision.Value)
+                    await blockRepo.BeamRevisionAsync(con,tx,block,true) != revision.Value)
                     throw new BeamAdmissionChangedException();
                 return applied;
             }

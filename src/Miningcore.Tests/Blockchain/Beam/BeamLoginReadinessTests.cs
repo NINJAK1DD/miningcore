@@ -441,6 +441,24 @@ public class BeamLoginReadinessTests
         await recorder.StartAsync(deadline.Token);
         try
         {
+            var capacity = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            blocks.LockBeamSettlementAsync(con,tx,"held").Returns(capacity.Task);
+            var held = Enumerable.Range(0,16).Select(_ => new Share { PoolId="held", BeamOriginReceipt=true }).ToArray();
+            foreach(var s in held) f.Bus.SendMessage(s);
+            Assert.All(held,s => Assert.False(s.PersistenceAdmission.IsCompleted));
+            await Wire(replay.Id,7);
+            var full = f.Read<BeamSubmitResponse>();
+            Assert.Equal(BeamConstants.BeamRpcCapacityRejected,full.Code);
+            Assert.False(node.GetStream().DataAvailable);
+            capacity.SetResult();
+            await Task.WhenAll(held.Select(s => s.PersistenceAdmission)).WaitAsync(deadline.Token);
+            tx.ClearReceivedCalls();
+            db.OpenConnectionAsync().Returns(Task.FromException<System.Data.IDbConnection>(new TimeoutException("offline")));
+            await Wire(replay.Id,7);
+            Assert.Equal(BeamConstants.BeamRpcCapacityRejected,f.Read<BeamSubmitResponse>().Code);
+            Assert.False(node.GetStream().DataAvailable);
+            Assert.False(File.Exists(Path.Combine(dir.FullName,"shares.txt")));
+            db.OpenConnectionAsync().Returns(Task.FromResult(con));
             var unknown = Wire(replay.Id, 7);
             await entered.Task.WaitAsync(deadline.Token);
             Assert.False(unknown.IsCompleted);
@@ -465,7 +483,8 @@ public class BeamLoginReadinessTests
             var reply = f.Read<BeamSubmitResponse>();
             Assert.Equal(BeamConstants.BeamRpcExpired, reply.Code);
             Assert.Contains("do not resubmit", reply.Description);
-            f.Bus.Received(1).SendMessage(Arg.Is<Share>(s => s.BlockHash == (string)pending["output"] + (string)pending["nonce"] && s.BlockOnly && s.IsBlockCandidate &&
+            f.Bus.Received(1).SendMessage(Arg.Is<Share>(s => s.PersistenceAdmission.IsCompletedSuccessfully &&
+                s.BlockHash == (string)pending["output"] + (string)pending["nonce"] && s.BlockOnly && s.IsBlockCandidate &&
                 s.BlockType == BeamConstants.UncertainBlockType && s.TransactionConfirmationData == BeamDeferredCredit.Encode(1)));
             Assert.Equal(0, f.Worker.Stats.ValidShares);
             Assert.Equal(1, f.Worker.Stats.InvalidShares);

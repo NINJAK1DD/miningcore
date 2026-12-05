@@ -968,13 +968,25 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
             {
                 // Refuse only this producer. Throwing out of an Rx observer
                 // could terminate the recorder subscription for other pools.
-                share.SetPersistenceAdmission(Task.FromException(new InvalidOperationException(
-                    "Beam submission intake is closed or at capacity; candidate not sent")));
+                share.ReleaseUnadmittedBeamProof?.Invoke();
+                share.SetPersistenceAdmission(Task.FromException(new Blockchain.Beam.BeamAdmissionRefusedException()));
                 return;
             }
             beamIntake.Add(completion.Task);
         }
         share.SetPersistenceAdmission(completion.Task);
+        if(share.IsBlockCandidate && !share.BlockOnly)
+            share.RecordBeamOutcome = async accepted =>
+            {
+                var claim = mapper.Map<Block>(share);
+                claim.TransactionConfirmationData = Blockchain.Beam.BeamDeferredCredit.Accepted(share.BlockHash,share.Difficulty);
+                var digest = RecordDigest(JsonConvert.SerializeObject(share,jsonSerializerSettings));
+                if(await cf.RunTx((c,t) => blockRepo.RecordBeamOutcomeAsync(c,t,claim,digest,accepted),classifyCommitOutcome:true) && accepted)
+                {
+                    claim.Type=null;
+                    NotifyPersistedBlocks(new[]{(share.PoolId,claim)});
+                }
+            };
         _ = PersistBeamOriginAsync(share,completion);
     }
 
@@ -982,12 +994,24 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
     {
         try
         {
+            if(!share.IsBlockCandidate)
+            {
+                // A committed ledger row is the receipt. Ordinary work must never
+                // enter the process-wide fallback queue or the private candidate inbox.
+                await RunBeamAdmissionAsync(() => cf.RunTx(async (c,t) =>
+                {
+                    await blockRepo.LockBeamSettlementAsync(c,t,share.PoolId);
+                    await PersistSharesBatchAsync(c,t,new[]{share});
+                }, classifyCommitOutcome:true));
+                completion.TrySetResult();
+                return;
+            }
             var record=JsonConvert.SerializeObject(share,jsonSerializerSettings);
             ValidateRecoveryRecordLength(share,record,"Beam submission inbox");
             var receipt=RecordDigest(record);
             // Until this independent commit, no sender or recovery journal
             // may acknowledge admission of a new source-side candidate.
-            await cf.RunTx((c,t) => FenceRecordAsync(c,t,share,record,receipt),classifyCommitOutcome:true);
+            await RunBeamAdmissionAsync(() => cf.RunTx((c,t) => FenceRecordAsync(c,t,share,record,receipt),classifyCommitOutcome:true));
             try
             {
                 var result=await cf.RunTx(async (c,t) =>
@@ -1007,8 +1031,25 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
             }
             completion.TrySetResult();
         }
+        catch(Blockchain.Beam.BeamAdmissionRefusedException ex)
+        {
+            // The socket preparation deadline may already have expired. Release only this
+            // request's reservation, never a later retry or an outcome-uncertain commit.
+            share.ReleaseUnadmittedBeamProof?.Invoke();
+            completion.TrySetException(ex);
+        }
         catch(Exception ex) { completion.TrySetException(ex); }
         finally { lock(deferredFailStopGate) beamIntake.Remove(completion.Task); }
+    }
+
+    private static async Task RunBeamAdmissionAsync(Func<Task> commit)
+    {
+        try { await commit(); }
+        catch(Exception ex) when(ex is not (TransactionCommitOutcomeUncertainException or TransactionCommittedCleanupException)
+            && IsRetryablePersistenceException(ex))
+        {
+            throw new Blockchain.Beam.BeamAdmissionRefusedException();
+        }
     }
 
     private async Task AppendJournalBatchAsync(IList<Share> shares)
@@ -2049,13 +2090,14 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                             tx, fileHash, Path.GetFileName(filename), validatedCount,
                             CancellationToken.None);
 
-                        if(!registered && !containsBeamReceipts)
+                        // Pool templates are optional for importing ordinary statistics.
+                        // Match reservations by the exact input digest, not by runtime coin metadata.
+                        var hasInbox = containsBeamReceipts || await blockRepo.HasBeamJournalAsync(con,tx);
+                        if(!registered && !hasInbox)
                             return (Blocks: new List<(string PoolId, Block Block)>(),
                                 Accounting: new List<ShareAccountingTelemetryEvent>(),
                                 Inserted: false);
-                        if(!registered && !await shareRepo.HasMatchingRecoveryImportAsync(con,
-                            fileHash, Path.GetFileName(filename), validatedCount, CancellationToken.None))
-                            throw new InvalidDataException("Beam recovery manifest differs from the original source; keep the inbox hold and reconcile");
+                        var manifestVerified = registered;
 
                         var result = new List<(string PoolId, Block Block)>();
                         var accounting = new List<ShareAccountingTelemetryEvent>();
@@ -2073,8 +2115,33 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                                 }
                                 // An already-imported manifest must not replay weights.
                                 // It can discharge a new hold for the identical file.
-                                foreach(var s in shares.Where(IsBeamEnvelope))
-                                    await blockRepo.ClearBeamJournalAsync(con,tx,s.PoolId,s.ImportedRecordDigest);
+                                if(hasInbox)
+                                {
+                                    var reservations = await blockRepo.FindBeamReservationsAsync(con,tx,
+                                        shares.Select(s => s.PoolId).Distinct().ToArray(),shares.Select(s => s.ImportedRecordDigest).ToArray());
+                                    if(reservations.Count != 0 && !manifestVerified)
+                                    {
+                                        manifestVerified = await shareRepo.HasMatchingRecoveryImportAsync(con,fileHash,
+                                            Path.GetFileName(filename),validatedCount,CancellationToken.None);
+                                        if(!manifestVerified)
+                                            throw new InvalidDataException("Beam recovery manifest differs from the original source; keep the inbox hold and reconcile");
+                                    }
+                                    foreach(var s in shares.Where(s => reservations.Contains(s.ImportedRecordDigest)))
+                                    {
+                                        if(s.IsBlockCandidate && !s.BlockOnly && IsBeamEnvelope(s) &&
+                                            await blockRepo.ReadBeamOutcomeAsync(con,tx,s.PoolId,s.ImportedRecordDigest) is {} accepted)
+                                        {
+                                            var claim = mapper.Map<Block>(s);
+                                            claim.TransactionConfirmationData = Blockchain.Beam.BeamDeferredCredit.Accepted(s.BlockHash,s.Difficulty);
+                                            if(await blockRepo.RecordBeamOutcomeAsync(con,tx,claim,s.ImportedRecordDigest,accepted) && accepted)
+                                            {
+                                                claim.Type=null;
+                                                result.Add((s.PoolId,claim));
+                                            }
+                                        }
+                                        await blockRepo.ClearBeamJournalAsync(con,tx,s.PoolId,s.ImportedRecordDigest);
+                                    }
+                                }
                             });
                         var importedHash = importHash.GetHash();
 
@@ -2468,6 +2535,10 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
 
             if(requireConfiguredPool)
             {
+                if(share.IsBlockCandidate && string.IsNullOrEmpty(share.BlockHash) &&
+                    Stratum.ProofHex.IsExact(share.TransactionConfirmationData,64) &&
+                    pools[share.PoolId].Template is null or BeamCoinTemplate)
+                    throw new InvalidDataException("Cannot safely import an unbound legacy candidate digest without proof attribution; preserve the journal and reconcile with the original pool template and wallet");
                 if(pools[share.PoolId].Template is not BeamCoinTemplate && share.IsBlockCandidate &&
                     (share.BlockType == Blockchain.Beam.BeamConstants.UncertainBlockType ||
                      (Stratum.ProofHex.IsExact(share.BlockHash, Blockchain.Beam.BeamConstants.SolutionSize + Blockchain.Beam.BeamConstants.NonceSize) &&

@@ -6,7 +6,8 @@ Beam now advertises the node's login-specific nonce prefix as part of each
 worker's nonce range. It sends a candidate's full verified nonce and solution
 back on the connection that issued the job. A valid proof received before the
 connection retired still earns ordinary share credit if the candidate is
-rejected or cannot be sent, but creates no block record in those cases. If
+rejected or cannot be sent after durable admission. A definitive negative
+result retires the private candidate without issuing a reward. If
 a write may have reached the node and the reply is lost, the block is kept
 pending without announcing a find. Do not replay it. At maturity, reconciliation
 requires the wallet's proof at that height and the subsidy for the same block
@@ -56,19 +57,29 @@ The retention reply waits for a database commit or a force-flushed recovery
 journal. A PUB relay cannot acknowledge durable receiver storage, so a relay
 sender does not submit candidates for already retired work. For current jobs a
 Beam relay sender must explicitly enable `shareRelay.persistBeamCandidates`
-and use the same PostgreSQL database as the financial writer.
+and use the same PostgreSQL database as the financial writer for **every** Beam
+share. During an outage new Beam credit is refused, not acknowledged into a
+local-only journal invisible to a remote payout writer. Other coins retain
+their normal journal fallback.
 
 An undisputed valid current-job proof earns one ordinary share even if the
 node rejects the block. Exact replays do not earn another. Competing claims
 to the same unspent proof retain private evidence rather than export disputed
-weight. Pending inbox records hold settlement for that pool, including SOLO.
-New admissions need not wait for a long payout scan; if one overlaps allocation,
+weight. Pending inbox records hold affected rounds, including SOLO; older
+records without a known scope conservatively hold the pool. Candidates later
+in both time and height need not invalidate an older payout. If intake can affect allocation,
 the writer rolls back and retries. If PostgreSQL cannot reserve the claim, no
 frame is sent. If final recording fails after reservation, the durable hold
 survives a restart. Follow the [Beam database upgrade and recovery procedure](database.md#beam-receipt-storage).
 An overlapping pre-upgrade height-only record cannot prove the original weight.
 Import stops rather than guessing: retain the journal and reconcile the original
 block, shares and any recorded payment before retrying.
+
+Across all coins, PROP now consumes only the locked rows actually scored in
+the allocation transaction. A late eligible insert remains for a later round;
+failed allocations restore the original rows. When PPLNS or PPLNSBF cuts
+through identical timestamps, ties are ordered by miner address (bytewise),
+then difficulty and network difficulty, not by physical insertion order.
 
 Automatic restoration needs the pool's payment processor. With payments disabled,
 the private record remains pending even at maturity and is not included in share

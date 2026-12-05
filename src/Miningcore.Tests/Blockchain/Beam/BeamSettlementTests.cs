@@ -381,7 +381,18 @@ public class BeamSettlementTests
                 await db.Factory.RunTx(async (c,t) =>
                 {
                     await blocks.LockBeamSettlementAsync(c,t,config.Id);
-                    if(mode == PayoutScheme.SOLO) await CrashAfterFrameAsync(db,evidence);
+                    if(mode == PayoutScheme.SOLO)
+                    {
+                        await CrashAfterFrameAsync(db,evidence);
+                        // No parent replay is allowed to manufacture evidence for a lost child commit.
+                        var fromCrash = await Load();
+                        Assert.Equal(evidence.BlockHash, fromCrash.Hash);
+                        Assert.Equal(evidence.Miner, fromCrash.Miner);
+                        Assert.Equal(1, await CreditRows());
+                        Assert.Equal(1, await db.Observer.ExecuteScalarAsync<int>(@"SELECT count(*) FROM shares
+                            WHERE poolid=@PoolId AND miner=@Miner AND difficulty=@Difficulty AND beamproof=@key",
+                            new { evidence.PoolId,evidence.Miner,evidence.Difficulty,key=BeamDeferredCredit.ProofKey(checked((ulong)evidence.BlockHeight),evidence.BlockHash) }));
+                    }
                     var other = evidence.SnapshotForBeamReceipt();
                     other.PoolId = config.Id + "-unrelated";
                     other.IsBlockCandidate = false;
@@ -559,6 +570,114 @@ public class BeamSettlementTests
             n.Importance == AdminNotificationImportance.FinancialOrSecurity && n.Message.Contains("equal-round-time") &&
             n.Message.Contains($"blocking row {tied[1].Id},")));
 
+        config.Id = "prop-concurrent-intake";
+        var prop = await Insert(3,'a');
+        await AddShare(prop);
+        await db.Factory.RunTx(async (c,t) =>
+        {
+            var cursor = Guid.NewGuid();
+            await shares.OpenPropRewardCursorAsync(c,t,cursor,config.Id,prop.Created,ct);
+            await db.Observer.ExecuteAsync(@"INSERT INTO shares(poolid,blockheight,difficulty,networkdifficulty,miner,ipaddress,created)
+                VALUES(@PoolId,1,1,1,'late','',@Created)",prop);
+            Assert.Equal(prop.Miner,Assert.Single(await shares.ReadRewardPageAsync(c,t,cursor,config.Id,prop.Created,false,10,ct)).Miner);
+        });
+        Assert.Equal("late",Assert.Single(await db.Observer.QueryAsync<string>("SELECT miner FROM shares WHERE poolid=@Id",config)));
+
+        var sourceDir=Directory.CreateTempSubdirectory("beam-source-intake-");
+        try
+        {
+            config.Id="beam-durable-outcomes";
+            var sourceConfig=new ClusterConfig { Pools=[config],ShareRecoveryFile=Path.Combine(sourceDir.FullName,"shares.txt"),
+                ShareRecoveryStateDirectory=Path.Combine(sourceDir.FullName,"state") };
+            var sourceBus=new MessageBus();
+            using var source=new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),shares,blocks,sourceConfig,sourceBus);
+            await source.StartAsync(ct);
+            try
+            {
+                var height=200;
+                foreach(var outcome in new[]{BeamDaemonSession.Outcome.Accepted,BeamDaemonSession.Outcome.Rejected,
+                    BeamDaemonSession.Outcome.NotSent,BeamDaemonSession.Outcome.Unknown})
+                {
+                    var receipt=new Miningcore.Blockchain.Share {PoolId=config.Id,BlockHeight=++height,Miner="finder",IpAddress="",
+                        IsBlockCandidate=true,Difficulty=1,NetworkDifficulty=2,Created=start};
+                    await BeamDeferredCredit.PersistCurrentAsync(sourceBus,receipt,new string('0',BeamConstants.NonceSize),
+                        new string('1',BeamConstants.SolutionSize));
+                    if(outcome!=BeamDaemonSession.Outcome.Unknown)
+                        await receipt.RecordBeamOutcome(outcome==BeamDaemonSession.Outcome.Accepted);
+                    var expectedStatus=outcome is BeamDaemonSession.Outcome.Rejected or BeamDaemonSession.Outcome.NotSent ? "orphaned" : "pending";
+                    Assert.Equal(expectedStatus,await db.Observer.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@Id AND blockheight=@height",new {config.Id,height}));
+                    Assert.Equal(outcome==BeamDaemonSession.Outcome.Accepted,await db.Observer.QuerySingleAsync<bool>(
+                        "SELECT type IS NULL FROM blocks WHERE poolid=@Id AND blockheight=@height",new {config.Id,height}));
+                    Assert.Equal(1,await db.Observer.QuerySingleAsync<int>(
+                        "SELECT count(*) FROM shares WHERE poolid=@Id AND blockheight=@height AND miner='finder'",new {config.Id,height}));
+                }
+                var privateRecord=new Miningcore.Blockchain.Share {PoolId=config.Id,BlockHeight=300,Miner="ordinary",IpAddress="",
+                    Difficulty=1,NetworkDifficulty=2,Created=start};
+                await source.WriteRecoveryJournalAsync(new[]{privateRecord}); // legacy ordinary spool
+                Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_journal_receipts WHERE poolid=@Id",config));
+                config.Template=null; // simulate best-effort template loading on a recovery host
+                await source.RecoverSharesAsync(sourceConfig.ShareRecoveryFile);
+                Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_journal_receipts WHERE poolid=@Id",config));
+                Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id AND miner='ordinary'",config));
+            }
+            finally { config.Template=new BeamCoinTemplate(); await source.StopAsync(ct); }
+        }
+        finally { sourceDir.Delete(true); }
+
+        config.Id="beam-crash-only";
+        config.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
+        scheme=new SOLOPaymentScheme(shares,balances);
+        var lostReply=new Miningcore.Blockchain.Share {PoolId=config.Id,BlockHeight=250,Miner="crash-finder",IpAddress="127.0.0.1",
+            IsBlockCandidate=true,Difficulty=1,NetworkDifficulty=2,Created=start,TransactionConfirmationData="250",
+            BlockHash=new string('a',BeamConstants.SolutionSize+BeamConstants.NonceSize)};
+        await CrashAfterFrameAsync(db,lostReply);
+        var recovered=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id));
+        Assert.True(await Classify(recovered,true));
+        await Settle(recovered);
+        await Settle(recovered);
+        Assert.Equal(1m,await balances.GetBalanceAsync(db.Observer,config.Id,"crash-finder"));
+        Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id",config));
+        config.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        scheme=new PROPPaymentScheme(db.Factory,shares,blocks,balances);
+
+        config.Id="beam-legacy-cutover";
+        var oldCandidate=await Insert(1,'a');
+        await AddShare(oldCandidate);
+        foreach(var legacy in new[]{oldCandidate.BlockHeight.ToString(), new string('a',64)})
+        {
+            await db.Observer.ExecuteAsync("UPDATE blocks SET hash=NULL, transactionconfirmationdata=@legacy WHERE id=@Id",
+                new {oldCandidate.Id,legacy});
+            Assert.True(await blocks.HasAmbiguousLegacyBeamWeightAsync(db.Observer,config.Id));
+            Assert.False(await blocks.HasAmbiguousLegacyBeamWeightAsync(db.Observer,"unrelated"));
+        }
+
+        config.Id="beam-revision-scope";
+        var mature = await Insert(3,'a');
+        await AddShare(mature);
+        Assert.True(await Classify(mature,true));
+        await manager.RunBlockUpdateTransactionAsync(config,mature,async (c,t) =>
+        {
+            Assert.True(await manager.ApplyConfirmedBlockAsync(c,t,pool,mature,handler,scheme,ct));
+            foreach(var delta in new[]{1,2})
+            {
+                var future = new Block { PoolId=config.Id, BlockHeight=mature.BlockHeight+(ulong)delta,
+                    Created=mature.Created.AddMinutes(delta), Miner="later", Hash=new string('b',BeamConstants.SolutionSize+BeamConstants.NonceSize),
+                    NetworkDifficulty=1,TransactionConfirmationData=BeamDeferredCredit.Encode(1) };
+                await db.Factory.RunTx((other,otherTx) => blocks.FenceBeamJournalAsync(other,otherTx,config.Id,$"future-{delta}","fixture",future));
+            }
+            return true;
+        });
+        Assert.Equal(1m,await balances.GetBalanceAsync(db.Observer,config.Id,mature.Miner));
+
+        // A remote holder of the intake lock prevents a financial seal without
+        // waiting while the writer holds row locks, even before its claim commits.
+        await db.Factory.RunTx(async (c,t) =>
+        {
+            await c.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834958,hashtext(@Id))",config,t);
+            await db.Factory.RunTx(async (other,otherTx) =>
+                Assert.Equal(-1,await blocks.BeamRevisionAsync(other,otherTx,mature,true)));
+        });
+
         foreach(var mode in new[]{PayoutScheme.PROP,PayoutScheme.PPLNS,PayoutScheme.PPLNSBF})
         {
             config.Id = "paged-" + mode;
@@ -576,6 +695,21 @@ public class BeamSettlementTests
             await db.Factory.RunTx((c,t) => scheme.UpdateBalancesAsync(c,t,pool,handler,payoutBlock,count,ct));
             Assert.Equal(count/2m,await balances.GetBalanceAsync(db.Observer,config.Id,"even"));
             Assert.Equal(count/2m,await balances.GetBalanceAsync(db.Observer,config.Id,"odd"));
+            if(mode != PayoutScheme.PROP)
+            {
+                config.PaymentProcessing.PayoutSchemeConfig = Newtonsoft.Json.Linq.JObject.FromObject(new { factor=1, blockFinderPercentage=0 });
+                foreach(var reverseOrder in new[]{true,false})
+                {
+                    config.Id=$"tied-cutoff-{mode}-{reverseOrder}";
+                    foreach(var miner in reverseOrder ? new[]{"z","a"} : new[]{"a","z"})
+                        await db.Observer.ExecuteAsync(@"INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,ipaddress,created)
+                            VALUES(@Id,250,@miner,1,1,'',@start)",new {config.Id,miner,start});
+                    payoutBlock.PoolId=config.Id;
+                    await db.Factory.RunTx((c,t) => scheme.UpdateBalancesAsync(c,t,pool,handler,payoutBlock,1,ct));
+                    Assert.Equal(1m,await balances.GetBalanceAsync(db.Observer,config.Id,"a"));
+                    Assert.Equal(0m,await balances.GetBalanceAsync(db.Observer,config.Id,"z"));
+                }
+            }
         }
     }
 }

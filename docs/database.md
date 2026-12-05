@@ -40,9 +40,34 @@ RC.3 archive. Connect to the intended database as the non-superuser owner of
 `shares` and run `psql -X -v ON_ERROR_STOP=1 -f /absolute/path/to/add_beam_receipts.sql`.
 Allow a maintenance window for the partial index on existing shares. The Beam
 origin and payout process must use this same database; a relay sender must
-set `shareRelay.persistBeamCandidates` to `true`. Its ordinary noncandidate
-traffic still goes to the receiver. Keep the inbox private: its records can
+set `shareRelay.persistBeamCandidates` to `true`. Despite the historical flag
+name, **all Beam credit is recorded at origin**. An ordinary Beam share is
+acknowledged only after its ledger transaction commits; it does not enter the
+PUB relay or the recovery inbox. Other families keep their existing relay and
+journal policies. Intake refusal before admission is retryable on the same
+active job. Do not retry an uncertain commit or a submission with a lost reply.
+Keep the candidate inbox private: its records can
 contain miner addresses and connection metadata.
+
+If startup reports **legacy Beam candidate overlaps untagged share credit**,
+do not start a financial writer or external exporter against that ledger.
+On a restored copy, inventory each affected height for the configured pool:
+
+```sql
+SELECT b.id, b.blockheight, b.status, count(*) AS untagged
+FROM blocks b JOIN shares s ON s.poolid=b.poolid AND s.blockheight=b.blockheight
+WHERE b.poolid=:'beam_pool' AND s.beamproof IS NULL
+  AND (b.transactionconfirmationdata=b.blockheight::text
+       OR b.transactionconfirmationdata ~ '^[0-9a-fA-F]{64}$')
+GROUP BY b.id,b.blockheight,b.status ORDER BY b.blockheight,b.id;
+```
+
+Reconcile the archived node/wallet proof, original finder, assigned weight,
+source journals and already-paid balances. RC.3 may retain only a digest of
+the solution rather than the nonce and solution. A height, miner name or
+matching difficulty alone does not identify a statistical row. Preserve
+ambiguous evidence and leave the affected pool disabled; do not bulk-delete
+shares, mint replacement credit, or invent proof keys to clear this gate.
 
 **If settlement reports `journal-awaiting-import`:** a short-lived reservation
 is normal during a submission. If it persists after all writers stop, preserve

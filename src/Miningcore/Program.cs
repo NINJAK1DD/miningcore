@@ -666,8 +666,13 @@ public class Program : ProcessStatusBackgroundService
                 var cf = container.Resolve<IConnectionFactory>();
                 if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
                     to_regclass('beam_receipt_gate') IS NOT NULL AND to_regclass('beam_journal_receipts') IS NOT NULL
+                    AND to_regclass('beam_receipt_windows') IS NOT NULL
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid='shares'::regclass AND attname='beamproof' AND NOT attisdropped)")))
                     throw new PoolStartupException("Apply add_beam_receipts.sql to the Beam pool database before startup");
+                var blocks = container.Resolve<IBlockRepository>();
+                foreach(var beam in enabledPools.Where(p => p.Template is BeamCoinTemplate))
+                    if(await cf.Run(c => blocks.HasAmbiguousLegacyBeamWeightAsync(c,beam.Id)))
+                        throw new PoolStartupException("Legacy Beam candidate overlaps untagged share credit. Keep all Beam writers stopped and follow the Beam receipt storage reconciliation procedure in docs/database.md",beam.Id);
             }
             // Freeze all proxy trust before any pool can accept or automatically ban.
             _ = StratumClusterProxyPolicy.For(clusterConfig);

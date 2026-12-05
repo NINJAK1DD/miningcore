@@ -26,6 +26,7 @@ public interface IShareRepository
     Task<bool> TryRegisterRecoveryImportAsync(IDbConnection con, IDbTransaction tx,
         string fileHash, string filename, int recordCount, CancellationToken ct);
     Task<Share[]> ReadSharesBeforeAsync(IDbConnection con, string poolId, DateTime before, bool inclusive, int pageSize, CancellationToken ct, IDbTransaction tx = null);
+    Task OpenPropRewardCursorAsync(IDbConnection con, IDbTransaction tx, Guid cursor, string poolId, DateTime through, CancellationToken ct);
     Task<Share[]> ReadRewardPageAsync(IDbConnection con, IDbTransaction tx, Guid cursor, string poolId, DateTime through, bool first, int pageSize, CancellationToken ct);
     Task<long> CountSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct);
     Task<long> CountSharesBeforeInclusiveAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct);

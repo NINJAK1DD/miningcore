@@ -38,7 +38,7 @@ internal static class BeamDeferredCredit
         share.TransactionConfirmationData = Encode(share.Difficulty);
         bus.SendMessage(share);
         if(!share.HasPersistenceAdmission)
-            throw new InvalidOperationException("No recorder acknowledged the Beam submission intent");
+            throw new BeamAdmissionRefusedException();
         await share.PersistenceAdmission;
     }
 
@@ -52,8 +52,9 @@ internal static class BeamDeferredCredit
         receipt.PreserveCreated = true;
         bus.SendMessage(receipt);
         if(!receipt.HasPersistenceAdmission)
-            throw new InvalidOperationException("Current Beam candidates require a durable recorder before submission");
+            throw new BeamAdmissionRefusedException();
         share.BeamReceiptPublished = true;
+        share.RecordBeamOutcome = receipt.RecordBeamOutcome;
         // Also gate a miner acknowledgement if the socket deadline expires first.
         share.SetPersistenceAdmission(receipt.PersistenceAdmission);
         await receipt.PersistenceAdmission;

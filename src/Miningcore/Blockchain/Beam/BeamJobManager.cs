@@ -423,6 +423,11 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             if(outcome == BeamDaemonSession.Outcome.Accepted) OnBlockFound();
             return outcome;
         }
+        if(share.RecordBeamOutcome != null && outcome != BeamDaemonSession.Outcome.Unknown)
+        {
+            await share.PersistenceAdmission;
+            await share.RecordBeamOutcome(outcome == BeamDaemonSession.Outcome.Accepted);
+        }
         if(outcome is BeamDaemonSession.Outcome.NotSent or BeamDaemonSession.Outcome.Rejected)
         {
             // The local proof remains a creditable share. No unacknowledged
@@ -619,9 +624,23 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         if(share.IsBlockCandidate)
         {
             short admission = BeamConstants.BeamRpcExpired;
-            bool AdmitLateWrite() => CanRaceTip() &&
-                (admission = job.AdmitLateWrite(nonce, solution)) == BeamConstants.BeamRpcShareAccepted;
-            var outcome = await SubmitCandidateAsync(job, share, nonce, solution, candidatesOnly ? AdmitLateWrite : null, CanRaceTip);
+            bool AdmitLateWrite()
+            {
+                if(!CanRaceTip() || (admission = job.AdmitLateWrite(nonce, solution)) != BeamConstants.BeamRpcShareAccepted)
+                    return false;
+                share.ReleaseUnadmittedBeamProof = job.ReleaseUnadmitted(nonce,solution);
+                return true;
+            }
+            BeamDaemonSession.Outcome outcome;
+            try
+            {
+                outcome = await SubmitCandidateAsync(job, share, nonce, solution, candidatesOnly ? AdmitLateWrite : null, CanRaceTip);
+            }
+            catch(BeamAdmissionRefusedException)
+            {
+                share.ReleaseUnadmittedBeamProof?.Invoke();
+                throw;
+            }
             if(candidatesOnly && outcome == BeamDaemonSession.Outcome.Unknown)
             {
                 return (share, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);

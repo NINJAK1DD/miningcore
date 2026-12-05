@@ -363,9 +363,23 @@ public class BeamPool : PoolBase
             }
 
             var accepted = new BeamSubmitResponse { Id = request.Id, Code = code, Description = "accepted" };
-            await share.PersistenceAdmission;
+            if(!share.BlockOnly && !share.BeamReceiptPublished)
+            {
+                share.BeamOriginReceipt = true; // never forward ordinary credit over an unacknowledged PUB relay
+                messageBus.SendMessage(share);
+                try
+                {
+                    if(!share.HasPersistenceAdmission) throw new BeamAdmissionRefusedException();
+                    await share.PersistenceAdmission;
+                }
+                catch(BeamAdmissionRefusedException)
+                {
+                    Interlocked.Exchange(ref share.ReleaseUnadmittedBeamProof, null)?.Invoke();
+                    throw;
+                }
+            }
             await PublishShareAndAcknowledgeAsync(share, () => connection.RespondNativeAsync(accepted),
-                publishShare: !share.BlockOnly && !share.BeamReceiptPublished);
+                publishShare: false);
 
             PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, true);
             logger.Info(() => $"[{connection.ConnectionId}] Share accepted: D={Math.Round(share.Difficulty, 3)}");
@@ -373,6 +387,18 @@ public class BeamPool : PoolBase
                 poolStats.LastPoolBlockTime = clock.Now;
             context.Stats.ValidShares++;
             await UpdateVarDiffAsync(connection, false, ct);
+        }
+        catch(BeamAdmissionRefusedException) when(connection.ResponseSequence == responseSequence)
+        {
+            await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request?.Id,
+                Code = BeamConstants.BeamRpcCapacityRejected, Description = "durable intake unavailable; retry while job remains active" });
+        }
+        catch(Exception ex) when(connection.ResponseSequence == responseSequence &&
+            ex is TransactionCommitOutcomeUncertainException or TransactionCommittedCleanupException)
+        {
+            logger.Warn("Beam credit commit was not acknowledged cleanly; reconcile the payout database before replay");
+            await connection.RespondNativeAsync(new BeamSubmitResponse { Id=request?.Id, Code=BeamConstants.BeamRpcExpired,
+                Description="credit outcome uncertain; do not resubmit" });
         }
         catch(StratumException ex) when(connection.ResponseSequence == responseSequence)
         {

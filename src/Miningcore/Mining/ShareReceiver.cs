@@ -429,6 +429,11 @@ public class ShareReceiver : BackgroundService
         }
 
         // store
+        if(accountingPools.TryGetValue(topic,out var configured) && configured.Template is BeamCoinTemplate)
+        {
+            logger.Warn("Beam credit must be committed by its origin; refusing legacy relay delivery");
+            return;
+        }
         share.PoolId = topic;
         NormalizeCreatedTimestamp(share, clock.Now);
         messageBus.SendMessage(share);

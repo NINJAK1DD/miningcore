@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 namespace Miningcore.Blockchain.Beam;
 
 internal sealed class RetiredBeamPuzzleException() : Exception("Beam upstream repeated retired credited work") { }
+internal sealed class BeamAdmissionRefusedException() : InvalidOperationException("Beam durable intake unavailable; no work admitted") { }
 internal sealed class BeamArchiveFullException(bool firstRefusal) : Exception("Beam replay archive capacity reached")
 {
     internal bool FirstRefusal { get; } = firstRefusal;
@@ -153,6 +154,17 @@ internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> appro
             }
             round.CreditedInputs.Add(input);
             return BeamConstants.BeamRpcShareAccepted;
+        }
+    }
+
+    internal void ReleaseUnadmitted(Round round, string key, string workerPrefix)
+    {
+        lock(rounds)
+        {
+            if(!round.Active || round.Overflow.Remove(key) || !round.Proofs.Remove(key)) return;
+            var prefix = workerPrefix ?? string.Empty;
+            if(--round.OrdinaryByPrefix[prefix] == 0) round.OrdinaryByPrefix.Remove(prefix);
+            // Do not forget the puzzle: other proofs on this input may already be credited.
         }
     }
 

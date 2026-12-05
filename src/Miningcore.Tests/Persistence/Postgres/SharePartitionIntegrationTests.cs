@@ -44,7 +44,7 @@ public class SharePartitionIntegrationTests
                 SELECT count(*)
                 FROM pg_inherits
                 WHERE inhparent = to_regclass('shares')"));
-            Assert.Equal(9, await connection.ExecuteScalarAsync<int>(@"
+            Assert.Equal(10, await connection.ExecuteScalarAsync<int>(@"
                 SELECT count(*)
                 FROM pg_indexes
                 WHERE schemaname = current_schema()
@@ -75,6 +75,12 @@ public class SharePartitionIntegrationTests
             var repository = new ShareRepository(AutoMapperFactory.CreateMapper());
             Assert.True(await repository.HasShareAccountingSchemaAsync(connection,
                 CancellationToken.None));
+            await connection.ExecuteAsync("CREATE TABLE shares_beam PARTITION OF shares FOR VALUES IN ('beam')");
+            Assert.Equal("proof-key", await connection.ExecuteScalarAsync<string>(@"INSERT INTO shares
+                (poolid,blockheight,difficulty,networkdifficulty,miner,ipaddress,created,beamproof)
+                VALUES ('beam',1,1,1,'finder','',now(),'proof-key') RETURNING beamproof"));
+            Assert.True(await connection.ExecuteScalarAsync<bool>(@"SELECT indisvalid AND indisready FROM pg_index
+                WHERE indexrelid='idx_shares_beamproof'::regclass"));
         }
         finally
         {

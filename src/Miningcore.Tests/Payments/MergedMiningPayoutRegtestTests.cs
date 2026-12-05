@@ -132,7 +132,7 @@ public partial class MergedMiningPayoutRegtestTests
                 poolId, Arg.Any<DateTime>(), Arg.Any<CancellationToken>())
             .Returns(0L);
         shareRepository.ReadRewardPageAsync(writeConnection, transaction, Arg.Any<Guid>(), poolId, created,
-                true, Arg.Any<int>(), Arg.Any<CancellationToken>())
+                scheme != PayoutScheme.PROP, Arg.Any<int>(), Arg.Any<CancellationToken>())
             .Returns(new[]
             {
                 CreateShare(poolId, $"{poolId}-a", 40, 100, created),

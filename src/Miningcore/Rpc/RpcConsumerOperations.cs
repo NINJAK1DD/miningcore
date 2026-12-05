@@ -180,7 +180,6 @@ internal static class RpcConsumerOperations
         "ObservableExtensions.SafeDo",
         "PPLNSBFPaymentScheme.OnPolicyRetry",
         "PPLNSPaymentScheme.OnPolicyRetry",
-        "PROPPaymentScheme.OnPolicyRetry",
         "PayoutHandlerBase.FlushPayoutNotifications",
         "PayoutHandlerBase.OnRetry",
         "PayoutHandlerBase.PersistPaymentsAsync",
