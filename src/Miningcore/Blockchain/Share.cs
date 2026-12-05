@@ -19,6 +19,12 @@ public class Share
     [ProtoIgnore]
     internal bool IsRelayed { get; set; }
 
+    // The recorder owns an immutable snapshot, not the later node-result projection.
+    internal bool BeamReceiptPublished { get; set; }
+    internal bool BeamOriginReceipt { get; set; }
+    internal string ImportedRecordDigest { get; set; }
+    internal Share SnapshotForBeamReceipt() => (Share) MemberwiseClone();
+
     internal Share CreateRelaySnapshot(string source)
     {
         // Publication must not race the recorder or rewrite an already committed

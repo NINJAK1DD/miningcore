@@ -1460,6 +1460,7 @@ public class ShareRelayEndpointConfig
 
 public class ShareRelayConfig
 {
+    public bool PersistBeamCandidates { get; set; }
     public string PublishUrl { get; set; }
 
     /// <summary>

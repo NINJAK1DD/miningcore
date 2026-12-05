@@ -223,7 +223,12 @@ public class BeamPayoutHandler : PayoutHandlerBase,
             logger.Warn("Beam explorer tip unavailable; block classifications remain pending");
             return Array.Empty<Block>();
         }
-        var tip = lastBlock?.Height ?? 0;
+        // Agreement at the candidate height proves identity, not depth. Read the
+        // wallet tip once for the pass; neither source can advance maturity alone.
+        var status = await rpcClientWallet.ExecuteAsync<GetBalanceResponse>(logger, BeamWalletCommands.GetBalance, ct);
+        ct.ThrowIfCancellationRequested();
+        if(status.Error != null || status.Response == null) return Array.Empty<Block>();
+        var tip = CorroboratedTip(lastBlock?.Height ?? 0, status.Response.Height);
         var (result, overdue) = await ClassifyObservedBlocksAsync(blocks, tip, async block =>
         {
             var request = new GetBlockHeaderRequest { Height = block.BlockHeight };
@@ -240,6 +245,8 @@ public class BeamPayoutHandler : PayoutHandlerBase,
         if(overdue > 0) logger.Warn(() => $"Beam: {overdue} blocks remain unresolved at least 60 confirmations beyond maturity; check wallet and explorer agreement before settlement");
         return result;
     }
+
+    internal static ulong CorroboratedTip(ulong explorer, ulong wallet) => Math.Min(explorer, wallet);
 
     internal static async Task<(Block[] Changed, int Overdue)> ClassifyObservedBlocksAsync(Block[] blocks, ulong tip,
         Func<Block,Task<bool>> classify, Action<Exception> onUnavailable, CancellationToken ct)

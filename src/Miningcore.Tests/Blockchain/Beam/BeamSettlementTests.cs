@@ -378,16 +378,31 @@ public class BeamSettlementTests
                 shares,blocks,recoveryConfig,bus);
             try
             {
-                await ordinaryRecorder.PersistSharesAsync(new[]{evidence,evidence});
-                // A contended retry must reach durable fallback without waiting
-                // for this transaction to release the writer lock.
                 await db.Factory.RunTx(async (c,t) =>
                 {
                     await blocks.LockBeamSettlementAsync(c,t,config.Id);
-                    await ordinaryRecorder.PersistSharesAsync(new[]{evidence}).WaitAsync(TimeSpan.FromSeconds(10));
-                    Assert.True(File.Exists(recoveryConfig.ShareRecoveryFile));
+                    if(mode == PayoutScheme.SOLO) await CrashAfterFrameAsync(db,evidence);
+                    var other = evidence.SnapshotForBeamReceipt();
+                    other.PoolId = config.Id + "-unrelated";
+                    other.IsBlockCandidate = false;
+                    await ordinaryRecorder.PersistSharesAsync(new[]{evidence,other,evidence}).WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert.Equal(1,await db.Observer.QuerySingleAsync<int>("SELECT count(*) FROM shares WHERE poolid=@PoolId",other));
+                    Assert.False(File.Exists(recoveryConfig.ShareRecoveryFile));
                 });
+                await ordinaryRecorder.WriteRecoveryJournalAsync(new[]{evidence});
+                var journalHeld = await Load();
+                await Observe(journalHeld);
+                await Settle(journalHeld);
+                Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balances WHERE poolid=@Id",config));
                 Assert.True(File.Exists(await ordinaryRecorder.RecoverSharesAsync(recoveryConfig.ShareRecoveryFile)));
+                var replayDir = Directory.CreateDirectory(Path.Combine(recovery.FullName,"replay"));
+                var replayPath = Path.Combine(replayDir.FullName,"shares.txt");
+                using var replayRecorder = new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),
+                    shares,blocks,new ClusterConfig { Pools=[config], ShareRecoveryFile=replayPath,
+                        ShareRecoveryStateDirectory=Path.Combine(replayDir.FullName,"state") },bus);
+                await replayRecorder.WriteRecoveryJournalAsync(new[]{evidence});
+                await replayRecorder.RecoverSharesAsync(replayPath);
+                Assert.Equal(0,await db.Observer.QuerySingleAsync<int>("SELECT count(*) FROM beam_journal_receipts WHERE poolid=@Id",config));
             }
             finally { recovery.Delete(true); }
             Assert.Equal(1,await CreditRows());
@@ -408,6 +423,65 @@ public class BeamSettlementTests
             var beforeLegacyReplay = await CreditRows();
             await Assert.ThrowsAsync<InvalidDataException>(() => ordinaryRecorder.PersistSharesAsync(new[]{evidence}));
             Assert.Equal(beforeLegacyReplay,await CreditRows());
+
+            config.Id = "journal-first-" + mode;
+            evidence.PoolId = config.Id;
+            var spool = Directory.CreateTempSubdirectory("beam-journal-first-");
+            try
+            {
+                var path = Path.Combine(spool.FullName,"shares.txt");
+                using var recovering = new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),
+                    shares,blocks,new ClusterConfig { Pools=[config], ShareRecoveryFile=path,
+                        ShareRecoveryStateDirectory=Path.Combine(spool.FullName,"state") },bus);
+                var later = await Insert(3,'b',251,recipient:"next");
+                await AddShare(later);
+                Assert.True(await Classify(later,true));
+                // First occurrence arrives after allocation has already modified
+                // balances in the uncommitted writer transaction.
+                await manager.RunBlockUpdateTransactionAsync(config,later,async (c,t) =>
+                {
+                    var applied = await manager.ApplyConfirmedBlockAsync(c,t,pool,later,handler,scheme,ct);
+                    Assert.True(applied);
+                    await recovering.WriteRecoveryJournalAsync(new[]{evidence});
+                    return applied;
+                });
+                Assert.Equal(1,await CreditRows());
+                Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balances WHERE poolid=@Id",config));
+                await Settle(later);
+                Assert.Equal(1,await CreditRows());
+                Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balances WHERE poolid=@Id",config));
+                await recovering.RecoverSharesAsync(path);
+                var earlier = (await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id)).Single(b => b.BlockHeight==250);
+                await Observe(earlier);
+                await Settle(earlier);
+                await Settle(later);
+                Assert.Equal(2m, await db.Observer.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances WHERE poolid=@Id",config));
+
+                config.Id = "ordinary-contested-" + mode;
+                evidence.PoolId=config.Id;
+                var contestPath=Path.Combine(spool.FullName,"contest.txt");
+                using var disputed = new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),
+                    shares,blocks,new ClusterConfig { Pools=[config], ShareRecoveryFile=contestPath,
+                        ShareRecoveryStateDirectory=Path.Combine(spool.FullName,"contest-state") },bus);
+                await disputed.PersistSharesAsync(new[]{evidence});
+                Assert.Equal(1,await CreditRows());
+                var rival=evidence.SnapshotForBeamReceipt();
+                if(mode is PayoutScheme.SOLO or PayoutScheme.PPLNSBF) rival.Miner="other";
+                else rival.Difficulty=1;
+                await disputed.WriteRecoveryJournalAsync(new[]{rival});
+                Assert.Equal(0,await CreditRows()); // even before import, exporters see no disputed proof
+                var contestedOriginal = await Load();
+                await Observe(contestedOriginal);
+                await Settle(contestedOriginal);
+                Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id",config));
+                await disputed.RecoverSharesAsync(contestPath);
+                var claims=await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id);
+                Assert.Equal(2,claims.Length);
+                foreach(var claim in claims) { await Observe(claim); await Settle(claim); }
+                Assert.Equal(0,await CreditRows());
+                Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balances WHERE poolid=@Id",config));
+            }
+            finally { spool.Delete(true); }
         }
         config.PaymentProcessing.PayoutScheme = PayoutScheme.PPLNSBF;
         scheme = new PPLNSBFPaymentScheme(db.Factory, shares, blocks, balances);
@@ -484,5 +558,24 @@ public class BeamSettlementTests
         bus.Received(1).SendMessage(Arg.Is<AdminNotification>(n => n.PoolId == "beam-equal-rounds" &&
             n.Importance == AdminNotificationImportance.FinancialOrSecurity && n.Message.Contains("equal-round-time") &&
             n.Message.Contains($"blocking row {tied[1].Id},")));
+
+        foreach(var mode in new[]{PayoutScheme.PROP,PayoutScheme.PPLNS,PayoutScheme.PPLNSBF})
+        {
+            config.Id = "paged-" + mode;
+            var count = mode == PayoutScheme.PROP ? 100002 : 50002;
+            config.PaymentProcessing.PayoutScheme = mode;
+            config.PaymentProcessing.PayoutSchemeConfig = Newtonsoft.Json.Linq.JObject.FromObject(new { factor=count, blockFinderPercentage=0 });
+            scheme = mode switch {
+                PayoutScheme.PROP => new PROPPaymentScheme(db.Factory,shares,blocks,balances),
+                PayoutScheme.PPLNS => new PPLNSPaymentScheme(db.Factory,shares,blocks,balances),
+                _ => new PPLNSBFPaymentScheme(db.Factory,shares,blocks,balances) };
+            await db.Observer.ExecuteAsync(@"INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,ipaddress,created)
+                SELECT @Id,250,CASE WHEN n%2=0 THEN 'even' ELSE 'odd' END,1,1,'',@start FROM generate_series(1,@count) n",
+                new {config.Id,start,count});
+            var payoutBlock=new Block {PoolId=config.Id, BlockHeight=250, Created=start, Miner="even"};
+            await db.Factory.RunTx((c,t) => scheme.UpdateBalancesAsync(c,t,pool,handler,payoutBlock,count,ct));
+            Assert.Equal(count/2m,await balances.GetBalanceAsync(db.Observer,config.Id,"even"));
+            Assert.Equal(count/2m,await balances.GetBalanceAsync(db.Observer,config.Id,"odd"));
+        }
     }
 }

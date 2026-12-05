@@ -108,12 +108,16 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
         SubmitCoreAsync(id, nonce, solution, timeout, workGate, admitWrite,
             () => BeamDeferredCredit.PersistIntentAsync(bus, share, nonce, solution), stillWritable);
 
+    internal Task<Outcome> SubmitCurrentAsync(string id, string nonce, string solution, TimeSpan timeout,
+        object workGate, Func<bool> stillWritable, Messaging.IMessageBus bus, Share share) =>
+        SubmitCoreAsync(id, nonce, solution, timeout, workGate, () => true,
+            () => BeamDeferredCredit.PersistCurrentAsync(bus, share, nonce, solution), stillWritable);
+
     private async Task<Outcome> SubmitCoreAsync(string id, string nonce, string solution, TimeSpan timeout,
         object workGate = null, Func<bool> admitWrite = null, Func<Task> prepare = null, Func<bool> stillWritable = null)
     {
         using var limit = new CancellationTokenSource(timeout);
-        try { await sender.WaitAsync(limit.Token); }
-        catch(OperationCanceledException) { return Outcome.NotSent; }
+        bool ownsSender = false;
         var writeAttempted = false;
         var preparing = false;
         try
@@ -124,19 +128,33 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
             ValueTask write;
             if(prepare != null)
             {
-                lock(workGate ?? gate)
-                lock(gate)
+                // Do not reserve a proof behind an already outstanding frame:
+                // a job replacement while that reply is pending may expire it.
+                try { await sender.WaitAsync(limit.Token); }
+                catch(OperationCanceledException) { return Outcome.NotSent; }
+                try
                 {
-                    if(closed || Login == null || limit.IsCancellationRequested ||
-                       !nonce.StartsWith(Login.Nonceprefix ?? "", StringComparison.OrdinalIgnoreCase) ||
-                       admitWrite?.Invoke() != true) return Outcome.NotSent;
+                    lock(workGate ?? gate)
+                    lock(gate)
+                    {
+                        if(closed || Login == null || limit.IsCancellationRequested ||
+                           !nonce.StartsWith(Login.Nonceprefix ?? "", StringComparison.OrdinalIgnoreCase) ||
+                           admitWrite?.Invoke() != true) return Outcome.NotSent;
+                    }
                 }
-                // Keep the sender slot, never a monitor, across durable intent
-                // admission. No byte can reach the node before this completes.
+                finally { sender.Release(); }
+                // Reserve the proof, not the socket. A slow recorder must not
+                // monopolize the sole upstream reply slot.
                 preparing = true;
-                await prepare();
+                var preparation = prepare();
+                _ = preparation.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                try { await preparation.WaitAsync(limit.Token); }
+                catch(OperationCanceledException) when(limit.IsCancellationRequested) { return Outcome.NotSent; }
                 preparing = false;
             }
+            try { await sender.WaitAsync(limit.Token); ownsSender = true; }
+            catch(OperationCanceledException) { return Outcome.NotSent; }
             // Same order as job publication. Never hold either lock while waiting for the peer.
             lock(workGate ?? gate)
             lock(gate)
@@ -162,7 +180,7 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
             Dispose();
             return writeAttempted ? Outcome.Unknown : Outcome.NotSent;
         }
-        finally { lock(gate) pending = null; sender.Release(); }
+        finally { if(ownsSender) { lock(gate) pending = null; sender.Release(); } }
     }
 
     public void Dispose()

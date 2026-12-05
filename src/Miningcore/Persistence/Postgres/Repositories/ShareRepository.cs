@@ -551,10 +551,10 @@ public class ShareRepository : IShareRepository
 
         var pgCon = (NpgsqlConnection) con;
 
-        const string query = @"COPY shares (poolid, blockheight, difficulty,
+        var beam = shares.Any(s => s.BeamProof != null);
+        var query = @"COPY shares (poolid, blockheight, difficulty,
             networkdifficulty, sharedifficulty, actualdifficulty, miner, worker, useragent, ipaddress, source, sessionid,
-            created)
-            FROM STDIN (FORMAT BINARY)";
+            created" + (beam ? ", beamproof" : "") + ") FROM STDIN (FORMAT BINARY)";
 
         await using(var writer = await pgCon.BeginBinaryImportAsync(query, ct))
         {
@@ -607,6 +607,11 @@ public class ShareRepository : IShareRepository
                     await writer.WriteAsync(share.SessionId, ct);
 
                 await writer.WriteAsync(share.Created, NpgsqlDbType.TimestampTz, ct);
+                if(beam)
+                {
+                    if(share.BeamProof == null) await writer.WriteNullAsync(ct);
+                    else await writer.WriteAsync(share.BeamProof, ct);
+                }
             }
 
             await writer.CompleteAsync(ct);
@@ -991,6 +996,23 @@ public class ShareRepository : IShareRepository
         return (await con.QueryAsync<Entities.Share>(new CommandDefinition(query, new { poolId, before, pageSize }, tx, cancellationToken: ct)))
             .Select(mapper.Map<Share>)
             .ToArray();
+    }
+
+    public async Task<Share[]> ReadRewardPageAsync(IDbConnection con, IDbTransaction tx, Guid cursor,
+        string poolId, DateTime through, bool first, int pageSize, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(tx);
+        if(pageSize is <= 0 or > 100000) throw new ArgumentOutOfRangeException(nameof(pageSize));
+        var name = $"reward_{cursor:N}";
+        // A non-holdable cursor retains the query snapshot and position until
+        // transaction end. Physical tuple IDs are only tie breakers INSIDE it.
+        if(first)
+            await con.ExecuteAsync(new CommandDefinition($@"DECLARE {name} NO SCROLL CURSOR FOR
+                SELECT * FROM shares WHERE poolid=@poolId AND created<=@through
+                ORDER BY created DESC, tableoid DESC, ctid DESC", new {poolId,through},tx,cancellationToken:ct));
+        var page = await con.QueryAsync<Entities.Share>(new CommandDefinition(
+            $"FETCH FORWARD {pageSize} FROM {name}", transaction:tx,cancellationToken:ct));
+        return page.Select(mapper.Map<Share>).ToArray();
     }
 
     public Task<long> CountSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct)

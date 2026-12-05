@@ -155,24 +155,19 @@ public class PROPPaymentScheme : IPayoutScheme
     {
         var poolConfig = pool.Config;
         var done = false;
-        var before = block.Created;
-        var inclusive = true;
+        var cursor = Guid.NewGuid();
         var pageSize = 100000;
         var currentPage = 0;
         var blockRewardRemaining = blockReward;
         DateTime? shareCutOffDate = null;
         var scores = new ProportionalRewardWeights();
 
-        while(!done && !ct.IsCancellationRequested)
+        while(!done)
         {
             logger.Info(() => $"Fetching page {currentPage} of shares for pool {poolConfig.Id}, block {block.BlockHeight}");
 
-            var page = block.BeamWinningProof != null
-                ? await shareRepo.ReadSharesBeforeAsync(con, poolConfig.Id, before, inclusive, pageSize, ct, tx)
-                : await shareReadFaultPolicy.ExecuteAsync(() =>
-                    cf.Run(reader => shareRepo.ReadSharesBeforeAsync(reader, poolConfig.Id, before, inclusive, pageSize, ct)));
-
-            inclusive = false;
+            ct.ThrowIfCancellationRequested();
+            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, currentPage == 0, pageSize, ct);
             currentPage++;
 
             for(var i = 0; i < page.Length; i++)
@@ -201,7 +196,6 @@ public class PROPPaymentScheme : IPayoutScheme
                 break;
             }
 
-            before = page[^1].Created;
             done = page.Length <= 0;
         }
 

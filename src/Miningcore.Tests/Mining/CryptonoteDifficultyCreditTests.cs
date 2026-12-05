@@ -168,11 +168,12 @@ public class CryptonoteDifficultyCreditTests : TestBase
         foreach(var type in new[] { typeof(PROPPaymentScheme), typeof(PPLNSPaymentScheme) })
         {
             var factory = Substitute.For<IConnectionFactory>();
-            factory.OpenConnectionAsync().Returns(Substitute.For<IDbConnection>());
+            var writer = Substitute.For<IDbConnection>();
+            var transaction = Substitute.For<IDbTransaction>();
             var repo = Substitute.For<IShareRepository>();
             var mapper = AutoMapperFactory.CreateMapper();
             var persisted = new[] { mapper.Map<Miningcore.Persistence.Model.Share>(accepted), mapper.Map<Miningcore.Persistence.Model.Share>(peer) };
-            repo.ReadSharesBeforeAsync(Arg.Any<IDbConnection>(), Arg.Any<string>(), Arg.Any<DateTime>(),
+            repo.ReadRewardPageAsync(writer, transaction, Arg.Any<Guid>(), Arg.Any<string>(), Arg.Any<DateTime>(),
                 Arg.Any<bool>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(persisted);
             var blocks = Substitute.For<IBlockRepository>();
             var balances = Substitute.For<IBalanceRepository>();
@@ -183,11 +184,10 @@ public class CryptonoteDifficultyCreditTests : TestBase
             var shares = new Dictionary<string, double>();
             var rewards = new Dictionary<string, decimal>();
             var block = new Miningcore.Persistence.Model.Block { Created = DateTime.UnixEpoch.AddSeconds(20) };
-            // These families use an independent reader, not the Beam settlement transaction.
             var calculation = type == typeof(PROPPaymentScheme)
-                ? new PROPPaymentScheme(factory, repo, blocks, balances).CalculateRewardsAsync(null, null,
+                ? new PROPPaymentScheme(factory, repo, blocks, balances).CalculateRewardsAsync(writer, transaction,
                     pool, handler, block, 10m, shares, rewards, CancellationToken.None)
-                : new PPLNSPaymentScheme(factory, repo, blocks, balances).CalculateRewardsAsync(null, null,
+                : new PPLNSPaymentScheme(factory, repo, blocks, balances).CalculateRewardsAsync(writer, transaction,
                     pool, handler, (decimal) (2 * expectedCredit / 1000), block, 10m, shares, rewards, CancellationToken.None);
             await calculation.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.Equal(expectedCredit, shares["accepted"]);

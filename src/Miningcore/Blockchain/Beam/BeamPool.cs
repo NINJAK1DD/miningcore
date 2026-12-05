@@ -363,7 +363,9 @@ public class BeamPool : PoolBase
             }
 
             var accepted = new BeamSubmitResponse { Id = request.Id, Code = code, Description = "accepted" };
-            await PublishShareAndAcknowledgeAsync(share, () => connection.RespondNativeAsync(accepted), publishShare: !share.BlockOnly);
+            await share.PersistenceAdmission;
+            await PublishShareAndAcknowledgeAsync(share, () => connection.RespondNativeAsync(accepted),
+                publishShare: !share.BlockOnly && !share.BeamReceiptPublished);
 
             PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, true);
             logger.Info(() => $"[{connection.ConnectionId}] Share accepted: D={Math.Round(share.Difficulty, 3)}");

@@ -78,6 +78,27 @@ public class BeamLoginReadinessTests
             Assert.Equal(pow, f.Manager.GetJobForStratum().BlockTemplate.PowType);
         }
         var job = f.Manager.GetJobForStratum();
+        if(code == 1 && physicalProof == null)
+        {
+            // A stalled receipt never holds the socket. An independently durable
+            // candidate can get a correlated reply while the first is still pending.
+            var stalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var waiting = Substitute.For<IMessageBus>();
+            waiting.When(b => b.SendMessage(Arg.Any<Share>())).Do(c => c.Arg<Share>().SetPersistenceAdmission(stalled.Task));
+            var writable = true;
+            var delayed = job.DaemonSession.SubmitLateAsync("stale", prefixForProbe(), "aa", Timeout,
+                new object(), () => true, () => writable, waiting, new Share());
+            var live = job.DaemonSession.SubmitCurrentAsync("fresh", prefixForProbe(), "bb", Timeout,
+                new object(), () => true,f.Bus,new Share());
+            var msg = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
+            Assert.Equal("fresh",(string)msg["id"]);
+            await Send("{\"method\":\"result\",\"id\":\"fresh\",\"code\":1}\n");
+            Assert.Equal(BeamDaemonSession.Outcome.Accepted,await live.WaitAsync(deadline.Token));
+            writable = false;
+            stalled.SetResult();
+            Assert.Equal(BeamDaemonSession.Outcome.NotSent,await delayed.WaitAsync(deadline.Token));
+            string prefixForProbe() => upstreamPrefix.PadRight(16,'0');
+        }
         f.Pool.Validated.SetResult(true);
         await f.Login().WaitAsync(deadline.Token);
         var prefix = (physicalNonce == null ? "abc0" : upstreamPrefix) + suffix;
@@ -396,12 +417,27 @@ public class BeamLoginReadinessTests
         var blocks = Substitute.For<IBlockRepository>();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<bool> FailLedgerWrite()
+        {
+            entered.TrySetResult();
+            await release.Task.WaitAsync(deadline.Token);
+            throw new TimeoutException("Simulated ledger timeout after inbox commit");
+        }
         blocks.InsertAsync(con, tx, Arg.Any<Miningcore.Persistence.Model.Block>(), Arg.Any<CancellationToken>())
-            .Returns(async _ => { entered.TrySetResult(); await release.Task.WaitAsync(deadline.Token); return true; });
+            .Returns(_ => FailLedgerWrite());
         var dir = Directory.CreateTempSubdirectory("beam-recorder-");
         using var recorder = new ShareRecorder(db, AutoMapperFactory.CreateMapper(), new JsonSerializerSettings(),
             Substitute.For<IShareRepository>(), blocks, new ClusterConfig { Pools = Array.Empty<PoolConfig>(),
                 ShareRecoveryFile = Path.Combine(dir.FullName,"shares.txt") }, f.Bus);
+        var flushing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowFlush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var flush = recorder.RecoveryJournalFlush;
+        recorder.RecoveryJournalFlush = async output =>
+        {
+            flushing.TrySetResult();
+            await allowFlush.Task.WaitAsync(deadline.Token);
+            await flush(output);
+        };
         await recorder.StartAsync(deadline.Token);
         try
         {
@@ -411,12 +447,21 @@ public class BeamLoginReadinessTests
             Assert.False(node.GetStream().DataAvailable);
             Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
             release.SetResult();
+            var admission = f.Bus.ReceivedCalls().SelectMany(c => c.GetArguments()).OfType<Share>()
+                .Last(s => s.BeamOriginReceipt && s.BlockOnly).PersistenceAdmission;
+            await (await Task.WhenAny(flushing.Task,admission)).WaitAsync(deadline.Token);
+            Assert.False(admission.IsCompleted);
+            Assert.False(unknown.IsCompleted);
+            Assert.False(node.GetStream().DataAvailable);
+            allowFlush.SetResult();
             var pending = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
             Assert.Equal("rolled-back", (string)pending["id"]); // never submitted on the old job
             Assert.Equal(samples[7].Value<string>("solution"), (string)pending["output"]);
             node.Close(); // node read the frame but gave no answer
             await unknown.WaitAsync(deadline.Token);
             tx.Received(1).Commit();
+            tx.Received(1).Rollback();
+            Assert.True(File.Exists(Path.Combine(dir.FullName,"shares.txt")));
             var reply = f.Read<BeamSubmitResponse>();
             Assert.Equal(BeamConstants.BeamRpcExpired, reply.Code);
             Assert.Contains("do not resubmit", reply.Description);
@@ -424,10 +469,12 @@ public class BeamLoginReadinessTests
                 s.BlockType == BeamConstants.UncertainBlockType && s.TransactionConfirmationData == BeamDeferredCredit.Encode(1)));
             Assert.Equal(0, f.Worker.Stats.ValidShares);
             Assert.Equal(1, f.Worker.Stats.InvalidShares);
+
         }
         finally
         {
             release.TrySetResult();
+            allowFlush.TrySetResult();
             await recorder.StopAsync(CancellationToken.None);
             dir.Delete(true);
         }
@@ -1066,6 +1113,8 @@ public class BeamLoginReadinessTests
             container = builder.Build();
             var clients = Substitute.For<IHttpClientFactory>();
             var bus = Bus;
+            bus.When(b => b.SendMessage(Arg.Is<Share>(s => s.BeamOriginReceipt && !s.BlockOnly)))
+                .Do(c => c.Arg<Share>().SetPersistenceAdmission(Task.CompletedTask));
             var nonce = Substitute.For<IExtraNonceProvider>();
             nonce.Next().Returns(suffix);
             Manager = new SeededManager(container, clock, clients, bus, nonce, historyCapacity);

@@ -157,24 +157,19 @@ public class PPLNSPaymentScheme : IPayoutScheme
     {
         var poolConfig = pool.Config;
         var done = false;
-        var before = block.Created;
-        var inclusive = true;
+        var cursor = Guid.NewGuid();
         var pageSize = 50000;
         var currentPage = 0;
         var accumulatedScore = 0.0m;
         var blockRewardRemaining = blockReward;
         DateTime? shareCutOffDate = null;
 
-        while(!done && !ct.IsCancellationRequested)
+        while(!done)
         {
             logger.Info(() => $"Fetching page {currentPage} of shares for pool {poolConfig.Id}, block {block.BlockHeight}");
 
-            var page = block.BeamWinningProof != null
-                ? await shareRepo.ReadSharesBeforeAsync(con, poolConfig.Id, before, inclusive, pageSize, ct, tx)
-                : await shareReadFaultPolicy.ExecuteAsync(() =>
-                    cf.Run(reader => shareRepo.ReadSharesBeforeAsync(reader, poolConfig.Id, before, inclusive, pageSize, ct)));
-
-            inclusive = false;
+            ct.ThrowIfCancellationRequested();
+            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, currentPage == 0, pageSize, ct);
             currentPage++;
 
             for(var i = 0; !done && i < page.Length; i++)
@@ -223,7 +218,6 @@ public class PPLNSPaymentScheme : IPayoutScheme
             if(page.Length < pageSize)
                 break;
 
-            before = page[^1].Created;
         }
 
         logger.Info(() => $"Balance-calculation for pool {poolConfig.Id}, block {block.BlockHeight} completed with accumulated score {accumulatedScore:0.####} ({(accumulatedScore / window) * 100:0.#}%)");

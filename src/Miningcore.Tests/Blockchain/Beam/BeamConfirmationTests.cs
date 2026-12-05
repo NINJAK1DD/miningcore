@@ -64,6 +64,15 @@ public class BeamConfirmationTests
         var block = new Block { Status = BlockStatus.Pending, BlockHeight = 100, Hash = proof, Type = BeamConstants.UncertainBlockType };
         var header = new GetBlockHeaderResponse { Height = 100, BlockHash = new string('b', 64), Pow = proof + "00000000" };
         Task<GetBlockResponse> NoRead() => throw new InvalidOperationException("immature proof fetched a reward");
+        foreach(var matches in new[]{true, false})
+        {
+            header.Pow = (matches ? proof : new string('c', proof.Length)) + "00000000";
+            Assert.Equal(matches, await BeamPayoutHandler.ClassifyCandidateAsync(block,
+                BeamPayoutHandler.CorroboratedTip(340, 101), header, NoRead));
+            Assert.Equal(BlockStatus.Pending, block.Status);
+            Assert.Equal(0m, block.Reward);
+        }
+        header.Pow = proof + "00000000";
         Assert.True(await BeamPayoutHandler.ClassifyCandidateAsync(block, 220, header, NoRead));
         Assert.Equal(0.5, block.ConfirmationProgress);
         Assert.False(block.NotifyBlockConfirmationProgressOnUpdate);

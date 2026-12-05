@@ -534,18 +534,34 @@ public class PayoutManager : ProcessStatusBackgroundService
     private readonly ConcurrentDictionary<(string Pool, string Reason), long> beamHoldNotices = new();
     internal TimeProvider BeamHoldClock { get; init; } = TimeProvider.System;
 
+    private sealed class BeamAdmissionChangedException : Exception { }
+
     internal async Task RunBlockUpdateTransactionAsync(PoolConfig poolConfig, Block block,
         Func<IDbConnection, IDbTransaction, Task<bool>> action, Action<Block> notifyAllocationHold = null)
     {
         var allocationHeld = false;
         BeamSettlementBlocker beamHold = null;
-        var updated = await cf.RunTx(async (con, tx) =>
+        Task<bool> UpdateAsync() => cf.RunTx(async (con, tx) =>
         {
             // Serialize classification and crediting on the persisted block row. A second
             // process that classified the same pending block must wait, then observes the
             // committed terminal status and performs no balance changes or notifications.
+            long? revision = null;
             if(poolConfig.Template is BeamCoinTemplate && block.Status == BlockStatus.Confirmed)
+            {
                 await blockRepo.LockBeamSettlementAsync(con, tx, poolConfig.Id);
+                revision = await blockRepo.BeamRevisionAsync(con,tx,poolConfig.Id,false);
+            }
+            async Task<bool> Allocate()
+            {
+                var applied = await action(con,tx);
+                // Roll back balances, share cleanup and the block transition if
+                // intake committed during the scan. Hold this short gate to COMMIT.
+                if(applied && revision.HasValue &&
+                    await blockRepo.BeamRevisionAsync(con,tx,poolConfig.Id,true) != revision.Value)
+                    throw new BeamAdmissionChangedException();
+                return applied;
+            }
             var persisted = await blockRepo.GetBlockByIdForUpdateAsync(con, tx, block.Id);
 
             if(persisted == null)
@@ -607,7 +623,7 @@ public class PayoutManager : ProcessStatusBackgroundService
                         block.TransactionConfirmationData = BeamDeferredCredit.Released(persisted.Hash,
                             BeamDeferredCredit.PendingMarker(persisted.TransactionConfirmationData));
                         block.Effort = block.MinerEffort = null;
-                        if(!await action(con, tx))
+                        if(!await Allocate())
                             throw new InvalidOperationException("Could not finalize deferred Beam credit");
                         return true;
                     }
@@ -707,8 +723,15 @@ public class PayoutManager : ProcessStatusBackgroundService
                 return false;
             }
 
-            return await action(con, tx);
+            return await Allocate();
         });
+        bool updated;
+        try { updated = await UpdateAsync(); }
+        catch(BeamAdmissionChangedException)
+        {
+            logger.Info(() => $"Beam pool {poolConfig.Id}: receipt intake changed during settlement; allocation rolled back for reclassification");
+            return;
+        }
 
         if(beamHold != null)
         {

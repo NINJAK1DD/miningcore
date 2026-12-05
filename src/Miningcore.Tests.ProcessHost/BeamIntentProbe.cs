@@ -31,8 +31,12 @@ internal static class BeamIntentProbe
         var job = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reader = session.RunAsync(new { method = "login", id = "login" }, _ => job.TrySetResult(), stop.Token);
         await job.Task.WaitAsync(stop.Token);
-        await session.SubmitLateAsync("work", share.BlockHash[BeamConstants.SolutionSize..],
-            share.BlockHash[..BeamConstants.SolutionSize], TimeSpan.FromSeconds(40), new object(), () => true, () => true, bus, share);
+        var nonce = share.BlockHash[BeamConstants.SolutionSize..];
+        var solution = share.BlockHash[..BeamConstants.SolutionSize];
+        if(share.BlockOnly)
+            await session.SubmitLateAsync("work", nonce, solution, TimeSpan.FromSeconds(40), new object(), () => true, () => true, bus, share);
+        else
+            await session.SubmitCurrentAsync("work", nonce, solution, TimeSpan.FromSeconds(40), new object(), () => true, bus, share);
         session.Dispose();
         await reader;
         return 1; // Parent should have killed the process before any outcome.

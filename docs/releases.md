@@ -43,8 +43,8 @@ can deliver its next job without disconnecting miners. While waiting on that sam
 connection, a competing network proof can still be submitted; a rejected late
 candidate earns no ordinary share credit. If the node read the late proof but
 its reply was lost, the miner receives an expired response: **do not resubmit**.
-Before sending any late solution, the pool commits its private proof and
-attribution to PostgreSQL or force-flushes the recovery journal. This is an
+Before sending a current or late solution, the pool commits its exact proof,
+finder and assigned weight to a private inbox on the payout database. This is an
 intent, not proof the node received the frame. Never resend it after a crash.
 Even a positive late reply does not export a statistical share immediately.
 Mature wallet/explorer agreement stages only a private observation. A later
@@ -54,14 +54,18 @@ That recovered row has miner and source attribution, not an inferred worker or
 IP address. Missing evidence leaves it pending; a mismatch releases no credit.
 The retention reply waits for a database commit or a force-flushed recovery
 journal. A PUB relay cannot acknowledge durable receiver storage, so a relay
-sender does not submit candidates for already retired work. Current jobs are unaffected.
+sender does not submit candidates for already retired work. For current jobs a
+Beam relay sender must explicitly enable `shareRelay.persistBeamCandidates`
+and use the same PostgreSQL database as the financial writer.
 
-Ordinary node-accepted candidates record the statistical share and its
-proof receipt together. Exact recovery replays are no-ops before and after
-payout. If a financial writer holds the pool lock beyond a short retry window,
-the recorder journals the batch rather than stalling the share queue. Preserve
-the journal and import it using the documented recovery procedure; check for
-outstanding evidence before resuming payments.
+An undisputed valid current-job proof earns one ordinary share even if the
+node rejects the block. Exact replays do not earn another. Competing claims
+to the same unspent proof retain private evidence rather than export disputed
+weight. Pending inbox records hold settlement for that pool, including SOLO.
+New admissions need not wait for a long payout scan; if one overlaps allocation,
+the writer rolls back and retries. If PostgreSQL cannot reserve the claim, no
+frame is sent. If final recording fails after reservation, the durable hold
+survives a restart. Follow the [Beam database upgrade and recovery procedure](database.md#beam-receipt-storage).
 An overlapping pre-upgrade height-only record cannot prove the original weight.
 Import stops rather than guessing: retain the journal and reconcile the original
 block, shares and any recorded payment before retrying.
@@ -112,8 +116,9 @@ the node; an unidentified network is never assumed to be mainnet. For a stock
 node, check that the wallet API is 6.1 or later and reports the expected network.
 The pool retries network discovery after reconnect; a restart is not required.
 
-Beam requires wallet and explorer agreement at the candidate height before
-either confirmation or orphaning. An unresolved block at depth 300 or more
+Beam requires wallet and explorer agreement at the candidate height and uses
+the lower of their reported tips for maturity before either confirmation or
+orphaning. An unresolved block at depth 300 or more
 produces a warning. Check both endpoints are synchronized to the same chain;
 do not replay a send or manually mark the block orphaned. PROP, PPLNS and
 PPLNSBF defer allocation while an earlier round is pending or quarantined.
@@ -143,14 +148,17 @@ Custom persistence adapters must implement `IBlockRepository.LockBeamSettlementA
 (transaction-scoped per-pool lock, acquired before locking the block row) and
 `GetBeamSettlementBlockerAsync(con, tx, block, shared, solo, finderBonus, winningProof)`.
 Read committed state under that lock; return the blocking row ID, height and reason.
-Serialize deferred receipt insertion on the same lock. Preserve its identity
+Use a separate short intake lock for receipt admission; implement the inbox,
+dispute withdrawal and revision seal in the same transactions as the equivalent
+PostgreSQL adapter. A changed revision must roll back the entire allocation.
+Preserve receipt identity
 after credit and settlement, and implement `CollapsePendingBeamReplaysAsync`
 for identical unspent pending records created by earlier writers.
 Implement `IShareRepository.DeleteSettledBeamSoloSharesAsync` in the same transaction:
 preserve future shares and evidence at earlier pending or quarantined claimant heights.
-The share-page and effort reads (`ReadSharesBeforeAsync`,
+The financial share-page and effort reads (`ReadRewardPageAsync`,
 `GetEffectiveAccumulatedShareDifficultyBetweenAsync` and
-`GetMinerShareDifficultyBetweenAsync`) must honor their optional transaction:
+`GetMinerShareDifficultyBetweenAsync`) must use the supplied transaction:
 Beam settlement needs to see its own restored share before committing it.
 Check settled heights for all schemes, unresolved conflicting recipients for SOLO,
 and pending/quarantined predecessors or later confirmed rounds for shared allocation.

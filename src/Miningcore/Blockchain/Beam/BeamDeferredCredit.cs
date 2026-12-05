@@ -5,8 +5,6 @@ using Miningcore.Messaging;
 
 namespace Miningcore.Blockchain.Beam;
 
-internal sealed class BeamReceiptBusyException() : Exception("Beam settlement is busy; preserve the receipt for recovery");
-
 // Private uncertain block rows already retain the exact PoW and payout identity.
 // Store only the assigned weight here, never a worker's IP, password or user agent.
 internal static class BeamDeferredCredit
@@ -27,9 +25,14 @@ internal static class BeamDeferredCredit
     internal static string Accepted(string proof, double weight) =>
         AcceptedPrefix + Released(proof, Encode(weight))[ReleasedPrefix.Length..];
 
+    internal static string ProofKey(ulong height, string proof) =>
+        height.ToString(CultureInfo.InvariantCulture) + ":" + Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(Convert.FromHexString(proof)));
+
     internal static async Task PersistIntentAsync(IMessageBus bus, Blockchain.Share share, string nonce, string solution)
     {
         share.BlockOnly = true;
+        share.BeamOriginReceipt = true;
         share.BlockType = BeamConstants.UncertainBlockType;
         share.BlockHash = solution.ToLowerInvariant() + nonce.ToLowerInvariant();
         share.TransactionConfirmationData = Encode(share.Difficulty);
@@ -37,6 +40,23 @@ internal static class BeamDeferredCredit
         if(!share.HasPersistenceAdmission)
             throw new InvalidOperationException("No recorder acknowledged the Beam submission intent");
         await share.PersistenceAdmission;
+    }
+
+    internal static async Task PersistCurrentAsync(IMessageBus bus, Blockchain.Share share, string nonce, string solution)
+    {
+        var receipt = share.SnapshotForBeamReceipt();
+        receipt.BeamOriginReceipt = true;
+        receipt.BlockHash = solution.ToLowerInvariant() + nonce.ToLowerInvariant();
+        receipt.BlockType = BeamConstants.UncertainBlockType;
+        receipt.TransactionConfirmationData = receipt.BlockHeight.ToString(CultureInfo.InvariantCulture);
+        receipt.PreserveCreated = true;
+        bus.SendMessage(receipt);
+        if(!receipt.HasPersistenceAdmission)
+            throw new InvalidOperationException("Current Beam candidates require a durable recorder before submission");
+        share.BeamReceiptPublished = true;
+        // Also gate a miner acknowledgement if the socket deadline expires first.
+        share.SetPersistenceAdmission(receipt.PersistenceAdmission);
+        await receipt.PersistenceAdmission;
     }
 
     // The block's public hash changes on promotion. Keep a compact commitment to

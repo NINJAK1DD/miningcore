@@ -1025,6 +1025,9 @@
             "null"
           ]
         },
+        "persistBeamCandidates": {
+          "type": "boolean"
+        },
         "sharedEncryptionKey": {
           "type": [
             "string",

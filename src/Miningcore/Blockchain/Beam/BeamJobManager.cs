@@ -405,7 +405,9 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
     {
         var session = job.DaemonSession;
         var outcome = session == null ? BeamDaemonSession.Outcome.NotSent : admitWrite == null
-            ? await session.SubmitAsync(job.BlockTemplate.JobId, nonce, solution, TimeSpan.FromSeconds(10))
+            ? await session.SubmitCurrentAsync(job.BlockTemplate.JobId, nonce, solution, TimeSpan.FromSeconds(10),
+                workGate, () => ReferenceEquals(session, UsableJob?.DaemonSession) &&
+                    ReferenceEquals(job.BlockTemplate, UsableJob?.BlockTemplate), messageBus, share)
             : await session.SubmitLateAsync(job.BlockTemplate.JobId, nonce, solution, TimeSpan.FromSeconds(10),
                 workGate, admitWrite, stillWritable, messageBus, share);
         RpcConsumerDiagnostics.Write(logger, LogLevel.Debug, "BeamJobManager.SubmitBlock", stage: outcome switch
