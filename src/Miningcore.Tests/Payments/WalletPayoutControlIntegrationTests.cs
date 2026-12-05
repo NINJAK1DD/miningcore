@@ -129,7 +129,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
                     set_config('beam_case.evidence_sha256',repeat('a',64),true),set_config('beam_case.decision','accepted',true),
                     set_config('beam_case.ledger_review','all origins, balances and wallet batches reconciled',true),
                     set_config('beam_case.case_id',gen_random_uuid()::text,true)
-                FROM public.beam_proof_claims WHERE poolid=@Id",config,tx);
+                FROM public.beam_proof_claims WHERE poolid=@Id",new {config.Id},tx);
             await db.Admin.ExecuteAsync(resolve,transaction:tx);
             if(commit) await tx.CommitAsync(); else await tx.RollbackAsync();
             Assert.Equal(!commit,await blocks.HasBeamOutcomeConflictAsync(db.Admin,null,config.Id));
