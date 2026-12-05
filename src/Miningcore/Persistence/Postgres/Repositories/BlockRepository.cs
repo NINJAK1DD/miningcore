@@ -23,7 +23,9 @@ public class BlockRepository : IBlockRepository
     {
         // Never wait behind intake while holding share/block locks: intake
         // may itself be waiting to withdraw a just-disputed statistical share.
-        if(seal && !await con.ExecuteScalarAsync<bool>("SELECT pg_try_advisory_xact_lock(1111834958,hashtext(@PoolId))",block,tx))
+        if(seal && !await con.ExecuteScalarAsync<bool>(@"SELECT bool_and(pg_try_advisory_xact_lock(
+            hashtextextended(@PoolId || ':' || label,1111834958))) FROM unnest(@keys) k(label)",
+            new {block.PoolId, keys=BeamWindowKeys(block,true).ToArray()},tx))
             return -1;
         return await con.ExecuteScalarAsync<long>(@"SELECT coalesce(max(revision),0) FROM beam_receipt_windows
             WHERE poolid=@PoolId AND (height=-1 OR height=@height OR earliest<=@Created)",
@@ -54,13 +56,40 @@ public class BlockRepository : IBlockRepository
     private static Task LockIntakeAsync(IDbConnection con,IDbTransaction tx,string poolId) =>
         con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834958,hashtext(@poolId))",new {poolId},tx);
 
-    private static Task AdvanceBeamRevisionAsync(IDbConnection con, IDbTransaction tx, string poolId, Block claim) =>
-        con.ExecuteAsync(@"WITH bumped AS (INSERT INTO beam_receipt_gate(poolid,revision) VALUES(@poolId,1)
+    // Cover [0, cutoff] with disjoint power-of-two intervals. A receipt takes shared
+    // locks on the ancestors of its timestamp point. The seal intersects it iff the
+    // receipt is in the interval, has the winner's height, or lacks trusted bounds.
+    // At most 60 time locks; no per-share durable lock records or blocking seal.
+    private static IEnumerable<string> BeamWindowKeys(Block b, bool seal)
+    {
+        if(seal || b == null) yield return "unscoped";
+        if(b == null) yield break;
+        yield return FormattableString.Invariant($"height/{b.BlockHeight}");
+        var micros=(ulong)b.Created.Ticks/10;
+        if(seal)
+        {
+            for(var end=micros+1;end!=0;end &= end-1)
+            {
+                var shift=System.Numerics.BitOperations.TrailingZeroCount(end);
+                yield return FormattableString.Invariant($"time/{shift}/{(end>>shift)-1}");
+            }
+        }
+        else
+            for(var shift=0;shift<60;shift++)
+                yield return FormattableString.Invariant($"time/{shift}/{micros>>shift}");
+    }
+
+    private static async Task AdvanceBeamRevisionAsync(IDbConnection con, IDbTransaction tx, string poolId, Block claim)
+    {
+        await con.ExecuteAsync(@"SELECT pg_advisory_xact_lock_shared(hashtextextended(@poolId || ':' || label,1111834958))
+            FROM unnest(@keys) k(label)", new {poolId,keys=BeamWindowKeys(claim,false).ToArray()},tx);
+        await con.ExecuteAsync(@"WITH bumped AS (INSERT INTO beam_receipt_gate(poolid,revision) VALUES(@poolId,1)
             ON CONFLICT(poolid) DO UPDATE SET revision=beam_receipt_gate.revision+1 RETURNING revision)
             INSERT INTO beam_receipt_windows(poolid,height,earliest,revision)
             SELECT @poolId,@height,@created,revision FROM bumped ON CONFLICT(poolid,height) DO UPDATE
             SET earliest=least(beam_receipt_windows.earliest,excluded.earliest),revision=excluded.revision",
             new {poolId,height=claim == null ? -1L : checked((long)claim.BlockHeight),created=claim?.Created},tx);
+    }
 
     private static string ClaimKey(Block b) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes(Newtonsoft.Json.JsonConvert.SerializeObject(new object[] {

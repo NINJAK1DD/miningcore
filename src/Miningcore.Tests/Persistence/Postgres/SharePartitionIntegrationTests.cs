@@ -18,6 +18,8 @@ public class SharePartitionIntegrationTests
         var connectionString = Environment.GetEnvironmentVariable(
             "MININGCORE_TEST_POSTGRES");
         var schema = $"miningcore_share_appendix_{Guid.NewGuid():N}";
+        var owner = $"beam_fixture_{Guid.NewGuid():N}";
+        var createdOwner = false;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
 
@@ -66,6 +68,18 @@ public class SharePartitionIntegrationTests
                 .Replace("\\set ON_ERROR_STOP on", string.Empty,
                     StringComparison.Ordinal);
             await connection.ExecuteAsync(migration);
+            // Exercise the standalone Beam migration as a non-superuser before the
+            // destructive, explicitly opted-in partition conversion.
+            if(await connection.ExecuteScalarAsync<bool>("SELECT rolsuper FROM pg_roles WHERE rolname=current_user"))
+            {
+                await connection.ExecuteAsync($"CREATE ROLE {owner} NOLOGIN NOSUPERUSER");
+                createdOwner=true;
+                await connection.ExecuteAsync($"GRANT USAGE,CREATE ON SCHEMA {schema} TO {owner}; ALTER TABLE shares OWNER TO {owner}; SET ROLE {owner}");
+            }
+            var beamMigration=(await System.IO.File.ReadAllTextAsync(PostgresTestScripts.PathFor("add_beam_receipts.sql")))
+                .Replace("\\set ON_ERROR_STOP on",string.Empty,StringComparison.Ordinal);
+            await connection.ExecuteAsync(beamMigration);
+            await connection.ExecuteAsync("RESET ROLE");
             await connection.ExecuteAsync(script);
             Assert.Equal(1, await connection.ExecuteScalarAsync<int>(@"
                 SELECT count(*) FROM pg_constraint
@@ -87,6 +101,7 @@ public class SharePartitionIntegrationTests
             await connection.ExecuteAsync(
                 "ROLLBACK; RESET ROLE; SET search_path TO public");
             await connection.ExecuteAsync($"DROP SCHEMA IF EXISTS {schema} CASCADE");
+            if(createdOwner) await connection.ExecuteAsync($"DROP ROLE {owner}");
         }
     }
 

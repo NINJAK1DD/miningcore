@@ -6110,7 +6110,7 @@ public class ShareRecorderTests
             Substitute.For<IShareRepository>(), Substitute.For<IBlockRepository>(),
             new ClusterConfig
             {
-                Pools = Array.Empty<PoolConfig>(),
+                Pools = [new PoolConfig { Id="beam", Template=new BeamCoinTemplate() }],
                 ShareRecoveryFile = recoveryFilename,
                 ShareRecoveryStateDirectory = Path.GetDirectoryName(recoveryFilename),
                 Notifications = new NotificationsConfig
@@ -6126,6 +6126,12 @@ public class ShareRecorderTests
 
         try
         {
+            using var incoming = new System.Reactive.Subjects.Subject<Share>();
+            messageBus.Listen<Share>().Returns(incoming);
+            await recorder.StartAsync(CancellationToken.None);
+            var refused=new Share {PoolId="beam",Miner="not-admitted",BeamOriginReceipt=true,Difficulty=1,Created=DateTime.UtcNow};
+            incoming.OnNext(refused);
+            await Assert.ThrowsAsync<Miningcore.Blockchain.Beam.BeamAdmissionRefusedException>(() => refused.PersistenceAdmission);
             await recorder.PersistSharesAsync(new[] { share });
 
             var persisted = (await File.ReadAllLinesAsync(recoveryFilename))
@@ -6146,6 +6152,7 @@ public class ShareRecorderTests
         }
         finally
         {
+            await recorder.StopAsync(CancellationToken.None);
             File.Delete(recoveryFilename);
         }
     }

@@ -122,6 +122,17 @@ public class BeamLoginReadinessTests
                 share = result.share;
             }
         }
+        if(physicalProof != null)
+        {
+            // Same current-job native proof, without replacing the worker assignment.
+            var refuse = true;
+            f.Bus.When(b => b.SendMessage(Arg.Is<Share>(s => s.BeamOriginReceipt && !s.BlockOnly))).Do(c =>
+                c.Arg<Share>().SetPersistenceAdmission(refuse ? Task.FromException(new BeamAdmissionRefusedException()) : Task.CompletedTask));
+            await Assert.ThrowsAsync<BeamAdmissionRefusedException>(Submit);
+            Assert.False(daemon.GetStream().DataAvailable);
+            Assert.Equal(0,f.Worker.Stats.InvalidShares);
+            refuse=false;
+        }
         var submit = Submit();
         var wire = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
         Assert.Equal("solution", (string)wire["method"]);

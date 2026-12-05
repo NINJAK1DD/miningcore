@@ -671,12 +671,16 @@ public class BeamSettlementTests
 
         // A remote holder of the intake lock prevents a financial seal without
         // waiting while the writer holds row locks, even before its claim commits.
-        await db.Factory.RunTx(async (c,t) =>
-        {
-            await c.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834958,hashtext(@Id))",config,t);
-            await db.Factory.RunTx(async (other,otherTx) =>
-                Assert.Equal(-1,await blocks.BeamRevisionAsync(other,otherTx,mature,true)));
-        });
+        foreach(var (height,usec,blocksSeal) in new[]{ (1,1,false),(1,0,true),(2,-1,true),(0,1,true) })
+            await db.Factory.RunTx(async (c,t) =>
+            {
+                var arriving = new Block { PoolId=config.Id, BlockHeight=mature.BlockHeight+(ulong)height,
+                    Created=mature.Created.AddTicks(usec*10), Miner="racer", Hash=new string('b',BeamConstants.SolutionSize+BeamConstants.NonceSize),
+                    NetworkDifficulty=1,TransactionConfirmationData=BeamDeferredCredit.Encode(1) };
+                await blocks.FenceBeamJournalAsync(c,t,config.Id,$"racing-{height}-{usec}","fixture",arriving);
+                await db.Factory.RunTx(async (other,otherTx) =>
+                    Assert.Equal(blocksSeal,await blocks.BeamRevisionAsync(other,otherTx,mature,true)==-1));
+            });
 
         foreach(var mode in new[]{PayoutScheme.PROP,PayoutScheme.PPLNS,PayoutScheme.PPLNSBF})
         {
