@@ -9,6 +9,7 @@ using Autofac;
 using Autofac.Features.Metadata;
 using Microsoft.Extensions.Hosting;
 using Miningcore.Blockchain.Bitcoin;
+using Miningcore.Blockchain.Beam;
 using Miningcore.Blockchain.BitcoinBlake2b;
 using Miningcore.Configuration;
 using Miningcore.Extensions;
@@ -574,6 +575,21 @@ public class PayoutManager : ProcessStatusBackgroundService
                     }
                     if(beamHold != null)
                         return false;
+                    if(BeamDeferredCredit.Restore(persisted) is {} credit)
+                    {
+                        if(block.BeamWinningProof == null || !string.Equals(block.BeamWinningProof, persisted.Hash, StringComparison.OrdinalIgnoreCase))
+                            return false;
+                        // Allocation and effort readers use independent connections. Commit the
+                        // recovered share and consume its marker together BEFORE their next scan.
+                        // Keep the private block pending for fresh classification; no find or payout yet.
+                        if(!await blockRepo.HasOtherBeamProofCreditAsync(con, tx, persisted))
+                            await shareRepo.BatchInsertAsync(con, tx, new[] { credit }, CancellationToken.None);
+                        persisted.TransactionConfirmationData = persisted.BlockHeight.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        persisted.Effort = persisted.MinerEffort = null;
+                        if(!await blockRepo.UpdateBlockAsync(con, tx, persisted))
+                            throw new InvalidOperationException("Could not consume deferred Beam credit");
+                        return false;
+                    }
                 }
             }
 

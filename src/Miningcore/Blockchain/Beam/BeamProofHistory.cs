@@ -4,7 +4,10 @@ using System.Buffers.Binary;
 namespace Miningcore.Blockchain.Beam;
 
 internal sealed class RetiredBeamPuzzleException() : Exception("Beam upstream repeated retired credited work") { }
-internal sealed class BeamArchiveFullException() : Exception("Beam replay archive capacity reached") { }
+internal sealed class BeamArchiveFullException(bool firstRefusal) : Exception("Beam replay archive capacity reached")
+{
+    internal bool FirstRefusal { get; } = firstRefusal;
+}
 
 // Active assignments carry the Round reference. Reusing its height or node id
 // after a rollback cannot resurrect an evicted assignment.
@@ -31,6 +34,7 @@ internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> appro
     private readonly SortedDictionary<ulong, HashSet<Puzzle>> archivedByHeight = new();
     private ulong explorerTip;
     private bool warnedArchive;
+    private bool refusingWork;
     private bool disposed;
 
     private bool BeyondHorizon(ulong height) => explorerTip > height && explorerTip - height > ReplayHorizon;
@@ -85,7 +89,12 @@ internal sealed class BeamProofHistory(int capacity = 65536, Action<ulong> appro
                 archivePressure?.Invoke();
             }
             if(projected > archiveCapacity)
-                throw new BeamArchiveFullException();
+            {
+                var first = !refusingWork;
+                refusingWork = true;
+                throw new BeamArchiveFullException(first);
+            }
+            refusingWork = false;
             foreach(var (puzzle, newest) in additions)
             {
                 if(!archivedByHeight.TryGetValue(newest, out var bucket))

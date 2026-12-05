@@ -100,7 +100,8 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
     private Task WriteAsync(object request, CancellationToken ct) => client.GetStream().WriteAsync(
         Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(request) + "\n"), ct).AsTask();
 
-    internal async Task<Outcome> SubmitAsync(string id, string nonce, string solution, TimeSpan timeout)
+    internal async Task<Outcome> SubmitAsync(string id, string nonce, string solution, TimeSpan timeout,
+        object workGate = null, Func<bool> admitWrite = null)
     {
         using var limit = new CancellationTokenSource(timeout);
         try { await sender.WaitAsync(limit.Token); }
@@ -112,6 +113,8 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
             // Upstream compares the prefix as text. Preserve its casing without
             // changing any of the eight nonce bytes validated by BeamHash.
             ValueTask write;
+            // Same order as job publication. Never hold either lock while waiting for the peer.
+            lock(workGate ?? gate)
             lock(gate)
             {
                 if(closed || Login == null || limit.IsCancellationRequested) return Outcome.NotSent;
@@ -120,6 +123,7 @@ internal sealed class BeamDaemonSession(TcpClient client, Action<BeamDaemonSessi
                 var data = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new BeamSubmitRequest {
                     Id = id, Nonce = prefix + nonce[prefix.Length..], Output = solution }) + "\n");
                 var stream = client.GetStream();
+                if(admitWrite != null && !admitWrite()) return Outcome.NotSent;
                 pending = reply;
                 pendingId = id;
                 writeAttempted = true; // even a failed write may have sent a partial frame

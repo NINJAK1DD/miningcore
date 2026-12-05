@@ -1039,12 +1039,15 @@ public class ShareRepository : IShareRepository
     }
 
     public Task<int> DeleteSettledBeamSoloSharesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
-        long height, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition(@"
+        long height, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition($@"
             DELETE FROM shares s WHERE s.poolid = @poolId AND s.miner = @miner AND s.blockheight <= @height
                AND NOT EXISTS (
                     SELECT 1 FROM blocks b WHERE b.poolid = s.poolid AND b.blockheight <> @height
                       AND b.miner = s.miner AND b.status IN ('pending', 'quarantined')
-                      AND (s.blockheight = b.blockheight OR s.created <= b.created))",
+                      AND (s.blockheight = b.blockheight OR (s.created <= b.created AND NOT EXISTS (
+                          SELECT FROM blocks WHERE poolid=b.poolid AND created < b.created AND created >= s.created
+                            AND status IN ('pending','confirmed','orphaned','quarantined')
+                            AND {BlockRepository.PublicBlockTypesFilter}))))",
             new { poolId, miner, height }, tx, cancellationToken: ct));
 
     public async Task DeleteSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct)
@@ -1262,7 +1265,7 @@ public class ShareRepository : IShareRepository
     public async Task<string[]> GetRecentyUsedIpAddressesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner, CancellationToken ct)
     {
         const string query = @"SELECT DISTINCT s.ipaddress FROM (SELECT * FROM shares
-            WHERE poolid = @poolId and miner = @miner ORDER BY CREATED DESC LIMIT 100) s";
+            WHERE poolid = @poolId AND miner = @miner AND ipaddress <> '' ORDER BY created DESC LIMIT 100) s";
 
         return (await con.QueryAsync<string>(new CommandDefinition(query, new { poolId, miner }, tx, cancellationToken: ct)))
             .ToArray();

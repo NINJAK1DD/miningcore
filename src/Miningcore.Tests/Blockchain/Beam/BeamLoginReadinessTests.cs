@@ -266,9 +266,9 @@ public class BeamLoginReadinessTests
         using var node = await listener.AcceptTcpClientAsync(deadline.Token);
         using var reader = new StreamReader(node.GetStream());
         Task Send(object msg) => node.GetStream().WriteAsync(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(msg) + "\n"), deadline.Token).AsTask();
-        async Task Work(string id, double target)
+        async Task Work(string id, double target, ulong height = 777777, char input = '0')
         {
-            await Send(new { method = "job", id, height = 777777, input = new string('0',64), difficulty = BeamUtils.PackedDifficulty(target) });
+            await Send(new { method = "job", id, height, input = new string(input,64), difficulty = BeamUtils.PackedDifficulty(target) });
             await jobs.Reader.ReadAsync(deadline.Token);
         }
         Assert.Equal("login", (string)JObject.Parse(await reader.ReadLineAsync(deadline.Token))["method"]);
@@ -310,10 +310,10 @@ public class BeamLoginReadinessTests
         Assert.NotEqual(old.Id, fresh.Id);
         Task<(Share share, short stratumError, StratumError rejection)> first;
         using(f.Worker.UseShareReceipt(received)) first = Submit(old.Id, 1);
-        async Task AssertWire(int sample)
+        async Task AssertWire(int sample, string id = "issuing")
         {
             var msg = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
-            Assert.Equal("issuing", (string)msg["id"]);
+            Assert.Equal(id, (string)msg["id"]);
             Assert.Equal(samples[sample].Value<string>("solution"), (string)msg["output"]);
         }
         await AssertWire(1);
@@ -332,7 +332,16 @@ public class BeamLoginReadinessTests
             Assert.Equal(BeamConstants.BeamRpcDuplicateShare, (await Submit(fresh.Id, sample)).stratumError);
         f.Manager.RetireStaleWork(template, 777777);
         Assert.Null(f.Manager.GetJobForStratum());
-        Assert.Equal(BeamConstants.BeamRpcExpired, (await Submit(ordinary.Id, 3)).stratumError);
+        Task Wire(string id, int sample, string output = null) => f.Pool.WireRequest(f.Connection,
+            new JsonRpcRequest(BeamStratumMethods.Submit, null, id) { Extra = new Dictionary<string, object> {
+                ["nonce"] = samples[sample].Value<string>("nonce"), ["output"] = output ?? samples[sample].Value<string>("solution")
+            } }, deadline.Token);
+        await Wire(ordinary.Id, 3, new string('0', BeamConstants.SolutionSize));
+        Assert.Equal(BeamConstants.BeamRpcInvalidShare, f.Read<BeamSubmitResponse>().Code);
+        Assert.Equal(1, f.Worker.Stats.InvalidShares);
+        await Wire(ordinary.Id, 3);
+        Assert.Equal(BeamConstants.BeamRpcExpired, f.Read<BeamSubmitResponse>().Code);
+        Assert.Equal(1, f.Worker.Stats.InvalidShares);
         var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         async Task<(Share share, short stratumError, StratumError rejection)> Race(int i)
         {
@@ -351,6 +360,38 @@ public class BeamLoginReadinessTests
         var outcomes = await Task.WhenAll(race);
         Assert.True(Assert.Single(outcomes, x => x.stratumError == BeamConstants.BeamRpcShareAccepted).share.IsBlockCandidate);
         Assert.Equal(0d, Assert.Single(outcomes, x => x.stratumError == BeamConstants.BeamRpcExpired).share.Difficulty);
+        await Work("stage2", 1, 777778, '1'); // The remaining GPU vectors belong to this puzzle.
+        var stage2 = f.Manager.GetJobForStratum();
+        await f.Pool.Broadcast(stage2);
+        var stage2Id = f.Read<BeamJobResponse>().Id;
+        f.Manager.RetireStaleWork(stage2, 777778);
+        var occupying = Submit(stage2Id, 6);
+        await AssertWire(6, "stage2"); // The next verified candidate must wait behind this outstanding write.
+        var queued = Submit(stage2Id, 7);
+        Assert.False(queued.IsCompleted);
+        await Work("advanced", 1, 777779);
+        await Send(new { method = "result", id = "stage2", code = 1 });
+        Assert.True((await occupying).share.IsBlockCandidate);
+        Assert.Equal(BeamConstants.BeamRpcExpired, (await queued).stratumError);
+        f.Manager.RetireStaleWork(f.Manager.GetJobForStratum(), 777777);
+        await Work("rolled-back", 1, 777778, '1');
+        var rollback = f.Manager.GetJobForStratum();
+        await f.Pool.Broadcast(rollback);
+        var replay = f.Read<BeamJobResponse>();
+        f.Manager.RetireStaleWork(rollback, 777778);
+        var unknown = Wire(replay.Id, 7);
+        var pending = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
+        Assert.Equal("rolled-back", (string)pending["id"]); // never submitted on the old job
+        Assert.Equal(samples[7].Value<string>("solution"), (string)pending["output"]);
+        node.Close(); // node read the frame but gave no answer
+        await unknown.WaitAsync(deadline.Token);
+        var reply = f.Read<BeamSubmitResponse>();
+        Assert.Equal(BeamConstants.BeamRpcExpired, reply.Code);
+        Assert.Contains("do not resubmit", reply.Description);
+        f.Bus.Received(1).SendMessage(Arg.Is<Share>(s => s.BlockOnly && s.IsBlockCandidate &&
+            s.BlockType == BeamConstants.UncertainBlockType && s.TransactionConfirmationData == BeamDeferredCredit.Encode(1)));
+        Assert.Equal(0, f.Worker.Stats.ValidShares);
+        Assert.Equal(1, f.Worker.Stats.InvalidShares);
         f.Manager.Dispose();
         Assert.Null(f.Manager.GetJobForStratum());
         Assert.Equal(BeamConstants.BeamRpcExpired, (await Submit(fresh.Id, 1)).stratumError);

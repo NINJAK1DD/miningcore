@@ -16,6 +16,7 @@ public interface IBlockRepository
     Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id);
     Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId);
+    Task<bool> HasOtherBeamProofCreditAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task<BeamSettlementBlocker> GetBeamSettlementBlockerAsync(IDbConnection con, IDbTransaction tx,
         string poolId, long height, DateTime created, long id, bool shared, bool solo, string miner, string winningProof);
 

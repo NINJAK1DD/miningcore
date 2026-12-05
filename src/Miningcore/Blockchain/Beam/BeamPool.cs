@@ -338,7 +338,11 @@ public class BeamPool : PoolBase
             }
             if(code == BeamConstants.BeamRpcExpired)
             {
-                await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request.Id, Code = code, Description = "work expired" });
+                if(share.BlockOnly)
+                    await PublishShareAndAcknowledgeAsync(share, () => connection.RespondNativeAsync(new BeamSubmitResponse {
+                        Id = request.Id, Code = code, Description = "late block outcome unknown; proof retained, do not resubmit" }));
+                else
+                    await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request.Id, Code = code, Description = "work expired" });
                 return; // Pool-side retirement must not count toward miner bans.
             }
             if(code != BeamConstants.BeamRpcShareAccepted)

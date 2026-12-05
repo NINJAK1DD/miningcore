@@ -42,6 +42,7 @@ public class BeamMiningOnlyStartupTests
         var calls = new ConcurrentQueue<string>();
         var status = """{"height":1000,"peers_count":1,"timestamp":20000}""";
         var sampled = new ConcurrentQueue<ulong>();
+        long failHeight = -1;
         var walletAvailable = true;
         api.MapGet("/status", () => Results.Text(Volatile.Read(ref status), "application/json"));
         api.MapPost("/api/wallet", async (HttpRequest request) =>
@@ -50,12 +51,17 @@ public class BeamMiningOnlyStartupTests
             var msg = JObject.Parse(await reader.ReadToEndAsync(ct));
             var method = (string)msg["method"];
             calls.Enqueue(method);
-            if(method == "block_details") sampled.Enqueue((ulong)msg["params"]["height"]);
+            var h = method == "block_details" ? (long)msg["params"]["height"] : -1;
+            if(method == "block_details")
+            {
+                sampled.Enqueue((ulong)h);
+                if(h == 0 || h == Volatile.Read(ref failHeight)) return Results.StatusCode(503);
+            }
             if(method == "validate_address" && !Volatile.Read(ref walletAvailable)) return Results.StatusCode(503);
             object result = method switch {
                 "validate_address" => new { is_valid = true, is_mine = false, type = "regular" },
                 "get_version" => new { beam_network_name = "mainnet" },
-                "block_details" => new { height = 1000, timestamp = 10000, difficulty = 1 },
+                "block_details" => new { height = h, timestamp = 10000 + h * 2, difficulty = 12 },
                 _ => throw new InvalidOperationException("Unexpected wallet operation")
             };
             return Results.Json(new { jsonrpc = "2.0", id = (string)msg["id"], result });
@@ -96,14 +102,22 @@ public class BeamMiningOnlyStartupTests
             Volatile.Write(ref status, json);
             await manager.UpdateNetworkStatsAsync(ct);
         }
-        foreach(ulong h in new ulong[] { 0, 1, 299, 300 })
+        foreach(ulong h in new ulong[] { 0, 1, 2, 299, 300, 301, 302 })
         {
             sampled.Clear();
             await Poll(JsonConvert.SerializeObject(new { height = h, peers_count = 2, timestamp = 20000 }));
             Assert.Equal(h, manager.BlockchainStats.BlockHeight);
             Assert.Equal(2, manager.BlockchainStats.ConnectedPeers);
-            Assert.Equal(h == 0 ? Array.Empty<ulong>() : new[] { h, 0UL }, sampled.ToArray());
+            Assert.Equal(h <= 1 ? Array.Empty<ulong>() : new[] { h, h - Math.Min(300UL, h - 1) }, sampled.ToArray());
+            Assert.Equal(h <= 1 ? 0d : 6d, manager.BlockchainStats.NetworkHashrate);
         }
+        foreach(var unavailable in new long[] {302, 2})
+        {
+            Volatile.Write(ref failHeight, unavailable);
+            await Poll("""{"height":302}""");
+            Assert.Equal(0d, manager.BlockchainStats.NetworkHashrate);
+        }
+        Volatile.Write(ref failHeight, -1);
         var retired = manager.GetJobForStratum();
         await Poll("""{"height":1001}""");
         foreach(var malformed in new[] { "{}", """{"height":null}""", """{"height":-1}""" })

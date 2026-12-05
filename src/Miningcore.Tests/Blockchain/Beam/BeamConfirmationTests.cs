@@ -148,11 +148,11 @@ public class BeamConfirmationTests
         Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(history.Observe(10, a), a, "1", true));
         var live = history.Observe(18, b);
         Assert.Equal(BeamConstants.BeamRpcShareAccepted, history.Check(live, b, "2", true));
-        Assert.Throws<BeamArchiveFullException>(() => history.Observe(26, c));
+        Assert.True(Assert.Throws<BeamArchiveFullException>(() => history.Observe(26, c)).FirstRefusal);
         Assert.Throws<RetiredBeamPuzzleException>(() => history.Observe(2000, a));
         Assert.Equal(BeamConstants.BeamRpcDuplicateShare, history.Check(live, b, "2", false));
         history.ObserveExplorerTip(1450); // exactly 1,440 blocks: still protected
-        Assert.Throws<BeamArchiveFullException>(() => history.Observe(1451, c));
+        Assert.False(Assert.Throws<BeamArchiveFullException>(() => history.Observe(1451, c)).FirstRefusal);
         history.ObserveExplorerTip(1451);
         Assert.True(history.Observe(1452, c).Active);
         Assert.Throws<RetiredBeamPuzzleException>(() => history.Observe(1453, b));

@@ -41,7 +41,14 @@ tip reaches its outstanding candidate height; the pool then retires that stale j
 without advertising it again on a replacement socket. At equal height the node
 can deliver its next job without disconnecting miners. While waiting on that same
 connection, a competing network proof can still be submitted; a rejected late
-candidate earns no ordinary share credit. An incomplete explorer response does
+candidate earns no ordinary share credit. If the node read the late proof but
+its reply was lost, the miner receives an expired response: **do not resubmit**.
+Only private block evidence is recorded. After mature wallet and explorer
+confirmation of the exact winning proof, settlement first restores the miner's
+original share weight once, then rechecks the block on a later payout pass.
+That recovered row has miner and source attribution, not an inferred worker or
+IP address. Missing evidence leaves it pending; a mismatch releases no credit.
+An incomplete explorer response does
 not reset the last confirmed height. A fresh lower explorer
 tip allows genuinely rolled-back work to be considered again.
 
@@ -63,7 +70,8 @@ only while their height is active. The replay archive holds at most 1,048,576
 distinct 32-byte retired puzzle IDs. At 80% check explorer progress and template
 churn. Only the independently observed explorer tip ages out IDs, more than
 1,440 blocks past their latest credited height. If the protected window itself
-fills, new rounds needing extra space wait until eligible entries age out; no
+fills, the pool raises an administrator alert once per suspension. New rounds
+needing extra space wait until eligible entries age out; no
 restart is required. Neither index is a financial ledger: replay protection
 does not extend beyond the retained window or across a process restart.
 
@@ -93,7 +101,8 @@ Conflicting unresolved SOLO recipients at the same height stay pending unless
 the other row records a demonstrably different full proof or legacy solution
 digest; neither disputed claimant receives funds for that height until ownership
 is resolved. A later undisputed SOLO win preserves the earlier claimant's
-effort evidence, including ordinary shares at preceding heights.
+effort evidence, including ordinary shares at preceding heights. A newer
+pending win does not prevent cleanup of already settled effort intervals.
 A routine earlier pending
 round logs a warning before depth 300 and alerts only once overdue. Other
 financial administrator alerts and warnings identify both the held row and

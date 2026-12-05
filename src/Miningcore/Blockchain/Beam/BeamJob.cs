@@ -160,14 +160,21 @@ public class BeamJob : Miningcore.Mining.ICandidateCreditJob
         if(admission != BeamConstants.BeamRpcShareAccepted)
             return (new Share {}, null, admission);
         var result = ProcessShareInternal(worker, nonce, solution);
-        if(candidatesOnly && !result.Share.IsBlockCandidate)
-            return (new Share {}, null, BeamConstants.BeamRpcExpired);
+        if(candidatesOnly)
+        {
+            if(result.stratumError == BeamConstants.BeamRpcInvalidShare) return result;
+            if(!result.Share.IsBlockCandidate) return (new Share {}, null, BeamConstants.BeamRpcExpired);
+            return result; // Late candidate: reserve only at the serialized socket write boundary.
+        }
         if(result.stratumError != BeamConstants.BeamRpcShareAccepted)
             return result;
         admission = ProofHistory.Check(proofRound, proofInput, key, true, result.Share.IsBlockCandidate, issuedPrefix);
         return admission == BeamConstants.BeamRpcShareAccepted ? result :
             (admission == BeamConstants.BeamRpcCapacityRejected ? result.Share : new Share {}, null, admission);
     }
+
+    internal short AdmitLateWrite(string nonce, string solution) => ProofHistory.Check(proofRound, proofInput,
+        BeamProofHistory.Key(BlockTemplate.PowType, BlockTemplate.Input, nonce, solution), true, true, issuedPrefix);
     
     public object[] GetJobParamsForStratum()
     {

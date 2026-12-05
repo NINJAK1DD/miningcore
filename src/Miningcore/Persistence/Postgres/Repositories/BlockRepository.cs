@@ -19,6 +19,14 @@ public class BlockRepository : IBlockRepository
     public Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId) =>
         con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834957, hashtext(@poolId))", new { poolId }, tx);
 
+    // Called under the pool-wide Beam settlement lock. A replayed private evidence row
+    // must not release a second share while its already-credited sibling is still pending.
+    public Task<bool> HasOtherBeamProofCreditAsync(IDbConnection con, IDbTransaction tx, Block block) =>
+        con.ExecuteScalarAsync<bool>(@"SELECT EXISTS (SELECT FROM blocks WHERE poolid=@PoolId
+            AND blockheight=@BlockHeight AND id<>@Id AND lower(hash)=lower(@Hash)
+            AND transactionconfirmationdata=CAST(blockheight AS text))",
+            new { block.PoolId, BlockHeight = checked((long)block.BlockHeight), block.Id, block.Hash }, tx);
+
     public Task<BeamSettlementBlocker> GetBeamSettlementBlockerAsync(IDbConnection con, IDbTransaction tx,
         string poolId, long height, DateTime created, long id, bool shared, bool solo, string miner, string winningProof) =>
         con.QuerySingleOrDefaultAsync<BeamSettlementBlocker>(@"SELECT id, blockheight AS height, CASE
@@ -53,7 +61,7 @@ public class BlockRepository : IBlockRepository
         return con.ExecuteScalarAsync<bool>(query, new { poolId, created, id }, tx);
     }
     internal const int MaximumPublicPageSize = 100;
-    private const string PublicBlockTypesFilter =
+    internal const string PublicBlockTypesFilter =
         "(type IS NULL OR type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain', 'beam-submission-uncertain'))";
     private const string BlockMetadataColumns = @"id, poolid, blockheight,
         networkdifficulty, status, type, confirmationprogress, effort,

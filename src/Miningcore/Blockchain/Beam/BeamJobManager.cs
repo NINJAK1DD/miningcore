@@ -258,10 +258,16 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             // ignored
         }
 
-        catch(BeamArchiveFullException)
+        catch(BeamArchiveFullException ex)
         {
-            logger.Warn("Beam replay archive is full inside the protected window; retrying as the explorer advances.");
             work.Session.Dispose();
+            if(ex.FirstRefusal)
+            {
+                const string message = "Beam replay archive is full; new work cannot be admitted. Check explorer progress and template churn. Do not clear the replay history.";
+                logger.Error(message);
+                Guard(() => messageBus.SendMessage(new AdminNotification("Beam work admission suspended",
+                    message, AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id)));
+            }
         }
         catch(RetiredBeamPuzzleException)
         {
@@ -336,7 +342,8 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             RetireStaleWork(observed, latestBlock.Height);
             BlockchainStats.BlockHeight = latestBlock.Height;
             BlockchainStats.ConnectedPeers = latestBlock.PeersCount;
-            if(latestBlock.Height == 0)
+            BlockchainStats.NetworkHashrate = 0; // No usable estimate until both wallet headers are validated.
+            if(latestBlock.Height <= 1)
             {
                 BlockchainStats.NetworkHashrate = 0;
                 return; // No previous block from which to estimate a rate.
@@ -352,10 +359,10 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
 
             // extract results
             var latestBlockHeight = latestBlock.Height;
-            var latestBlockTimestamp = latestBlock.Timestamp;
-            var latestBlockDifficulty = responseWalletRpc.Response.Difficulty;
+            if(responseWalletRpc.Error != null || responseWalletRpc.Response is not {} latest ||
+                latest.Height != latestBlockHeight || !double.IsFinite(latest.Difficulty) || latest.Difficulty <= 0) return;
 
-            var sampleSize = Math.Min(300UL, latestBlockHeight);
+            var sampleSize = Math.Min(300UL, latestBlockHeight - 1);
             var sampleBlockNumber = latestBlockHeight - sampleSize;
             
             var sampleBlockHeaderRequest = new GetBlockHeaderRequest
@@ -364,12 +371,10 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             };
             
             var responseSampleBlocks = await walletRpc.ExecuteAsync<GetBlockHeaderResponse>(logger, BeamWalletCommands.GetBlockHeaders, ct, sampleBlockHeaderRequest);
-            var sampleBlockTimestamp = responseSampleBlocks.Response.Timestamp;
-
-            var blockTime = (double) (latestBlockTimestamp - sampleBlockTimestamp) / sampleSize;
-            var networkHashrate = latestBlockDifficulty / blockTime;
-            
-            BlockchainStats.NetworkHashrate = blockTime > 0 ? networkHashrate : 0;
+            if(responseSampleBlocks.Error != null || responseSampleBlocks.Response is not {} sample ||
+                sample.Height != sampleBlockNumber || sample.Timestamp == 0 || latest.Timestamp <= sample.Timestamp) return;
+            var rate = latest.Difficulty / ((double)(latest.Timestamp - sample.Timestamp) / sampleSize);
+            BlockchainStats.NetworkHashrate = double.IsFinite(rate) ? rate : 0;
         }
 
         catch(Exception ex)
@@ -392,11 +397,13 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         return context.AnnouncedPrefix = job.DaemonSession?.WorkerPrefix(context.ExtraNonce1) ?? context.ExtraNonce1;
     }
 
-    internal async Task SubmitCandidateAsync(BeamJob job, Share share, string nonce, string solution)
+    internal async Task<BeamDaemonSession.Outcome> SubmitCandidateAsync(BeamJob job, Share share, string nonce, string solution,
+        Func<bool> admitWrite = null)
     {
         var session = job.DaemonSession;
         var outcome = session == null ? BeamDaemonSession.Outcome.NotSent :
-            await session.SubmitAsync(job.BlockTemplate.JobId, nonce, solution, TimeSpan.FromSeconds(10));
+            await session.SubmitAsync(job.BlockTemplate.JobId, nonce, solution, TimeSpan.FromSeconds(10),
+                admitWrite != null ? workGate : null, admitWrite);
         RpcConsumerDiagnostics.Write(logger, LogLevel.Debug, "BeamJobManager.SubmitBlock", stage: outcome switch
         {
             BeamDaemonSession.Outcome.Accepted => RpcConsumerDiagnostics.Stage.Response,
@@ -410,7 +417,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
             share.IsBlockCandidate = false;
             logger.Warn(() => $"Beam block {share.BlockHeight} submission {outcome}; proof digest {share.BlockHash}");
             share.BlockHash = null;
-            return;
+            return outcome;
         }
 
         // Match the exact PoW against the wallet header, irrespective of how
@@ -421,10 +428,11 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         {
             share.BlockType = BeamConstants.UncertainBlockType;
             logger.Warn(() => $"Beam block {share.BlockHeight} submission unknown; retaining proof for reconciliation");
-            return;
+            return outcome;
         }
         logger.Info(() => $"Daemon accepted block {share.BlockHeight} (miner identity withheld)");
         OnBlockFound();
+        return outcome;
     }
     
     public object[] GetJobParamsForStratum()
@@ -594,11 +602,18 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         // if block candidate, submit & check if accepted by network
         if(share.IsBlockCandidate)
         {
-            if(candidatesOnly && !CanRaceTip())
-                return (new Share {}, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
-            await SubmitCandidateAsync(job, share, nonce, solution);
-            if(candidatesOnly && !share.IsBlockCandidate)
-                return (new Share {}, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
+            short admission = BeamConstants.BeamRpcExpired;
+            bool AdmitLateWrite() => CanRaceTip() &&
+                (admission = job.AdmitLateWrite(nonce, solution)) == BeamConstants.BeamRpcShareAccepted;
+            var outcome = await SubmitCandidateAsync(job, share, nonce, solution, candidatesOnly ? AdmitLateWrite : null);
+            if(candidatesOnly && outcome == BeamDaemonSession.Outcome.Unknown)
+            {
+                share.BlockOnly = true;
+                share.TransactionConfirmationData = BeamDeferredCredit.Encode(share.Difficulty);
+                return (share, BeamConstants.BeamRpcExpired, StratumError.JobNotFound);
+            }
+            if(candidatesOnly && outcome != BeamDaemonSession.Outcome.Accepted)
+                return (new Share {}, admission == BeamConstants.BeamRpcShareAccepted ? BeamConstants.BeamRpcExpired : admission, StratumError.JobNotFound);
         }
 
         return (share, stratumError, StratumError.Other);
