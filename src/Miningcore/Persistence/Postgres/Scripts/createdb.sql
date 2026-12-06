@@ -142,6 +142,19 @@ BEGIN
     INSERT INTO miningcore_beam_control.ledgers VALUES(ns,format('%I.beam_proof_claims',ns)::regclass)
         ON CONFLICT DO NOTHING;
     PERFORM set_config('miningcore.new_beam_registration',FOUND::text,true);
+    IF current_setting('miningcore.new_beam_registration')::boolean AND
+        nullif(current_setting('miningcore.reviewed_beam_ledger_pair',true),'') IS NOT NULL THEN
+        -- The administrator freezes the explicitly reviewed peer without
+        -- granting the restricted owner any right to write that ledger.
+        DECLARE peer record;
+        BEGIN
+            SELECT n.nspname,t.relname INTO STRICT peer FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
+                WHERE t.relname='beam_proof_claims' AND t.relkind='r' AND t.relpersistence<>'t' AND n.nspname<>ns
+                  AND current_setting('miningcore.reviewed_beam_ledger_pair')=
+                      (format('%I.beam_proof_claims',ns)::regclass::oid)::text||','||t.oid::text;
+            EXECUTE format('LOCK TABLE ONLY %I.beam_proof_claims, ONLY %I.%I IN SHARE MODE NOWAIT',ns,peer.nspname,peer.relname);
+        END;
+    END IF;
     IF NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=ns
         AND l.claims=format('%I.beam_proof_claims',ns)::regclass) THEN
         RAISE EXCEPTION 'Beam ledger registration changed: restore the original schema before migration';
@@ -154,14 +167,16 @@ BEGIN
     -- Project surviving share evidence here, identically for all callers.
     CREATE OR REPLACE FUNCTION miningcore_beam_control.valid_decision(
         audit jsonb, verdict smallint, b jsonb, c jsonb, survivors jsonb[])
-    RETURNS boolean LANGUAGE plpgsql STABLE PARALLEL SAFE SET search_path=pg_catalog AS $valid$
+    RETURNS boolean LANGUAGE plpgsql STABLE PARALLEL UNSAFE SET search_path=pg_catalog AS $valid$
     DECLARE
-        orig jsonb := (c->>'legacyoriginal')::jsonb;
-        raw text := c->>'legacyproof'; baseline text := orig->>4;
+        orig jsonb;
+        raw text := c->>'legacyproof'; baseline text;
         prior text := audit->>'previous_marker'; live text := b->>'transactionconfirmationdata';
         weight_text text := c->>'legacyweighttext'; weight float8; released text; s jsonb;
     BEGIN
-        IF NOT coalesce(verdict IN (1,2) AND audit->'blockid'=b->'id' AND c->'blockid'=b->'id'
+        orig:=(c->>'legacyoriginal')::jsonb;
+        baseline:=orig->>4;
+        IF NOT coalesce(current_setting('extra_float_digits')::int>0 AND verdict IN (1,2) AND audit->'blockid'=b->'id' AND c->'blockid'=b->'id'
             AND jsonb_array_length(orig)=5 AND c->>'claimkey'=upper(encode(sha256(convert_to(c->>'legacyoriginal','UTF8')),'hex'))
             AND raw ~ '^[0-9a-f]{224}$' AND c->>'proofkey'=(b->>'blockheight')||':'||upper(encode(sha256(decode(raw,'hex')),'hex'))
             AND jsonb_build_array(b->'miner',b->'source',extract(epoch FROM (b->>'created')::timestamptz)*1000000+62135596800000000,
@@ -179,24 +194,30 @@ BEGIN
                     OR (c->>'ordinaryposted')::boolean IS DISTINCT FROM true))
                 OR (audit->>'verified_weight' IS NOT NULL AND (audit->>'verified_weight')::float8 IS DISTINCT FROM weight)
                 THEN RETURN false; END IF;
-            IF cardinality(survivors)=0 THEN RETURN true; END IF; -- completed allocation may consume credit
-            s:=survivors[1];
-            RETURN coalesce(cardinality(survivors)=1 AND (s->'miner',s->'source',s->'created',s->'networkdifficulty',s->'blockheight')
-                IS NOT DISTINCT FROM (b->'miner',b->'source',b->'created',b->'networkdifficulty',b->'blockheight')
-                AND (s->>'difficulty')::float8=weight
-                -- A recorder-posted row can retain achieved difficulty metrics.
-                -- Resolver-restored credit has only the independently proved assigned weight.
-                AND (audit->>'restored_weight' IS NULL OR (s->>'sharedifficulty' IS NULL AND s->>'actualdifficulty' IS NULL))
-                AND s->>'accountingid' IS NULL AND s->>'accountingrole' IS NULL AND s->>'rewardbasissatoshis' IS NULL,false);
+            IF verdict=2 AND NOT coalesce(CASE WHEN audit->>'previous_status'='confirmed' THEN b->>'status'='confirmed'
+                    ELSE b->>'status'='orphaned' AND coalesce((b->>'reward')::numeric,0)=0 END,false)
+                THEN RETURN false; END IF;
+        ELSE
+            IF NOT coalesce(baseline ~ '^beam-late-credit-v1:[0-9]+([.][0-9]+)?([Ee][+-]?[0-9]+)?$',false) THEN RETURN false; END IF;
+            weight:=split_part(baseline,':',2)::float8;
+            released:='beam-released-v1:'||upper(encode(sha256(convert_to(raw||':'||baseline,'UTF8')),'hex'));
+            IF NOT coalesce(weight>0 AND weight<'Infinity'::float8 AND weight<=(b->>'networkdifficulty')::float8
+                AND prior IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:'),released),false) THEN RETURN false; END IF;
+            IF b->>'status'<>'confirmed' THEN
+                RETURN coalesce(cardinality(survivors)=0 AND prior<>released AND lower(b->>'hash')=raw
+                    AND live IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:')),false);
+            END IF;
+            IF NOT coalesce(live=released AND b->>'hash' ~ '^[0-9A-Fa-f]{64}$' AND (prior=released OR verdict=1),false)
+                THEN RETURN false; END IF;
+            IF verdict=2 THEN RETURN cardinality(survivors)=0; END IF;
         END IF;
-        IF NOT coalesce(starts_with(baseline,'beam-late-credit-v1:'),false) THEN RETURN false; END IF;
-        released:='beam-released-v1:'||upper(encode(sha256(convert_to(raw||':'||baseline,'UTF8')),'hex'));
-        RETURN coalesce(prior IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:'),released)
-            AND (verdict<>2 OR cardinality(survivors)=0)
-            AND ((b->>'status'='confirmed' AND live=released AND b->>'hash' ~ '^[0-9A-Fa-f]{64}$'
-                   AND (prior=released OR verdict=1))
-                OR (prior<>released AND b->>'status'<>'confirmed' AND lower(b->>'hash')=raw
-                    AND live IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:')))),false);
+        IF cardinality(survivors)=0 THEN RETURN true; END IF; -- completed allocation may consume credit
+        s:=survivors[1];
+        RETURN coalesce(cardinality(survivors)=1 AND (s->'miner',s->'source',s->'created',s->'networkdifficulty',s->'blockheight')
+            IS NOT DISTINCT FROM (b->'miner',b->'source',b->'created',b->'networkdifficulty',b->'blockheight')
+            AND (s->>'difficulty')::float8=weight
+            AND ((released IS NULL AND audit->>'restored_weight' IS NULL) OR (s->>'sharedifficulty' IS NULL AND s->>'actualdifficulty' IS NULL))
+            AND s->>'accountingid' IS NULL AND s->>'accountingrole' IS NULL AND s->>'rewardbasissatoshis' IS NULL,false);
     EXCEPTION WHEN data_exception THEN RETURN false;
     END $valid$;
     REVOKE ALL ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,jsonb,jsonb,jsonb[]) FROM PUBLIC;
@@ -229,16 +250,33 @@ END $$;
 SELECT pg_catalog.set_config('role',current_setting('miningcore.install_role'),true),
     pg_catalog.set_config('search_path',current_setting('miningcore.install_path'),true);
 -- Compare untrusted claim rows only as the ledger owner, not the installer.
-DO $$ BEGIN
-    -- Name and matching keys alone cannot distinguish pre-registry copies.
-    IF current_setting('miningcore.new_beam_registration')::boolean AND EXISTS(
-        SELECT FROM (SELECT ledger FROM miningcore_beam_control.holds UNION ALL
-                     SELECT ledger FROM miningcore_beam_control.decisions) h WHERE h.ledger=current_schema())
-        AND EXISTS(SELECT FROM pg_catalog.pg_class t
+DO $$ DECLARE
+    own oid:='beam_proof_claims'::regclass; peers oid[]; peer_path text; overlap boolean;
+BEGIN
+    -- Check before backfilling holds: pre-registry claims can be the ONLY
+    -- history. Never use an empty protected store as proof a copy is safe.
+    IF current_setting('miningcore.new_beam_registration')::boolean THEN
+        SELECT array_agg(t.oid ORDER BY t.oid) INTO peers FROM pg_catalog.pg_class t
             WHERE t.relname='beam_proof_claims' AND t.relkind IN ('r','p') AND t.relpersistence<>'t'
-              AND t.oid<>'beam_proof_claims'::regclass
-              AND NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.claims=t.oid)) THEN
-        RAISE EXCEPTION 'Ambiguous historical Beam ledger copies: verify independent backups before registration' USING ERRCODE='55000';
+              AND t.oid<>own AND NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.claims=t.oid);
+        IF peers IS NOT NULL THEN
+            IF cardinality(peers)<>1 OR current_setting('miningcore.reviewed_beam_ledger_pair',true)
+                IS DISTINCT FROM own::text||','||peers[1]::text THEN
+                RAISE EXCEPTION 'Ambiguous historical Beam ledger copies: verify independent backups before registration' USING ERRCODE='55000';
+            END IF;
+            -- An explicit physical pair is necessary, never sufficient. Read
+            -- only as the restricted ledger role; no invisible/filtered peer.
+            SELECT format('%I.%I',n.nspname,t.relname) INTO STRICT peer_path FROM pg_catalog.pg_class t
+                JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace WHERE t.oid=peers[1] AND t.relkind='r'
+                AND NOT t.relrowsecurity AND NOT t.relhassubclass;
+            IF EXISTS(SELECT FROM pg_catalog.pg_class WHERE oid=own AND (relkind<>'r' OR relrowsecurity OR relhassubclass)) THEN
+                RAISE EXCEPTION 'Reviewed Beam ledger pair requires two unfiltered ordinary claims tables';
+            END IF;
+            IF to_regclass(peer_path)::oid IS DISTINCT FROM peers[1] THEN RAISE EXCEPTION 'Reviewed Beam peer changed'; END IF;
+            EXECUTE format('SELECT NOT EXISTS(SELECT FROM %1$s) OR NOT EXISTS(SELECT FROM %2$s)
+                OR EXISTS(SELECT FROM %1$s a JOIN %2$s b USING(poolid,proofkey))',own::regclass,peer_path) INTO overlap;
+            IF overlap THEN RAISE EXCEPTION 'Reviewed Beam ledgers lack disjoint positive claim evidence' USING ERRCODE='55000'; END IF;
+        END IF;
     END IF;
     IF current_setting('miningcore.new_beam_registration')::boolean AND EXISTS(
         SELECT FROM (SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.holds

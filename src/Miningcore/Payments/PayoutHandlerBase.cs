@@ -148,6 +148,15 @@ public abstract class PayoutHandlerBase
         return blockRewardRemaining;
     }
 
+    private async Task BindPaymentLedgerAsync(IDbConnection con, IDbTransaction tx, IEnumerable<Balance> balances)
+    {
+        if(poolConfig.Template is not BeamCoinTemplate) return;
+        var ledgers=balances.Select(x=>x.BeamLedger).Distinct(StringComparer.Ordinal).ToArray();
+        if(ledgers.Length!=1 || ledgers[0]==null)
+            throw new InvalidDataException("Beam payment lacks a single admitted balance ledger");
+        await balanceRepo.BindBeamDebitAsync(con,tx,ledgers[0]);
+    }
+
     protected async Task PersistPaymentsAsync(Balance[] balances, string transactionConfirmation)
     {
         Contract.RequiresNonNull(balances);
@@ -163,6 +172,7 @@ public abstract class PayoutHandlerBase
             {
                 await cf.RunTx(async (con, tx) =>
                 {
+                    await BindPaymentLedgerAsync(con,tx,balances);
                     if(!await paymentRepo.TryBeginPaymentBatchAsync(con, tx, poolConfig.Id,
                            transactionConfirmation, clock.Now))
                     {
@@ -223,6 +233,7 @@ public abstract class PayoutHandlerBase
             {
                 await cf.RunTx(async (con, tx) =>
                 {
+                    await BindPaymentLedgerAsync(con,tx,balances.Keys);
                     foreach(var group in balances.GroupBy(x => x.Value))
                     {
                         var transactionConfirmation = group.Key;

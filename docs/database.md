@@ -136,8 +136,25 @@ predating registration, restore the original names **before the first registry
 installation**; never register a copy or transfer decisions to clear a hold.
 If more than one unregistered claims table could be the historical ledger,
 installation refuses even when the visible copy has identical claim keys.
+This also applies before the first protected hold has been backfilled.
 Keep writers stopped and identify the original from independent backups;
 do not discard holds or register whichever copy happens to be visible first.
+
+For **two genuinely independent pre-registry ledgers** in the same database,
+stop both ledgers' writers, verify the original schemas and their histories
+against separate backups, and record each schema-qualified claims table's
+physical OID in that same database (`SELECT 'schema.beam_proof_claims'::regclass::oid`).
+In a fresh administrator migration session, before running the first ledger's
+normal migration, set `miningcore.reviewed_beam_ledger_pair` to the exact
+two decimal OIDs as `'FIRST,PEER'` (no spaces). This is not a force switch:
+both tables must be ordinary unfiltered tables with positive, disjoint
+pool/proof evidence. The administrator locks the reviewed pair; the restricted
+ledger role must have schema usage and be able to read the peer's pool and proof
+keys, not write them. A missing privilege, ambiguous third ledger, empty
+history, or overlap stops registration. Restore any temporary read grants
+after review. Use a fresh session without the setting for the second
+migration; verify both registry mappings and both hold reports before restarting.
+Never reuse OIDs after a restore.
 The resolver binds its work to the registered public ledger using temporary
 security-invoker views. A concurrent schema rename cannot redirect a write to
 a replacement table. No write permission on PostgreSQL catalogs is needed.
@@ -157,8 +174,12 @@ GRANT EXECUTE ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,
 
 The recorder, wallet login and hold report must see unfiltered shares, blocks,
 claims, receipt inbox, gate and windows in the same registered schema.
-The balance query and wallet lease must also agree on the physical balances,
-miner settings and claims tables; matching pool IDs alone do not identify a ledger. A search path
+Reward allocation, wallet admission and post-send persistence must agree on
+the claims, balance, miner settings, balance history, payment and payment-batch
+tables. If a wallet send succeeded but its ledger cannot be verified for the
+debit, retain the outstanding batch and reconcile the wallet receipt. Do not send again.
+Use PostgreSQL's round-trip float output (`extra_float_digits > 0`) for every
+Beam connection. Matching pool IDs alone do not identify a ledger. A search path
 that selects another schema's shares or blocks is refused even if the login
 can read both schemas. Active row-level security on any of these relations is refused: a
 hidden share must not be mistaken for withdrawn credit. Keep the protected
@@ -317,6 +338,10 @@ rolls back the repair and leaves remote wallet admission closed.
 For deferred credit the original raw proof and marker must still match while
 pending or ready; after confirmation the release digest must commit to that
 same proof and weight. A changed finder or commitment reopens the hold.
+No tagged deferred weight is allowed before release. After an accepted release,
+only one correctly attributed share may remain, or none if it was consumed.
+A rejected unconfirmed ordinary block must still be orphaned with zero reward;
+this is distinct from a review of a block that was already confirmed.
 
 The default public read policy on the protected holds table must remain
 unfiltered. Startup and wallet admission refuse a missing unconditional read

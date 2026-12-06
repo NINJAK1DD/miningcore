@@ -74,10 +74,24 @@ public class BlockRepository : IBlockRepository
             throw new InvalidDataException("Legacy Beam candidate overlaps an existing record without a weight receipt; reconcile the journal against the block and share ledger before importing");
     }
 
-    private static async Task RequireBeamStorageAsync(IDbConnection con, IDbTransaction tx)
+    internal static async Task RequireBeamStorageAsync(IDbConnection con, IDbTransaction tx, bool financial=false, string expectedLedger=null)
     {
-        if(!await con.ExecuteScalarAsync<bool>("SELECT "+BeamStorageIdentity,transaction:tx))
+        ArgumentNullException.ThrowIfNull(tx);
+        // Inspect the caller's actual path BEFORE narrowing it. Subsequent
+        // statements must not pick up a newly visible earlier schema.
+        var predicate=BeamStorageIdentity+(financial ? " AND "+BalanceRepository.BeamBalanceLedger+" IS NOT NULL" : "");
+        var binding=await con.QuerySingleOrDefaultAsync<(long Claims,string Path)>(@"SELECT c.oid::bigint,
+            pg_catalog.set_config('search_path',pg_catalog.format('pg_catalog,%I,pg_temp',n.nspname),true)
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "+
+            "ON n.oid=c.relnamespace WHERE c.oid='beam_proof_claims'::regclass AND "+predicate,transaction:tx);
+        if(binding.Claims==0)
             throw new InvalidDataException("Beam storage is not bound to one registered ledger; check the database search path");
+        await con.ExecuteAsync("LOCK TABLE beam_proof_claims,shares,blocks,beam_journal_receipts,beam_receipt_gate,beam_receipt_windows"+
+            (financial ? ",balances,miner_settings,balance_changes,payments,payment_batches" : "")+" IN ACCESS SHARE MODE",transaction:tx);
+        if(!await con.ExecuteScalarAsync<bool>("SELECT 'beam_proof_claims'::regclass::oid::bigint=@claims AND "+predicate+
+            (expectedLedger==null ? "" : " AND "+BalanceRepository.BeamBalanceLedger+"=@expectedLedger"),
+            new {claims=binding.Claims,expectedLedger},tx))
+            throw new InvalidDataException("Beam ledger identity changed; retain the batch for reconciliation");
     }
 
     private static async Task LockIntakeAsync(IDbConnection con,IDbTransaction tx,string poolId)
@@ -316,8 +330,11 @@ public class BlockRepository : IBlockRepository
         con.ExecuteAsync("DELETE FROM shares WHERE poolid=@PoolId AND beamproof=@proof",
             new { block.PoolId, proof=BeamDeferredCredit.ProofKey(block.BlockHeight,block.Hash) },tx);
 
-    public Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId) =>
-        con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834957, hashtext(@poolId))", new { poolId }, tx);
+    public async Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId)
+    {
+        await RequireBeamStorageAsync(con,tx,true);
+        await con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834957, hashtext(@poolId))", new { poolId }, tx);
+    }
 
     // Classification has replaced Hash with the canonical header. Use the
     // physical winning proof and include the selected row even if it is stale.
@@ -378,6 +395,11 @@ public class BlockRepository : IBlockRepository
     {
         if(await HasBeamOutcomeConflictAsync(con,tx,block.PoolId))
             return new(block.Id, checked((long)block.BlockHeight), "conflicting-node-outcomes");
+        if((BeamDeferredCredit.IsPending(block.TransactionConfirmationData) || BeamDeferredCredit.IsReady(block.TransactionConfirmationData)) &&
+            Stratum.ProofHex.IsExact(block.Hash,BeamConstants.SolutionSize+BeamConstants.NonceSize) &&
+            await con.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM shares WHERE poolid=@PoolId AND beamproof=@proof)",
+                ReceiptParameters(block),tx))
+            return new(block.Id,checked((long)block.BlockHeight),"premature-deferred-credit");
         if(BeamDeferredCredit.IsReceipt(block.TransactionConfirmationData) &&
             Stratum.ProofHex.IsExact(block.Hash,BeamConstants.SolutionSize+BeamConstants.NonceSize) &&
             await con.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM beam_proof_claims c"+DecisionJoin+@"

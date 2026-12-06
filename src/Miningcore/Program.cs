@@ -2450,7 +2450,7 @@ public class Program : ProcessStatusBackgroundService
     internal static async Task EnsureBeamControlPrivilegesAsync(IConnectionFactory cf)
     {
         if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
-            row_security_active('miningcore_beam_control.holds') AND " + BlockRepository.BeamHoldReadVisibility + @"
+            current_setting('extra_float_digits')::int>0 AND row_security_active('miningcore_beam_control.holds') AND " + BlockRepository.BeamHoldReadVisibility + @"
             AND has_function_privilege(current_user,'" + BlockRepository.BeamValidator + @"','EXECUTE')
             AND has_table_privilege(current_user,'miningcore_beam_control.decisions','SELECT')
             AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.decisions','INSERT,UPDATE,REFERENCES')
@@ -2460,7 +2460,7 @@ public class Program : ProcessStatusBackgroundService
             AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.holds','UPDATE,REFERENCES')
             AND NOT has_table_privilege(current_user,'miningcore_beam_control.holds','DELETE,TRUNCATE,TRIGGER')
             AND NOT has_schema_privilege(current_user,'miningcore_beam_control','CREATE')")))
-            throw new PoolStartupException("Unsafe or missing Beam control privileges: verify unfiltered ledger reads, validator EXECUTE, read-only decisions and append-only holds (docs/database.md)");
+            throw new PoolStartupException("Unsafe or missing Beam control privileges: verify extra_float_digits > 0, unfiltered ledger reads, validator EXECUTE, read-only decisions and append-only holds (docs/database.md)");
     }
 
     internal static async Task EnsureSharePartitionsAsync(bool recoveryMode,

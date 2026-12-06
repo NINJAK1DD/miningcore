@@ -260,7 +260,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         // a different, clear registered ledger for exactly the same pool ID.
         const string shared="same-pool";
         await db.Admin.ExecuteAsync($"CREATE SCHEMA liabilities; GRANT USAGE ON SCHEMA liabilities TO {db.AppRole}");
-        foreach(var name in new[]{"balances","miner_settings","beam_proof_claims","blocks","shares","beam_journal_receipts","beam_receipt_windows","beam_receipt_gate"})
+        foreach(var name in new[]{"balances","miner_settings","balance_changes","payments","payment_batches","beam_proof_claims","blocks","shares","beam_journal_receipts","beam_receipt_windows","beam_receipt_gate"})
             await db.Admin.ExecuteAsync($"CREATE TABLE liabilities.{name} (LIKE public.{name} INCLUDING DEFAULTS); GRANT SELECT ON liabilities.{name} TO {db.AppRole}");
         await db.Admin.ExecuteAsync(@"INSERT INTO miningcore_beam_control.ledgers VALUES('liabilities','liabilities.beam_proof_claims'::regclass);
             INSERT INTO miningcore_beam_control.holds VALUES('liabilities',@shared,'proof','claim');
@@ -283,6 +283,49 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         await manager.PayoutPoolBalancesAsync(pool,config,handler,default);
         await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@shared",new {shared}));
+        // Change resolution after the recorder has pinned storage but before it writes.
+        using(var tx=remote.BeginTransaction())
+        {
+            await BlockRepository.RequireBeamStorageAsync(remote,tx);
+            await db.Admin.ExecuteAsync($"CREATE TABLE overlay.beam_journal_receipts (LIKE public.beam_journal_receipts INCLUDING ALL); GRANT ALL ON overlay.beam_journal_receipts TO {db.AppRole}");
+            await blocks.FenceBeamJournalAsync(remote,tx,id,"interleaved","fixture",null);
+            tx.Commit();
+        }
+        Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM public.beam_journal_receipts WHERE receipt='interleaved'"));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM overlay.beam_journal_receipts"));
+        await db.Admin.ExecuteAsync("DROP TABLE overlay.beam_journal_receipts");
+
+        var boundManager=new PayoutManager(services,factory,blocks,new ShareRepository(mapper),balances,
+            new ClusterConfig {PaymentProcessing=new ClusterPaymentProcessingConfig()},new MessageBus(),lease,new ProcessStatus());
+        await db.Admin.ExecuteAsync(@"INSERT INTO public.balances(poolid,address,amount,created,updated) VALUES(@shared,'worker',3,now(),now());
+            INSERT INTO public.blocks(poolid,blockheight,networkdifficulty,status,transactionconfirmationdata,created)
+            VALUES(@shared,2,1,'pending','2',now())",new {shared});
+        async Task ShadowBalances() => await db.Admin.ExecuteAsync($"CREATE TABLE overlay.balances (LIKE public.balances INCLUDING ALL); GRANT ALL ON overlay.balances TO {db.AppRole}");
+        await ShadowBalances();
+        var candidate=new Block {PoolId=shared,BlockHeight=2,Status=BlockStatus.Confirmed};
+        await Assert.ThrowsAsync<InvalidDataException>(()=>boundManager.RunBlockUpdateTransactionAsync(config,candidate,
+            (_,_)=>throw new InvalidOperationException("allocation should not start")));
+        Assert.Equal("pending",await db.Admin.ExecuteScalarAsync<string>("SELECT status FROM blocks WHERE poolid=@shared",new {shared}));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM overlay.balances"));
+        await db.Admin.ExecuteAsync("DROP TABLE overlay.balances");
+
+        // A conclusive wallet receipt is not a conclusive debit. The real
+        // handler must leave the batch outstanding if its new connection differs.
+        var real=new Blockchain.BeamPayoutHandlerTests.TestBeamPayoutHandler(services,factory,mapper,new ShareRepository(mapper),
+            blocks,balances,new PaymentRepository(mapper),new StandardClock(),Substitute.For<System.Net.Http.IHttpClientFactory>(),new MessageBus());
+        real.Configure(config);
+        real.EnqueueSubmission(async (_,_)=>{
+            await ShadowBalances();
+            return new RpcResponse<SendTransactionResponse>(new SendTransactionResponse {TxId="fixture-wallet-receipt"});
+        });
+        var sender=Substitute.For<IPayoutHandler>();
+        sender.PayoutAsync(pool,Arg.Any<Balance[]>(),Arg.Any<CancellationToken>()).Returns(c=>real.RunBalancesAsync(c.Arg<CancellationToken>(),c.Arg<Balance[]>()));
+        await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(()=>boundManager.PayoutPoolBalancesAsync(pool,config,sender,default));
+        Assert.Equal(1,real.SubmissionCalls);
+        Assert.Equal(3m,await balances.GetBalanceAsync(db.Admin,shared,"worker"));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM overlay.balances"));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM public.payments WHERE poolid=@shared",new {shared}));
+        Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@shared",new {shared}));
     }
 
     private static async Task CheckBeamDecisionCasesAsync(Database db,BlockRepository blocks,string resolver,PostgresPayoutManagerLease lease)
@@ -290,6 +333,8 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         using var runtime=await db.Factory.OpenConnectionAsync();
         var ledger=await runtime.ExecuteScalarAsync<string>("SELECT "+BalanceRepository.BeamBalanceLedger);
         await Program.EnsureBeamControlPrivilegesAsync(db.Factory);
+        var rounded=new PgConnectionFactory(new NpgsqlConnectionStringBuilder(db.ConnectionString){Options="-c extra_float_digits=0"}.ConnectionString);
+        Assert.Contains("extra_float_digits",(await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureBeamControlPrivilegesAsync(rounded))).Message);
         await db.Admin.ExecuteAsync($"REVOKE EXECUTE ON FUNCTION {BlockRepository.BeamValidator} FROM {db.AppRole}");
         await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureBeamControlPrivilegesAsync(db.Factory));
         await db.Admin.ExecuteAsync($"GRANT EXECUTE ON FUNCTION {BlockRepository.BeamValidator} TO {db.AppRole}");
@@ -433,6 +478,19 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
                 Assert.False(await lease.TryBeginWalletPayoutAsync(default,new WalletPayoutBatch(id,new string('d',64)){CheckBeamOutcomes=true,BeamBalanceLedger=ledger}));
             }
             await Decide(commit:true);
+            if(originalFirst && accepted)
+            {
+                var parallelSetting=await runtime.ExecuteScalarAsync<bool>("SELECT current_setting('server_version_num')::int>=160000")
+                    ? "debug_parallel_query" : "force_parallel_mode";
+                await runtime.ExecuteAsync("SET "+parallelSetting+"=on");
+                try
+                {
+                    Assert.False(await blocks.HasBeamOutcomeConflictAsync(runtime,null,id));
+                    Assert.False(await blocks.IsBeamProofDisputedAsync(runtime,null,claim));
+                    Assert.DoesNotContain(id,await runtime.QueryAsync<string>(report));
+                }
+                finally { await runtime.ExecuteAsync("RESET "+parallelSetting); }
+            }
             await db.Admin.ExecuteAsync("DROP TRIGGER check_actor ON public.blocks");
             Assert.Equal(1,await runtime.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_journal_receipts WHERE poolid=@id AND receipt='unmaterialized-copy'",new {id}));
             Assert.Equal(2d,await Weight());
@@ -445,7 +503,8 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
                     "INSERT INTO shares SELECT s.* FROM shares s WHERE poolid=@id",
                     "UPDATE blocks SET miner='incorrect-solo-finder' WHERE poolid=@id",
                     "UPDATE blocks SET transactionconfirmationdata='beam-accepted-v1:changed' WHERE poolid=@id",
-                    "UPDATE blocks SET transactionconfirmationdata='' WHERE poolid=@id"})
+                    "UPDATE blocks SET transactionconfirmationdata='' WHERE poolid=@id"}.Concat(accepted ? Array.Empty<string>() :
+                    new[]{"UPDATE blocks SET status='confirmed' WHERE poolid=@id"}))
                 {
                     // The remote lease and the report must see committed fixture state.
                     const string backup="CREATE TEMP TABLE saved_credit AS TABLE public.shares WITH NO DATA";
@@ -460,8 +519,8 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
                     Assert.Equal("55000",invalid.SqlState);
                     await db.Admin.ExecuteAsync("ROLLBACK; RESET ROLE");
                     await db.Admin.ExecuteAsync(@"DELETE FROM shares WHERE poolid=@id; INSERT INTO shares SELECT * FROM saved_credit;
-                        DROP TABLE saved_credit; UPDATE blocks SET transactionconfirmationdata=@marker,miner=@Miner WHERE poolid=@id",
-                        new {id,marker=claim.TransactionConfirmationData,claim.Miner});
+                        DROP TABLE saved_credit; UPDATE blocks SET transactionconfirmationdata=@marker,miner=@Miner,status=@status WHERE poolid=@id",
+                        new {id,marker=claim.TransactionConfirmationData,claim.Miner,status=accepted ? "pending":"orphaned"});
                 }
             }
             var balances=new BalanceRepository(mapper);
@@ -514,6 +573,51 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         var window=new PPLNSPaymentScheme(db.Factory,new ShareRepository(m),blocks,bal);
         var config=new PoolConfig {Id=deferred,Template=new BeamCoinTemplate(),PaymentProcessing=new PoolPaymentProcessingConfig
             {PayoutScheme=PayoutScheme.PPLNS,PayoutSchemeConfig=JObject.FromObject(new {factor=0.5m})}};
+        // Accepted adjudication BEFORE maturity. Exercise actual PPLNS credit
+        // and a second database session's wallet gate, not just valid_decision.
+        var reviewed=new Block {PoolId="reviewed-deferred",Miner="finder",Created=old.Created,BlockHeight=80,
+            NetworkDifficulty=4,Hash=old.Hash,Type=old.Type,Status=BlockStatus.Pending,TransactionConfirmationData=old.TransactionConfirmationData};
+        var reviewedConfig=new PoolConfig {Id=reviewed.PoolId,Template=config.Template,PaymentProcessing=config.PaymentProcessing};
+        await db.Factory.RunTx((c,t)=>blocks.InsertAsync(c,t,reviewed));
+        foreach(var outcome in new[]{true,false})
+            await db.Factory.RunTx((c,t)=>blocks.RecordBeamOutcomeAsync(c,t,reviewed,"test",outcome));
+        await using(var tx=await db.Admin.BeginTransactionAsync())
+        {
+            await db.Admin.ExecuteAsync(@"SELECT set_config('beam_case.database',current_database(),true),
+                set_config('beam_case.pool',poolid,true),set_config('beam_case.proof',proofkey,true),
+                set_config('beam_case.claim',claimkey,true),set_config('beam_case.block_id',blockid::text,true),
+                set_config('beam_case.case_id',gen_random_uuid()::text,true),set_config('beam_case.evidence_sha256',repeat('c',64),true),
+                set_config('beam_case.decision','accepted',true),set_config('beam_case.proof_hex',@Hash,true),
+                set_config('beam_case.original_claim',@original,true),set_config('beam_case.ledger_review','all origins, balances and wallet batches reconciled',true)
+                FROM beam_proof_claims WHERE poolid=@PoolId",new {reviewed.Hash,reviewed.PoolId,original=OriginalClaim(reviewed)},tx);
+            await db.Admin.ExecuteAsync(resolver,transaction:tx);
+            await tx.CommitAsync();
+        }
+        await Mature(reviewedConfig,80,window);
+        var tagParams=new {reviewed.PoolId,key,reviewed.Created};
+        const string addTag=@"INSERT INTO shares(poolid,beamproof,blockheight,created,miner,difficulty,networkdifficulty,ipaddress)
+            VALUES(@PoolId,@key,80,@Created,'finder',2,4,'')";
+        async Task Held(decimal expected)
+        {
+            Assert.True(await blocks.HasBeamOutcomeConflictAsync(runtime,null,reviewed.PoolId));
+            Assert.Contains(reviewed.PoolId,await runtime.QueryAsync<string>(report));
+            Assert.False(await lease.TryBeginWalletPayoutAsync(default,new WalletPayoutBatch(reviewed.PoolId,new string('d',64)){CheckBeamOutcomes=true,BeamBalanceLedger=ledger}));
+            Assert.Equal(0,await runtime.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@PoolId",tagParams));
+            Assert.Equal(expected,await bal.GetBalanceAsync(runtime,reviewed.PoolId,"finder"));
+        }
+        await runtime.ExecuteAsync(addTag,tagParams);
+        await Mature(reviewedConfig,80,window);
+        await Held(0);
+        await runtime.ExecuteAsync("DELETE FROM shares WHERE poolid=@PoolId",tagParams);
+        await Mature(reviewedConfig,80,window);
+        Assert.False(await blocks.HasBeamOutcomeConflictAsync(runtime,null,reviewed.PoolId));
+        Assert.Equal(1,await runtime.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@PoolId",tagParams));
+        await runtime.ExecuteAsync(addTag,tagParams);
+        await Held(1);
+        await runtime.ExecuteAsync("DELETE FROM shares WHERE poolid=@PoolId; "+addTag+"; UPDATE shares SET miner='wrong' WHERE poolid=@PoolId",tagParams);
+        await Held(1);
+        await runtime.ExecuteAsync("DELETE FROM shares WHERE poolid=@PoolId",tagParams);
+        Assert.False(await blocks.HasBeamOutcomeConflictAsync(runtime,null,reviewed.PoolId));
         await Mature(config,80,window);
         await Mature(config,80,window);
         Assert.Equal(1m,await bal.GetBalanceAsync(runtime,deferred,"finder"));

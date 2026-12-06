@@ -83,6 +83,7 @@ public class BeamPayoutHandlerTests
         new()
         {
             PoolId = poolId,
+            BeamLedger = "fixture",
             Address = address,
             Amount = amount,
         };
@@ -115,7 +116,7 @@ public class BeamPayoutHandlerTests
             messageBus, now);
     }
 
-    private sealed class TestBeamPayoutHandler : BeamPayoutHandler
+    internal sealed class TestBeamPayoutHandler : BeamPayoutHandler
     {
         private readonly Queue<Func<SendTransactionRequest, CancellationToken,
             Task<RpcResponse<SendTransactionResponse>>>> submissions = new();

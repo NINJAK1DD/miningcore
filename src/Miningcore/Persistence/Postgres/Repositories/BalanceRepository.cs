@@ -98,19 +98,25 @@ public class BalanceRepository : IBalanceRepository
 
     private sealed class BeamBalance : Entities.Balance { public string Ledger { get; set; } }
 
+    public Task BindBeamDebitAsync(IDbConnection con, IDbTransaction tx, string ledger) =>
+        BlockRepository.RequireBeamStorageAsync(con,tx,true,ledger ?? throw new InvalidDataException("Missing Beam debit ledger"));
+
     // Capture physical identity in the SELECT that actually supplies the recipients.
-    internal const string BeamBalanceLedger = @"(SELECT format('%s/%s/%s/%s',current_database(),l.claims::oid,bal.oid,ms.oid)
+    internal const string BeamBalanceLedger = @"(SELECT format('%s/%s/%s/%s/%s/%s/%s',current_database(),l.claims::oid,bal.oid,ms.oid,h.oid,p.oid,batch.oid)
         FROM miningcore_beam_control.ledgers l JOIN pg_catalog.pg_class c ON c.oid=l.claims
         JOIN pg_catalog.pg_class bal ON bal.relnamespace=c.relnamespace AND bal.oid='balances'::regclass
         JOIN pg_catalog.pg_class ms ON ms.relnamespace=c.relnamespace AND ms.oid='miner_settings'::regclass
-        WHERE c.oid='beam_proof_claims'::regclass AND bal.relkind IN ('r','p') AND ms.relkind IN ('r','p')
-            AND NOT row_security_active(bal.oid) AND NOT row_security_active(ms.oid))";
+        JOIN pg_catalog.pg_class h ON h.relnamespace=c.relnamespace AND h.oid='balance_changes'::regclass
+        JOIN pg_catalog.pg_class p ON p.relnamespace=c.relnamespace AND p.oid='payments'::regclass
+        JOIN pg_catalog.pg_class batch ON batch.relnamespace=c.relnamespace AND batch.oid='payment_batches'::regclass
+        WHERE c.oid='beam_proof_claims'::regclass AND NOT EXISTS(SELECT FROM pg_catalog.pg_class t
+            WHERE t.oid IN (bal.oid,ms.oid,h.oid,p.oid,batch.oid) AND (t.relkind NOT IN ('r','p') OR row_security_active(t.oid))))";
 
     public async Task<(string Ledger,Balance[] Balances)> GetBeamBalancesOverThresholdAsync(IDbConnection con, string poolId, decimal minimum)
     {
         var rows=(await con.QueryAsync<BeamBalance>("SELECT b.*, "+BeamBalanceLedger+" AS ledger"+EligibleBalances,
             new {poolId,minimum})).AsList();
-        return (rows.FirstOrDefault()?.Ledger,rows.Select(x=>mapper.Map<Balance>((Entities.Balance)x)).ToArray());
+        return (rows.FirstOrDefault()?.Ledger,rows.Select(x=>mapper.Map<Balance>((Entities.Balance)x) with {BeamLedger=x.Ledger}).ToArray());
     }
 
     public Task<int> GetBalanceChangeCountByTagAsync(IDbConnection con, IDbTransaction tx, string poolId, string tag)

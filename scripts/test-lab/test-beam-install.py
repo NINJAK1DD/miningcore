@@ -290,6 +290,8 @@ COMMIT;"""
     credit(add_weight)
     psql(legacy, migration, failure="Stale protected Beam decision")
     credit("DELETE FROM shares WHERE poolid='same-height'")
+    if psql(legacy, "SELECT proparallel FROM pg_proc WHERE oid='miningcore_beam_control.valid_decision(jsonb,smallint,jsonb,jsonb,jsonb[])'::regprocedure") != "u":
+        raise RuntimeError("Decision validator must not open exception subtransactions in parallel workers")
     # Decide on a raw deferred proof, before maturity. Every reader must follow
     # this commitment (not merely the marker prefix) into the confirmed state.
     pending = candidate("decided-pending", 8, "df", True, 3)
@@ -318,6 +320,21 @@ COMMIT;"""
         if ("decided-pending|1" in report()) != (refusal is not None):
             raise RuntimeError("Incorrect hold after deferred proof transition: " + assignments.split("=")[0])
         psql(legacy, migration, failure=refusal)
+    tagged = f"""INSERT INTO shares(poolid,beamproof,blockheight,created,miner,difficulty,networkdifficulty)
+        VALUES('decided-pending','{pending[0]}',42,to_timestamp(0),'finder',2,4)"""
+    credit(tagged)
+    if "decided-pending|1" in report():
+        raise RuntimeError("One valid surviving released share was refused")
+    for tamper in (tagged, "UPDATE shares SET difficulty=3 WHERE poolid='decided-pending'",
+                   "UPDATE shares SET miner='wrong' WHERE poolid='decided-pending'",
+                   pending_row + predicate):
+        credit(tamper)
+        if "decided-pending|1" not in report():
+            raise RuntimeError("Invalid deferred credit did not reopen hold")
+        psql(legacy, migration, failure="Stale protected Beam decision")
+        credit("DELETE FROM shares WHERE poolid='decided-pending'; UPDATE blocks SET " + confirmed + predicate)
+        credit(tagged)
+    credit("DELETE FROM shares WHERE poolid='decided-pending'")
     # A previous build decided against the wrong same-height locator. Exercise
     # the real bind procedure AFTER that decision; do not rewrite its evidence.
     stale_winner = candidate("stale", 7, "fc", True, 2)
@@ -351,9 +368,37 @@ COMMIT;"""
         if complete:
             psql(legacy, f"SET ROLE {role}; INSERT INTO public.beam_proof_claims SELECT * FROM prod.beam_proof_claims WHERE poolid='hold-only'")
         psql(legacy, migration, failure="Ambiguous historical Beam ledger copies")
-        psql(legacy, "SET search_path=prod; " + migration, failure="Historical Beam keys overlap an unregistered ledger")
+        psql(legacy, "SET search_path=prod; " + migration, failure="Ambiguous historical Beam ledger copies")
     if psql(legacy, "SELECT count(*) FROM miningcore_beam_control.ledgers") != "0" or psql(legacy, stale_sql) != stale:
         raise RuntimeError("Refused registration retained a mapping or rewrote a protected decision")
+
+    # Independent old ledgers, including conflicts not yet in protected history.
+    # Use a second database so unrelated earlier fixtures cannot supply a hold.
+    pair = "pair_" + suffix
+    psql(base, f"CREATE DATABASE {pair} OWNER {role}")
+    owner = role
+    psql(pair, f"SET ROLE {role}; CREATE TABLE shares(poolid text,blockheight bigint,miner text)")
+    psql(pair, migration)
+    psql(pair, f"""DELETE FROM miningcore_beam_control.ledgers; CREATE SCHEMA independent AUTHORIZATION {owner};
+        SET ROLE {owner}; CREATE TABLE independent.shares (LIKE public.shares INCLUDING ALL);
+        CREATE TABLE independent.beam_proof_claims (LIKE public.beam_proof_claims INCLUDING ALL);
+        INSERT INTO public.beam_proof_claims(poolid,proofkey,claimkey,outcomes) VALUES('shared','original','a',3);
+        INSERT INTO independent.beam_proof_claims(poolid,proofkey,claimkey,outcomes) VALUES('shared','original','a',1)""")
+    both = psql(pair, "SELECT 'public.beam_proof_claims'::regclass::oid||','||'independent.beam_proof_claims'::regclass::oid")
+    checked = f"SET miningcore.reviewed_beam_ledger_pair='{both}'; "
+    install_owner = f"SET ROLE {owner};\n\\i {sql / 'add_beam_receipts.sql'}\n"
+    psql(pair, install_owner, failure="Ambiguous historical")
+    psql(pair, checked + install_owner, failure="disjoint positive claim evidence")
+    if psql(pair, "SELECT count(*) FROM miningcore_beam_control.ledgers") != "0":
+        raise RuntimeError("Ambiguous initial registration committed")
+    psql(pair, """UPDATE independent.beam_proof_claims SET proofkey='independent',outcomes=3;
+        INSERT INTO miningcore_beam_control.holds VALUES('public','shared','original','a'),('independent','shared','independent','a')""")
+    psql(pair, checked + install_owner)
+    psql(pair, "SET search_path=independent; " + install_owner)
+    if psql(pair, """SELECT count(*) FROM miningcore_beam_control.holds h JOIN miningcore_beam_control.ledgers l USING(ledger)
+        WHERE h.poolid='shared' AND l.claims=format('%I.beam_proof_claims',l.ledger)::regclass""") != "2":
+        raise RuntimeError("Independent registrations did not preserve both historical holds")
 finally:
+    psql(base, f"DROP DATABASE IF EXISTS pair_{suffix}")
     psql(base, f"DROP DATABASE {fresh}; DROP DATABASE {legacy}; DROP ROLE {role};")
 print("PASS: atomic install, both registration orders, managed concurrent repair, historical bindings and adjudicated credit migration")
