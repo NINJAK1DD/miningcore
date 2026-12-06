@@ -726,9 +726,11 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                 candidate.TransactionConfirmationData = Blockchain.Beam.BeamDeferredCredit.Accepted(envelope.BlockHash,envelope.Difficulty);
                 recordedBeam.Add(envelope);
                 if(!await Insert(candidate)) continue;
-                if(await blockRepo.IsBeamProofDisputedAsync(con,tx,candidate)) continue;
                 if(!string.IsNullOrEmpty(envelope.AccountingId))
                     throw new InvalidDataException("A Beam proof receipt cannot carry a second accounting identity");
+                var postWeight=!await blockRepo.IsBeamProofDisputedAsync(con,tx,candidate);
+                await blockRepo.RecordBeamOrdinaryCreditAsync(con,tx,candidate,envelope.Difficulty,postWeight);
+                if(!postWeight) continue;
                 var weight = mapper.Map<Persistence.Model.Share>(projections.Single()) with {
                     BeamProof = Blockchain.Beam.BeamDeferredCredit.ProofKey(candidate.BlockHeight,candidate.Hash) };
                 await shareRepo.BatchInsertAsync(con,tx,new[]{weight},ct);

@@ -36,8 +36,14 @@ before enabling the new writers. Older binaries do not honor inbox holds;
 do not mix versions or switch the writer back with unresolved receipts.
 
 Use the migration from the same revision as the new executable, not from an
-RC.3 archive. Connect to the intended database as the non-superuser owner of
-`shares` and run `psql -X -v ON_ERROR_STOP=1 -f /absolute/path/to/add_beam_receipts.sql`.
+RC.3 archive. Connect to the intended database with `psql -X -v ON_ERROR_STOP=1`
+as a separate, trusted database administrator, then `SET ROLE` to the non-superuser
+owner of `shares` and run `\i /absolute/path/to/add_beam_receipts.sql` in that session.
+The migration switches back to the administrator inside its transaction to create
+the decision store. The runtime needs only schema USAGE and table SELECT there.
+If an earlier development build already recorded operator decisions, stop and
+reconcile those records against independent evidence; do not copy runtime-owned
+approvals into the new store or delete them just to pass the migration.
 Allow a maintenance window for the partial index on existing shares. The Beam
 origin and payout process must use this same database; a relay sender must
 set `shareRelay.persistBeamCandidates` to `true`. Despite the historical flag
@@ -119,7 +125,10 @@ delete the claim, or use the lost-reply override to choose between the notes.
 An operator can check the count without printing finder data:
 
 ```sql
-SELECT poolid, count(*) FROM beam_proof_claims WHERE outcomes=3 AND resolution IS NULL GROUP BY poolid;
+SELECT c.poolid,count(*) FROM public.beam_proof_claims c
+LEFT JOIN miningcore_beam_control.decisions d ON d.ledger='public'
+  AND (d.poolid,d.proofkey,d.claimkey)=(c.poolid,c.proofkey,c.claimkey)
+WHERE c.outcomes=3 AND d.resolution IS NULL GROUP BY c.poolid;
 SELECT relname,n_live_tup AS estimated_rows,pg_size_pretty(pg_total_relation_size(relid)) AS storage
 FROM pg_stat_user_tables WHERE schemaname='public' AND relname IN ('beam_proof_claims','beam_receipt_windows');
 ```
@@ -136,11 +145,20 @@ Reconcile any outstanding sends and posted balances independently; never replay 
 If proof, recipient, or money movement remains uncertain, leave the hold in place.
 
 For a single verified claim on the standard public schema, use the packaged
-`scripts/ops/resolve-beam-outcome.sql` as a database administrator, first on a restored
+[resolve-beam-outcome.sql](../scripts/ops/resolve-beam-outcome.sql) as a database administrator, first on a restored
 copy. Retain the reviewed evidence manifest and its SHA-256 in a private case file.
 Use `psql -X -v ON_ERROR_STOP=1` on the intended database with the following transaction.
 Replace every placeholder, including the script's absolute path. Review the dry run;
 only after independent approval repeat the transaction with `COMMIT` instead of `ROLLBACK`.
+
+Only for an older claim with a missing block ID, additionally set
+`beam_case.original_claim` inside the transaction to the exact compact UTF-8
+JSON used by the recorder's claim digest: a Newtonsoft.Json array of miner,
+source (including null), UTC .NET ticks divided by ten (integer microseconds
+since year 1), network difficulty (double), and the original confirmation
+marker. Use the original private receipt, not values guessed from a block.
+The resolver checks its SHA-256, all five fields, the physical proof and a
+unique block match. If that evidence is unavailable, keep the hold in place.
 
 ```sql
 BEGIN;
@@ -155,8 +173,8 @@ SET LOCAL beam_case.evidence_sha256='LOWERCASE_SHA256';
 SET LOCAL beam_case.decision='accepted-or-rejected';
 SET LOCAL beam_case.ledger_review='all origins, balances and wallet batches reconciled';
 \i /absolute/path/scripts/ops/resolve-beam-outcome.sql
-SELECT outcomes,resolution,resolutionaudit FROM public.beam_proof_claims
-WHERE poolid=current_setting('beam_case.pool') AND proofkey=current_setting('beam_case.proof')
+SELECT resolution,resolutionaudit FROM miningcore_beam_control.decisions
+WHERE ledger='public' AND poolid=current_setting('beam_case.pool') AND proofkey=current_setting('beam_case.proof')
   AND claimkey=current_setting('beam_case.claim');
 ROLLBACK;
 ```
@@ -167,7 +185,22 @@ exact, materialized claim. An accepted unsettled claim must pass normal maturity
 checks again. A rejection orphans the unsettled block. Missing/ambiguous block
 identity, competing claims and outstanding wallet batches require further
 investigation, not a broader UPDATE. Verify the decision, remaining holds and
-wallet state before restarting writers.
+wallet state before restarting writers. Retained inbox rows with no materialization
+evidence still require normal import of their original receipt.
+
+Rejecting a previously released *deferred* proof removes only its tagged weight
+from future windows. A valid *current-job* share earns ordinary credit even if
+the node rejects the block. The resolver posts it only when the original import
+recorded that it was withheld; absence of a share after pruning is not proof it
+was never paid. A historical released block with a canonical hash but no proof
+binding stops replay at that height even when the previous round consumed the
+share. Reconcile from original evidence; never infer a binding from height alone.
+
+A definitive node rejection never pays a deferred reward. If an earlier
+maturity pass already observed an exact chain match, the second pass checks
+again. A repeated positive match is reported as a financial/security alert
+(`node-rejected`); the row is orphaned without allocating the reward. Preserve
+the proof, both observations and wallet records for independent reconciliation.
 
 Use [the recovery importer](#inspect-and-import-a-recovery-journal) first for
 intact journals; successful receipt import clears the matching hold in the

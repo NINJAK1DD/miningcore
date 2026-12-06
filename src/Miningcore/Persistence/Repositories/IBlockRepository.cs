@@ -32,6 +32,7 @@ public interface IBlockRepository
     Task<bool> RecordBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt, bool accepted);
     Task<bool?> ReadBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt);
     Task<bool> IsBeamProofDisputedAsync(IDbConnection con, IDbTransaction tx, Block candidate);
+    Task RecordBeamOrdinaryCreditAsync(IDbConnection con, IDbTransaction tx, Block candidate, double weight,bool posted);
     Task<bool> HasOtherBeamProofCreditAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task CollapsePendingBeamReplaysAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task<BeamSettlementBlocker> GetBeamSettlementBlockerAsync(IDbConnection con, IDbTransaction tx,

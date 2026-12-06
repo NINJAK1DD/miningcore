@@ -95,7 +95,13 @@ public class SharePartitionIntegrationTests
             Assert.True(await connection.ExecuteScalarAsync<bool>("SELECT to_regclass('beam_receipt_gate') IS NULL"));
             // Simulate reconciliation from independent evidence, not an automatic backfill.
             await connection.ExecuteAsync("UPDATE shares SET beamproof='verified-fixture' WHERE poolid='old-beam'");
+            await connection.ExecuteAsync(@"CREATE TABLE beam_proof_claims(poolid text,proofkey text,claimkey text,
+                outcomes smallint NOT NULL DEFAULT 0 CHECK(outcomes BETWEEN 0 AND 3), PRIMARY KEY(poolid,proofkey,claimkey),
+                resolution smallint CHECK(resolution IN (1,2) AND outcomes=3),resolutionaudit jsonb)");
             await connection.ExecuteAsync(beamMigration);
+            await connection.ExecuteAsync(beamMigration);
+            await connection.ExecuteAsync("INSERT INTO beam_proof_claims(poolid,proofkey,claimkey) VALUES('probe','proof','claim')");
+            Assert.False(await connection.ExecuteScalarAsync<bool>("SELECT has_table_privilege(current_user,'miningcore_beam_control.decisions','UPDATE,INSERT,DELETE,TRUNCATE')"));
             Assert.True(await connection.ExecuteScalarAsync<bool>("SELECT to_regclass('idx_shares_beam_legacy_finder') IS NULL"));
             await connection.ExecuteAsync("DROP TABLE shares_old");
             await connection.ExecuteAsync("RESET ROLE");
@@ -131,7 +137,12 @@ public class SharePartitionIntegrationTests
             await connection.ExecuteAsync(
                 "ROLLBACK; RESET ROLE; SET search_path TO public");
             await connection.ExecuteAsync($"DROP SCHEMA IF EXISTS {schema} CASCADE");
-            if(createdOwner) await connection.ExecuteAsync($"DROP ROLE {owner}");
+            if(createdOwner)
+            {
+                if(await connection.ExecuteScalarAsync<bool>("SELECT to_regclass('miningcore_beam_control.decisions') IS NOT NULL"))
+                    await connection.ExecuteAsync($"REVOKE ALL ON miningcore_beam_control.decisions FROM {owner}; REVOKE ALL ON SCHEMA miningcore_beam_control FROM {owner}");
+                await connection.ExecuteAsync($"DROP ROLE {owner}");
+            }
         }
     }
 

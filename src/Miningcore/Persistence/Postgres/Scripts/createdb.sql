@@ -55,11 +55,55 @@ CREATE TABLE IF NOT EXISTS beam_proof_claims (
 );
 CREATE INDEX IF NOT EXISTS idx_beam_outcome_conflicts ON beam_proof_claims(poolid) WHERE outcomes=3;
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS blockid bigint;
-ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS resolution smallint
-    CHECK(resolution IS NULL OR (resolution IN (1,2) AND outcomes=3));
-ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS resolutionaudit jsonb
-    CHECK ((resolution IS NULL) = (resolutionaudit IS NULL));
+-- Credit belongs to the validated ordinary share, not the block reward.
+-- NULL means unknown/legacy, never permission to recreate consumed weight.
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS withheldweight double precision
+    CHECK(withheldweight > 0 AND withheldweight < 'Infinity'::double precision);
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS ordinaryposted boolean;
 REVOKE ALL ON beam_proof_claims FROM PUBLIC;
+BEGIN;
+-- The ledger role cannot adjudicate its own conflicting observations.
+DO $$ BEGIN
+    PERFORM set_config('miningcore.beam_namespace',current_schema(),true);
+END $$;
+SET LOCAL ROLE NONE;
+SET LOCAL search_path=pg_catalog,pg_temp;
+DO $$ DECLARE
+    ns name := current_setting('miningcore.beam_namespace');
+    app name;
+BEGIN
+    SELECT pg_get_userbyid(relowner) INTO STRICT app FROM pg_class WHERE oid=format('%I.shares',ns)::regclass;
+    IF pg_has_role(app,session_user,'MEMBER') AND NOT (app=session_user AND
+        (SELECT rolsuper FROM pg_roles WHERE rolname=session_user)) THEN
+        RAISE EXCEPTION 'Use a separate Beam decision administrator; SET ROLE to the shares owner before running migration';
+    END IF;
+    PERFORM pg_advisory_xact_lock(1111834960,0);
+    CREATE SCHEMA IF NOT EXISTS miningcore_beam_control;
+    IF (SELECT nspowner<>session_user::regrole FROM pg_namespace WHERE nspname='miningcore_beam_control') THEN
+        RAISE EXCEPTION 'Unexpected Beam decision schema owner';
+    END IF;
+    CREATE TABLE IF NOT EXISTS miningcore_beam_control.decisions (
+        ledger name NOT NULL, poolid text NOT NULL, proofkey text NOT NULL, claimkey text NOT NULL,
+        resolution smallint NOT NULL CHECK(resolution IN (1,2)), resolutionaudit jsonb NOT NULL,
+        PRIMARY KEY(ledger,poolid,proofkey,claimkey)
+    );
+    IF (SELECT relowner<>session_user::regrole FROM pg_class WHERE oid='miningcore_beam_control.decisions'::regclass) THEN
+        RAISE EXCEPTION 'Unexpected Beam decision table owner';
+    END IF;
+    -- Reject unsafe historical/default grants instead of silently adopting writable evidence.
+    REVOKE ALL ON SCHEMA miningcore_beam_control FROM PUBLIC;
+    REVOKE ALL ON miningcore_beam_control.decisions FROM PUBLIC;
+    IF EXISTS(SELECT FROM pg_namespace n,LATERAL aclexplode(n.nspacl) a
+        WHERE n.nspname='miningcore_beam_control' AND a.grantee<>n.nspowner AND (a.privilege_type<>'USAGE' OR a.is_grantable))
+        OR EXISTS(SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a
+        WHERE c.oid='miningcore_beam_control.decisions'::regclass AND a.grantee<>c.relowner AND (a.privilege_type<>'SELECT' OR a.is_grantable))
+        OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.decisions'::regclass AND attacl IS NOT NULL) THEN
+        RAISE EXCEPTION 'Review unsafe privileges on the Beam decision store before continuing';
+    END IF;
+    EXECUTE format('GRANT USAGE ON SCHEMA miningcore_beam_control TO %I',app);
+    EXECUTE format('GRANT SELECT ON miningcore_beam_control.decisions TO %I',app);
+END $$;
+COMMIT;
 CREATE INDEX IDX_SHARES_POOL_CREATED ON shares(poolid, created);
 CREATE INDEX IDX_SHARES_POOL_MINER_DIFFICULTY on shares(poolid, miner, difficulty);
 CREATE INDEX IDX_SHARES_POOL_MINER_SHAREDIFFICULTY on shares(poolid, miner, sharedifficulty);

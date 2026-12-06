@@ -349,6 +349,11 @@ public class BeamSettlementTests
             var observationBus=new MessageBus();
             int found=0;
             using var observer=observationBus.Listen<BlockFoundNotification>().Subscribe(_=>found++);
+            int rejectionAlerts=0;
+            using var adminObserver=observationBus.Listen<AdminNotification>().Subscribe(n=>{
+                if(n.Importance==AdminNotificationImportance.FinancialOrSecurity && n.Message.Contains("node-rejected"))
+                    rejectionAlerts++;
+            });
             using var recovery=new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),
                 shares,blocks,cfg,observationBus);
             var receipt=new Miningcore.Blockchain.Share {PoolId=config.Id,Miner="finder",IpAddress="",Created=start,
@@ -368,11 +373,12 @@ public class BeamSettlementTests
             negative.BeamJournalOutcome=false;
             await File.WriteAllTextAsync(cfg.ShareRecoveryFile,Newtonsoft.Json.JsonConvert.SerializeObject(negative)+Environment.NewLine);
             await recovery.RecoverSharesAsync(cfg.ShareRecoveryFile);
-            Assert.Equal("orphaned",await db.Observer.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@Id",config));
+            Assert.Equal("pending",await db.Observer.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@Id",config));
             var restarted=new PayoutManager(services,db.Factory,blocks,shares,balances,cfg,observationBus,lease,new ProcessStatus());
             Task Retry() => restarted.RunBlockUpdateTransactionAsync(config,ready,
                 (c,t)=>restarted.ApplyConfirmedBlockAsync(c,t,pool,ready,handler,scheme,ct));
             await Retry();
+            Assert.Equal(1,rejectionAlerts);
             // Even a ready row left by an older writer cannot bypass the durable outcome.
             await db.Observer.ExecuteAsync("UPDATE blocks SET status='pending' WHERE poolid=@Id",config);
             await Retry();
@@ -1066,6 +1072,15 @@ public class BeamSettlementTests
                 TransactionConfirmationData=BeamDeferredCredit.Encode(1)};
             await Assert.ThrowsAsync<InvalidDataException>(()=>importer.PersistSharesAsync([replay]));
             Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_proof_claims WHERE poolid=@Id",config));
+            // A consumed untagged share leaves nothing to join. A released
+            // canonical block without a proof binding still fences another finder.
+            await using var oldTx=await db.Observer.BeginTransactionAsync();
+            await db.Observer.ExecuteAsync("DELETE FROM shares WHERE poolid=@Id; UPDATE blocks SET hash=repeat('0',64) WHERE poolid=@Id",new {config.Id},oldTx);
+            var other=mapper.Map<Block>(replay);
+            other.Miner="second-finder";
+            await Assert.ThrowsAsync<InvalidDataException>(()=>blocks.InsertAsync(db.Observer,oldTx,other));
+            Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id",new {config.Id},oldTx));
+            await oldTx.RollbackAsync();
         }
         await db.Observer.ExecuteAsync("UPDATE shares SET beamproof='independently-reconciled' WHERE poolid=@Id AND miner=@Miner",
             new {config.Id,oldCandidate.Miner});

@@ -65,7 +65,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 {
                     tx.Rollback();
                     CompleteFinancialOperation();
-                    logger.Warn("Beam wallet batch not admitted: intake is busy or conflicting outcomes require reconciliation");
+                    logger.Warn("Beam wallet batch not admitted: a Beam outcome conflict is being recorded or requires reconciliation");
                     return false;
                 }
                 var admitted = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
