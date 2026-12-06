@@ -115,6 +115,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
     public async Task NonOwnerRuntime_PreflightAdmissionMetadataAndApiContract()
     {
         await CheckRenamedBeamLedgerAsync();
+        await CheckPartialBeamLedgerAsync();
         await using var db = await Database.Create();
         await WalletPayoutControlState.PreflightAsync(db.Factory, CancellationToken.None);
         using var app = await db.Factory.OpenConnectionAsync();
@@ -208,6 +209,38 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
 
     private static string OriginalClaim(Block b) => Newtonsoft.Json.JsonConvert.SerializeObject(new object[]{
         b.Miner,b.Source,b.Created.Ticks/10,b.NetworkDifficulty,BeamDeferredCredit.PendingMarker(b.TransactionConfirmationData)});
+
+    private static async Task CheckPartialBeamLedgerAsync()
+    {
+        await using var db=await Database.Create();
+        await db.SetPaused(false);
+        const string id="partial-ledger";
+        const string marker="beam-released-v1:fixture";
+        var factory=new PgConnectionFactory(new NpgsqlConnectionStringBuilder(db.ConnectionString){SearchPath="overlay,public"}.ConnectionString);
+        await using var lease=new PostgresPayoutManagerLease(factory);
+        Assert.True(await lease.TryAcquireAsync(default)); // Install the overlay on a running wallet.
+        await db.Admin.ExecuteAsync($@"CREATE SCHEMA overlay; CREATE TABLE overlay.shares (LIKE public.shares);
+            GRANT USAGE ON SCHEMA overlay TO {db.AppRole}; GRANT SELECT ON overlay.shares TO {db.AppRole};
+            INSERT INTO public.blocks(poolid,blockheight,networkdifficulty,status,transactionconfirmationdata,miner,reward,created)
+            VALUES(@id,1,1,'confirmed',@marker,'finder',1,now());
+            INSERT INTO public.beam_proof_claims(poolid,proofkey,claimkey,outcomes,blockid)
+            SELECT @id,'proof','claim',3,id FROM public.blocks WHERE poolid=@id;
+            INSERT INTO miningcore_beam_control.holds VALUES('public',@id,'proof','claim');
+            INSERT INTO miningcore_beam_control.decisions SELECT 'public',@id,'proof','claim',2,
+                jsonb_build_object('blockid',id,'previous_marker',CAST(@marker AS text)) FROM public.blocks WHERE poolid=@id;
+            INSERT INTO public.shares(poolid,blockheight,miner,difficulty,networkdifficulty,created,ipaddress,beamproof)
+            VALUES(@id,1,'finder',1,1,now(),'','proof')",new {id,marker});
+        using var remote=await factory.OpenConnectionAsync();
+        Assert.Equal(0,await remote.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id",new {id}));
+        Assert.Equal(1,await remote.ExecuteScalarAsync<int>("SELECT count(*) FROM public.shares WHERE poolid=@id",new {id}));
+        await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureBeamControlPrivilegesAsync(factory));
+        Assert.False(await lease.TryBeginWalletPayoutAsync(default,new WalletPayoutBatch(id,new string('d',64)){CheckBeamOutcomes=true}));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@id",new {id}));
+        var report=(await File.ReadAllTextAsync(PostgresTestScripts.OperatorPathFor("report-beam-holds.sql"))).Replace("\\set ON_ERROR_STOP on","");
+        var mismatch=await Assert.ThrowsAsync<PostgresException>(()=>remote.QueryAsync<string>(report));
+        Assert.Contains("ledger identity",mismatch.MessageText);
+        await remote.ExecuteAsync("ROLLBACK");
+    }
 
     private static async Task CheckBeamDecisionCasesAsync(Database db,BlockRepository blocks,string resolver,PostgresPayoutManagerLease lease)
     {
@@ -354,6 +387,32 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             Assert.Equal(1,await runtime.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_journal_receipts WHERE poolid=@id AND receipt='unmaterialized-copy'",new {id}));
             Assert.Equal(2d,await Weight());
             Assert.Equal(accepted ? "pending":"orphaned",await runtime.ExecuteScalarAsync<string>("SELECT status FROM blocks WHERE poolid=@id",new {id}));
+            if(!originalFirst)
+            {
+                Assert.False(await blocks.HasBeamOutcomeConflictAsync(runtime,null,id));
+                foreach(var corrupt in new[]{
+                    "UPDATE shares SET difficulty=difficulty+1 WHERE poolid=@id",
+                    "UPDATE shares SET miner='wrong-finder' WHERE poolid=@id",
+                    "INSERT INTO shares SELECT s.* FROM shares s WHERE poolid=@id",
+                    "UPDATE blocks SET transactionconfirmationdata='beam-accepted-v1:changed' WHERE poolid=@id",
+                    "UPDATE blocks SET transactionconfirmationdata='' WHERE poolid=@id"})
+                {
+                    // The remote lease and the report must see committed fixture state.
+                    const string backup="CREATE TEMP TABLE saved_credit AS TABLE public.shares WITH NO DATA";
+                    await db.Admin.ExecuteAsync(backup+"; INSERT INTO saved_credit SELECT * FROM shares WHERE poolid=@id",new {id});
+                    await runtime.ExecuteAsync(corrupt,new {id});
+                    Assert.True(await blocks.HasBeamOutcomeConflictAsync(runtime,null,id));
+                    Assert.Contains(id,await runtime.QueryAsync<string>(report));
+                    Assert.False(await lease.TryBeginWalletPayoutAsync(default,new WalletPayoutBatch(id,new string('d',64)){CheckBeamOutcomes=true}));
+                    Assert.Equal(0,await runtime.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@id",new {id}));
+                    var invalid=await Assert.ThrowsAsync<PostgresException>(()=>db.Admin.ExecuteAsync($"SET ROLE {db.OwnerRole};\n"+migration));
+                    Assert.Equal("55000",invalid.SqlState);
+                    await db.Admin.ExecuteAsync("ROLLBACK; RESET ROLE");
+                    await db.Admin.ExecuteAsync(@"DELETE FROM shares WHERE poolid=@id; INSERT INTO shares SELECT * FROM saved_credit;
+                        DROP TABLE saved_credit; UPDATE blocks SET transactionconfirmationdata=@marker WHERE poolid=@id",
+                        new {id,marker=claim.TransactionConfirmationData});
+                }
+            }
             var balances=new BalanceRepository(mapper);
             var scheme=new PROPPaymentScheme(db.Factory,new ShareRepository(mapper),blocks,balances);
             await recorder.PersistSharesAsync([record]); // normal original import, then acknowledge its inbox entry

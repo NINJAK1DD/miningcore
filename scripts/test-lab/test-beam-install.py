@@ -4,6 +4,7 @@ import json
 import hashlib
 import os
 from pathlib import Path
+import select
 import subprocess
 import uuid
 
@@ -48,7 +49,8 @@ try:
         raise RuntimeError("Fresh retry did not complete")
 
     psql(legacy, f"SET ROLE {role}; CREATE TABLE shares(poolid text,blockheight bigint,miner text,"
-         "created timestamptz,source text,networkdifficulty float8);")
+         "created timestamptz,source text,networkdifficulty float8,difficulty float8,ipaddress text,sharedifficulty float8,"
+         "actualdifficulty float8,accountingid uuid,accountingrole smallint,rewardbasissatoshis bigint);")
     migration = f"SET ROLE {role};\n\\i {sql / 'add_beam_receipts.sql'}\n"
     def report():
         return psql(legacy, f"SET ROLE {role};\n\\i {root / 'scripts/ops/report-beam-holds.sql'}\n").splitlines()
@@ -201,9 +203,7 @@ COMMIT;"""
         raise RuntimeError("An overturned rejection released the wallet before repairing the orphan")
     # Minimal historical ledger now exposes the current resolver's row shape.
     psql(legacy, f"""SET ROLE {role};
-        UPDATE blocks SET type='beam-submission-uncertain',reward=0 WHERE poolid='corrected';
-        ALTER TABLE shares ADD difficulty float8, ADD ipaddress text, ADD sharedifficulty float8,
-          ADD actualdifficulty float8, ADD accountingid uuid, ADD accountingrole smallint, ADD rewardbasissatoshis bigint;""")
+        UPDATE blocks SET type='beam-submission-uncertain',reward=0 WHERE poolid='corrected'""")
     resolution = f"""BEGIN;
 SET LOCAL beam_case.database='{legacy}';
 SET LOCAL beam_case.pool='corrected';
@@ -230,7 +230,45 @@ COMMIT;"""
     if psql(legacy, "SELECT count(*) FROM miningcore_beam_control.decisions WHERE poolid='corrected'") != "0":
         raise RuntimeError("Replacement schema released the original hold")
     psql(legacy, "DROP SCHEMA public CASCADE; ALTER SCHEMA original_ledger RENAME TO public")
-    psql(legacy, resolution)
+    # Model a managed database/control owner with inherited ledger access, but
+    # no system-catalog UPDATE or superuser status. Run the real repair script.
+    admin = "managed_" + suffix
+    psql(legacy, f"""CREATE ROLE {admin} INHERIT NOSUPERUSER; GRANT {role} TO {admin};
+        ALTER DATABASE {legacy} OWNER TO {admin};
+        ALTER SCHEMA miningcore_beam_control OWNER TO {admin};
+        ALTER TABLE miningcore_beam_control.ledgers OWNER TO {admin};
+        ALTER TABLE miningcore_beam_control.decisions OWNER TO {admin};
+        GRANT SELECT ON miningcore_beam_control.legacy_archive TO {admin}""")
+    if psql(legacy, f"SET SESSION AUTHORIZATION {admin}; SELECT has_any_column_privilege(current_user,'pg_catalog.pg_namespace','UPDATE')") != "f":
+        raise RuntimeError("Managed fixture unexpectedly has catalog-write authority")
+    # Interleave two actual sessions after binding the relations but before
+    # checking the protected registry. The managed resolver must not follow
+    # the public name to a replacement. No sleeps or catalog write privileges.
+    procedure = (root / "scripts/ops/resolve-beam-outcome.sql").read_text()
+    before, after = procedure.split("DO $resolve$\n", 1)
+    with subprocess.Popen(["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-d", legacy], env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as repair:
+        try:
+            repair.stdin.write(f"SET SESSION AUTHORIZATION {admin};\n" + resolution.split("\\i ")[0] + before + "\n\\echo bound\n")
+            repair.stdin.flush()
+            if not select.select([repair.stdout], [], [], 10)[0] or repair.stdout.readline().strip() != "bound":
+                raise RuntimeError("Resolver did not bind the registered relations")
+            psql(legacy, f"""BEGIN; SET LOCAL lock_timeout='3s'; ALTER SCHEMA public RENAME TO original_ledger;
+                CREATE SCHEMA public AUTHORIZATION {role}; SET LOCAL ROLE {role};
+                CREATE TABLE public.beam_proof_claims AS TABLE original_ledger.beam_proof_claims; COMMIT;""")
+            _, diagnostic = repair.communicate("DO $resolve$\n" + after + "\nCOMMIT;\n", timeout=10)
+            if not repair.returncode or "not the registered Beam ledger" not in diagnostic:
+                raise RuntimeError("Resolver failed to refuse concurrent ledger replacement: " + diagnostic)
+        finally:
+            if repair.poll() is None:
+                repair.kill()
+    psql(legacy, "DROP SCHEMA public CASCADE; ALTER SCHEMA original_ledger RENAME TO public")
+    psql(legacy, f"SET SESSION AUTHORIZATION {admin};\n" + resolution)
+    psql(legacy, f"""ALTER SCHEMA miningcore_beam_control OWNER TO CURRENT_USER;
+        ALTER TABLE miningcore_beam_control.ledgers OWNER TO CURRENT_USER;
+        ALTER TABLE miningcore_beam_control.decisions OWNER TO CURRENT_USER;
+        ALTER DATABASE {legacy} OWNER TO {role}; REVOKE SELECT ON miningcore_beam_control.legacy_archive FROM {admin};
+        DROP ROLE {admin}""")
     psql(legacy, resolution, failure="open registered Beam hold")
     winner_resolution = resolution.replace("='corrected'", "='same-height'").replace("='5'", "='2'").replace(
         "='accepted'", "='rejected'")
@@ -271,13 +309,18 @@ COMMIT;"""
         raise RuntimeError("Verified overturned orphan did not return once to normal maturity")
     # A pre-registry backup need not have an empty namespace at the old name.
     # The existence of that replacement table is not proof of ledger identity.
-    psql(legacy, f"""DELETE FROM miningcore_beam_control.ledgers WHERE ledger='public';
+    psql(legacy, f"""INSERT INTO beam_proof_claims(poolid,proofkey,claimkey,outcomes) VALUES('hold-only','p','c',1);
+        INSERT INTO miningcore_beam_control.holds VALUES('public','hold-only','p','c');
+        DELETE FROM miningcore_beam_control.ledgers WHERE ledger='public';
         ALTER SCHEMA public RENAME TO prod;
         CREATE SCHEMA public AUTHORIZATION {role};
-        SET ROLE {role}; CREATE TABLE public.beam_proof_claims(dummy int)""")
+        SET ROLE {role}; CREATE TABLE public.shares (LIKE prod.shares);
+        CREATE TABLE public.beam_proof_claims (LIKE prod.beam_proof_claims INCLUDING ALL);
+        INSERT INTO public.beam_proof_claims SELECT * FROM prod.beam_proof_claims WHERE poolid<>'hold-only'""")
+    psql(legacy, migration, failure="Historical Beam keys overlap an unregistered ledger")
     psql(legacy, "SET search_path=prod; " + migration, failure="Historical Beam keys overlap an unregistered ledger")
     if psql(legacy, "SELECT count(*) FROM miningcore_beam_control.ledgers") != "0" or psql(legacy, stale_sql) != stale:
         raise RuntimeError("Refused registration retained a mapping or rewrote a protected decision")
 finally:
     psql(base, f"DROP DATABASE {fresh}; DROP DATABASE {legacy}; DROP ROLE {role};")
-print("PASS: atomic install, exact historical bindings, same-height proof separation and adjudicated credit migration")
+print("PASS: atomic install, both registration orders, managed concurrent repair, historical bindings and adjudicated credit migration")

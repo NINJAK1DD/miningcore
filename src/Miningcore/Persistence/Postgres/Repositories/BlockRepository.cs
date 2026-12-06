@@ -176,7 +176,13 @@ public class BlockRepository : IBlockRepository
     private const string LedgerNamespace = "(SELECT ledger FROM miningcore_beam_control.ledgers WHERE claims='beam_proof_claims'::regclass)";
     private const string ValidDecision = @"EXISTS(SELECT FROM blocks b WHERE b.id=c.blockid AND b.poolid=c.poolid
         AND miningcore_beam_control.valid_decision(d.resolutionaudit,d.resolution,b.id,b.transactionconfirmationdata,
-          EXISTS(SELECT FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey),c.ordinaryposted,c.withheldweight))";
+          EXISTS(SELECT FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey),c.ordinaryposted,c.withheldweight,
+          CASE WHEN d.resolutionaudit->>'restored_weight' IS NOT NULL THEN ARRAY(
+            SELECT jsonb_build_array(s.miner,s.source,extract(epoch FROM s.created)*1000000+62135596800000000,
+                s.networkdifficulty,s.blockheight,s.difficulty,(s.sharedifficulty IS NULL AND s.actualdifficulty IS NULL
+                AND s.accountingid IS NULL AND s.accountingrole IS NULL AND s.rewardbasissatoshis IS NULL))
+            FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey LIMIT 2) END,
+          c.legacyoriginal,c.claimkey,c.proofkey))";
     private const string DecisionJoin = @" LEFT JOIN miningcore_beam_control.decisions d
         ON d.ledger=" + LedgerNamespace + @"
         AND (d.poolid,d.proofkey,d.claimkey)=(c.poolid,c.proofkey,c.claimkey) AND " + ValidDecision + " ";
@@ -187,8 +193,13 @@ public class BlockRepository : IBlockRepository
         WHERE h.poolid=@poolId AND h.ledger=" + LedgerNamespace + " AND NOT " + ValidDecision;
     // Test the policy contract in the same statement as admission: an empty
     // filtered result is not proof that the protected hold table is empty.
-    internal const string BeamValidator = "miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision)";
+    internal const string BeamValidator = "miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision,jsonb[],text,text,text)";
     internal const string BeamHoldReadVisibility = "(" + LedgerNamespace + @" IS NOT NULL
+        AND EXISTS(SELECT FROM pg_catalog.pg_class claims
+            JOIN pg_catalog.pg_class s ON s.relnamespace=claims.relnamespace
+            JOIN pg_catalog.pg_class b ON b.relnamespace=claims.relnamespace
+            WHERE claims.oid='beam_proof_claims'::regclass AND s.oid='shares'::regclass AND b.oid='blocks'::regclass
+              AND claims.relkind IN ('r','p') AND s.relkind IN ('r','p') AND b.relkind IN ('r','p'))
         AND NOT row_security_active('shares') AND NOT row_security_active('blocks')
         AND NOT row_security_active('beam_proof_claims') AND EXISTS(SELECT FROM pg_catalog.pg_policy p
         WHERE p.polrelid='miningcore_beam_control.holds'::regclass AND p.polcmd='r' AND p.polpermissive
