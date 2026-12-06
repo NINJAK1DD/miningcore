@@ -128,21 +128,22 @@ COMMIT;""", failure="query returned no rows" if wrong else failure)
         raise RuntimeError("Binding changed original block evidence")
     if psql(legacy, "SELECT proofkey FROM miningcore_beam_control.holds WHERE poolid='same-height'") != winner[0]:
         raise RuntimeError("Late negative hold did not identify only the released proof")
-    archived_ordinary = candidate("archived", 3, "aa", False, 3)
+    archived_ordinary = candidate("archived-ordinary", 3, "aa", False, 3)
     archived_winner = candidate("archived", 4, "cc", True, 3)
     overturned = candidate("corrected", 5, "ef", False, 3)
     bind("corrected", 5, overturned)
-    bind("archived", 3, archived_ordinary)
+    bind("archived-ordinary", 3, archived_ordinary)
     bind("archived", 4, archived_winner)
     psql(legacy,"UPDATE blocks SET status='confirmed',hash=repeat('a',64),reward=1 WHERE id=3")
-    for row in (archived_ordinary, archived_winner):
+    for pool, row in (("archived-ordinary", archived_ordinary), ("archived", archived_winner)):
         psql(legacy, f"SET ROLE {role}; INSERT INTO shares(poolid,blockheight,miner,created,networkdifficulty,difficulty,beamproof)"
-             f" VALUES('archived',42,'finder',to_timestamp(0),4,2,'{row[0]}')")
+             f" VALUES('{pool}',42,'finder',to_timestamp(0),4,2,'{row[0]}')")
     psql(legacy, f"SET ROLE {role}; ALTER TABLE beam_proof_claims ADD resolution smallint, ADD resolutionaudit jsonb")
-    psql(legacy, f"SET ROLE {role}; UPDATE beam_proof_claims SET resolution=2,resolutionaudit='{{}}' WHERE poolid='archived'")
+    psql(legacy, f"SET ROLE {role}; UPDATE beam_proof_claims SET resolution=2,resolutionaudit='{{}}' WHERE poolid IN ('archived','archived-ordinary')")
     psql(legacy, f"SET ROLE {role}; UPDATE beam_proof_claims SET resolution=2,resolutionaudit='{{}}',ordinaryposted=true WHERE poolid='corrected'")
     psql(legacy, migration, failure="independently reconcile")
-    cases = [("archived", row[0], row[1], "rejected", [2, {}]) for row in (archived_ordinary, archived_winner)]
+    cases = [(pool, row[0], row[1], "rejected", [2, {}]) for pool, row in
+             (("archived-ordinary", archived_ordinary), ("archived", archived_winner))]
     cases.append(("corrected", *overturned[:2], "accepted", [2, {}]))
     for index, (pool, proof, claim, verdict, snapshot) in enumerate(cases):
         record = json.dumps(snapshot)
@@ -183,7 +184,7 @@ COMMIT;"""
     psql(legacy, f"SET ROLE {role}; DELETE FROM shares WHERE poolid='archived' AND beamproof='{archived_winner[0]}'")
     psql(legacy, migration)
     psql(legacy, migration)
-    if psql(legacy, "SELECT beamproof FROM shares WHERE poolid='archived'") != archived_ordinary[0]:
+    if psql(legacy, "SELECT beamproof FROM shares WHERE poolid='archived-ordinary'") != archived_ordinary[0]:
         raise RuntimeError("Migration removed legitimate ordinary credit")
     if "archived|1" in report() or "same-height|1" not in report() or "corrected|1" not in report():
         raise RuntimeError("Hold report did not distinguish imported decisions from open holds")
@@ -311,7 +312,8 @@ COMMIT;"""
     confirmed = f"status='confirmed',hash='{'a' * 64}',transactionconfirmationdata='{released}'"
     for assignments, refusal in (
         ("status='pending',transactionconfirmationdata='beam-ready-v1:2'", None),
-        ("transactionconfirmationdata='beam-ready-v1:3'", "Stale protected Beam decision"),
+        ("type=NULL", "Stale protected Beam decision"),
+        ("type='beam-submission-uncertain',transactionconfirmationdata='beam-ready-v1:3'", "Stale protected Beam decision"),
         (f"transactionconfirmationdata='beam-ready-v1:2',hash='{'0' * 224}'", "Stale protected Beam decision"),
         (confirmed, None),
         ("miner='another-finder'", "Unbound historical Beam rejection"),

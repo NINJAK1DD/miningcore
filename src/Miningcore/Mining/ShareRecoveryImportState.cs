@@ -68,9 +68,11 @@ internal sealed class ShareRecoveryImportState
 
     public ImportMarker Begin(string fileHash, int recordCount,
         string archiveFilename, long? terminalSequence = null,
-        string terminalDigest = null, bool terminalAnchorRequired = false)
+        string terminalDigest = null, bool terminalAnchorRequired = false, string ledger = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fileHash);
+        if(ledger != null && !ValidLedger(ledger))
+            throw new InvalidDataException("Invalid recovery ledger identity");
         ArgumentException.ThrowIfNullOrWhiteSpace(archiveFilename);
         if(recordCount < 0)
             throw new ArgumentOutOfRangeException(nameof(recordCount));
@@ -80,7 +82,7 @@ internal sealed class ShareRecoveryImportState
         {
             if(!string.Equals(existing.FileHash, fileHash,
                    StringComparison.OrdinalIgnoreCase) ||
-               existing.RecordCount != recordCount)
+               existing.RecordCount != recordCount || existing.Ledger != ledger)
                 throw new InvalidDataException(
                     $"Recovery import marker {Filename} identifies different source content. " +
                     "Preserve the source and marker for reconciliation.");
@@ -93,7 +95,7 @@ internal sealed class ShareRecoveryImportState
         var marker = new ImportMarker(ImportPhase.Pending,
             fileHash.ToUpperInvariant(), recordCount,
             Path.GetFullPath(archiveFilename), terminalSequence,
-            terminalDigest?.ToUpperInvariant(), terminalAnchorRequired);
+            terminalDigest?.ToUpperInvariant(), terminalAnchorRequired, ledger);
         try
         {
             Write(marker, false);
@@ -107,7 +109,7 @@ internal sealed class ShareRecoveryImportState
 
             if(!string.Equals(existing.FileHash, fileHash,
                    StringComparison.OrdinalIgnoreCase) ||
-               existing.RecordCount != recordCount)
+               existing.RecordCount != recordCount || existing.Ledger != ledger)
                 throw new InvalidDataException(
                     $"Recovery import marker {Filename} was concurrently created for different " +
                     "source content. Preserve the source and marker for reconciliation.");
@@ -187,7 +189,7 @@ internal sealed class ShareRecoveryImportState
             $".{Path.GetFileName(Filename)}.{Guid.NewGuid():N}.tmp");
         var archiveBytes = Encoding.UTF8.GetBytes(marker.ArchiveFilename);
         var content = string.Join('\n',
-            "miningcore-share-recovery-import-v2",
+            marker.Ledger == null ? "miningcore-share-recovery-import-v2" : "miningcore-share-recovery-import-v3",
             $"recoveryPathSha256={ShareRecoveryFatalState.ComputeRecoveryPathHash(RecoveryFilename)}",
             $"phase={marker.Phase.ToString().ToLowerInvariant()}",
             $"fileHash={marker.FileHash.ToUpperInvariant()}",
@@ -196,6 +198,8 @@ internal sealed class ShareRecoveryImportState
             $"terminalAnchorRequired={marker.TerminalAnchorRequired.ToString().ToLowerInvariant()}",
             $"terminalSequence={marker.TerminalSequence?.ToString(CultureInfo.InvariantCulture) ?? "(none)"}",
             $"terminalDigest={marker.TerminalDigest ?? "(none)"}", string.Empty);
+        if(marker.Ledger != null)
+            content += $"ledger={marker.Ledger}\n";
 
         try
         {
@@ -232,6 +236,14 @@ internal sealed class ShareRecoveryImportState
             lines[0] == "miningcore-share-recovery-import-v1";
         var current = lines.Length == 9 &&
             lines[0] == "miningcore-share-recovery-import-v2";
+        var bound = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v3";
+        string ledger = null;
+        if(bound)
+        {
+            if(!lines[9].StartsWith("ledger=", StringComparison.Ordinal) || !ValidLedger(ledger = lines[9][7..]))
+                throw new InvalidDataException("Malformed recovery ledger identity; preserve source and marker");
+            current = true;
+        }
         if(!legacy && !current ||
            !lines[1].StartsWith("recoveryPathSha256=", StringComparison.Ordinal) ||
            !lines[2].StartsWith("phase=", StringComparison.Ordinal) ||
@@ -325,7 +337,7 @@ internal sealed class ShareRecoveryImportState
         }
 
         return new ImportMarker(phase, fileHash, recordCount, archiveFilename,
-            terminalSequence, terminalDigest, terminalAnchorRequired);
+            terminalSequence, terminalDigest, terminalAnchorRequired, ledger);
     }
 
     public static void EnsureTerminalStateMatches(ImportMarker marker,
@@ -360,7 +372,10 @@ internal sealed class ShareRecoveryImportState
         AnchorRetired,
     }
 
+    private static bool ValidLedger(string ledger) =>
+        ledger.Length == 64 && ledger.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+
     internal sealed record ImportMarker(ImportPhase Phase, string FileHash,
         int RecordCount, string ArchiveFilename, long? TerminalSequence = null,
-        string TerminalDigest = null, bool TerminalAnchorRequired = false);
+        string TerminalDigest = null, bool TerminalAnchorRequired = false, string Ledger = null);
 }

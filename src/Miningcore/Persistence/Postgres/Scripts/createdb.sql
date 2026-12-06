@@ -206,7 +206,7 @@ BEGIN
             IF NOT coalesce(weight>0 AND weight<'Infinity'::float8 AND weight<=(b->>'networkdifficulty')::float8
                 AND prior IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:'),released),false) THEN RETURN false; END IF;
             IF b->>'status'<>'confirmed' THEN
-                RETURN coalesce(cardinality(survivors)=0 AND prior<>released AND lower(b->>'hash')=raw
+                RETURN coalesce(b->>'type'='beam-submission-uncertain' AND cardinality(survivors)=0 AND prior<>released AND lower(b->>'hash')=raw
                     AND live IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:')),false);
             END IF;
             IF NOT coalesce(live=released AND b->>'hash' ~ '^[0-9A-Fa-f]{64}$' AND (prior=released OR verdict=1),false)

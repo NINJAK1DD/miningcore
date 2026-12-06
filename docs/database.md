@@ -308,7 +308,12 @@ are premature and unspent, archive them and remove only those rows in a reviewed
 Otherwise retain the hold. Rerun the hold report **and settlement check** before restarting;
 a clear outcome report alone does not clear a premature-weight alert.
 
-The allocation transaction records the released reward commitment in the per-height window.
+Every custodial Beam allocation, including ordinary SOLO rewards, records a per-height receipt
+in the same transaction as the balance credit. The migration backfills confirmed blocks with
+identifiable accepted or released Beam commitments. Untagged historical rows cannot be
+attributed to Beam from their height alone: do not mix financial tables from different backups.
+A pending or ready deferred marker with a missing or incompatible block type is a hold,
+not an ordinary share. Verify the original proof and ledger before correcting the row.
 If a partial restore rewinds the block but leaves that receipt, new wallet batches and
 settlement stay on hold. Restore consistent evidence or reconcile balances and wallet sends;
 never delete the allocation marker, replay a send, or infer nonpayment from an empty share table.

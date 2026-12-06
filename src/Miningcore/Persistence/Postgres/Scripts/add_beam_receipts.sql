@@ -33,12 +33,21 @@ CREATE INDEX IF NOT EXISTS idx_beam_allocated_heights ON beam_receipt_windows(po
 -- financial fact by height independently of mutable block and share rows.
 DO $$ BEGIN
     IF to_regclass('blocks') IS NOT NULL THEN
+        IF EXISTS(SELECT FROM blocks WHERE status='confirmed' AND
+            (starts_with(transactionconfirmationdata,'beam-released-v1:') OR starts_with(transactionconfirmationdata,'beam-accepted-v1:'))
+            GROUP BY poolid,blockheight HAVING count(*)>1) THEN
+            RAISE EXCEPTION 'Multiple confirmed Beam allocations at one height; reconcile the financial ledger before migration'
+                USING ERRCODE='55000';
+        END IF;
         INSERT INTO beam_receipt_gate(poolid)
-            SELECT DISTINCT poolid FROM blocks WHERE status='confirmed' AND starts_with(transactionconfirmationdata,'beam-released-v1:')
+            SELECT DISTINCT poolid FROM blocks WHERE status='confirmed' AND
+                (starts_with(transactionconfirmationdata,'beam-released-v1:') OR starts_with(transactionconfirmationdata,'beam-accepted-v1:'))
             ON CONFLICT DO NOTHING;
         INSERT INTO beam_receipt_windows(poolid,height,revision,allocatedmarker)
-            SELECT poolid,blockheight,0,transactionconfirmationdata FROM blocks
-            WHERE status='confirmed' AND starts_with(transactionconfirmationdata,'beam-released-v1:')
+            SELECT poolid,blockheight,0,CASE WHEN starts_with(transactionconfirmationdata,'beam-released-v1:')
+                THEN transactionconfirmationdata ELSE jsonb_build_array('ordinary-v1',id,lower(hash),transactionconfirmationdata)::text END FROM blocks
+            WHERE status='confirmed' AND
+                (starts_with(transactionconfirmationdata,'beam-released-v1:') OR starts_with(transactionconfirmationdata,'beam-accepted-v1:'))
             ON CONFLICT(poolid,height) DO UPDATE SET allocatedmarker=excluded.allocatedmarker
             WHERE beam_receipt_windows.allocatedmarker IS NULL;
     END IF;
@@ -316,7 +325,7 @@ BEGIN
             IF NOT coalesce(weight>0 AND weight<'Infinity'::float8 AND weight<=(b->>'networkdifficulty')::float8
                 AND prior IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:'),released),false) THEN RETURN false; END IF;
             IF b->>'status'<>'confirmed' THEN
-                RETURN coalesce(cardinality(survivors)=0 AND prior<>released AND lower(b->>'hash')=raw
+                RETURN coalesce(b->>'type'='beam-submission-uncertain' AND cardinality(survivors)=0 AND prior<>released AND lower(b->>'hash')=raw
                     AND live IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:')),false);
             END IF;
             IF NOT coalesce(live=released AND b->>'hash' ~ '^[0-9A-Fa-f]{64}$' AND (prior=released OR verdict=1),false)
@@ -454,7 +463,8 @@ DO $$ BEGIN
         END IF;
         IF EXISTS(SELECT FROM beam_receipt_windows w WHERE w.allocatedmarker IS NOT NULL AND NOT EXISTS(
             SELECT FROM blocks b WHERE b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed'
-                AND b.transactionconfirmationdata=w.allocatedmarker)) THEN
+                AND (CASE WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
+                ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END)=w.allocatedmarker)) THEN
             RAISE EXCEPTION 'Beam allocation receipt no longer matches the block ledger: reconcile before activation'
                 USING ERRCODE='55000';
         END IF;

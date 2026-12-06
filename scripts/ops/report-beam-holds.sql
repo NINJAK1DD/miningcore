@@ -33,6 +33,9 @@ WHERE NOT miningcore_beam_control.valid_decision(d.resolutionaudit,d.resolution,
                 WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey LIMIT 2) END)
 UNION ALL SELECT w.poolid FROM beam_receipt_windows w WHERE w.allocatedmarker IS NOT NULL AND NOT EXISTS(
     SELECT FROM blocks b WHERE b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed'
-        AND b.transactionconfirmationdata=w.allocatedmarker))
+        AND (CASE WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
+                ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END)=w.allocatedmarker)
+UNION ALL SELECT poolid FROM blocks WHERE status IN ('pending','quarantined') AND type IS DISTINCT FROM 'beam-submission-uncertain'
+    AND (starts_with(transactionconfirmationdata,'beam-late-credit-v1:') OR starts_with(transactionconfirmationdata,'beam-ready-v1:')))
 SELECT poolid,count(*) AS blocking_claims FROM blocking GROUP BY poolid ORDER BY poolid;
 COMMIT;

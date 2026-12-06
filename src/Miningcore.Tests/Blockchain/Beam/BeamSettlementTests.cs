@@ -140,7 +140,14 @@ public class BeamSettlementTests
         await db.Observer.ExecuteAsync(@"INSERT INTO beam_receipt_gate VALUES(@id,100000);
             INSERT INTO beam_receipt_windows(poolid,height,earliest,revision)
             SELECT @id,i,@epoch + i * interval '1 minute',i FROM generate_series(1,100000) i;
-            ANALYZE beam_receipt_windows",new {id,epoch});
+            INSERT INTO blocks(poolid,blockheight,created,status,transactionconfirmationdata,networkdifficulty,hash)
+                SELECT @id,height,earliest,'confirmed',height::text,1,repeat('a',64) FROM beam_receipt_windows WHERE poolid=@id;
+            UPDATE beam_receipt_windows w SET allocatedmarker=jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text
+                FROM blocks b WHERE w.poolid=@id AND b.poolid=w.poolid AND b.blockheight=w.height;
+            ANALYZE blocks; ANALYZE beam_receipt_windows",new {id,epoch});
+        Assert.False(await blocks.HasBeamOutcomeConflictAsync(db.Observer,null,id));
+        var admission=await db.Observer.QueryAsync<string>("EXPLAIN (ANALYZE, BUFFERS) "+BlockRepository.BeamConflictSql,new {poolId=id});
+        Console.WriteLine("Beam admission with 100,000 matching allocations:\n"+string.Join("\n",admission));
         var b=new Block {PoolId=id,BlockHeight=99500,Created=epoch.AddMinutes(99500)};
         var baseline=await db.Factory.RunTx((c,t)=>blocks.BeamRevisionAsync(c,t,b,false));
         Assert.Equal(99500L,baseline);
@@ -668,6 +675,18 @@ public class BeamSettlementTests
             await recorder.PersistSharesAsync(new[]{evidence}); // restart after private observation
             var row = await Load();
             Assert.StartsWith(BeamDeferredCredit.ReadyPrefix, row.TransactionConfirmationData);
+            if(mode==PayoutScheme.PPLNS)
+            {
+                await db.Observer.ExecuteAsync("UPDATE blocks SET type=NULL WHERE id=@Id",row);
+                var malformed=await Load();
+                await Observe(malformed);
+                await Settle(malformed);
+                Assert.True(await blocks.HasBeamOutcomeConflictAsync(db.Observer,null,config.Id));
+                Assert.Equal(0,await CreditRows());
+                Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balances WHERE poolid=@Id",config));
+                Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_receipt_windows WHERE poolid=@Id AND allocatedmarker IS NOT NULL",config));
+                await db.Observer.ExecuteAsync("UPDATE blocks SET type='beam-submission-uncertain',status='pending' WHERE id=@Id",row);
+            }
             await Observe(row);
             // Inside the financial transaction the share exists; an external exporter
             // still sees none. A failed allocation rolls back the share and marker together.
@@ -714,12 +733,28 @@ public class BeamSettlementTests
                 await db.Factory.RunTx((c,t)=>blocks.ClearBeamJournalAsync(c,t,config.Id,"rival"));
             }
             var next = await Insert(3,'b',251,recipient:"next");
+            var ordinaryProof=next.Hash;
+            var ordinaryMarker=BeamDeferredCredit.Accepted(ordinaryProof,1);
+            await db.Observer.ExecuteAsync("UPDATE blocks SET transactionconfirmationdata=@ordinaryMarker WHERE id=@Id",new {next.Id,ordinaryMarker});
+            next.TransactionConfirmationData=ordinaryMarker;
             await AddShare(next);
             Assert.True(await Classify(next,true));
             await Settle(next);
             await Settle(next);
             Assert.Equal(2m, await db.Observer.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances WHERE poolid=@Id", config));
             Assert.Equal(2, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id AND status='confirmed'", config));
+            if(mode==PayoutScheme.SOLO)
+            {
+                Assert.False(await blocks.HasBeamOutcomeConflictAsync(db.Observer,null,config.Id));
+                await db.Observer.ExecuteAsync(@"UPDATE blocks SET status='pending',type='beam-submission-uncertain',
+                    hash=@ordinaryProof WHERE id=@Id", new {next.Id,ordinaryProof});
+                var rewound=await Load();
+                Assert.True(await Classify(rewound,true));
+                await Settle(rewound);
+                Assert.True(await blocks.HasBeamOutcomeConflictAsync(db.Observer,null,config.Id));
+                Assert.Equal(1m,await Balance(next));
+                Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@PoolId AND address=@Miner",next));
+            }
             if(mode is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
             {
                 Assert.Equal(1m,await balances.GetBalanceAsync(db.Observer,config.Id,evidence.Miner));

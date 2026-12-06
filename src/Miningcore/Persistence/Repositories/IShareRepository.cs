@@ -14,9 +14,10 @@ public interface IShareRepository
         CancellationToken ct);
     Task<bool> HasMatchingPpsArithmeticTransitionAsync(IDbConnection con,
         string poolId, DateTime? activation, CancellationToken ct);
+    Task<string> GetRecoveryLedgerAsync(IDbConnection con, bool requireBeam, CancellationToken ct);
     Task<bool> HasMatchingRecoveryImportAsync(IDbConnection con,
         string fileHash, string filename, int recordCount,
-        CancellationToken ct);
+        CancellationToken ct, string ledger);
     Task BatchInsertAsync(IDbConnection con, IDbTransaction tx, IEnumerable<Share> shares, CancellationToken ct);
     Task<ShareAccountingInsertResult> InsertAccountingBatchAsync(IDbConnection con,
         IDbTransaction tx, ShareAccountingBatch batch, CancellationToken ct);
@@ -24,7 +25,7 @@ public interface IShareRepository
         IDbConnection con, IDbTransaction tx,
         IReadOnlyList<ShareAccountingBatch> batches, CancellationToken ct);
     Task<bool> TryRegisterRecoveryImportAsync(IDbConnection con, IDbTransaction tx,
-        string fileHash, string filename, int recordCount, CancellationToken ct);
+        string fileHash, string filename, int recordCount, CancellationToken ct, string ledger);
     Task<Share[]> ReadSharesBeforeAsync(IDbConnection con, string poolId, DateTime before, bool inclusive, int pageSize, CancellationToken ct, IDbTransaction tx = null);
     Task OpenPropRewardCursorAsync(IDbConnection con, IDbTransaction tx, Guid cursor, string poolId, DateTime through, CancellationToken ct);
     Task<Share[]> ReadRewardPageAsync(IDbConnection con, IDbTransaction tx, Guid cursor, string poolId, DateTime through, bool first, int pageSize, CancellationToken ct);

@@ -42,6 +42,7 @@ namespace Miningcore.Tests.Mining;
 [Collection(ShareRecoveryLoggingCollection.Name)]
 public class ShareRecorderTests
 {
+    private const string FixtureLedger = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -2224,13 +2225,14 @@ public class ShareRecorderTests
         var shareRepository = Substitute.For<IShareRepository>();
         connectionFactory.OpenConnectionAsync().Returns(Task.FromResult(connection));
         connection.BeginTransaction(Arg.Any<IsolationLevel>()).Returns(transaction);
+        shareRepository.GetRecoveryLedgerAsync(connection, Arg.Any<bool>(), Arg.Any<CancellationToken>()).Returns(FixtureLedger);
         shareRepository.TryRegisterRecoveryImportAsync(connection, transaction,
                 Arg.Any<string>(), Arg.Any<string>(), 1,
-                Arg.Any<CancellationToken>())
+                Arg.Any<CancellationToken>(), FixtureLedger)
             .Returns(true);
         shareRepository.HasMatchingRecoveryImportAsync(connection,
                 Arg.Any<string>(), Arg.Any<string>(), 1,
-                Arg.Any<CancellationToken>())
+                Arg.Any<CancellationToken>(), FixtureLedger)
             .Returns(true);
         var recorder = new ShareRecorder(connectionFactory,
             AutoMapperFactory.CreateMapper(), new JsonSerializerSettings(),
@@ -2338,13 +2340,14 @@ public class ShareRecorderTests
         var shareRepository = Substitute.For<IShareRepository>();
         connectionFactory.OpenConnectionAsync().Returns(Task.FromResult(connection));
         connection.BeginTransaction(Arg.Any<IsolationLevel>()).Returns(transaction);
+        shareRepository.GetRecoveryLedgerAsync(connection, Arg.Any<bool>(), Arg.Any<CancellationToken>()).Returns(FixtureLedger);
         shareRepository.TryRegisterRecoveryImportAsync(connection, transaction,
                 Arg.Any<string>(), Arg.Any<string>(), 1,
-                Arg.Any<CancellationToken>())
+                Arg.Any<CancellationToken>(), FixtureLedger)
             .Returns(true);
         shareRepository.HasMatchingRecoveryImportAsync(connection,
                 Arg.Any<string>(), Arg.Any<string>(), 1,
-                Arg.Any<CancellationToken>())
+                Arg.Any<CancellationToken>(), FixtureLedger)
             .Returns(true);
         var recorder = new ShareRecorder(connectionFactory,
             AutoMapperFactory.CreateMapper(), new JsonSerializerSettings(),
@@ -2391,7 +2394,7 @@ public class ShareRecorderTests
             Assert.False(File.Exists(recorder.RecoveryTerminalStateFilename));
             await shareRepository.Received(1).TryRegisterRecoveryImportAsync(connection,
                 transaction, Arg.Any<string>(), Arg.Any<string>(), 1,
-                Arg.Any<CancellationToken>());
+                Arg.Any<CancellationToken>(), FixtureLedger);
             await shareRepository.Received(1).BatchInsertAsync(connection, transaction,
                 Arg.Any<IEnumerable<PersistedShare>>(), Arg.Any<CancellationToken>());
         }
@@ -2465,7 +2468,7 @@ public class ShareRecorderTests
             fixture.ShareRepository.TryRegisterRecoveryImportAsync(
                     fixture.Connection, fixture.Transaction,
                     Arg.Any<string>(), Path.GetFileName(recoveryFilename), 1,
-                    Arg.Any<CancellationToken>())
+                    Arg.Any<CancellationToken>(), FixtureLedger)
                 .Returns(false);
             if(auxPowIndexesRemovedAfterCommit)
             {
@@ -2530,7 +2533,7 @@ public class ShareRecorderTests
                 .TryRegisterRecoveryImportAsync(fixture.Connection,
                     fixture.Transaction, Arg.Any<string>(),
                     Path.GetFileName(recoveryFilename), 1,
-                    Arg.Any<CancellationToken>());
+                    Arg.Any<CancellationToken>(), FixtureLedger);
             if(auxPowIndexesRemovedAfterCommit)
             {
                 await fixture.BlockRepository.Received(1)
@@ -2591,7 +2594,7 @@ public class ShareRecorderTests
             fixture.ShareRepository.HasMatchingRecoveryImportAsync(
                     fixture.Connection, marker.FileHash,
                     Path.GetFileName(recoveryFilename),
-                    marker.RecordCount, Arg.Any<CancellationToken>())
+                    marker.RecordCount, Arg.Any<CancellationToken>(), FixtureLedger)
                 .Returns(false);
             fixture.Recorder.RecoveryArchiveMove = File.Move;
 
@@ -2608,7 +2611,7 @@ public class ShareRecorderTests
                 .HasMatchingRecoveryImportAsync(fixture.Connection,
                     marker.FileHash, Path.GetFileName(recoveryFilename),
                     marker.RecordCount,
-                    Arg.Any<CancellationToken>());
+                    Arg.Any<CancellationToken>(), FixtureLedger);
         }
         finally
         {
@@ -2662,7 +2665,7 @@ public class ShareRecorderTests
             await fixture.ShareRepository.Received(1)
                 .TryRegisterRecoveryImportAsync(fixture.Connection,
                     fixture.Transaction, Arg.Any<string>(), Arg.Any<string>(), 1,
-                    Arg.Any<CancellationToken>());
+                    Arg.Any<CancellationToken>(), FixtureLedger);
         }
         finally
         {
@@ -2732,7 +2735,7 @@ public class ShareRecorderTests
             await fixture.ShareRepository.Received(1)
                 .TryRegisterRecoveryImportAsync(fixture.Connection,
                     fixture.Transaction, Arg.Any<string>(), Arg.Any<string>(), 1,
-                    Arg.Any<CancellationToken>());
+                    Arg.Any<CancellationToken>(), FixtureLedger);
         }
         finally
         {
@@ -2773,7 +2776,7 @@ public class ShareRecorderTests
             Assert.True(File.Exists(aliasFilename));
             await fixture.ShareRepository.DidNotReceiveWithAnyArgs()
                 .TryRegisterRecoveryImportAsync(default, default, default,
-                    default, default, default);
+                    default, default, default, FixtureLedger);
         }
         finally
         {
@@ -2827,7 +2830,7 @@ public class ShareRecorderTests
             Assert.True(File.Exists(recoveryFilename));
             await fixture.ShareRepository.DidNotReceiveWithAnyArgs()
                 .TryRegisterRecoveryImportAsync(default, default, default,
-                    default, default, default);
+                    default, default, default, FixtureLedger);
         }
         finally
         {
@@ -2979,7 +2982,7 @@ public class ShareRecorderTests
             await fixture.ShareRepository.Received(1)
                 .TryRegisterRecoveryImportAsync(fixture.Connection,
                     fixture.Transaction, Arg.Any<string>(),
-                    "recovered-shares.txt", 1, Arg.Any<CancellationToken>());
+                    "recovered-shares.txt", 1, Arg.Any<CancellationToken>(), FixtureLedger);
 
             var status = new ProcessStatus();
             new ShareRecoveryFatalState(config, status,
@@ -3020,7 +3023,7 @@ public class ShareRecorderTests
                 fixture.Recorder.RecoverSharesAsync(source));
             await fixture.ShareRepository.DidNotReceiveWithAnyArgs()
                 .TryRegisterRecoveryImportAsync(default, default, default,
-                    default, default, default);
+                    default, default, default, FixtureLedger);
         }
         finally
         {
@@ -3050,7 +3053,7 @@ public class ShareRecorderTests
                 import.WaitAsync(TimeSpan.FromSeconds(2)));
             await fixture.ShareRepository.DidNotReceiveWithAnyArgs()
                 .TryRegisterRecoveryImportAsync(default, default, default,
-                    default, default, default);
+                    default, default, default, FixtureLedger);
         }
         finally
         {
@@ -3173,7 +3176,7 @@ public class ShareRecorderTests
             await fixture.ShareRepository.Received(1)
                 .TryRegisterRecoveryImportAsync(fixture.Connection,
                     fixture.Transaction, Arg.Any<string>(), Arg.Any<string>(), 1,
-                    Arg.Any<CancellationToken>());
+                    Arg.Any<CancellationToken>(), FixtureLedger);
         }
         finally
         {
@@ -3301,7 +3304,7 @@ public class ShareRecorderTests
             fixture.ShareRepository.HasMatchingRecoveryImportAsync(
                     fixture.Connection, Arg.Any<string>(),
                     Path.GetFileName(filename), 200,
-                    Arg.Any<CancellationToken>())
+                    Arg.Any<CancellationToken>(), FixtureLedger)
                 .Returns(false, true);
 
             archiveFilename = await fixture.Recorder.RecoverSharesAsync(filename);
@@ -3311,7 +3314,7 @@ public class ShareRecorderTests
             await fixture.ShareRepository.Received(2)
                 .HasMatchingRecoveryImportAsync(fixture.Connection,
                     Arg.Any<string>(), Path.GetFileName(filename), 200,
-                    Arg.Any<CancellationToken>());
+                    Arg.Any<CancellationToken>(), FixtureLedger);
             await fixture.ShareRepository.Received(4).BatchInsertAsync(
                 fixture.Connection, fixture.Transaction,
                 Arg.Any<IEnumerable<PersistedShare>>(),
@@ -3455,7 +3458,7 @@ public class ShareRecorderTests
         var filename = await WriteRecoveryFileAsync(new[] { RecoveryShareJson(1) });
         fixture.ShareRepository.TryRegisterRecoveryImportAsync(fixture.Connection,
                 fixture.Transaction, Arg.Any<string>(), Arg.Any<string>(), 1,
-                Arg.Any<CancellationToken>())
+                Arg.Any<CancellationToken>(), FixtureLedger)
             .Returns(true, false);
         string archiveFilename = null;
         string replayArchiveFilename = null;
@@ -3493,7 +3496,7 @@ public class ShareRecorderTests
         var registeredHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         fixture.ShareRepository.TryRegisterRecoveryImportAsync(fixture.Connection,
                 fixture.Transaction, Arg.Any<string>(), Arg.Any<string>(), 2,
-                Arg.Any<CancellationToken>())
+                Arg.Any<CancellationToken>(), FixtureLedger)
             .Returns(call => registeredHashes.Add(call.ArgAt<string>(2)));
         string archiveFilename = null;
         string replayArchiveFilename = null;
@@ -3549,7 +3552,7 @@ public class ShareRecorderTests
             .Returns(true);
         fixture.ShareRepository.TryRegisterRecoveryImportAsync(fixture.Connection,
                 fixture.Transaction, Arg.Any<string>(), Arg.Any<string>(), 1,
-                Arg.Any<CancellationToken>())
+                Arg.Any<CancellationToken>(), FixtureLedger)
             .Returns(true, false);
         string archiveFilename = null;
         string replayArchiveFilename = null;
@@ -3610,7 +3613,7 @@ public class ShareRecorderTests
                 .TryRegisterRecoveryImportAsync(Arg.Any<IDbConnection>(),
                     Arg.Any<IDbTransaction>(), Arg.Any<string>(),
                     Arg.Any<string>(), Arg.Any<int>(),
-                    Arg.Any<CancellationToken>());
+                    Arg.Any<CancellationToken>(), FixtureLedger);
         }
         finally
         {
@@ -3693,7 +3696,7 @@ public class ShareRecorderTests
                 .TryRegisterRecoveryImportAsync(Arg.Any<IDbConnection>(),
                     Arg.Any<IDbTransaction>(), Arg.Any<string>(),
                     Arg.Any<string>(), Arg.Any<int>(),
-                    Arg.Any<CancellationToken>());
+                    Arg.Any<CancellationToken>(), FixtureLedger);
             await fixture.BlockRepository.Received(1)
                 .HasMergedMiningBlockIndexesAsync(fixture.Connection,
                     Arg.Any<CancellationToken>());
@@ -8627,13 +8630,14 @@ public class ShareRecorderTests
 
         connectionFactory.OpenConnectionAsync().Returns(Task.FromResult(connection));
         connection.BeginTransaction(Arg.Any<IsolationLevel>()).Returns(transaction);
+        shareRepository.GetRecoveryLedgerAsync(connection, Arg.Any<bool>(), Arg.Any<CancellationToken>()).Returns(FixtureLedger);
         shareRepository.TryRegisterRecoveryImportAsync(connection, transaction,
                 Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(),
-                Arg.Any<CancellationToken>())
+                Arg.Any<CancellationToken>(), FixtureLedger)
             .Returns(true);
         shareRepository.HasMatchingRecoveryImportAsync(connection,
                 Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(),
-                Arg.Any<CancellationToken>())
+                Arg.Any<CancellationToken>(), FixtureLedger)
             .Returns(true);
 
         var recorder = new ShareRecorder(connectionFactory, mapper,
@@ -8662,13 +8666,14 @@ public class ShareRecorderTests
         var messageBus = Substitute.For<IMessageBus>();
         connectionFactory.OpenConnectionAsync().Returns(Task.FromResult(connection));
         connection.BeginTransaction(Arg.Any<IsolationLevel>()).Returns(transaction);
+        shareRepository.GetRecoveryLedgerAsync(connection, Arg.Any<bool>(), Arg.Any<CancellationToken>()).Returns(FixtureLedger);
         shareRepository.TryRegisterRecoveryImportAsync(connection, transaction,
                 Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(),
-                Arg.Any<CancellationToken>())
+                Arg.Any<CancellationToken>(), FixtureLedger)
             .Returns(true);
         shareRepository.HasMatchingRecoveryImportAsync(connection,
                 Arg.Any<string>(), Arg.Any<string>(), Arg.Any<int>(),
-                Arg.Any<CancellationToken>())
+                Arg.Any<CancellationToken>(), FixtureLedger)
             .Returns(true);
         var recorder = new ShareRecorder(connectionFactory,
             AutoMapperFactory.CreateMapper(), new JsonSerializerSettings(),

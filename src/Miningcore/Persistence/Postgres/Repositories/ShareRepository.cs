@@ -519,21 +519,48 @@ public class ShareRepository : IShareRepository
         AND NOT EXISTS(SELECT FROM pg_catalog.pg_class c WHERE c.oid=to_regclass('beam_proof_claims')
                        AND c.relnamespace<>s.relnamespace)";
 
+    // A logical copy preserves manifest content, but not the physical relations.
+    // Hash only non-secret identity fields; never persist a connection string.
+    private const string RecoveryIdentity = @"encode(sha256(convert_to(jsonb_build_array(
+        @endpoint::text,current_database(),(SELECT oid::text FROM pg_database WHERE datname=current_database()),
+        n.oid::text,s.oid::text,m.oid::text,to_regclass('beam_proof_claims')::oid::text)::text,'UTF8')),'hex')";
+
+    private static async Task<string> RegisteredClaimsFilter(IDbConnection con,IDbTransaction tx,CancellationToken ct)
+    {
+        if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT to_regclass('beam_proof_claims') IS NOT NULL",
+            transaction:tx,cancellationToken:ct)))
+            return " AND to_regclass('beam_proof_claims') IS NULL";
+        return @" AND EXISTS(SELECT FROM miningcore_beam_control.ledgers l
+            WHERE l.claims=to_regclass('beam_proof_claims'))";
+    }
+
+    public async Task<string> GetRecoveryLedgerAsync(IDbConnection con,bool requireBeam,CancellationToken ct)
+    {
+        var filter=await RegisteredClaimsFilter(con,null,ct);
+        return await con.QuerySingleOrDefaultAsync<string>(new CommandDefinition("SELECT "+RecoveryIdentity+ManifestLedger+filter+
+            (requireBeam ? " AND to_regclass('beam_proof_claims') IS NOT NULL" : ""),
+            new {endpoint=((NpgsqlConnection)con).DataSource},cancellationToken:ct)) ??
+            throw new InvalidDataException("Cannot prove the recovery ledger identity; preserve source and marker");
+    }
+
     public async Task<bool> TryRegisterRecoveryImportAsync(IDbConnection con,
         IDbTransaction tx, string fileHash, string filename, int recordCount,
-        CancellationToken ct)
+        CancellationToken ct, string ledger)
     {
-        var ledger=await con.QuerySingleOrDefaultAsync<(string Version,long Manifest,long Xid,string Path)>(new CommandDefinition(
+        var endpoint=((NpgsqlConnection)con).DataSource;
+        var filter=await RegisteredClaimsFilter(con,tx,ct);
+        var witness=await con.QuerySingleOrDefaultAsync<(string Version,long Manifest,long Xid,string Path)>(new CommandDefinition(
             "SELECT "+LedgerNamespaceGuard.VersionSql+@",m.oid::bigint,pg_catalog.pg_current_xact_id()::text::bigint,
-            set_config('search_path',format('%I,pg_temp',n.nspname),true)"+ManifestLedger,
-            transaction:tx,cancellationToken:ct));
-        if(ledger.Manifest==0)
+            set_config('search_path',format('%I,pg_temp',n.nspname),true)"+ManifestLedger+filter+
+            " AND "+RecoveryIdentity+"=@ledger", new {endpoint,ledger},tx,cancellationToken:ct));
+        if(witness.Manifest==0)
             throw new InvalidDataException("Recovery manifest and shares belong to different ledgers; preserve the source");
-        LedgerNamespaceGuard.Remember(tx,ledger.Version,ledger.Xid);
+        LedgerNamespaceGuard.Remember(tx,witness.Version,witness.Xid);
         await con.ExecuteAsync(new CommandDefinition("LOCK TABLE ONLY share_recovery_imports, ONLY shares IN ACCESS SHARE MODE",
             transaction:tx,cancellationToken:ct));
-        if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT EXISTS(SELECT 1"+ManifestLedger+" AND m.oid::bigint=@manifest)",
-            new {manifest=ledger.Manifest},tx,cancellationToken:ct)))
+        if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT EXISTS(SELECT 1"+ManifestLedger+filter+
+            " AND m.oid::bigint=@manifest AND "+RecoveryIdentity+"=@ledger)",
+            new {manifest=witness.Manifest,ledger,endpoint},tx,cancellationToken:ct)))
             throw new InvalidDataException("Recovery manifest identity changed; preserve the source");
         const string query = @"INSERT INTO share_recovery_imports(
                 filehash, filename, recordcount, created)
@@ -548,20 +575,22 @@ public class ShareRepository : IShareRepository
         }, tx, cancellationToken: ct)) > 0;
     }
 
-    public Task<bool> HasMatchingRecoveryImportAsync(IDbConnection con,
+    public async Task<bool> HasMatchingRecoveryImportAsync(IDbConnection con,
         string fileHash, string filename, int recordCount,
-        CancellationToken ct)
+        CancellationToken ct, string ledger)
     {
-        const string query = @"SELECT EXISTS (
+        var filter=await RegisteredClaimsFilter(con,null,ct);
+        var query = @"SELECT EXISTS (
             SELECT 1
             FROM share_recovery_imports
             WHERE filehash = @fileHash
               AND filename = @filename
-              AND recordcount = @recordCount) AND EXISTS(SELECT 1"+ManifestLedger+")";
+              AND recordcount = @recordCount) AND EXISTS(SELECT 1"+ManifestLedger+filter+
+              " AND "+RecoveryIdentity+"=@ledger)";
 
-        return con.QuerySingleAsync<bool>(new CommandDefinition(query, new
+        return await con.QuerySingleAsync<bool>(new CommandDefinition(query, new
         {
-            fileHash,
+            ledger,endpoint=((NpgsqlConnection)con).DataSource,fileHash,
             filename,
             recordCount,
         }, cancellationToken: ct));

@@ -229,7 +229,11 @@ public class BlockRepository : IBlockRepository
             AND p.polcmd IN ('r','*') AND NOT p.polpermissive))";
     internal const string BeamConflictSql = "SELECT NOT " + BeamHoldReadVisibility + @" OR EXISTS(SELECT FROM beam_receipt_windows w
         WHERE w.poolid=@poolId AND w.allocatedmarker IS NOT NULL AND NOT EXISTS(SELECT FROM blocks b
-            WHERE b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed' AND b.transactionconfirmationdata=w.allocatedmarker))
+            WHERE b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed' AND (CASE WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
+                ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END)=w.allocatedmarker))
+        OR EXISTS(SELECT FROM blocks WHERE poolid=@poolId AND status IN ('pending','quarantined')
+            AND type IS DISTINCT FROM 'beam-submission-uncertain' AND
+            (starts_with(transactionconfirmationdata,'beam-late-credit-v1:') OR starts_with(transactionconfirmationdata,'beam-ready-v1:')))
         OR EXISTS(" + OpenHolds + ") OR EXISTS(SELECT FROM beam_proof_claims c" +
         DecisionJoin + "WHERE c.poolid=@poolId AND c.outcomes=3 AND d.resolution IS NULL)";
     internal const int BeamWalletFence = 1111834959;
@@ -344,10 +348,13 @@ public class BlockRepository : IBlockRepository
     {
         await con.ExecuteAsync("INSERT INTO beam_receipt_gate(poolid) VALUES(@PoolId) ON CONFLICT DO NOTHING",new {block.PoolId},tx);
         if(await con.ExecuteAsync(@"INSERT INTO beam_receipt_windows(poolid,height,revision,allocatedmarker)
-            VALUES(@PoolId,@height,0,@TransactionConfirmationData) ON CONFLICT(poolid,height) DO UPDATE
+            SELECT @PoolId,@height,0,CASE WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
+                ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END
+            FROM blocks b WHERE b.id=@Id AND b.poolid=@PoolId AND b.blockheight=@height AND b.status='confirmed'
+            ON CONFLICT(poolid,height) DO UPDATE
             SET allocatedmarker=excluded.allocatedmarker WHERE beam_receipt_windows.allocatedmarker IS NULL",
-            new {block.PoolId,height=checked((long)block.BlockHeight),block.TransactionConfirmationData},tx)!=1)
-            throw new InvalidDataException("Deferred Beam reward was previously allocated; retain for reconciliation");
+            new {block.PoolId,height=checked((long)block.BlockHeight),block.Id},tx)!=1)
+            throw new InvalidDataException("Beam reward allocation cannot be proved unique; retain for reconciliation");
     }
 
     // Classification has replaced Hash with the canonical header. Use the

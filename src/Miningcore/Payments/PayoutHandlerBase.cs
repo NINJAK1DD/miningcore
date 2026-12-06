@@ -117,7 +117,11 @@ public abstract class PayoutHandlerBase
             .Or<TimeoutException>()
             .WaitAndRetryAsync(RetryCount, retryAttempt => TimeSpan.FromSeconds(Math.Pow(2, retryAttempt)), OnRetry);
 
-        faultPolicy = retry;
+        // Retry only debit persistence, never the wallet send. A fresh transaction
+        // must independently bind the original physical ledger and payment batch.
+        faultPolicy = retry.WrapAsync(Policy.Handle<Persistence.Postgres.Repositories.LedgerNamespaceChangedException>(
+            ex => !ex.Data.Contains(ConnectionFactoryExtensions.RollbackExceptionDataKey) &&
+                  !ex.Data.Contains(ConnectionFactoryExtensions.CleanupExceptionDataKey)).RetryAsync(1));
     }
 
     protected virtual void OnRetry(Exception ex, TimeSpan timeSpan, int retry, object context)

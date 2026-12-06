@@ -566,6 +566,8 @@ public class PayoutManager : ProcessStatusBackgroundService
                 if(applied && revision.HasValue &&
                     await blockRepo.BeamRevisionAsync(con,tx,block,true,solo) != revision.Value)
                     throw new BeamAdmissionChangedException();
+                if(applied && revision.HasValue)
+                    await blockRepo.RecordBeamAllocationAsync(con,tx,block);
                 return applied;
             }
             var persisted = await blockRepo.GetBlockByIdForUpdateAsync(con, tx, block.Id);
@@ -644,9 +646,7 @@ public class PayoutManager : ProcessStatusBackgroundService
                         block.Effort = block.MinerEffort = null;
                         if(!await Allocate())
                             throw new InvalidOperationException("Could not finalize deferred Beam credit");
-                        // The revision seal is now held. Do not lock an intake window
-                        // while the allocation scan is still running.
-                        await blockRepo.RecordBeamAllocationAsync(con,tx,block);
+                        // Allocate records the receipt after sealing the intake revision.
                         return true;
                     }
                 }

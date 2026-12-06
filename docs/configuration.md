@@ -788,6 +788,15 @@ enable it for production pools.
 
 ## Share recovery storage
 
+Recovery pins each import to its original PostgreSQL destination before inserting any shares.
+Keep the same database endpoint and physical ledger when resuming an interrupted import.
+All Miningcore tables and helper functions used by recovery (including non-Beam pools) must
+resolve in the shares schema or `pg_catalog`; a custom secondary search-path schema is not used.
+A copied manifest is not proof of import. If the destination changed or an older unfinished
+marker has no ledger identity, keep the source, state directory and archive together.
+Finish outstanding imports on the verified original database with the original version before
+upgrading. Do not remove the marker to force replay; reconcile from an intact backup if needed.
+
 `shareRecoveryFile` is the write-through emergency journal used after PostgreSQL share persistence
 exhausts its retries. Configure an absolute path so service working-directory changes cannot make
 the journal difficult to locate. Miningcore logs the resolved path when the Share Recorder starts.

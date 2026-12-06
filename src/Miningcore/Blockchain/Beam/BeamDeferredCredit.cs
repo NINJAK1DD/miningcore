@@ -70,7 +70,9 @@ internal static class BeamDeferredCredit
     internal static Persistence.Model.Share Restore(Block row)
     {
         var marker = PendingMarker(row.TransactionConfirmationData);
-        if(row.Type != BeamConstants.UncertainBlockType || !IsPending(marker)) return null;
+        if(!IsPending(marker)) return null;
+        if(row.Type != BeamConstants.UncertainBlockType)
+            throw new InvalidDataException("Deferred Beam receipt has incompatible block type");
         if(!double.TryParse(marker.AsSpan(Prefix.Length), NumberStyles.Float,
                CultureInfo.InvariantCulture, out var weight) || !BeamUtils.IsInRange(weight) ||
            !BeamUtils.IsInRange(row.NetworkDifficulty) || weight > row.NetworkDifficulty ||

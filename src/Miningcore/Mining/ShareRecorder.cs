@@ -2046,6 +2046,13 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                     ShareRecoveryFatalState.ResolveStateDirectory(clusterConfig));
 
             var existingMarker = importState.TryRead();
+            string importLedger = null;
+            if(existingMarker != null)
+            {
+                importLedger = await cf.Run(con => shareRepo.GetRecoveryLedgerAsync(con,false,CancellationToken.None));
+                if(existingMarker.Ledger != importLedger)
+                    throw new InvalidDataException("Recovery marker does not identify this ledger; preserve the journal and marker and verify the original destination");
+            }
             if(existingMarker != null && existingMarker.Phase !=
                ShareRecoveryImportState.ImportPhase.Pending)
             {
@@ -2071,7 +2078,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                     await shareRepo.HasMatchingRecoveryImportAsync(
                         manifestConnection, existingMarker.FileHash,
                         Path.GetFileName(filename), existingMarker.RecordCount,
-                        CancellationToken.None);
+                        CancellationToken.None, importLedger);
             }
 
             List<(string PoolId, Block Block)> insertedBlocks = new();
@@ -2137,7 +2144,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                     marker = importState.Begin(fileHash, validatedCount,
                         reservedArchiveFilename, configuredTail?.Sequence,
                         configuredTail?.FrameDigest,
-                        configuredSource && configuredTail?.IsChainedFormat == true);
+                        configuredSource && configuredTail?.IsChainedFormat == true, importLedger);
                     marker = importState.MarkCommitted(marker);
                 }
                 else
@@ -2173,13 +2180,17 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                         operationOwnership.EnsureJournalPathIsExclusive();
                     }
 
+                    var destination = await cf.Run(con => shareRepo.GetRecoveryLedgerAsync(con,recoveryFences.Count != 0,CancellationToken.None));
+                    if(existingMarker != null && destination != importLedger)
+                        throw new InvalidDataException("Recovery destination changed; preserve source and marker");
+                    importLedger = destination;
                     // Publish an independent pending marker before the database transaction.
                     // A crash after commit can then be identified through its manifest without
                     // allowing normal mining to append to the already-imported source.
                     marker = importState.Begin(fileHash, validatedCount,
                         reservedArchiveFilename, configuredTail?.Sequence,
                         configuredTail?.FrameDigest,
-                        configuredSource && configuredTail?.IsChainedFormat == true);
+                        configuredSource && configuredTail?.IsChainedFormat == true, importLedger);
                 }
 
                 reader.DiscardBufferedData();
@@ -2195,7 +2206,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                     {
                         var registered = await shareRepo.TryRegisterRecoveryImportAsync(con,
                             tx, fileHash, Path.GetFileName(filename), validatedCount,
-                            CancellationToken.None);
+                            CancellationToken.None, marker.Ledger);
 
                         // Pool templates are optional for importing ordinary statistics.
                         // Match reservations by the exact input digest, not by runtime coin metadata.
@@ -2246,7 +2257,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                                     if(reservations.Count != 0 && !manifestVerified)
                                     {
                                         manifestVerified = await shareRepo.HasMatchingRecoveryImportAsync(con,fileHash,
-                                            Path.GetFileName(filename),validatedCount,CancellationToken.None);
+                                            Path.GetFileName(filename),validatedCount,CancellationToken.None,marker.Ledger);
                                         if(!manifestVerified)
                                             throw new InvalidDataException("Beam recovery manifest differs from the original source; keep the inbox hold and reconcile");
                                     }
@@ -2500,7 +2511,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
         {
             var manifestExists = await shareRepo.HasMatchingRecoveryImportAsync(
                 manifestConnection, marker.FileHash, Path.GetFileName(filename),
-                marker.RecordCount, CancellationToken.None);
+                marker.RecordCount, CancellationToken.None, marker.Ledger);
             if(!manifestExists)
                 throw new InvalidDataException(
                     $"PostgreSQL cannot prove the committed recovery import for {filename} " +

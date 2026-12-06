@@ -35,6 +35,10 @@ internal static class LedgerNamespaceGuard
         if(witnesses.TryGetValue(tx,out var witness) && !await con.ExecuteScalarAsync<bool>(new CommandDefinition(
             "SELECT EXISTS(SELECT FROM pg_catalog.pg_namespace n WHERE n.oid=split_part(@version,':',1)::oid AND "+
             VersionSql+"=@version)",new {version=witness.Version},tx,cancellationToken:ct)))
-            throw new InvalidDataException("Ledger namespace changed before commit; transaction rolled back");
+            throw new LedgerNamespaceChangedException();
     }
 }
+
+// This can only originate before CommitAsync, never from an unknown commit outcome.
+internal sealed class LedgerNamespaceChangedException() :
+    Exception("Ledger namespace changed before commit; transaction rolled back");
