@@ -13,6 +13,7 @@ using Miningcore.Crypto.Hashing.Equihash;
 using Miningcore.Extensions;
 using Miningcore.JsonRpc;
 using Miningcore.Messaging;
+using Miningcore.Mining;
 using Miningcore.Notifications.Messages;
 using Miningcore.Rpc;
 using Miningcore.Stratum;
@@ -42,6 +43,7 @@ public class EquihashJobManager : BitcoinJobManagerBase<EquihashJob>
     protected override void PostChainIdentifyConfigure()
     {
         ChainConfig = coin.GetNetwork(network.ChainName);
+        UInt256ShareTarget.ValidatePorts(poolConfig, UInt256ShareTarget.MaximumDifficulty(ChainConfig.Diff1BValue));
         solver = EquihashSolverFactory.GetSolver(ctx, ChainConfig.Solver);
 
         base.PostChainIdentifyConfigure();
@@ -226,8 +228,8 @@ public class EquihashJobManager : BitcoinJobManagerBase<EquihashJob>
 
         var context = worker.ContextAs<EquihashWorkerContext>();
 
-        // assign unique ExtraNonce1 to worker (miner)
-        context.ExtraNonce1 = extraNonceProvider.Next();
+        // A repeated subscription must still describe the nonce used by outstanding jobs.
+        context.ExtraNonce1 ??= extraNonceProvider.Next();
 
         // setup response data
         var responseData = new object[]

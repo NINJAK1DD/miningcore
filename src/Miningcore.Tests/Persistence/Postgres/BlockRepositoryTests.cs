@@ -252,7 +252,7 @@ public class BlockRepositoryTests
                 break;
         }
 
-        Assert.Contains("type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain')",
+        Assert.Contains("type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain', 'beam-submission-uncertain')",
             connection.CommandText, StringComparison.OrdinalIgnoreCase);
     }
 

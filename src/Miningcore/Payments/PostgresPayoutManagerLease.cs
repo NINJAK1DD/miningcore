@@ -3,6 +3,7 @@ using System.Data;
 using Dapper;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Postgres;
+using Miningcore.Persistence.Postgres.Repositories;
 using NLog;
 using Npgsql;
 
@@ -52,11 +53,29 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
             ct.ThrowIfCancellationRequested();
             BeginFinancialOperation();
             var token = Guid.NewGuid();
+            var admissionSent = false;
             try
             {
+                // The lock, fresh READ COMMITTED snapshot and durable batch admission
+                // share one transaction. Never hold an intake lock across a wallet RPC.
+                using var tx = batch.CheckBeamOutcomes ? connection.BeginTransaction(IsolationLevel.ReadCommitted) : null;
+                if(tx != null && (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
+                    "SELECT pg_try_advisory_xact_lock_shared(@ns,hashtext(@PoolId))",new { ns=BlockRepository.BeamWalletFence,batch.PoolId },tx,cancellationToken:ct)) ||
+                    await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.BeamConflictSql+
+                        " OR CAST(@ledger AS text) IS NULL OR CAST(@ledger AS text) IS DISTINCT FROM "+BalanceRepository.BeamBalanceLedger,
+                        new { batch.PoolId,ledger=batch.BeamBalanceLedger },tx,cancellationToken:ct))))
+                {
+                    tx.Rollback();
+                    CompleteFinancialOperation();
+                    logger.Warn("Beam wallet batch not admitted: a Beam outcome conflict is being recorded or requires reconciliation");
+                    return false;
+                }
+                ct.ThrowIfCancellationRequested();
+                admissionSent = true;
                 var admitted = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
                     "SELECT miningcore_payout_control.begin_batch(@token, @ownerId, @generation, @PoolId, @Digest)",
-                    new { token, ownerId, generation, batch.PoolId, batch.Digest }, commandTimeout: 5, cancellationToken: ct));
+                    new { token, ownerId, generation, batch.PoolId, batch.Digest }, tx, commandTimeout: 5, cancellationToken: ct));
+                tx?.Commit();
                 if(!admitted)
                 {
                     CompleteFinancialOperation();
@@ -83,6 +102,13 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                     return false;
                 }
                 throw new InvalidOperationException("Wallet payout admission was rejected by PostgreSQL; no wallet request was started", ex);
+            }
+            catch(Exception) when(!admissionSent && connection.State == ConnectionState.Open)
+            {
+                // Transaction disposal rolled back the read-only preflight on
+                // the existing guard session. No durable admission was sent.
+                CompleteFinancialOperation();
+                throw;
             }
             catch(Exception ex)
             {

@@ -13,4 +13,5 @@ public interface IBalanceRepository
     Task<BalanceChange[]> GetBalanceChangesByTagAsync(IDbConnection con, IDbTransaction tx, string poolId, string tag);
 
     Task<Balance[]> GetPoolBalancesOverThresholdAsync(IDbConnection con, string poolId, decimal minimum);
+    Task<(string Ledger,Balance[] Balances)> GetBeamBalancesOverThresholdAsync(IDbConnection con, string poolId, decimal minimum);
 }

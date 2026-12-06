@@ -179,6 +179,9 @@ public class Program : ProcessStatusBackgroundService
             AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException;
             var app = ParseCommandLine(args);
 
+            if(reconcileLostBeamRepliesOption.HasValue() && !shareRecoveryOption.HasValue())
+                throw new PoolStartupException("--reconcile-lost-beam-replies requires -rs and an offline, reconciled recovery source.");
+
             if(recoverPayoutOwnershipOption.HasValue() &&
                (shareRecoveryOption.HasValue() || verifyShareRecoveryStateOption.HasValue() ||
                 acknowledgeShareRecoveryStateOption.HasValue() || versionOption.HasValue() ||
@@ -552,6 +555,7 @@ public class Program : ProcessStatusBackgroundService
     private static CommandOption versionOption;
     private static CommandOption configFileOption;
     private static CommandOption shareRecoveryOption;
+    private static CommandOption reconcileLostBeamRepliesOption;
     private static CommandOption verifyShareRecoveryStateOption;
     private static CommandOption acknowledgeShareRecoveryStateOption;
     private static CommandOption recoverPayoutOwnershipOption;
@@ -658,6 +662,36 @@ public class Program : ProcessStatusBackgroundService
                 requireAssignedTemplates: true);
             ValidateBitcoinDirectSoloDeployment(clusterConfig,
                 requireAssignedTemplates: true);
+            // A mixed relay's local destinations depend on the resolved coin
+            // families. Still validate before reserving any listener.
+            if(clusterConfig.ShareRelay?.PersistBeamCandidates == true)
+                await EnsureSharePartitionsAsync(false, clusterConfig, container.Resolve<IConnectionFactory>(),
+                    container.Resolve<IShareRepository>(), ct);
+            if(enabledPools.Any(p => p.Template is BeamCoinTemplate))
+            {
+                if(clusterConfig.Persistence?.Postgres == null ||
+                   clusterConfig.ShareRelay is { PersistBeamCandidates: false })
+                    throw new PoolStartupException("Beam submission requires PostgreSQL on the payout database; on a relay sender set shareRelay.persistBeamCandidates=true");
+                var cf = container.Resolve<IConnectionFactory>();
+                if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
+                    to_regclass('beam_receipt_gate') IS NOT NULL AND to_regclass('beam_journal_receipts') IS NOT NULL
+                    AND to_regclass('beam_receipt_windows') IS NOT NULL
+                    AND to_regclass('beam_proof_claims') IS NOT NULL
+                    AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('beam_proof_claims')
+                        AND attname IN ('blockid','withheldweight','ordinaryposted') AND NOT attisdropped)=3
+                    AND to_regclass('miningcore_beam_control.decisions') IS NOT NULL
+                    AND to_regclass('miningcore_beam_control.holds') IS NOT NULL
+                    AND to_regclass('miningcore_beam_control.ledgers') IS NOT NULL
+                    AND to_regprocedure('" + BlockRepository.BeamValidator + @"') IS NOT NULL
+                    AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_journal_receipts') AND attname='outcomepending' AND NOT attisdropped)
+                    AND EXISTS(SELECT FROM pg_attribute WHERE attrelid='shares'::regclass AND attname='beamproof' AND NOT attisdropped)")))
+                    throw new PoolStartupException("Apply add_beam_receipts.sql to the Beam pool database before startup");
+                await EnsureBeamControlPrivilegesAsync(cf);
+                var blocks = container.Resolve<IBlockRepository>();
+                foreach(var beam in enabledPools.Where(p => p.Template is BeamCoinTemplate))
+                    if(await cf.Run(c => blocks.HasAmbiguousLegacyBeamWeightAsync(c,beam.Id)))
+                        throw new PoolStartupException("Legacy Beam candidate overlaps untagged share credit. Keep all Beam writers stopped and follow the Beam receipt storage reconciliation procedure in docs/database.md",beam.Id);
+            }
             // Freeze all proxy trust before any pool can accept or automatically ban.
             _ = StratumClusterProxyPolicy.For(clusterConfig);
             var listenerCoordinator = new StratumListenerReservationCoordinator(
@@ -787,7 +821,7 @@ public class Program : ProcessStatusBackgroundService
         {
             // PPS acceptance must not depend on best-effort PUB/SUB delivery. The
             // sender commits the same immutable receipts used by the receiver.
-            if(RequiresLocalPpsRecorder(config))
+            if(RequiresLocalPpsRecorder(config) || config.ShareRelay.PersistBeamCandidates)
                 ConfigureShareRecorderHostedService(services);
             services.AddHostedService(sp => sp.GetRequiredService<ShareRelay>());
             services.TryAddSingleton<IShareRelayQueueMetricsProvider>(sp => sp.GetRequiredService<ShareRelay>());
@@ -1270,7 +1304,7 @@ public class Program : ProcessStatusBackgroundService
     private Task RecoverSharesAsync(string recoveryFilename)
     {
         var shareRecorder = container.Resolve<ShareRecorder>();
-        return shareRecorder.RecoverSharesAsync(recoveryFilename);
+        return shareRecorder.RecoverSharesAsync(recoveryFilename,reconcileLostBeamRepliesOption.HasValue());
     }
 
     private static void LogRuntimeInfo()
@@ -1595,6 +1629,7 @@ public class Program : ProcessStatusBackgroundService
         // Handled early in Main; registered here for help text and parse acceptance.
         app.Option("-dc|--dumpconfig", "Dump a safe, lossy diagnostic projection of -c <configfile>; omits credential values, paths and extension data (not a configuration export)", CommandOptionType.NoValue);
         shareRecoveryOption = app.Option("-rs", "Import lost shares using existing recovery file", CommandOptionType.SingleValue);
+        reconcileLostBeamRepliesOption = app.Option("--reconcile-lost-beam-replies", "With -rs only: release matching Beam outcome holds after offline reconciliation of all origin journals", CommandOptionType.NoValue);
         verifyShareRecoveryStateOption = app.Option("--verify-share-recovery-state",
             "Read-only verification of fatal share-recovery incidents and exact-share sidecars",
             CommandOptionType.NoValue);
@@ -2287,9 +2322,10 @@ public class Program : ProcessStatusBackgroundService
 
         await ConfigurePostgresCompatibilityOptions(services);
 
-        await EnsureSharePartitionsAsync(isShareRecoveryMode, clusterConfig,
-            services.GetService<IConnectionFactory>(),
-            services.GetService<IShareRepository>(), CancellationToken.None);
+        if(isShareRecoveryMode || clusterConfig.ShareRelay?.PersistBeamCandidates != true)
+            await EnsureSharePartitionsAsync(isShareRecoveryMode, clusterConfig,
+                services.GetService<IConnectionFactory>(),
+                services.GetService<IShareRepository>(), CancellationToken.None);
 
         await EnsureShareRecoverySchemaAsync(isShareRecoveryMode, clusterConfig,
             services.GetService<IConnectionFactory>(),
@@ -2407,8 +2443,24 @@ public class Program : ProcessStatusBackgroundService
         ClusterConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
-        return recoveryMode || config.ShareRelay == null ||
+        return recoveryMode || config.ShareRelay == null || config.ShareRelay.PersistBeamCandidates ||
             RequiresSynchronousBlockCandidatePersistence(config);
+    }
+
+    internal static async Task EnsureBeamControlPrivilegesAsync(IConnectionFactory cf)
+    {
+        if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
+            row_security_active('miningcore_beam_control.holds') AND " + BlockRepository.BeamHoldReadVisibility + @"
+            AND has_function_privilege(current_user,'" + BlockRepository.BeamValidator + @"','EXECUTE')
+            AND has_table_privilege(current_user,'miningcore_beam_control.decisions','SELECT')
+            AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.decisions','INSERT,UPDATE,REFERENCES')
+            AND NOT has_table_privilege(current_user,'miningcore_beam_control.decisions','DELETE,TRUNCATE,TRIGGER')
+            AND has_table_privilege(current_user,'miningcore_beam_control.holds','SELECT')
+            AND has_table_privilege(current_user,'miningcore_beam_control.holds','INSERT')
+            AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.holds','UPDATE,REFERENCES')
+            AND NOT has_table_privilege(current_user,'miningcore_beam_control.holds','DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_schema_privilege(current_user,'miningcore_beam_control','CREATE')")))
+            throw new PoolStartupException("Unsafe or missing Beam control privileges: verify unfiltered ledger reads, validator EXECUTE, read-only decisions and append-only holds (docs/database.md)");
     }
 
     internal static async Task EnsureSharePartitionsAsync(bool recoveryMode,
@@ -2417,7 +2469,7 @@ public class Program : ProcessStatusBackgroundService
     {
         // Statistical relay senders may have PostgreSQL solely for payouts. PPS
         // senders also record their financial envelopes before acknowledging them.
-        var writesSharesLocally = recoveryMode || config?.ShareRelay == null ||
+        var writesSharesLocally = recoveryMode || config?.ShareRelay == null || config.ShareRelay.PersistBeamCandidates ||
             RequiresLocalPpsRecorder(config);
 
         if(config?.Persistence?.Postgres == null || !writesSharesLocally)
@@ -2431,6 +2483,25 @@ public class Program : ProcessStatusBackgroundService
             .Where(x => recoveryMode || x.Enabled)
             .Select(x => x.Id)
             .ToArray() ?? Array.Empty<string>();
+        if(!recoveryMode && config.ShareRelay != null)
+        {
+            var enabled = config.Pools.Where(x => x.Enabled).ToArray();
+            var local = enabled.Where(x => ShareAccounting.UsesPps(x) ||
+                    config.ShareRelay.PersistBeamCandidates && x.Template is BeamCoinTemplate)
+                .Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
+            foreach(var parent in enabled)
+            {
+                var pair = MergedMiningConfigLoader.GetNormalizedConfig(parent);
+                if(pair?.Enabled == true && enabled.FirstOrDefault(x => x.Id == pair.AuxPoolId) is {} aux &&
+                    (ShareAccounting.UsesPps(parent) || ShareAccounting.UsesPps(aux)))
+                {
+                    local.Add(parent.Id);
+                    local.Add(aux.Id);
+                }
+            }
+            poolIds = poolIds.Where(local.Contains).ToArray();
+            if(poolIds.Length == 0) return;
+        }
 
         var missing = await cf.Run(con =>
             shareRepo.GetMissingSharePartitionsAsync(con, poolIds, ct)) ??

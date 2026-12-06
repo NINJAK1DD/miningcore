@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -125,7 +126,7 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
         PoolConfig config, BitcoinJobManager manager, IMessageBus bus,
         BitcoinBlake2bWireSession sharedPool = null, TimeProvider budgetTimeProvider = null, bool canonical = false,
         double difficulty = 1e-9, bool merged = false, VarDiffConfig varDiff = null,
-        TimeProvider varDiffTimeProvider = null)
+        TimeProvider varDiffTimeProvider = null, ClusterConfig cluster = null)
     {
         var streams = container.Resolve<RecyclableMemoryStreamManager>();
         scope = ((ILifetimeScope) container).BeginLifetimeScope(builder =>
@@ -140,7 +141,7 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
         {
             try
             {
-                pool.Configure(config, new ClusterConfig());
+                pool.Configure(config, cluster ?? new ClusterConfig());
             }
             catch
             {
@@ -212,6 +213,149 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
         writer.WriteLineAsync(JsonConvert.SerializeObject(new { id = ++requestId, method, @params = parameters }));
 
     internal Task AnnounceJobAsync(object jobParams) => pool.Announce(jobParams);
+
+    internal async Task<BitcoinJob> CheckNicehashPasswordHandshakeAsync(bool authorizeFirst, int provider,
+        string miner, bool direct = false, bool hintInitiallyApplicable = true)
+    {
+        const int password = 4;
+        var worker = Connection.ContextAs<BitcoinWorkerContext>();
+        var lookups = 0;
+        NicehashLookup = lookup =>
+        {
+            Assert.True(lookup.IsNicehash);
+            lookups++;
+            return Task.FromResult<double?>(provider);
+        };
+        async Task Authorize()
+        {
+            await SendRequestAsync("mining.authorize", miner, "d=4");
+            Assert.True((await ReadAsync())["result"].Value<bool>());
+        }
+        async Task ReadDifficulty(int expected)
+        {
+            var frame = await ReadAsync();
+            Assert.Equal("mining.set_difficulty", frame["method"].Value<string>());
+            Assert.Equal((double) expected, frame["params"][0].Value<double>());
+        }
+        async Task<BitcoinJob> ReadJob()
+        {
+            var notify = await ReadAsync();
+            Assert.Equal("mining.notify", notify["method"].Value<string>());
+            var args = (JArray) notify["params"];
+            var job = worker.GetJob(args[0].Value<string>());
+            Assert.NotNull(job);
+            Assert.True(JToken.DeepEquals(args, JArray.FromObject(job.GetJobParams(args[8].Value<bool>()))));
+            return job;
+        }
+
+        if(authorizeFirst)
+        {
+            await Authorize();
+            if(hintInitiallyApplicable)
+                await ReadDifficulty(password);
+            Assert.Empty(worker.validJobs);
+        }
+        await SendRequestAsync("mining.subscribe", "NiceHash/1.0");
+        Assert.IsType<JArray>((await ReadAsync())["result"]);
+        var final = Math.Max(password, provider);
+        await ReadDifficulty(authorizeFirst ? final : provider);
+        var issued = authorizeFirst || !direct ? await ReadJob() : null;
+        if(!authorizeFirst)
+        {
+            await Authorize();
+            if(password > provider)
+                await ReadDifficulty(password);
+            if(direct || password > provider)
+                issued = await ReadJob();
+        }
+
+        // FIFO fence: the final notify must not be followed by extra work.
+        await SendRequestAsync("mining.extranonce.subscribe");
+        Assert.True((await ReadAsync())["result"].Value<bool>());
+        Assert.Equal(1, lookups);
+        Assert.True(worker.IsSubscribed && worker.IsAuthorized);
+        Assert.Null(worker.VarDiff);
+        Assert.Equal((double) final, worker.Difficulty);
+        Assert.Equal((double) final, worker.AnnouncedDifficulty.Value);
+        Assert.Same(issued, worker.LastAssignedJob);
+        Assert.Equal(!authorizeFirst && !direct && password > provider ? 2 : 1, JobsCreated);
+        return issued;
+    }
+
+    // Queue an actual fanout for the old event. Its per-worker source cannot
+    // be selected until the new manager template is installed and the gate opens.
+    internal async Task<BitcoinJob> CheckQueuedCleanFlagAsync(object oldNotice, Func<BitcoinJob> advance, bool clean)
+    {
+        var worker = Connection.ContextAs<BitcoinWorkerContext>();
+        var timeout = TimeSpan.FromSeconds(10);
+        Assert.True(await worker.AssignmentGate.WaitAsync(timeout));
+        Task broadcast;
+        BitcoinJob source;
+        try
+        {
+            broadcast = AnnounceJobAsync(oldNotice);
+            Assert.False(broadcast.IsCompleted);
+            source = advance();
+        }
+        finally { worker.AssignmentGate.Release(); }
+        await broadcast.WaitAsync(timeout);
+        var frame = await ReadAsync();
+        Assert.Equal("mining.notify", frame["method"].Value<string>());
+        var args = (JArray) frame["params"];
+        var issued = worker.GetJob(args[0].Value<string>());
+        Assert.NotNull(issued);
+        Assert.Same(source.BlockTemplate, issued.BlockTemplate);
+        if(source is MergedMiningBitcoinJob merged)
+            Assert.Same(merged.AuxiliaryBlockTemplate, Assert.IsType<MergedMiningBitcoinJob>(issued).AuxiliaryBlockTemplate);
+        Assert.True(JToken.DeepEquals(args, JArray.FromObject(issued.GetJobParams(clean))));
+        return source;
+    }
+
+    // Stop the real subscribe handler after its difficulty decision but before it
+    // builds the job. The manager advances and completes fanout while auth is absent.
+    internal async Task SubscribeAcrossSkippedFanoutAsync(Func<BitcoinJob> installNext)
+    {
+        var worker = Connection.ContextAs<BitcoinWorkerContext>();
+        var timeout = TimeSpan.FromSeconds(10);
+        var decided = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        worker.AfterApplyPendingDifficulty = () =>
+        {
+            decided.TrySetResult();
+            resume.Task.WaitAsync(timeout).GetAwaiter().GetResult();
+        };
+        try
+        {
+            await SendRequestAsync("mining.subscribe", "snapshot-worker");
+            await decided.Task.WaitAsync(timeout);
+            // The ACK has been queued. Do not require the independent socket writer
+            // to flush it while the synchronous request hook is deliberately parked.
+            Assert.Equal(1, Connection.ResponseSequence);
+            Assert.False(worker.IsAuthorized);
+            Assert.True(worker.IsSubscribed);
+            await AnnounceJobAsync(installNext().GetJobParams(true)).WaitAsync(timeout);
+            Assert.Empty(worker.validJobs);
+        }
+        finally
+        {
+            worker.AfterApplyPendingDifficulty = null;
+            resume.TrySetResult();
+        }
+        var ack = await ReadAsync();
+        Assert.Equal(requestId, ack["id"].Value<int>());
+        Assert.NotNull(ack["result"]);
+    }
+
+    internal Task RunIdleSweepAsync() => ((PoolBase) pool).RunIdleVarDiffPassAsync(stop.Token);
+    internal async Task AuthorizeAsync(string miner = "test.worker")
+    {
+        await SendRequestAsync("mining.authorize", miner, "x");
+        Assert.True((await ReadAsync())["result"].Value<bool>());
+        // The success reply precedes the post-reply gate. This helper is for
+        // callers expecting no new assignment and a fully authorized session.
+        await SendRequestAsync("mining.extranonce.subscribe");
+        Assert.True((await ReadAsync())["result"].Value<bool>());
+    }
     internal object CreateJob() => pool.CreateJob(Connection);
     internal Task UpdateVarDiffAsync(double difficulty) => pool.UpdateVarDiff(Connection, difficulty);
     internal Task RetargetVarDiffAsync(bool idle, CancellationToken ct = default) => pool.RetargetVarDiff(Connection, idle, ct);
@@ -317,10 +461,10 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
         public Task Reject(StratumConnection connection, StratumException error, CancellationToken ct) =>
             OnRequestErrorAsync(connection, new JsonRpcRequest { Id = 1 }, error, false, ct);
         public void SetLogger(NLog.ILogger value) => logger = value;
-        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob, BitcoinJob source)
         {
             BeforeCreateJob?.Invoke();
-            var result = base.CreateWorkerJob(connection, cleanJob);
+            var result = base.CreateWorkerJob(connection, cleanJob, source);
             Interlocked.Increment(ref jobsCreated);
             return result;
         }
@@ -381,10 +525,10 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
 
         public int JobsCreated { get; private set; }
         public void SetLogger(NLog.ILogger value) => logger = value;
-        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob, BitcoinJob source)
         {
             BeforeCreateJob?.Invoke();
-            var result = base.CreateWorkerJob(connection, cleanJob);
+            var result = base.CreateWorkerJob(connection, cleanJob, source);
             JobsCreated++;
             return result;
         }
@@ -413,11 +557,11 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
                 await AfterConfigure();
         }
         protected override async Task ApplyStaticDifficultyAsync(StratumConnection connection, double? difficulty,
-            CancellationToken ct)
+            CancellationToken ct, bool deferJob)
         {
             if(BeforeStaticDifficulty != null)
                 await BeforeStaticDifficulty();
-            await base.ApplyStaticDifficultyAsync(connection, difficulty, ct);
+            await base.ApplyStaticDifficultyAsync(connection, difficulty, ct, deferJob);
         }
         public Task UpdateVarDiff(StratumConnection connection, double difficulty) =>
             OnVarDiffUpdateAsync(connection, difficulty, CancellationToken.None);
@@ -444,6 +588,8 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
     // dispatcher and actual worker context, without starting auxiliary daemons.
     internal sealed class MergedPool : MergedMiningBitcoinPool, IWirePool
     {
+        internal MergedMiningBitcoinWorkerContext OnlyWorker =>
+            connections.Values.Single().ContextAs<MergedMiningBitcoinWorkerContext>();
         internal Func<WorkerContextBase, Task<double?>> NicehashLookup;
         protected override Task<double?> GetNicehashStaticMinDiff(WorkerContextBase context,
             string coinName, string algorithm, CancellationToken ct) =>
@@ -457,9 +603,9 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
                         new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions()))) { }
 
         public int JobsCreated { get; private set; }
-        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+        protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob, BitcoinJob source)
         {
-            var result = base.CreateWorkerJob(connection, cleanJob);
+            var result = base.CreateWorkerJob(connection, cleanJob, source);
             JobsCreated++;
             return result;
         }

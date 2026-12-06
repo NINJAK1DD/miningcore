@@ -235,7 +235,7 @@ for ubuntu_version in "${MININGCORE_LINUX_RELEASE_TARGETS[@]}"; do
       exit 1
     fi
   done
-  for operator in resolve_blake2b_allocation_hold.sql check-public-schema-create.sql check-financial-login.sql; do
+  for operator in resolve_blake2b_allocation_hold.sql resolve-beam-outcome.sql archive-beam-legacy-decision.sql bind-beam-legacy-claim.sql report-beam-holds.sql check-public-schema-create.sql check-financial-login.sql; do
     tar -xOf "$output_dir/$archive" "$package_root/scripts/ops/$operator" |
       cmp - "$repository_root/scripts/ops/$operator"
     if tar -tzf "$output_dir/$archive" | grep -Fx "$package_root/migrations/$operator" >/dev/null; then
@@ -245,6 +245,10 @@ for ubuntu_version in "${MININGCORE_LINUX_RELEASE_TARGETS[@]}"; do
   done
   tar -xOf "$output_dir/$archive" "$package_root/docs/bitcoin-blake2b.md" |
     grep -F '../scripts/ops/resolve_blake2b_allocation_hold.sql' >/dev/null
+  for operator in resolve-beam-outcome.sql archive-beam-legacy-decision.sql bind-beam-legacy-claim.sql report-beam-holds.sql; do
+    tar -xOf "$output_dir/$archive" "$package_root/docs/database.md" |
+      grep -F "../scripts/ops/$operator" >/dev/null
+  done
   tar -xOf "$output_dir/$archive" "$package_root/docs/operator-schema-privileges.md" |
     grep -F '../scripts/ops/check-public-schema-create.sql' >/dev/null
 

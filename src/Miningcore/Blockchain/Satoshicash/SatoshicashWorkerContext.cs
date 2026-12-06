@@ -22,6 +22,9 @@ public class SatoshicashWorkerContext : WorkerContextBase
     /// </summary>
     public string ExtraNonce1 { get; set; }
 
+    // Source of the last queued mining.notify, owned by the assignment gate.
+    internal SatoshicashJob LastPublishedTemplate { get; set; }
+
     /// <summary>
     /// Current N job(s) assigned to this worker
     /// </summary>

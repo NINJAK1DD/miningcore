@@ -171,9 +171,7 @@ public class XelisJobManager : JobManagerBase<XelisJob>
                 throw new FormatException("Miner work has an invalid length");
             var newHash = workBytes.AsSpan().Slice(XelisConstants.BlockTemplateOffsetBlockHeaderWork,
                 XelisConstants.BlockTemplateOffsetTimestamp - XelisConstants.BlockTemplateOffsetBlockHeaderWork).ToHexString();
-            var isNew = job == null ||
-                newHash != job.PrevHash || blockTemplate.Difficulty != job.ExactDifficulty ||
-                blockTemplate.Algorithm != job.Algorithm;
+            var isNew = job == null || !job.MatchesWork(newHash, blockTemplate.Difficulty, blockTemplate.Algorithm);
 
             if(isNew)
             {

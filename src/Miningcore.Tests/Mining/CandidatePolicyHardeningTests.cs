@@ -22,6 +22,28 @@ public class CandidatePolicyHardeningTests
     }
 
     [Fact]
+    public void RepeatedSubscriptionReconcilesOnlyTheActiveIdentityAndDeviceFloor()
+    {
+        var worker = new WorkerContextBase();
+        worker.Init(32, new VarDiffConfig { MinDiff = 32 }, new MockMasterClock());
+        worker.AuthorizeIdentity("miner", "first");
+        worker.CompleteSubscriptionDifficulty(96);
+        worker.IsSubscribed = true;
+        Assert.False(worker.TryApplyPasswordDifficulty(64));
+        Assert.Equal(96d, worker.Difficulty);
+        worker.CompleteSubscriptionDifficulty(16);
+        Assert.Equal(64d, worker.Difficulty);
+        worker.AuthorizeIdentity("miner", "second");
+        worker.CompleteSubscriptionDifficulty(16);
+        Assert.Equal(16d, worker.Difficulty);
+        Assert.True(worker.TryApplyPasswordDifficulty(64));
+        worker.SetDifficulty(48, DifficultyOrigin.Device);
+        Assert.False(worker.TryApplyPasswordDifficulty(24));
+        worker.CompleteSubscriptionDifficulty(8);
+        Assert.Equal(48d, worker.Difficulty);
+    }
+
+    [Fact]
     public void IssuedPolicyIsCachedAndSharedWithoutReevaluatingMutableTemplate()
     {
         var source = new Policy();

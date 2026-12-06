@@ -1019,6 +1019,9 @@
         "connect": {
           "type": "boolean"
         },
+        "persistBeamCandidates": {
+          "type": "boolean"
+        },
         "publishUrl": {
           "type": [
             "string",

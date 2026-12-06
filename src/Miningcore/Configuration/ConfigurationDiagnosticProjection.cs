@@ -181,6 +181,8 @@ internal static class ConfigurationDiagnosticProjection
     private static readonly IReadOnlyDictionary<Type, PropertyInfo[]> ExcludedMembers =
         new Dictionary<Type, PropertyInfo[]>
         {
+            // This identifies a relay with a financial writer database.
+            [typeof(ShareRelayConfig)] = Fields<ShareRelayConfig>(nameof(ShareRelayConfig.PersistBeamCandidates)),
             [typeof(PoolConfig)] = Fields<PoolConfig>(nameof(PoolConfig.Extra), nameof(PoolConfig.Template)),
             [typeof(DaemonEndpointConfig)] = Fields<DaemonEndpointConfig>(nameof(DaemonEndpointConfig.Extra)),
             [typeof(PoolPaymentProcessingConfig)] = Fields<PoolPaymentProcessingConfig>(

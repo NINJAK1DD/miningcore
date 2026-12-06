@@ -299,7 +299,7 @@ public class ShareReceiver : BackgroundService
         }
     }
 
-    private void ProcessMessage(string url, ZMessage msg)
+    internal void ProcessMessage(string url, ZMessage msg)
     {
         if(msg.Count != 3 || msg[1].Length != sizeof(uint))
             throw new InvalidDataException("Invalid share relay frame count or flags");
@@ -383,6 +383,12 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
+        if(share.BeamJournalOutcome.HasValue)
+        {
+            logger.Warn("Refusing private recovery metadata on a share relay");
+            return;
+        }
+
         if(wireFormat == ShareRelay.WireFormat.ProtocolBuffersAccounting)
         {
             if(!string.Equals(share.PoolId, topic, StringComparison.Ordinal) ||
@@ -429,6 +435,11 @@ public class ShareReceiver : BackgroundService
         }
 
         // store
+        if(accountingPools.TryGetValue(topic,out var configured) && configured.Template is BeamCoinTemplate)
+        {
+            logger.Warn("Beam credit must be committed by its origin; refusing legacy relay delivery");
+            return;
+        }
         share.PoolId = topic;
         NormalizeCreatedTimestamp(share, clock.Now);
         messageBus.SendMessage(share);

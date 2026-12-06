@@ -116,11 +116,47 @@ public class StratumConnection
     private readonly Pipe receivePipe;
     private readonly ConcurrentQueue<(long End, ShareReceipt Receipt)> receiveStamps = new();
     private readonly BufferBlock<object> sendQueue;
-    private WorkerContextBase context;
+    private volatile WorkerContextBase context;
     private long responseSequence;
     private int disconnectRequested;
     private int transportStopping;
     private int peerDrainExpired;
+    private long completeFrameEnd, processedFrameEnd, drainThrough = -1;
+    private ITimer bufferedDrainTimer;
+    private static readonly object bufferedFlushMarker = new();
+    private int flushQueued, bufferedFlushOutcome; // 1=flushed, 2=deadline
+    private readonly object bufferedDrainGate = new();
+    internal bool IsBufferedDisconnectPending => Volatile.Read(ref drainThrough) >= 0;
+    internal bool TrackBufferedDisconnect { get; set; }
+
+    // Freeze the set of complete frames, not the read buffer (which can end mid-frame).
+    // No new bytes can extend the deadline or the accepted prefix of the stream.
+    internal void DisconnectAfterBufferedFrames()
+    {
+        lock(bufferedDrainGate)
+        {
+            if(IsBufferedDisconnectPending || IsRequestProcessingStopping) return;
+            var cutoff = Volatile.Read(ref completeFrameEnd);
+            Interlocked.Exchange(ref drainThrough, cutoff);
+            if(socket != null)
+            {
+                bufferedDrainTimer = PeerDrainTimeProvider.CreateTimer(_ =>
+                {
+                    if(Interlocked.CompareExchange(ref bufferedFlushOutcome, 2, 0) == 0)
+                        ActionUtils.Guard(Disconnect);
+                }, null, PeerDrainGrace, Timeout.InfiniteTimeSpan);
+                if(Volatile.Read(ref processedFrameEnd) >= cutoff) FinishBufferedInput();
+                return;
+            }
+        }
+        Disconnect();
+    }
+
+    private void FinishBufferedInput()
+    {
+        if(Interlocked.Exchange(ref flushQueued, 1) == 0)
+            sendQueue.Post(bufferedFlushMarker); // FIFO: every admitted handler has already enqueued its reply.
+    }
 
     internal bool IsDisconnectRequested => Volatile.Read(ref disconnectRequested) != 0;
     internal bool IsTransportStopping => Volatile.Read(ref transportStopping) != 0;
@@ -370,7 +406,7 @@ public class StratumConnection
                     // A peer-driven clean EOF may close gracefully. Host shutdown and the
                     // independent financial fail-stop gate remain abortive so accepted sockets
                     // cannot delay exclusive listener reacquisition.
-                    if(peerEof && !IsDisconnectRequested && Volatile.Read(ref peerDrainExpired) == 0 &&
+                    if((peerEof || Volatile.Read(ref bufferedFlushOutcome) == 1) && !IsDisconnectRequested && Volatile.Read(ref peerDrainExpired) == 0 &&
                         Volatile.Read(ref startupState) != 2 &&
                         !ct.IsCancellationRequested &&
                         !failStopToken.IsCancellationRequested)
@@ -445,6 +481,13 @@ public class StratumConnection
 
         finally
         {
+            ITimer drainTimer;
+            lock(bufferedDrainGate)
+            {
+                Volatile.Write(ref transportStopping, 1);
+                drainTimer = bufferedDrainTimer;
+            }
+            if(drainTimer != null) await drainTimer.DisposeAsync();
             inputLease?.Dispose();
             proofBuffer?.Dispose();
             finishStartup = null;
@@ -488,11 +531,18 @@ public class StratumConnection
         return RespondAsync(new JsonRpcResponse(new JsonRpcError((int) code, message, null), id, result));
     }
 
-    public Task RespondAsync<T>(JsonRpcResponse<T> response)
+    public Task RespondAsync<T>(JsonRpcResponse<T> response) => RespondNativeAsync(response);
+
+    // Both JSON-RPC and protocol-native replies own one attempt before enqueue.
+    internal Task RespondNativeAsync(object nativeFrame)
     {
         Interlocked.Increment(ref responseSequence);
-        return SendAsync(response);
+        return SendAsync(nativeFrame);
     }
+
+    // V1 work pushes use a response envelope but do not acknowledge an inbound request.
+    // Never infer that distinction from the wire id: a poll can also have id 0.
+    internal Task PushV1WorkAsync(JsonRpcResponse<object[]> work) => SendAsync(work);
 
     public Task NotifyAsync<T>(string method, T payload)
     {
@@ -508,7 +558,7 @@ public class StratumConnection
     // Beam stratum API: https://github.com/BeamMW/beam/wiki/Beam-mining-protocol-API-(Stratum)
     public Task NotifyAsync(object request)
     {
-        // Raw Beam notifications only; response payloads must use RespondAsync.
+        // Raw Beam work pushes only; native replies use RespondNativeAsync.
         return SendAsync(request);
     }
 
@@ -529,8 +579,7 @@ public class StratumConnection
 
     private Task SendAsync<T>(T payload)
     {
-        // RespondAsync owns response-attempt tracking (one Interlocked increment
-        // per response across pool families); notifications bypass that counter.
+        // Reply entry points count attempts before enqueue; notifications bypass that counter.
         Contract.RequiresNonNull(payload);
 
         if(IsTransportStopping)
@@ -578,9 +627,14 @@ public class StratumConnection
             LastReceive = clock.Now;
 
             receivedBytes += cb;
-            if(memory.Span[..cb].IndexOf((byte) '\n') >= 0)
+            var chunk = memory.Span[..cb];
+            var lf = TrackBufferedDisconnect ? chunk.LastIndexOf((byte) '\n') : chunk.IndexOf((byte) '\n');
+            if(lf >= 0)
+            {
+                if(TrackBufferedDisconnect) Volatile.Write(ref completeFrameEnd, receivedBytes - cb + lf + 1);
                 receiveStamps.Enqueue((receivedBytes, context?.CaptureShareReceipt() ??
                     new ShareReceipt(TimeProvider.System, TimeProvider.System.GetTimestamp())));
+            }
 
             // hand off to pipe
             receivePipe.Writer.Advance(cb);
@@ -687,6 +741,13 @@ public class StratumConnection
                         }
                         var slice = buffer.Slice(0, position.Value);
                         var lineEnd = consumedBytes + slice.Length + 1;
+                        var limit = TrackBufferedDisconnect ? Volatile.Read(ref drainThrough) : -1;
+                        if(limit >= 0 && lineEnd > limit)
+                        {
+                            FinishBufferedInput();
+                            await Task.Delay(Timeout.Infinite, ct); // writer or deadline owns normal termination
+                            return;
+                        }
                         while(receiveStamps.TryPeek(out var stamp) && stamp.End < lineEnd)
                             receiveStamps.TryDequeue(out _);
                         var receipt = receiveStamps.TryPeek(out var received) ? received.Receipt :
@@ -711,6 +772,17 @@ public class StratumConnection
                         buffer = buffer.Slice(buffer.GetPosition(1, position.Value));
                         proofBuffer?.Consume(slice.Length + 1);
                         consumedBytes = lineEnd;
+                        if(TrackBufferedDisconnect)
+                        {
+                            Interlocked.Exchange(ref processedFrameEnd, lineEnd);
+                            var cutoff = Volatile.Read(ref drainThrough);
+                            if(cutoff >= 0 && lineEnd >= cutoff)
+                            {
+                                FinishBufferedInput();
+                                await Task.Delay(Timeout.Infinite, ct);
+                                return;
+                            }
+                        }
                         ct.ThrowIfCancellationRequested();
                     }
                 } while(position != null);
@@ -776,6 +848,12 @@ public class StratumConnection
 
             var msg = await sendQueue.ReceiveAsync(sendCt);
             sendCt.ThrowIfCancellationRequested();
+            if(ReferenceEquals(msg, bufferedFlushMarker))
+            {
+                if(Interlocked.CompareExchange(ref bufferedFlushOutcome, 1, 0) == 0)
+                    socket.Shutdown(SocketShutdown.Send);
+                return;
+            }
 
             if(SendMessageOverride != null)
                 await SendMessageOverride(msg, sendCt);

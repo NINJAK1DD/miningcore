@@ -1,4 +1,12 @@
 SET ROLE miningcore;
+-- The caller owns the single installation transaction (psql -1 -f).
+SELECT pg_catalog.set_config('miningcore.install_role',current_setting('role'),true),
+    pg_catalog.set_config('miningcore.install_path',current_setting('search_path'),true);
+DO $$ BEGIN
+    IF nullif(current_setting('miningcore.install_path',true),'') IS NULL THEN
+        RAISE EXCEPTION 'Install createdb.sql in one transaction (psql -X -v ON_ERROR_STOP=1 -1 -f)';
+    END IF;
+END $$;
 
 CREATE TABLE shares
 (
@@ -25,6 +33,223 @@ CREATE TABLE shares
 );
 
 CREATE INDEX IDX_SHARES_POOL_MINER on shares(poolid, miner);
+CREATE TABLE IF NOT EXISTS beam_receipt_gate (
+    poolid text PRIMARY KEY, revision bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS beam_journal_receipts (
+    poolid text NOT NULL REFERENCES beam_receipt_gate(poolid), receipt text NOT NULL,
+    record text NOT NULL, proofkey text, claimkey text, PRIMARY KEY(poolid, receipt)
+);
+CREATE TABLE IF NOT EXISTS beam_receipt_windows (
+    poolid text NOT NULL REFERENCES beam_receipt_gate(poolid), height bigint NOT NULL,
+    earliest timestamptz, revision bigint NOT NULL, PRIMARY KEY(poolid,height)
+);
+ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS height bigint;
+ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS observed timestamptz;
+ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS accepted boolean;
+ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS outcomepending boolean NOT NULL DEFAULT false;
+ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS materializedminer text;
+REVOKE ALL ON beam_receipt_gate, beam_journal_receipts, beam_receipt_windows FROM PUBLIC;
+ALTER TABLE shares ADD COLUMN IF NOT EXISTS beamproof text;
+CREATE INDEX IF NOT EXISTS idx_shares_beamproof ON shares(poolid, beamproof) WHERE beamproof IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_beam_windows_earliest ON beam_receipt_windows(poolid,earliest);
+CREATE INDEX IF NOT EXISTS idx_beam_windows_revision ON beam_receipt_windows(poolid,revision DESC) INCLUDE (height,earliest);
+-- The public block hash changes on confirmation. Keep its immutable claim
+-- identity and both possible definitive observations independently of inbox GC.
+CREATE TABLE IF NOT EXISTS beam_proof_claims (
+    poolid text NOT NULL, proofkey text NOT NULL, claimkey text NOT NULL,
+    outcomes smallint NOT NULL DEFAULT 0 CHECK(outcomes BETWEEN 0 AND 3),
+    PRIMARY KEY(poolid,proofkey,claimkey)
+);
+CREATE INDEX IF NOT EXISTS idx_beam_outcome_conflicts ON beam_proof_claims(poolid) WHERE outcomes=3;
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS blockid bigint;
+-- Credit belongs to the validated ordinary share, not the block reward.
+-- NULL means unknown/legacy, never permission to recreate consumed weight.
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS withheldweight double precision
+    CHECK(withheldweight > 0 AND withheldweight < 'Infinity'::double precision);
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS ordinaryposted boolean;
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS legacyproof text,
+    ADD COLUMN IF NOT EXISTS legacyoriginal text, ADD COLUMN IF NOT EXISTS legacyweighttext text,
+    ADD COLUMN IF NOT EXISTS legacysupersession jsonb;
+REVOKE ALL ON beam_proof_claims FROM PUBLIC;
+-- The ledger role cannot adjudicate its own conflicting observations.
+DO $$ BEGIN
+    PERFORM set_config('miningcore.beam_namespace',current_schema(),true);
+END $$;
+SET LOCAL ROLE NONE;
+SET LOCAL search_path=pg_catalog,pg_temp;
+DO $$ DECLARE
+    ns name := current_setting('miningcore.beam_namespace');
+    app name;
+BEGIN
+    SELECT pg_get_userbyid(relowner) INTO STRICT app FROM pg_class WHERE oid=format('%I.shares',ns)::regclass;
+    IF pg_has_role(app,session_user,'MEMBER') AND NOT (app=session_user AND
+        (SELECT rolsuper FROM pg_roles WHERE rolname=session_user)) THEN
+        RAISE EXCEPTION 'Use a separate Beam decision administrator; SET ROLE to the shares owner before running migration';
+    END IF;
+    PERFORM pg_advisory_xact_lock(1111834960,0);
+    CREATE SCHEMA IF NOT EXISTS miningcore_beam_control;
+    IF (SELECT nspowner<>session_user::regrole FROM pg_namespace WHERE nspname='miningcore_beam_control') THEN
+        RAISE EXCEPTION 'Unexpected Beam decision schema owner';
+    END IF;
+    CREATE TABLE IF NOT EXISTS miningcore_beam_control.decisions (
+        ledger name NOT NULL, poolid text NOT NULL, proofkey text NOT NULL, claimkey text NOT NULL,
+        resolution smallint NOT NULL CHECK(resolution IN (1,2)), resolutionaudit jsonb NOT NULL,
+        PRIMARY KEY(ledger,poolid,proofkey,claimkey)
+    );
+    IF (SELECT relowner<>session_user::regrole FROM pg_class WHERE oid='miningcore_beam_control.decisions'::regclass) THEN
+        RAISE EXCEPTION 'Unexpected Beam decision table owner';
+    END IF;
+    -- Reject unsafe historical/default grants instead of silently adopting writable evidence.
+    REVOKE ALL ON SCHEMA miningcore_beam_control FROM PUBLIC;
+    REVOKE ALL ON miningcore_beam_control.decisions FROM PUBLIC;
+    IF EXISTS(SELECT FROM pg_namespace n,LATERAL aclexplode(n.nspacl) a
+        WHERE n.nspname='miningcore_beam_control' AND a.grantee<>n.nspowner AND (a.privilege_type<>'USAGE' OR a.is_grantable))
+        OR EXISTS(SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a
+        WHERE c.oid='miningcore_beam_control.decisions'::regclass AND a.grantee<>c.relowner AND (a.privilege_type<>'SELECT' OR a.is_grantable))
+        OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.decisions'::regclass AND attacl IS NOT NULL) THEN
+        RAISE EXCEPTION 'Review unsafe privileges on the Beam decision store before continuing';
+    END IF;
+    CREATE TABLE IF NOT EXISTS miningcore_beam_control.holds (
+        ledger name NOT NULL, poolid text NOT NULL, proofkey text NOT NULL, claimkey text NOT NULL,
+        PRIMARY KEY(ledger,poolid,proofkey,claimkey)
+    );
+    IF (SELECT relowner<>session_user::regrole FROM pg_class WHERE oid='miningcore_beam_control.holds'::regclass) THEN
+        RAISE EXCEPTION 'Unexpected Beam hold table owner';
+    END IF;
+    REVOKE ALL ON miningcore_beam_control.holds FROM PUBLIC;
+    -- regclass follows the physical relation across a schema rename. Pool IDs
+    -- are scoped to this administrator-registered ledger, never database-wide.
+    CREATE TABLE IF NOT EXISTS miningcore_beam_control.ledgers (
+        ledger name PRIMARY KEY, claims regclass NOT NULL UNIQUE);
+    IF (SELECT relowner<>session_user::regrole OR relrowsecurity FROM pg_class
+        WHERE oid='miningcore_beam_control.ledgers'::regclass) OR EXISTS(
+        SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a
+        WHERE c.oid='miningcore_beam_control.ledgers'::regclass AND a.grantee<>c.relowner
+          AND (a.privilege_type<>'SELECT' OR a.is_grantable)) OR EXISTS(
+        SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.ledgers'::regclass AND attacl IS NOT NULL) THEN
+        RAISE EXCEPTION 'Unsafe Beam ledger registry privileges';
+    END IF;
+    GRANT SELECT ON miningcore_beam_control.ledgers TO PUBLIC;
+    -- Older control records used names alone. Never infer a new registration
+    -- while a historical name has no corresponding claims table.
+    IF EXISTS(SELECT FROM (SELECT ledger FROM miningcore_beam_control.holds UNION
+              SELECT ledger FROM miningcore_beam_control.decisions) old
+          WHERE NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=old.ledger)
+          AND to_regclass(format('%I.beam_proof_claims',old.ledger)) IS NULL) THEN
+        RAISE EXCEPTION 'Unregistered historical Beam ledger: restore original schema names before installation';
+    END IF;
+    INSERT INTO miningcore_beam_control.ledgers VALUES(ns,format('%I.beam_proof_claims',ns)::regclass)
+        ON CONFLICT DO NOTHING;
+    PERFORM set_config('miningcore.new_beam_registration',FOUND::text,true);
+    IF NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=ns
+        AND l.claims=format('%I.beam_proof_claims',ns)::regclass) THEN
+        RAISE EXCEPTION 'Beam ledger registration changed: restore the original schema before migration';
+    END IF;
+    -- The obligation comes from the protected receipt, not just today's block
+    -- marker. A confirmed release cannot become a different commitment later.
+    DROP FUNCTION IF EXISTS miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean);
+    DROP FUNCTION IF EXISTS miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision);
+    DROP FUNCTION IF EXISTS miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision,jsonb[],text,text,text);
+    -- Project surviving share evidence here, identically for all callers.
+    CREATE OR REPLACE FUNCTION miningcore_beam_control.valid_decision(
+        audit jsonb, verdict smallint, b jsonb, c jsonb, survivors jsonb[])
+    RETURNS boolean LANGUAGE plpgsql STABLE PARALLEL SAFE SET search_path=pg_catalog AS $valid$
+    DECLARE
+        orig jsonb := (c->>'legacyoriginal')::jsonb;
+        raw text := c->>'legacyproof'; baseline text := orig->>4;
+        prior text := audit->>'previous_marker'; live text := b->>'transactionconfirmationdata';
+        weight_text text := c->>'legacyweighttext'; weight float8; released text; s jsonb;
+    BEGIN
+        IF NOT coalesce(verdict IN (1,2) AND audit->'blockid'=b->'id' AND c->'blockid'=b->'id'
+            AND jsonb_array_length(orig)=5 AND c->>'claimkey'=upper(encode(sha256(convert_to(c->>'legacyoriginal','UTF8')),'hex'))
+            AND raw ~ '^[0-9a-f]{224}$' AND c->>'proofkey'=(b->>'blockheight')||':'||upper(encode(sha256(decode(raw,'hex')),'hex'))
+            AND jsonb_build_array(b->'miner',b->'source',extract(epoch FROM (b->>'created')::timestamptz)*1000000+62135596800000000,
+                                  b->'networkdifficulty')=orig-4
+            AND c->>'withheldweight' IS NULL AND (c->>'ordinaryposted')::boolean IS DISTINCT FROM false
+            AND cardinality(survivors) BETWEEN 0 AND 2,false) THEN RETURN false; END IF;
+        IF starts_with(baseline,'beam-accepted-v1:') THEN
+            IF NOT coalesce(weight_text ~ '^[0-9]+([.][0-9]+)?([Ee][+-]?[0-9]+)?$'
+                AND baseline='beam-accepted-v1:'||upper(encode(sha256(convert_to(raw||':beam-late-credit-v1:'||weight_text,'UTF8')),'hex'))
+                AND prior=baseline AND live=baseline AND (lower(b->>'hash')=raw OR
+                      (b->>'status'='confirmed' AND b->>'hash' ~ '^[0-9a-fA-F]{64}$')),false) THEN RETURN false; END IF;
+            weight:=weight_text::float8;
+            IF NOT (weight>0 AND weight<'Infinity'::float8 AND weight<=(b->>'networkdifficulty')::float8)
+                OR (audit->>'restored_weight' IS NOT NULL AND ((audit->>'restored_weight')::float8 IS DISTINCT FROM weight
+                    OR (c->>'ordinaryposted')::boolean IS DISTINCT FROM true))
+                OR (audit->>'verified_weight' IS NOT NULL AND (audit->>'verified_weight')::float8 IS DISTINCT FROM weight)
+                THEN RETURN false; END IF;
+            IF cardinality(survivors)=0 THEN RETURN true; END IF; -- completed allocation may consume credit
+            s:=survivors[1];
+            RETURN coalesce(cardinality(survivors)=1 AND (s->'miner',s->'source',s->'created',s->'networkdifficulty',s->'blockheight')
+                IS NOT DISTINCT FROM (b->'miner',b->'source',b->'created',b->'networkdifficulty',b->'blockheight')
+                AND (s->>'difficulty')::float8=weight
+                -- A recorder-posted row can retain achieved difficulty metrics.
+                -- Resolver-restored credit has only the independently proved assigned weight.
+                AND (audit->>'restored_weight' IS NULL OR (s->>'sharedifficulty' IS NULL AND s->>'actualdifficulty' IS NULL))
+                AND s->>'accountingid' IS NULL AND s->>'accountingrole' IS NULL AND s->>'rewardbasissatoshis' IS NULL,false);
+        END IF;
+        IF NOT coalesce(starts_with(baseline,'beam-late-credit-v1:'),false) THEN RETURN false; END IF;
+        released:='beam-released-v1:'||upper(encode(sha256(convert_to(raw||':'||baseline,'UTF8')),'hex'));
+        RETURN coalesce(prior IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:'),released)
+            AND (verdict<>2 OR cardinality(survivors)=0)
+            AND ((b->>'status'='confirmed' AND live=released AND b->>'hash' ~ '^[0-9A-Fa-f]{64}$'
+                   AND (prior=released OR verdict=1))
+                OR (prior<>released AND b->>'status'<>'confirmed' AND lower(b->>'hash')=raw
+                    AND live IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:')))),false);
+    EXCEPTION WHEN data_exception THEN RETURN false;
+    END $valid$;
+    REVOKE ALL ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,jsonb,jsonb,jsonb[]) FROM PUBLIC;
+    EXECUTE format('GRANT EXECUTE ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,jsonb,jsonb,jsonb[]) TO %I',app);
+    IF EXISTS(SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a
+        WHERE c.oid='miningcore_beam_control.holds'::regclass AND a.grantee<>c.relowner
+        AND (a.privilege_type NOT IN ('SELECT','INSERT') OR a.is_grantable))
+        OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.holds'::regclass AND attacl IS NOT NULL) THEN
+        RAISE EXCEPTION 'Review unsafe privileges on the Beam hold store before continuing';
+    END IF;
+    -- Shared databases can contain more than one ledger. An INSERT grant is
+    -- insufficient to register a hold in a ledger this writer cannot populate.
+    ALTER TABLE miningcore_beam_control.holds ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS beam_hold_reader ON miningcore_beam_control.holds;
+    IF EXISTS(SELECT FROM pg_policy WHERE polrelid='miningcore_beam_control.holds'::regclass
+        AND polcmd IN ('r','*') AND NOT polpermissive) THEN
+        RAISE EXCEPTION 'Unexpected restrictive Beam hold read policy; review visibility before continuing';
+    END IF;
+    DROP POLICY IF EXISTS beam_hold_writer ON miningcore_beam_control.holds;
+    DROP POLICY IF EXISTS beam_hold_ledger ON miningcore_beam_control.holds;
+    CREATE POLICY beam_hold_reader ON miningcore_beam_control.holds FOR SELECT USING (true);
+    CREATE POLICY beam_hold_writer ON miningcore_beam_control.holds FOR INSERT WITH CHECK (true);
+    CREATE POLICY beam_hold_ledger ON miningcore_beam_control.holds AS RESTRICTIVE FOR INSERT WITH CHECK (
+        EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=holds.ledger
+            AND pg_catalog.has_table_privilege(current_user,l.claims,'INSERT')));
+    EXECUTE format('GRANT SELECT, INSERT ON miningcore_beam_control.holds TO %I',app);
+    EXECUTE format('GRANT USAGE ON SCHEMA miningcore_beam_control TO %I',app);
+    EXECUTE format('GRANT SELECT ON miningcore_beam_control.decisions TO %I',app);
+END $$;
+SELECT pg_catalog.set_config('role',current_setting('miningcore.install_role'),true),
+    pg_catalog.set_config('search_path',current_setting('miningcore.install_path'),true);
+-- Compare untrusted claim rows only as the ledger owner, not the installer.
+DO $$ BEGIN
+    -- Name and matching keys alone cannot distinguish pre-registry copies.
+    IF current_setting('miningcore.new_beam_registration')::boolean AND EXISTS(
+        SELECT FROM (SELECT ledger FROM miningcore_beam_control.holds UNION ALL
+                     SELECT ledger FROM miningcore_beam_control.decisions) h WHERE h.ledger=current_schema())
+        AND EXISTS(SELECT FROM pg_catalog.pg_class t
+            WHERE t.relname='beam_proof_claims' AND t.relkind IN ('r','p') AND t.relpersistence<>'t'
+              AND t.oid<>'beam_proof_claims'::regclass
+              AND NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.claims=t.oid)) THEN
+        RAISE EXCEPTION 'Ambiguous historical Beam ledger copies: verify independent backups before registration' USING ERRCODE='55000';
+    END IF;
+    IF current_setting('miningcore.new_beam_registration')::boolean AND EXISTS(
+        SELECT FROM (SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.holds
+                     UNION ALL SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.decisions) old
+        LEFT JOIN beam_proof_claims c USING(poolid,proofkey,claimkey)
+        WHERE (old.ledger=current_schema() AND c.claimkey IS NULL)
+           OR (c.claimkey IS NOT NULL AND NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=old.ledger))) THEN
+        RAISE EXCEPTION 'Historical Beam keys overlap an unregistered ledger; verify original schema identities'
+            USING ERRCODE='55000';
+    END IF;
+END $$;
 CREATE INDEX IDX_SHARES_POOL_CREATED ON shares(poolid, created);
 CREATE INDEX IDX_SHARES_POOL_MINER_DIFFICULTY on shares(poolid, miner, difficulty);
 CREATE INDEX IDX_SHARES_POOL_MINER_SHAREDIFFICULTY on shares(poolid, miner, sharedifficulty);
@@ -413,7 +638,6 @@ CREATE TABLE IF NOT EXISTS pearl_payout_intent_releases (
 
 -- BEGIN PEARL AUDIT PRIVILEGES
 -- Run with a separate administrator login. The pool-table owner is the app role.
-BEGIN;
 DO $$ BEGIN
     PERFORM set_config('search_path', format('%I, pg_catalog', current_schema()), true);
 END $$;
@@ -453,12 +677,12 @@ DO $$ DECLARE entry RECORD; BEGIN
             entry.attname, CASE WHEN entry.grantee=0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(entry.grantee)) END);
     END LOOP;
 END $$;
-COMMIT;
+SELECT pg_catalog.set_config('role',current_setting('miningcore.install_role'),true),
+    pg_catalog.set_config('search_path',current_setting('miningcore.install_path'),true);
 -- END PEARL AUDIT PRIVILEGES
 
 -- Stop payout managers. Run as a separate administrator with the application's search_path.
 -- Existing owner markers, payments and audit event identities are preserved.
-BEGIN;
 SET LOCAL ROLE NONE;
 DO $migration$
 DECLARE
@@ -628,13 +852,13 @@ BEGIN
     EXECUTE format('GRANT SELECT ON %I.payout_manager_recovery_events TO %I',audit_schema,app_role);
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I',signature,app_role);
 END $migration$;
-COMMIT;
+SELECT pg_catalog.set_config('role',current_setting('miningcore.install_role'),true),
+    pg_catalog.set_config('search_path',current_setting('miningcore.install_path'),true);
 
 -- BEGIN GENERATED PPS ARITHMETIC MIGRATION
 -- Source: add_pps_arithmetic_version.sql; run scripts/release/sync-pps-arithmetic-migration.py
 -- Stop all share producers/relays and drain recovery journals before upgrading.
 -- Additive metadata only: existing amounts, balances, remainders and hashes stay unchanged.
-BEGIN;
 -- The session login is the migration administrator, even when createdb.sql
 -- selected the application role. SET LOCAL restores the caller's role at COMMIT.
 -- Preserve the target schema before changing the role ($user may otherwise resolve differently).
@@ -739,4 +963,5 @@ DO $$ DECLARE app_role NAME; admin_role NAME := session_user; routine TEXT; BEGI
         EXECUTE format('REVOKE ALL ON FUNCTION %s FROM %I', routine, app_role);
     END LOOP;
 END $$;
-COMMIT;
+SELECT pg_catalog.set_config('role',current_setting('miningcore.install_role'),true),
+    pg_catalog.set_config('search_path',current_setting('miningcore.install_path'),true);

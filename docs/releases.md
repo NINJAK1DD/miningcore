@@ -1,5 +1,290 @@
 # Installing a prebuilt Miningcore release
 
+## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
+
+Beam now advertises the node's login-specific nonce prefix as part of each
+worker's nonce range. It sends a candidate's full verified nonce and solution
+back on the connection that issued the job. A valid proof received before the
+connection retired still earns ordinary share credit if the candidate is
+rejected or cannot be sent after durable admission. A definitive negative
+result retires the private candidate without issuing a reward. If
+a write may have reached the node and the reply is lost, the block is kept
+pending without announcing a find. Do not replay it. At maturity, reconciliation
+requires the wallet's proof at that height and the subsidy for the same block
+hash from the explorer. Missing evidence leaves the record pending; check wallet
+and explorer connectivity if it does not progress. Mining-only operators must
+also configure wallet RPC as described below. Beam miners receive a native `result` when a difficulty request
+is refused. CryptoNote, Conceal and Zano apply the same difficulty limit to
+all property spellings their object-form login already accepts.
+
+The supported upstream prefix is the stock Beam node's zero to six hex
+digits; the pool reserves a separate worker suffix. A nonstandard longer
+prefix is refused, not truncated. If the node assigns a different prefix on
+reconnect, affected miners must log in again to receive their new range. Complete
+solution frames already received can finish before disconnect. Their replies
+are flushed before orderly close; processing and flushing share a single
+five-second deadline. Later frames cannot extend this grace. A timeout
+retires the issuing connection and its work immediately; the first reconnect
+after a successful session is immediate, with backoff for repeated failures.
+During an outage, miners cannot obtain fresh work until the replacement node
+supplies a valid template. Miner-facing job IDs are independent of node IDs.
+Shares received at or after retirement get a native expired-work reply and
+do not count toward a miner ban. A new job ID does not reset duplicate
+protection for identical work. Only the complete advertised worker nonce
+range is accepted. A miner ignoring the prefix gets an invalid nonce and can
+hit the configured invalid-share ban threshold. Retargets use separate numeric
+miner-facing IDs; use fixed difficulty for clients that ignore same-input updates.
+Retirement uses monotonic socket receipt time, including complete frames queued
+behind another request. A connected upstream that does not supply login and
+usable work within 15 seconds is replaced. TCP keepalive is enabled. Once work is
+available, a quiet connection remains usable until the independently polled explorer
+tip reaches its outstanding candidate height; the pool then retires that stale job
+without advertising it again on a replacement socket. At equal height the node
+can deliver its next job without disconnecting miners. While waiting on that same
+connection, a competing network proof can still be submitted; a rejected late
+candidate earns no ordinary share credit. If the node read the late proof but
+its reply was lost, the miner receives an expired response: **do not resubmit**.
+Before sending a current or late solution, the pool commits its exact proof,
+finder and assigned weight to a private inbox on the payout database. This is an
+intent, not proof the node received the frame. Never resend it after a crash.
+Even a positive late reply does not export a statistical share immediately.
+Mature wallet/explorer agreement stages only a private observation. A later
+pass checks ownership again and commits the restored share, reward and cleanup
+in one transaction; an intervening dispute exports no weight or finder bonus.
+That recovered row has miner and source attribution, not an inferred worker or
+IP address. Missing evidence leaves it pending; a mismatch releases no credit.
+The retention reply waits for a database commit or a force-flushed recovery
+journal. A PUB relay cannot acknowledge durable receiver storage, so a relay
+sender does not submit candidates for already retired work. For current jobs a
+Beam relay sender must explicitly enable `shareRelay.persistBeamCandidates`
+and use the same PostgreSQL database as the financial writer for **every** Beam
+share. During an outage new Beam credit is refused, not acknowledged into a
+local-only journal invisible to a remote payout writer. Other coins retain
+their normal journal fallback.
+Ordinary submissions are batched per Beam pool and acknowledged only after
+commit; candidates have separate admission capacity. After sustained intake
+refusals for 30 seconds the affected pool alerts the administrator and
+disconnects miners for failover. Work resumes after three consecutive successful
+admission probes, including a rolled-back insert through the pool's share partition.
+Background probes do not require a miner to reconnect. Probes start ten seconds apart; repeated pauses within ten minutes double the
+interval, up to two minutes. Configure a backup pool on miners before maintenance.
+
+An undisputed valid current-job proof earns one ordinary share even if the
+node rejects the block. Exact replays do not earn another. Competing claims
+to the same unspent proof retain private evidence rather than export disputed
+weight. Pending inbox records hold affected rounds, including SOLO; older
+records without a known scope conservatively hold the pool. Candidates later
+in both time and height need not invalidate an older payout. If intake can affect allocation,
+the writer rolls back and retries. If PostgreSQL cannot reserve the claim, no
+frame is sent. If final recording fails after reservation, the durable hold
+survives a restart. Follow the [Beam database upgrade and recovery procedure](database.md#beam-receipt-storage).
+
+A recovered rejection between maturity checks prevents both deferred credit and
+reward. Contradictory node outcomes also hold new wallet batches, without
+reversing balances or recalling previously admitted sends. Reapply the Beam
+migration when upgrading earlier development builds; it refuses ambiguous
+untagged restored credit. Mixed relay senders need local share partitions
+only for locally persisted Beam and PPS work, including paired PPS shares.
+If the node gives a definitive result while the ledger is unavailable, the
+origin journals that result for import against the original receipt, not as a
+second share. The database hold remains visible to a separate payout writer
+even when the candidate and ordinary share were committed before the outage.
+A conflicting receipt withdraws tagged weight from future reward windows,
+including when another proof at that height already paid; it does not reverse
+posted balances. SOLO cleanup covers only shares through both the winning
+height and receipt time. Later arrivals survive whether or not a later claim
+has already been imported.
+Restored retired-job shares carry the same proof identity as current-job
+credit. A paid height cannot pay a second block reward, but does not by itself
+dispute ordinary credit for a different proof. Opposite definitive node
+outcomes hold settlement for operator reconciliation regardless of import order.
+An overlapping pre-upgrade height-only record cannot prove the original weight.
+Import stops rather than guessing: retain the journal and reconcile the original
+block, shares and any recorded payment before retrying.
+
+Across all coins, PROP now consumes only the locked rows actually scored in
+the allocation transaction. A late eligible insert remains for a later round;
+failed allocations restore the original rows. When PPLNS or PPLNSBF cuts
+through identical timestamps, ties are ordered by miner address (bytewise),
+then difficulty and network difficulty, not by physical insertion order.
+
+Automatic restoration needs the pool's payment processor. With payments disabled,
+the private record remains pending even at maturity and is not included in share
+exports. External accountants must retain the original record and journal, verify
+the exact proof and reward against both the wallet and explorer at maturity, and
+reconcile the original weight once in their own ledger. Do not copy it into
+`shares`, enable wallet payments just to export it, or count it a second time
+if Miningcore settlement is enabled later. An invalid weight is quarantined with
+its original evidence; inspect the pool and row named by the financial alert.
+An incomplete explorer response does
+not reset the last confirmed height. A fresh lower explorer
+tip allows genuinely rolled-back work to be considered again.
+
+The running pool keeps up to eight active heights and 65,536 ordinary proof
+slots per height. A warning at 80% is a signal to check the pool's share rate
+and difficulty. One issued worker nonce prefix can use at most 4,096 of the
+65,536 slots, so a single connection cannot consume the whole ordinary budget.
+At either limit, new ordinary credit stops for the affected prefix or height, but
+network-difficulty proofs have a separate allowance of 65,536 overflow receipts
+per active height. Once it fills, additional overflow candidates are refused
+without credit or a ban; the pool logs a warning and a new height has its own budget.
+Capacity refusal is a native rejection, not an expired job or an invalid-share
+penalty. The first capacity refusal at a new height can inform VarDiff; replaying
+an unrecorded proof cannot add more samples for that height.
+Fresh branch inputs remain usable after a rollback. Old assignments expire;
+the pool does not re-advertise an identical previously credited puzzle inside
+its protected replay window. Overflow proof digests stay in memory
+only while their height is active. The replay archive holds at most 1,048,576
+distinct 32-byte retired puzzle IDs. At 80% check explorer progress and template
+churn. Only an explorer tip corroborated by the wallet header ages out IDs, more than
+1,440 blocks past their latest credited height. If the protected window itself
+fills, the pool raises an administrator alert once per suspension. New rounds
+needing extra space wait until eligible entries age out; no
+restart is required. Neither index is a financial ledger: replay protection
+does not extend beyond the retained window or across a process restart.
+
+Configure a wallet RPC endpoint even on mining-only pools: address validation
+and network discovery need read access; this does not enable payments.
+A wallet outage refuses new logins with a retry response, not an invalid-address
+ban. No cached validation is used: offline addresses can exhaust their payments.
+On mainnet, testnet and masternet the wallet-reported network selects the stock
+BeamHash fork schedule even when the node omits fork heights at login. Conflicting
+heights are refused. Other networks require a complete ordered schedule from
+the node; an unidentified network is never assumed to be mainnet. For a stock
+node, check that the wallet API is 6.1 or later and reports the expected network.
+The pool retries network discovery after reconnect; a restart is not required.
+
+Beam requires wallet and explorer agreement at the candidate height and uses
+the lower of their reported tips for maturity before either confirmation or
+orphaning. An unresolved block at depth 300 or more
+produces a warning. Check both endpoints are synchronized to the same chain;
+do not replay a send or manually mark the block orphaned. PROP, PPLNS and
+PPLNSBF defer allocation while an earlier round is pending or quarantined.
+If a later round already settled, the older allocation is quarantined: retain
+the database and reconcile historical shares and balances before intervening.
+An exact replay of the same proof, claimant, source, timestamp and difficulty
+evidence represents one receipt, not a second round. Distinct rounds with
+identical creation timestamps cannot be safely ordered automatically.
+All schemes, including SOLO, allocate at most one reward per pool and chain
+height. A second row at an already settled height is quarantined, even after
+a reorg: paying a new chain does not reverse balances paid on the old one.
+Conflicting unresolved SOLO recipients at the same height stay pending unless
+the other row records a demonstrably different full proof or legacy solution
+digest; neither disputed claimant receives funds for that height until ownership
+is resolved. A later undisputed SOLO win preserves the earlier claimant's
+effort evidence, including ordinary shares at preceding heights. A newer
+pending win does not prevent cleanup of already settled effort intervals.
+The same ownership hold applies to a PPLNSBF finder bonus or deferred share
+credit under any scheme; arrival order does not establish who earned it.
+A routine earlier pending
+round logs a warning before depth 300 and alerts only once overdue. Other
+financial administrator alerts and warnings identify both the held row and
+the blocking row; repeated holds are rate-limited to one per pool and reason
+per 15 minutes. Do not delete the blocker just to restart payouts.
+
+Custom persistence adapters must implement `IBlockRepository.LockBeamSettlementAsync`
+(transaction-scoped per-pool lock, acquired before locking the block row) and
+`GetBeamSettlementBlockerAsync(con, tx, block, shared, solo, finderBonus, winningProof)`.
+Read committed state under that lock; return the blocking row ID, height and reason.
+Use a separate short intake lock for receipt admission; implement the inbox,
+dispute withdrawal and revision seal in the same transactions as the equivalent
+PostgreSQL adapter. A changed revision must roll back the entire allocation.
+Preserve receipt identity
+after credit and settlement, and implement `CollapsePendingBeamReplaysAsync`
+for identical unspent pending records created by earlier writers.
+Implement `IShareRepository.DeleteSettledBeamSoloSharesAsync` in the same transaction:
+preserve future shares and evidence at earlier pending or quarantined claimant heights.
+The financial share-page and effort reads (`ReadRewardPageAsync`,
+`GetEffectiveAccumulatedShareDifficultyBetweenAsync` and
+`GetMinerShareDifficultyBetweenAsync`) must use the supplied transaction:
+Beam settlement needs to see its own restored share before committing it.
+Check settled heights for all schemes, unresolved conflicting recipients for SOLO,
+and pending/quarantined predecessors or later confirmed rounds for shared allocation.
+Custom Beam subclasses calling `BeamSubscribeStratumApiSocketClient(ct, endpoint, request)`
+must remove the former optional payload and serializer arguments: the request is
+the login, and candidate writes belong to the issuing session.
+
+## Unreleased (after v0.4.0-rc.3): Merged-mining reauthorization
+
+On an LTC/DOGE merged-mining port, if the DOGE daemon cannot validate the
+auxiliary address during a repeat `mining.authorize`, the pool stops broadcasting
+jobs to that connection and rejects share submissions under its previous identity.
+This pauses LTC mining on that connection too. A proxy that reauthorizes multiple
+workers on one connection should retry authorization after validation is available
+and resume work only after a successful reply. A first login already required
+successful validation. Previously accepted shares are unaffected. A paused
+connection remains subject to `clientConnectionTimeout`. A failed reauthorization
+does not start a fresh grace period. Reconnect and authorize again if the idle
+sweep has already closed the socket.
+
+## Unreleased (after v0.4.0-rc.3): Custom Bitcoin pools
+
+Downstream `BitcoinPool` subclasses that override the two-argument
+`CreateWorkerJob` must migrate to
+`protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob, BitcoinJob source)`.
+Build the worker job from the supplied `source` (or pass it to the base
+implementation). Do not ask the job manager for the current template again:
+it can change after the pool has selected the difficulty for this assignment.
+If the override registers its own non-direct work, use the worker context's
+`AddJobAndGetCleanFlag(job, maxActiveJobs, cleanJob)` and send the returned flag;
+the incoming flag alone does not detect a change of tip. For direct-SOLO work,
+keep the base implementation's payout-generation checks.
+This is a source change for custom pool developers, not a configuration change.
+Custom pools that referenced the protected `PoolBase.regexStaticDiff` field should
+use `GetStaticDiffFromPassparts(password?.Split(PasswordControlVarsSeparator))`
+instead. The regex is now private; override the parser if the protocol needs a different grammar.
+
+## Unreleased (after v0.4.0-rc.3): Miner targets and first work
+
+On Bitcoin-family, Handshake, Nexa, ProgPoW, Satoshicash, Equihash and Ergo ports using NiceHash autodifficulty,
+check the first usable job in either handshake order: an accepted password
+difficulty must not be reduced by a lower provider minimum.
+Ergo, Equihash and ProgPoW now divide the full difficulty-one target before
+rounding. High Ergo and ProgPoW difficulties therefore no longer produce zero
+work targets, and fractional Equihash difficulties below 1/255 are supported.
+KIIRO and REALI now advertise the same difficulty-one target their share
+validators use. No miner configuration change is needed for either coin.
+Ergo, Equihash and ProgPoW reject port and VarDiff bounds that would require a
+zero target at startup, rather than failing each incoming connection.
+On Warthog and Xelis, subscribe once per connection. A duplicate subscription
+does not rotate the extranonce or renegotiate the difficulty of outstanding work.
+Equihash and Ergo treat a repeat subscription as a retry: the original agent
+mode and extranonce remain in effect. Reconnect to change NiceHash mode.
+Handshake, Nexa, ProgPoW and Satoshicash keep an authorized worker's password
+difficulty when subscription republishes work. A lower NiceHash minimum can
+make a password below the port's VarDiff minimum applicable in either handshake order.
+Xelis applies the difficulty-request limit to the password, not the worker name.
+A Bitcoin password difficulty offered before subscription belongs to the validated
+miner and worker, including on direct-SOLO ports. Changing either identity drops
+the old hint; retrying the same identity preserves it. A newer device difficulty
+supersedes an older password hint when subscription negotiates a provider minimum.
+This also applies when the old hint had already set the live difficulty or disabled
+VarDiff: a new identity starts from the port or negotiated device policy.
+For password difficulty use a complete semicolon-separated field such as `x;d=64`.
+Embedded matches such as `password=64` no longer select or consume a difficulty
+change. Commas are not control-field separators: replace `c=LTC,d=8` with
+`c=LTC;d=8` or the port's normal difficulty policy applies. The documented
+`d=65536;doge=…` merged-mining password still works.
+Zano's V1 login uses the same connection allowance for difficulty hints. Reconnect
+to change protocol versions; a rejected subscription does not interrupt V1 work.
+Equihash sends an accepted target change to an active miner immediately before
+replacement work at that target, without waiting for a daemon template refresh.
+Repeating the same target still sets the device floor and sends `mining.set_target`;
+it does not resend an already issued job unless the template or assignment changed.
+Ethash V1 login and work require `enableEthashStratumV1`; reconnect to change
+protocol versions rather than switching an established connection in place.
+Ethash V2 subscription retries return the original subscription and keep the original
+agent and extranonce, so outstanding work remains valid. V1 re-logins also keep the
+connection's extranonce. On both Ethereum and Cortex, a V1 password difficulty hint
+uses the connection's difficulty-request allowance; an ordinary login does not.
+Hashrate reports are acknowledged without issuing work, even when V1 is disabled.
+Beam sends unsigned packed difficulty; its minimum is 1. Check Beam port and
+VarDiff bounds before upgrading, especially if you configured values below 1.
+If the Beam port starts below its VarDiff minimum, the first job uses at least
+the smallest packed difficulty that meets that minimum.
+These changes require no database migration. During soak, check first jobs,
+retargets and same-height tip changes, not just successful logins.
+
 ## v0.4.0-rc.3 highlights
 
 RC.3 makes idle-worker disconnects distinguishable from broadcast failures, bounds

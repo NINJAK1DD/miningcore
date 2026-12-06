@@ -696,6 +696,16 @@
   ],
   "expected_skips": [
     {
+      "class": "Miningcore.Tests.Blockchain.Cryptonote.TemplateLoginReadinessTests",
+      "method": "FirstJob_ReadyBeforeTemplateSnapshot_FailureRevokesReadiness",
+      "case": "FirstJob_ReadyBeforeTemplateSnapshot_FailureRevokesReadiness"
+    },
+    {
+      "class": "Miningcore.Tests.Blockchain.Cryptonote.TemplateLoginReadinessTests",
+      "method": "ZanoV1_LoginAcknowledgesWithoutTakingTemplateSnapshot",
+      "case": "ZanoV1_LoginAcknowledgesWithoutTakingTemplateSnapshot"
+    },
+    {
       "class": "Miningcore.Tests.Benchmarks.Benchmarks",
       "method": "Run_Benchmarks",
       "case": "Run_Benchmarks"
@@ -709,6 +719,16 @@
       "class": "Miningcore.Tests.Blockchain.Beam.BeamGpuProofTests",
       "method": "PhysicalProofCandidateCapsCreditAndKeepsDuplicateOwnership",
       "case": "PhysicalProofCandidateCapsCreditAndKeepsDuplicateOwnership"
+    },
+    {
+      "class": "Miningcore.Tests.Blockchain.Beam.BeamSettlementTests",
+      "method": "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart",
+      "case": "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart"
+    },
+    {
+      "class": "Miningcore.Tests.Blockchain.Beam.BeamSettlementTests",
+      "method": "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
+      "case": "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement"
     },
     {
       "class": "Miningcore.Tests.Blockchain.Bitcoin.BitcoinDirectSoloRegtestTests",

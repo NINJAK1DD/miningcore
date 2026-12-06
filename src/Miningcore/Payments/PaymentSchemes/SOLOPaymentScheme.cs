@@ -55,6 +55,12 @@ public class SOLOPaymentScheme : IPayoutScheme
         // delete discarded shares
         if(shareCutOffDate.HasValue)
         {
+            if(poolConfig.Template is Miningcore.Configuration.BeamCoinTemplate)
+            {
+                // A later uncontested win does not resolve an earlier claim by this miner.
+                await shareRepo.DeleteSettledBeamSoloSharesAsync(con, tx, poolConfig.Id, block.Miner, checked((long)block.BlockHeight), block.Created, ct);
+                return;
+            }
             var cutOffCount = await shareRepo.CountSharesByMinerAsync(con, tx, poolConfig.Id, block.Miner, ct);
 
             if(cutOffCount > 0)

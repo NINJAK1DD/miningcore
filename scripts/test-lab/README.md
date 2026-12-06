@@ -205,6 +205,13 @@ coin-daemon and PostgreSQL fixtures enabled. PostgreSQL TLS fixtures cannot run 
 root. Results are in `build/test-lab/build.log` and `build/test-lab/ubuntu-test-lab.trx`.
 Pass ordinary `dotnet test` options after the script path when focused checks are needed.
 
+For changes to the fresh installer or Beam decision migration, also run
+`bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-beam-install.py`
+from the same checkout. This uses psql and a separate disposable cluster to
+verify fresh-install rollback and retry, refusal of an incomplete decision
+archive, exact receipt binding across same-height claims, preservation of
+ordinary share credit, and idempotent migration of reviewed historical cases.
+
 By default, `with-postgres.sh` creates a disposable PostgreSQL cluster on a random
 loopback port and removes it after the command finishes. Its randomly authenticated test-only `miningcore`
 administrator is required by role-management and accounting-migration fixtures;
@@ -630,6 +637,14 @@ checksum/version from `.github/workflows/dotnet.yml`, keep it in the isolated la
 suite through `with-postgres.sh`. This includes uncertain wallet submissions, mempool loss,
 restart/revalidation and duplicate-payment checks. Record remaining optional daemon/hardware
 skips individually; a passing PostgreSQL recovery test does not replace wallet reconciliation.
+
+After building the Ubuntu lab, run the Beam proof-history contention probe with
+`TMPDIR=/proc DOTNET_EnableDiagnostics=0 dotnet src/Miningcore.Tests.ProcessHost/bin/Debug/net10.0/Miningcore.Tests.ProcessHost.dll beam-history`.
+It archives a credited puzzle, fills eight active heights and compares four
+concurrent readers with and without 4,096 overflow digests. It reports the live
+managed heap after collection (whole process, not just the index). Both modes must work without writable temp storage. The
+reported throughput and 99th-percentile latency cover index lookups, not native
+proof verification or end-to-end pool throughput; they are not CI timing gates.
 
 The single-node Bitcoin Core/Knots wallet fixture uses loopback RPC without
 automatic peer connections, DNS seeding or fixed seeds. Disabling inbound P2P

@@ -68,7 +68,7 @@ public class PPLNSPaymentScheme : IPayoutScheme
         // calculate rewards
         var shares = new Dictionary<string, double>();
         var rewards = new Dictionary<string, decimal>();
-        var shareCutOffDate = await CalculateRewardsAsync(pool, payoutHandler, window, block, blockReward, shares, rewards, ct);
+        var shareCutOffDate = await CalculateRewardsAsync(con, tx, pool, payoutHandler, window, block, blockReward, shares, rewards, ct);
 
         // update balances
         foreach(var address in rewards.Keys)
@@ -152,27 +152,24 @@ public class PPLNSPaymentScheme : IPayoutScheme
 
     #endregion // IPayoutScheme
 
-    private async Task<DateTime?> CalculateRewardsAsync(IMiningPool pool, IPayoutHandler payoutHandler,decimal window, Block block, decimal blockReward,
+    internal async Task<DateTime?> CalculateRewardsAsync(IDbConnection con, IDbTransaction tx, IMiningPool pool, IPayoutHandler payoutHandler, decimal window, Block block, decimal blockReward,
         Dictionary<string, double> shares, Dictionary<string, decimal> rewards, CancellationToken ct)
     {
         var poolConfig = pool.Config;
         var done = false;
-        var before = block.Created;
-        var inclusive = true;
+        var cursor = Guid.NewGuid();
         var pageSize = 50000;
         var currentPage = 0;
         var accumulatedScore = 0.0m;
         var blockRewardRemaining = blockReward;
         DateTime? shareCutOffDate = null;
 
-        while(!done && !ct.IsCancellationRequested)
+        while(!done)
         {
             logger.Info(() => $"Fetching page {currentPage} of shares for pool {poolConfig.Id}, block {block.BlockHeight}");
 
-            var page = await shareReadFaultPolicy.ExecuteAsync(() =>
-                cf.Run(con => shareRepo.ReadSharesBeforeAsync(con, poolConfig.Id, before, inclusive, pageSize, ct)));
-
-            inclusive = false;
+            ct.ThrowIfCancellationRequested();
+            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, currentPage == 0, pageSize, ct);
             currentPage++;
 
             for(var i = 0; !done && i < page.Length; i++)
@@ -221,7 +218,6 @@ public class PPLNSPaymentScheme : IPayoutScheme
             if(page.Length < pageSize)
                 break;
 
-            before = page[^1].Created;
         }
 
         logger.Info(() => $"Balance-calculation for pool {poolConfig.Id}, block {block.BlockHeight} completed with accumulated score {accumulatedScore:0.####} ({(accumulatedScore / window) * 100:0.#}%)");

@@ -2,6 +2,7 @@ using Miningcore.Rpc;
 using System.Collections.Concurrent;
 using System.Data;
 using System.Diagnostics;
+using System.IO;
 using System.Reactive.Concurrency;
 using System.Reactive.Disposables;
 using System.Reactive.Linq;
@@ -9,6 +10,7 @@ using Autofac;
 using Autofac.Features.Metadata;
 using Microsoft.Extensions.Hosting;
 using Miningcore.Blockchain.Bitcoin;
+using Miningcore.Blockchain.Beam;
 using Miningcore.Blockchain.BitcoinBlake2b;
 using Miningcore.Configuration;
 using Miningcore.Extensions;
@@ -397,10 +399,10 @@ public class PayoutManager : ProcessStatusBackgroundService
                             return await blockRepo.UpdateBlockAsync(con, tx, block);
 
                         if(!block.Effort.HasValue)  // fill block effort if empty
-                            await CalculateBlockEffortAsync(pool, poolConfig, block, handler, ct);
+                            await CalculateBlockEffortAsync(pool, poolConfig, block, handler, ct, con, tx);
 
                         if(!block.MinerEffort.HasValue)  // fill block miner effort if empty
-                            await CalculateMinerEffortAsync(pool, poolConfig, block, handler, ct);
+                            await CalculateMinerEffortAsync(pool, poolConfig, block, handler, ct, con, tx);
 
                         switch(block.Status)
                         {
@@ -528,19 +530,124 @@ public class PayoutManager : ProcessStatusBackgroundService
             now - block.Created < MergedParentShareSettlementDelay;
     }
 
+    // At most one reminder per pool and fixed reason in each interval, not one per waiting block.
+    private readonly ConcurrentDictionary<(string Pool, string Reason), long> beamHoldNotices = new();
+    internal TimeProvider BeamHoldClock { get; init; } = TimeProvider.System;
+
+    private sealed class BeamAdmissionChangedException : Exception { }
+
     internal async Task RunBlockUpdateTransactionAsync(PoolConfig poolConfig, Block block,
         Func<IDbConnection, IDbTransaction, Task<bool>> action, Action<Block> notifyAllocationHold = null)
     {
         var allocationHeld = false;
-        var updated = await cf.RunTx(async (con, tx) =>
+        BeamSettlementBlocker beamHold = null;
+        Task<bool> UpdateAsync() => cf.RunTx(async (con, tx) =>
         {
             // Serialize classification and crediting on the persisted block row. A second
             // process that classified the same pending block must wait, then observes the
             // committed terminal status and performs no balance changes or notifications.
+            long? revision = null;
+            var solo = poolConfig.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO;
+            if(poolConfig.Template is BeamCoinTemplate && block.Status == BlockStatus.Confirmed)
+            {
+                await blockRepo.LockBeamSettlementAsync(con, tx, poolConfig.Id);
+                try { await blockRepo.LockBeamProofRowsAsync(con,tx,block); }
+                catch(Npgsql.PostgresException ex) when(ex.SqlState==Npgsql.PostgresErrorCodes.LockNotAvailable)
+                {
+                    throw new BeamAdmissionChangedException();
+                }
+                revision = await blockRepo.BeamRevisionAsync(con,tx,block,false,solo);
+            }
+            async Task<bool> Allocate()
+            {
+                var applied = await action(con,tx);
+                // Roll back balances, share cleanup and the block transition if
+                // intake committed during the scan. Hold this short gate to COMMIT.
+                if(applied && revision.HasValue &&
+                    await blockRepo.BeamRevisionAsync(con,tx,block,true,solo) != revision.Value)
+                    throw new BeamAdmissionChangedException();
+                return applied;
+            }
             var persisted = await blockRepo.GetBlockByIdForUpdateAsync(con, tx, block.Id);
 
             if(persisted == null)
                 return false;
+
+            if(poolConfig.Template is BeamCoinTemplate)
+            {
+                if(persisted.Status != BlockStatus.Pending ||
+                   persisted.PoolId != poolConfig.Id ||
+                   (block.CustodialClassificationIdentity ?? CustodialBlockIdentity.Capture(block)) != CustodialBlockIdentity.Capture(persisted))
+                    return false;
+
+                if(block.Status == BlockStatus.Confirmed)
+                {
+                    // Inside the financial writer lease and locked block transaction:
+                    // neither missing classifications nor a process restart may skip a round.
+                    // A chain pays only one reward at a height. Even a different
+                    // canonical hash after a reorg cannot retroactively undo a prior payout.
+                    Persistence.Model.Share credit;
+                    try { credit = BeamDeferredCredit.Restore(persisted); }
+                    catch(InvalidDataException)
+                    {
+                        beamHold = new(persisted.Id, checked((long)persisted.BlockHeight), "invalid-deferred-weight");
+                        persisted.Status = BlockStatus.Quarantined;
+                        block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
+                        return await blockRepo.UpdateBlockAsync(con, tx, persisted);
+                    }
+                    if(credit != null)
+                    {
+                        if(block.BeamWinningProof == null || !string.Equals(block.BeamWinningProof, persisted.Hash, StringComparison.OrdinalIgnoreCase))
+                            return false;
+                        try { await blockRepo.CollapsePendingBeamReplaysAsync(con, tx, persisted); }
+                        catch(Npgsql.PostgresException ex) when(ex.SqlState==Npgsql.PostgresErrorCodes.LockNotAvailable)
+                        {
+                            // A recovery manifest can already own the claim and
+                            // its next record may need one of our block locks.
+                            throw new BeamAdmissionChangedException();
+                        }
+                    }
+                    beamHold = await blockRepo.GetBeamSettlementBlockerAsync(con, tx, persisted,
+                        poolConfig.PaymentProcessing.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF,
+                        poolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.SOLO,
+                        poolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPLNSBF, block.BeamWinningProof);
+                    if(beamHold?.Reason is "height-already-settled" or "later-round-settled")
+                    {
+                        persisted.Status = BlockStatus.Quarantined; // retain the original proof and financial evidence
+                        block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
+                        return await blockRepo.UpdateBlockAsync(con, tx, persisted);
+                    }
+                    if(beamHold?.Reason == "node-rejected")
+                    {
+                        persisted.Status = BlockStatus.Orphaned;
+                        persisted.Reward = 0;
+                        block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
+                        return await blockRepo.UpdateBlockAsync(con, tx, persisted);
+                    }
+                    if(beamHold != null)
+                        return false;
+                    if(credit != null)
+                    {
+                        // First pass records a private observation, never an exportable share.
+                        // Recheck claims under the same lock as credit, allocation and pruning.
+                        if(!BeamDeferredCredit.IsReady(persisted.TransactionConfirmationData))
+                        {
+                            persisted.TransactionConfirmationData = BeamDeferredCredit.Ready(persisted.TransactionConfirmationData);
+                            if(!await blockRepo.UpdateBlockAsync(con, tx, persisted))
+                                throw new InvalidOperationException("Could not stage deferred Beam credit");
+                            return false;
+                        }
+                        if(!await blockRepo.HasOtherBeamProofCreditAsync(con, tx, persisted))
+                            await shareRepo.BatchInsertAsync(con, tx, new[] { credit }, CancellationToken.None);
+                        block.TransactionConfirmationData = BeamDeferredCredit.Released(persisted.Hash,
+                            BeamDeferredCredit.PendingMarker(persisted.TransactionConfirmationData));
+                        block.Effort = block.MinerEffort = null;
+                        if(!await Allocate())
+                            throw new InvalidOperationException("Could not finalize deferred Beam credit");
+                        return true;
+                    }
+                }
+            }
 
             if(BitcoinConfirmationPolicy.UsesSharedClassification(poolConfig.Template) &&
                !(BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted) &&
@@ -635,9 +742,41 @@ public class PayoutManager : ProcessStatusBackgroundService
                 return false;
             }
 
-            return await action(con, tx);
+            return await Allocate();
         });
+        bool updated;
+        try { updated = await UpdateAsync(); }
+        catch(BeamAdmissionChangedException)
+        {
+            logger.Info(() => $"Beam pool {poolConfig.Id}: receipt intake changed during settlement; allocation rolled back for reclassification");
+            return;
+        }
 
+        if(beamHold?.Reason == "node-rejected")
+        {
+            if(updated)
+            {
+                var detail = $"Beam pool {poolConfig.Id}: row {block.Id} at height {block.BlockHeight} orphaned without allocation: node-rejected proof matched chain evidence. Reconcile the observations before intervening.";
+                logger.Warn(detail);
+                TryNotifyPostCommit(poolConfig.Id, block, "beam-rejection", () => messageBus.SendMessage(
+                    new AdminNotification("Beam proof orphaned", detail, AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id)));
+            }
+        }
+        else if(beamHold != null)
+        {
+            var alert = beamHold.Reason != "earlier-pending" || (beamHold.Height >= 0 &&
+                block.BeamObservedTip is {} tip && tip >= (ulong)beamHold.Height && tip - (ulong)beamHold.Height >= 300);
+            var key = (poolConfig.Id, alert ? beamHold.Reason : "recent-earlier-pending");
+            var now = BeamHoldClock.GetTimestamp();
+            if(beamHoldNotices.TryAdd(key, now) || (beamHoldNotices.TryGetValue(key, out var previous) &&
+                BeamHoldClock.GetElapsedTime(previous, now) >= TimeSpan.FromMinutes(15) && beamHoldNotices.TryUpdate(key, now, previous)))
+            {
+                var detail = $"Beam pool {poolConfig.Id}: reward allocation held for row {block.Id} at height {block.BlockHeight}; blocking row {beamHold.Id}, reason: {beamHold.Reason}. Inspect both rows and settlement history before intervening.";
+                logger.Warn(detail);
+                if(alert) TryNotifyPostCommit(poolConfig.Id, block, "beam-allocation-hold", () => messageBus.SendMessage(
+                    new AdminNotification("Beam payout hold", detail, AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id)));
+            }
+        }
         if(updated && allocationHeld)
         {
             logger.Warn(() => $"Bitcoin BLAKE2b block {block.BlockHeight}: quarantined for historical share and wallet audit before PROP/PPLNS allocation");
@@ -827,8 +966,10 @@ public class PayoutManager : ProcessStatusBackgroundService
             logger.Warn(() => $"Skipping wallet payments for isolated pool {config.Id}; balances and liabilities are retained");
             return;
         }
-        var poolBalancesOverMinimum = await cf.Run(con =>
-            balanceRepo.GetPoolBalancesOverThresholdAsync(con, config.Id, config.PaymentProcessing.MinimumPayment));
+        var beam=config.Template is BeamCoinTemplate;
+        var (balanceLedger,poolBalancesOverMinimum)=beam
+            ? await cf.Run(con=>balanceRepo.GetBeamBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment))
+            : ((string)null,await cf.Run(con=>balanceRepo.GetPoolBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment)));
         if(handler is Miningcore.Blockchain.Pearl.PearlPayoutHandler pearl)
             poolBalancesOverMinimum = await pearl.PendingRecipientsAsync(ct) ?? poolBalancesOverMinimum;
 
@@ -837,7 +978,13 @@ public class PayoutManager : ProcessStatusBackgroundService
             // Admission is serialized with the database stop. A successful durable
             // admission permits this entire handler batch, including later requests.
             // Pause cannot recall it; the outstanding batch blocks resume until resolved.
-            if(!await payoutLease.TryBeginWalletPayoutAsync(ct, WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum)))
+            if(beam && balanceLedger==null)
+            {
+                logger.Warn("Beam wallet batch not admitted: balance selection is not bound to the registered ledger");
+                return;
+            }
+            var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam, BeamBalanceLedger=balanceLedger };
+            if(!await payoutLease.TryBeginWalletPayoutAsync(ct, batch))
                 return;
 
             try
@@ -975,7 +1122,7 @@ public class PayoutManager : ProcessStatusBackgroundService
         return Task.CompletedTask;
     }
 
-    private async Task CalculateBlockEffortAsync(IMiningPool pool, PoolConfig poolConfig, Block block, IPayoutHandler handler, CancellationToken ct)
+    private async Task CalculateBlockEffortAsync(IMiningPool pool, PoolConfig poolConfig, Block block, IPayoutHandler handler, CancellationToken ct, IDbConnection writer, IDbTransaction tx)
     {
         // get share date-range
         var from = DateTime.MinValue;
@@ -993,14 +1140,16 @@ public class PayoutManager : ProcessStatusBackgroundService
         if(lastBlock != null)
             from = lastBlock.Created;
 
-        block.Effort = await cf.Run(con =>
+        block.Effort = block.BeamWinningProof != null
+            ? await shareRepo.GetEffectiveAccumulatedShareDifficultyBetweenAsync(writer, pool.Config.Id, from, to, ct, tx)
+            : await cf.Run(con =>
             shareRepo.GetEffectiveAccumulatedShareDifficultyBetweenAsync(con, pool.Config.Id, from, to, ct));
 
         if(block.Effort.HasValue)
             block.Effort = handler.AdjustBlockEffort(block.Effort.Value);
     }
 
-    private async Task CalculateMinerEffortAsync(IMiningPool pool, PoolConfig poolConfig, Block block, IPayoutHandler handler, CancellationToken ct)
+    private async Task CalculateMinerEffortAsync(IMiningPool pool, PoolConfig poolConfig, Block block, IPayoutHandler handler, CancellationToken ct, IDbConnection writer, IDbTransaction tx)
     {
         // get share date-range
         var from = DateTime.MinValue;
@@ -1020,7 +1169,9 @@ public class PayoutManager : ProcessStatusBackgroundService
         if(lastBlock != null)
             from = lastBlock.Created;
 
-	block.MinerEffort = await cf.Run(con => shareRepo.GetMinerShareDifficultyBetweenAsync(con, pool.Config.Id, miner, from, to, ct));
+        block.MinerEffort = block.BeamWinningProof != null
+            ? await shareRepo.GetMinerShareDifficultyBetweenAsync(writer, pool.Config.Id, miner, from, to, ct, tx)
+            : await cf.Run(con => shareRepo.GetMinerShareDifficultyBetweenAsync(con, pool.Config.Id, miner, from, to, ct));
 
         if(block.MinerEffort.HasValue)
             block.MinerEffort = handler.AdjustBlockEffort(block.MinerEffort.Value);

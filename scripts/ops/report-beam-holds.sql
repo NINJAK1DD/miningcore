@@ -1,0 +1,35 @@
+-- Use the runtime login, database and ledger search_path. No finder data.
+\set ON_ERROR_STOP on
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+-- Fail even on policy drift after the explicit diagnostic preflight. Holds
+-- intentionally use RLS; lock their policy against concurrent DDL while reading.
+LOCK TABLE miningcore_beam_control.holds, shares, blocks, beam_proof_claims IN ACCESS SHARE MODE;
+DO $$ BEGIN
+    IF NOT (SELECT count(*)=6 FROM pg_catalog.pg_class t
+            JOIN pg_catalog.pg_class claims ON claims.oid='beam_proof_claims'::regclass AND claims.relnamespace=t.relnamespace
+            WHERE t.oid=ANY(ARRAY['beam_proof_claims'::regclass,'shares'::regclass,'blocks'::regclass,
+                'beam_journal_receipts'::regclass,'beam_receipt_gate'::regclass,'beam_receipt_windows'::regclass])
+              AND t.relkind IN ('r','p') AND NOT row_security_active(t.oid))
+        OR NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers WHERE claims='beam_proof_claims'::regclass)
+        OR NOT EXISTS(SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid='miningcore_beam_control.holds'::regclass
+            AND p.polcmd='r' AND p.polpermissive AND 0::oid=ANY(p.polroles) AND pg_catalog.pg_get_expr(p.polqual,p.polrelid)='true')
+        OR EXISTS(SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid='miningcore_beam_control.holds'::regclass
+            AND p.polcmd IN ('r','*') AND NOT p.polpermissive) THEN
+        RAISE EXCEPTION 'Cannot establish ledger identity or hold visibility: wallet admission is unsafe';
+    END IF;
+END $$;
+WITH identity AS (SELECT ledger FROM miningcore_beam_control.ledgers WHERE claims='beam_proof_claims'::regclass),
+cases AS (
+    SELECT poolid,proofkey,claimkey FROM miningcore_beam_control.holds JOIN identity USING(ledger)
+    UNION SELECT poolid,proofkey,claimkey FROM beam_proof_claims WHERE outcomes=3
+)
+SELECT k.poolid,count(*) AS blocking_claims FROM cases k CROSS JOIN identity l
+LEFT JOIN beam_proof_claims c USING(poolid,proofkey,claimkey)
+LEFT JOIN blocks b ON b.poolid=c.poolid AND b.id=c.blockid
+LEFT JOIN miningcore_beam_control.decisions d ON d.ledger=l.ledger
+    AND (d.poolid,d.proofkey,d.claimkey)=(k.poolid,k.proofkey,k.claimkey)
+WHERE NOT miningcore_beam_control.valid_decision(d.resolutionaudit,d.resolution,to_jsonb(b),to_jsonb(c),
+            CASE WHEN d.resolution IS NOT NULL THEN ARRAY(SELECT to_jsonb(s) FROM shares s
+                WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey LIMIT 2) END)
+GROUP BY k.poolid ORDER BY k.poolid;
+COMMIT;

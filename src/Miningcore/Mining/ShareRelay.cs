@@ -77,6 +77,7 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
 
     private void Enqueue(Share share)
     {
+        if(share.BeamOriginReceipt) return; // Local recorder and payout writer share the authoritative database.
         try
         {
             // Bound transient serialization as well as queued payloads. Concurrent

@@ -80,7 +80,14 @@ public class XelisPool : PoolBase
             throw new StratumException(StratumError.MinusOne, "missing request id");
 
         var context = connection.ContextAs<XelisWorkerContext>();
-        
+        ct.ThrowIfCancellationRequested();
+        if(!CanCompleteWorkerRequest(connection))
+            return;
+        // Requests are serial per socket. Retained jobs still validate against
+        // this subscription's extranonce; a repeat must not renegotiate it.
+        if(context.IsSubscribed)
+            throw new StratumException(StratumError.Other, "Already subscribed");
+
         var requestParams = request.ParamsAs<object[]>();
 
         if(requestParams?.Length < 1)
@@ -114,6 +121,9 @@ public class XelisPool : PoolBase
         await connection.RespondAsync(response);
 
         // setup worker context
+        ct.ThrowIfCancellationRequested();
+        if(!CanCompleteWorkerRequest(connection))
+            return;
         context.IsSubscribed = true;
 
         // Nicehash support
@@ -124,6 +134,8 @@ public class XelisPool : PoolBase
         {
             assignmentGate.Activate();
             ct.ThrowIfCancellationRequested();
+            if(!CanCompleteWorkerRequest(connection))
+                return;
             if(nicehashDiff.HasValue)
             {
                 logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
@@ -140,6 +152,9 @@ public class XelisPool : PoolBase
         finally { assignmentGate.Release(); }
     }
     
+    // Xelis sends [address, worker, password]; admission and authorization must inspect the same field.
+    protected override int AuthorizationPasswordIndex => 2;
+
     protected virtual async Task OnAuthorizeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         if(manager.IsWorkSuspended) { Disconnect(connection); return; }
@@ -155,11 +170,15 @@ public class XelisPool : PoolBase
         var requestParams = request.ParamsAs<string[]>();
 
         if(requestParams?.Length < 1)
+        {
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             throw new StratumException(StratumError.Other, "invalid params");
+        }
 
         var workerValue = requestParams?.Length > 0 ? requestParams[0] : null;
         var workerName = requestParams?.Length > 1 ? requestParams[1] : string.Empty;
-        var password = requestParams?.Length > 2 ? requestParams[2] : null;
+        var password = requestParams?.ElementAtOrDefault(AuthorizationPasswordIndex);
         var passParts = password?.Split(PasswordControlVarsSeparator);
 
         // extract worker/miner
@@ -170,37 +189,18 @@ public class XelisPool : PoolBase
         // assumes that minerName is an address
         minerName = await manager.NormalizeAddressAsync(minerName, ct);
         if(manager.IsWorkSuspended || connection.IsDisconnectRequested) { Disconnect(connection); return; }
-        context.IsAuthorized = await manager.ValidateAddressAsync(minerName, ct);
-
-        context.Miner = minerName;
-        context.Worker = workerName;
+        var validAddress = await manager.ValidateAddressAsync(minerName, ct);
 
         if(manager.IsWorkSuspended || connection.IsDisconnectRequested)
         {
-            context.IsAuthorized = false;
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             Disconnect(connection);
             return;
         }
 
-        if(context.IsAuthorized)
+        if(validAddress)
         {
-            // Nicehash's stupid validator insists on "error" property present
-            // in successful responses which is a violation of the JSON-RPC spec
-            // [Respect the goddamn standards Nicehack :(]
-            var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
-
-            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-            {
-                response.Extra = new Dictionary<string, object>();
-                response.Extra["error"] = null;
-            }
-
-            // respond
-            await connection.RespondAsync(response);
-
-            // log association
-            logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
 
@@ -211,6 +211,19 @@ public class XelisPool : PoolBase
                 ct.ThrowIfCancellationRequested();
                 if(manager.IsWorkSuspended || connection.IsDisconnectRequested)
                     throw new XelisWorkUnavailableException();
+
+                context.AuthorizeIdentity(minerName, workerName);
+
+                var response = new JsonRpcResponse<object>(true, request.Id);
+
+                if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+                {
+                    response.Extra = new Dictionary<string, object>();
+                    response.Extra["error"] = null;
+                }
+
+                await connection.RespondAsync(response);
+
                 // Static diff
                 if(staticDiff.HasValue &&
                    (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
@@ -222,13 +235,15 @@ public class XelisPool : PoolBase
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
                 }
 
-                var minerJobParams = CreateWorkerJob(connection, context.IsAuthorized);
+                var minerJobParams = CreateWorkerJob(connection, cleanJob: true);
                 if(minerJobParams == null)
                     throw new XelisWorkUnavailableException();
 
                 // send intial update
                 await connection.NotifyAsync(XelisStratumMethods.SetDifficulty, new object[] { context.Difficulty });
                 await connection.NotifyAsync(XelisStratumMethods.MiningNotify, minerJobParams);
+
+                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
             catch(XelisWorkUnavailableException)
             {
@@ -248,9 +263,11 @@ public class XelisPool : PoolBase
 
         else
         {
-            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, context.IsAuthorized);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
+            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -261,8 +278,13 @@ public class XelisPool : PoolBase
         }
     }
 
-    private object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+    private object CreateWorkerJob(StratumConnection connection, bool cleanJob) =>
+        PrepareWorkerJob(connection, cleanJob, onlyIfDifficultyChanged: false, out _);
+
+    private object PrepareWorkerJob(StratumConnection connection, bool cleanJob, bool onlyIfDifficultyChanged,
+        out bool difficultyChanged)
     {
+        difficultyChanged = false;
         var source = manager.GetJobForStratum();
         if(source == null)
         {
@@ -271,8 +293,11 @@ public class XelisPool : PoolBase
         }
         try
         {
-            WarnAboveCandidateTarget(connection);
             var context = connection.ContextAs<XelisWorkerContext>();
+            source.EnsureActive();
+            difficultyChanged = context.ApplyPendingDifficultyForJob(source);
+            if(onlyIfDifficultyChanged && !difficultyChanged)
+                return null;
             var maxActiveJobs = extraPoolConfig?.MaxActiveJobs ?? 8;
             var job = source.ForWorker(context, () => manager.NextWorkerJobId());
 
@@ -282,7 +307,12 @@ public class XelisPool : PoolBase
                 context.AddJob(job, maxActiveJobs);
             }
 
-            return job.GetJobParams(cleanJob);
+            // A VarDiff reissue may be the first assignment for a different
+            // work hash, target, algorithm or recovered epoch.
+            var jobParams = job.GetJobParams(cleanJob ||
+                context.LastAssignedJob is { } previous && !job.HasSameWorkAs(previous));
+            context.LastAssignedJob = job;
+            return jobParams;
         }
         catch(XelisWorkUnavailableException) { return null; }
     }
@@ -384,19 +414,18 @@ public class XelisPool : PoolBase
     {
         logger.Info(() => $"Broadcasting job {((object[]) jobParams)[0]}");
 
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
-        {
-            var context = connection.ContextAs<XelisWorkerContext>();
-            // varDiff: if the client has a pending difficulty change, apply it now
-            if(context.ApplyPendingDifficulty())
-                await connection.NotifyAsync(XelisStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
+            PublishJobUpdateAsync(connection)));
+    }
 
-            var minerJobParams = CreateWorkerJob(connection, (bool) ((object[]) jobParams)[^1]);
-            if(minerJobParams == null) return;
-
-            // send job
-            await connection.NotifyAsync(XelisStratumMethods.MiningNotify, minerJobParams);
-        }));
+    private async Task PublishJobUpdateAsync(StratumConnection connection, bool onlyIfDifficultyChanged = false)
+    {
+        var jobParams = PrepareWorkerJob(connection, cleanJob: false, onlyIfDifficultyChanged, out var changed);
+        if(jobParams == null)
+            return;
+        if(changed)
+            await connection.NotifyAsync(XelisStratumMethods.SetDifficulty, new object[] { connection.Context.Difficulty });
+        await connection.NotifyAsync(XelisStratumMethods.MiningNotify, jobParams);
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -478,6 +507,7 @@ public class XelisPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
 
         try
@@ -517,8 +547,8 @@ public class XelisPool : PoolBase
 
         catch(StratumException ex)
         {
-            if(connection.IsDisconnectRequested) return;
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex,
+                revokeAuthorization: request.Method == XelisStratumMethods.Authorize, ct: ct);
         }
     }
 
@@ -526,16 +556,7 @@ public class XelisPool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        if(connection.Context.ApplyPendingDifficulty())
-        {
-            // A difficulty change preserves work from the current block.
-            var minerJobParams = CreateWorkerJob(connection, false);
-
-            // send varDiff update
-            await connection.NotifyAsync(XelisStratumMethods.SetDifficulty, new object[] { connection.Context.Difficulty });
-            if(minerJobParams == null) return;
-            await connection.NotifyAsync(XelisStratumMethods.MiningNotify, minerJobParams);
-        }
+        await PublishJobUpdateAsync(connection, onlyIfDifficultyChanged: true);
     }
 
     #endregion // Overrides

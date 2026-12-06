@@ -4,6 +4,8 @@ using Miningcore.Blockchain.Bitcoin;
 
 namespace Miningcore.Persistence.Repositories;
 
+public sealed record BeamSettlementBlocker(long Id, long Height, string Reason);
+
 public interface IBlockRepository
 {
     Task<bool> InsertAsync(IDbConnection con, IDbTransaction tx, Block block,
@@ -13,6 +15,29 @@ public interface IBlockRepository
     Task<Block> GetBlockByIdForUpdateAsync(IDbConnection con, IDbTransaction tx, long id);
     Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id);
+    Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId);
+    Task LockBeamProofRowsAsync(IDbConnection con, IDbTransaction tx, Block block);
+    Task BeginBeamRecoveryAsync(IDbConnection con, IDbTransaction tx, string poolId);
+    Task<bool> InsertFencedRecoveryBlockAsync(IDbConnection con, IDbTransaction tx, Block block, CancellationToken ct);
+    Task<long> BeamRevisionAsync(IDbConnection con, IDbTransaction tx, Block block, bool seal, bool solo = false);
+    Task FenceBeamShareBatchAsync(IDbConnection con, IDbTransaction tx, Block earliest);
+    Task<bool> HasBeamJournalAsync(IDbConnection con, IDbTransaction tx);
+    Task<HashSet<string>> FindBeamReservationsAsync(IDbConnection con, IDbTransaction tx, string[] poolIds, string[] digests);
+    Task<bool> HasAmbiguousLegacyBeamWeightAsync(IDbConnection con, string poolId);
+    Task FenceBeamJournalAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt, string record, Block claim);
+    Task ClearBeamJournalAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt);
+    Task SetBeamOutcomePendingAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt, bool pending);
+    Task MarkBeamCreditMaterializedAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt);
+    Task<bool> HasBeamOutcomeConflictAsync(IDbConnection con, IDbTransaction tx, string poolId);
+    Task ReleaseMaterializedBeamReservationAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt);
+    Task<bool> RecordBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt, bool accepted);
+    Task<bool?> ReadBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt);
+    Task<bool> IsBeamProofDisputedAsync(IDbConnection con, IDbTransaction tx, Block candidate);
+    Task RecordBeamOrdinaryCreditAsync(IDbConnection con, IDbTransaction tx, Block candidate, double weight,bool posted);
+    Task<bool> HasOtherBeamProofCreditAsync(IDbConnection con, IDbTransaction tx, Block block);
+    Task CollapsePendingBeamReplaysAsync(IDbConnection con, IDbTransaction tx, Block block);
+    Task<BeamSettlementBlocker> GetBeamSettlementBlockerAsync(IDbConnection con, IDbTransaction tx,
+        Block block, bool shared, bool solo, bool finderBonus, string winningProof);
 
     Task<Block[]> PageBlocksAsync(IDbConnection con, string poolId, BlockStatus[] status, int page, int pageSize, CancellationToken ct);
     Task<Block[]> PageBlocksAsync(IDbConnection con, BlockStatus[] status, int page, int pageSize, CancellationToken ct);

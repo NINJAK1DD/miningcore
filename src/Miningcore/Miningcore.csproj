@@ -98,8 +98,8 @@
         <PackageReference Include="Newtonsoft.Json.Schema" Version="4.0.2" />
         <PackageReference Include="Npgsql" Version="11.0.0" />
         <PackageReference Include="NSwag.AspNetCore" Version="14.8.0" />
-        <PackageReference Include="NSwag.CodeGeneration.CSharp" Version="14.7.1" />
-        <PackageReference Include="NSwag.MSBuild" Version="14.7.1">
+        <PackageReference Include="NSwag.CodeGeneration.CSharp" Version="14.8.0" />
+        <PackageReference Include="NSwag.MSBuild" Version="14.8.0">
             <PrivateAssets>all</PrivateAssets>
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
         </PackageReference>

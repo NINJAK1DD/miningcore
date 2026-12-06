@@ -551,10 +551,10 @@ public class ShareRepository : IShareRepository
 
         var pgCon = (NpgsqlConnection) con;
 
-        const string query = @"COPY shares (poolid, blockheight, difficulty,
+        var beam = shares.Any(s => s.BeamProof != null);
+        var query = @"COPY shares (poolid, blockheight, difficulty,
             networkdifficulty, sharedifficulty, actualdifficulty, miner, worker, useragent, ipaddress, source, sessionid,
-            created)
-            FROM STDIN (FORMAT BINARY)";
+            created" + (beam ? ", beamproof" : "") + ") FROM STDIN (FORMAT BINARY)";
 
         await using(var writer = await pgCon.BeginBinaryImportAsync(query, ct))
         {
@@ -607,6 +607,11 @@ public class ShareRepository : IShareRepository
                     await writer.WriteAsync(share.SessionId, ct);
 
                 await writer.WriteAsync(share.Created, NpgsqlDbType.TimestampTz, ct);
+                if(beam)
+                {
+                    if(share.BeamProof == null) await writer.WriteNullAsync(ct);
+                    else await writer.WriteAsync(share.BeamProof, ct);
+                }
             }
 
             await writer.CompleteAsync(ct);
@@ -983,14 +988,64 @@ public class ShareRepository : IShareRepository
         new(value.Ticks - value.Ticks % 10, value.Kind);
 
     public async Task<Share[]> ReadSharesBeforeAsync(IDbConnection con, string poolId, DateTime before,
-        bool inclusive, int pageSize, CancellationToken ct)
+        bool inclusive, int pageSize, CancellationToken ct, IDbTransaction tx = null)
     {
         var query = @$"SELECT * FROM shares WHERE poolid = @poolId AND created {(inclusive ? " <= " : " < ")} @before
             ORDER BY created DESC FETCH NEXT @pageSize ROWS ONLY";
 
-        return (await con.QueryAsync<Entities.Share>(new CommandDefinition(query, new { poolId, before, pageSize }, cancellationToken: ct)))
+        return (await con.QueryAsync<Entities.Share>(new CommandDefinition(query, new { poolId, before, pageSize }, tx, cancellationToken: ct)))
             .Select(mapper.Map<Share>)
             .ToArray();
+    }
+
+    // Equal timestamps must yield the same per-miner allocation after a restore or
+    // table rewrite. Rows tied on these fields have identical economic weight.
+    private const string RewardOrder = "created DESC, miner COLLATE \"C\", difficulty, networkdifficulty";
+
+    private sealed class RewardRow : Entities.Share
+    {
+        public long? Relation { get; set; }
+        public string Tuple { get; set; }
+    }
+
+    public async Task OpenPropRewardCursorAsync(IDbConnection con, IDbTransaction tx, Guid cursor,
+        string poolId, DateTime through, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(tx);
+        // Consume and score exactly the same rows at READ COMMITTED. Anything arriving
+        // later stays in shares; rollback restores the entire round, including its credits.
+        await con.ExecuteAsync(new CommandDefinition($@"DECLARE reward_{cursor:N} NO SCROLL CURSOR FOR
+            SELECT s.*,tableoid::bigint AS relation,ctid::text AS tuple FROM shares s
+            WHERE poolid=@poolId AND created<=@through ORDER BY {RewardOrder} FOR UPDATE",
+            new {poolId,through},tx,cancellationToken:ct));
+    }
+
+    public async Task<Share[]> ReadRewardPageAsync(IDbConnection con, IDbTransaction tx, Guid cursor,
+        string poolId, DateTime through, bool first, int pageSize, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(tx);
+        if(pageSize is <= 0 or > 100000) throw new ArgumentOutOfRangeException(nameof(pageSize));
+        var name = $"reward_{cursor:N}";
+        // A non-holdable cursor retains the query snapshot and position until
+        // transaction end.
+        if(first)
+            await con.ExecuteAsync(new CommandDefinition($@"DECLARE {name} NO SCROLL CURSOR FOR
+                SELECT * FROM shares WHERE poolid=@poolId AND created<=@through
+                ORDER BY {RewardOrder}", new {poolId,through},tx,cancellationToken:ct));
+        var page = (await con.QueryAsync<RewardRow>(new CommandDefinition(
+            $"FETCH FORWARD {pageSize} FROM {name}", transaction:tx,cancellationToken:ct))).AsList();
+        if(page.Count > 0 && page[0].Relation.HasValue)
+        {
+            // Locators identify only these locked tuples within this transaction; they
+            // never determine payout order and are not persisted across rewrites.
+            var deleted = await con.ExecuteAsync(new CommandDefinition(@"DELETE FROM shares s
+                USING unnest(@relations,@tuples) AS picked(rel,loc) WHERE s.poolid=@poolId
+                AND s.tableoid=picked.rel::oid AND s.ctid=picked.loc::tid",
+                new {poolId,relations=page.Select(x => x.Relation.Value).ToArray(),tuples=page.Select(x => x.Tuple).ToArray()},
+                tx,cancellationToken:ct));
+            if(deleted != page.Count) throw new InvalidOperationException("PROP allocation did not consume its exact reward page");
+        }
+        return page.Select(mapper.Map<Share>).ToArray();
     }
 
     public Task<long> CountSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct)
@@ -1037,6 +1092,23 @@ public class ShareRepository : IShareRepository
 
         await con.ExecuteAsync(new CommandDefinition(query, new { poolId, miner}, tx, cancellationToken: ct));
     }
+
+    public Task<int> DeleteSettledBeamSoloSharesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
+        long height, DateTime through, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition($@"
+            WITH protected AS MATERIALIZED (
+                SELECT b.blockheight, b.created, (SELECT max(created) FROM blocks
+                    WHERE poolid=b.poolid AND created < b.created
+                      AND status IN ('pending','confirmed','orphaned','quarantined')
+                      AND {BlockRepository.PublicBlockTypesFilter}) AS preceding
+                FROM blocks b WHERE b.poolid=@poolId AND b.miner=@miner AND b.blockheight <> @height
+                  AND (b.created<=@through OR b.blockheight<=@height)
+                  AND b.status IN ('pending','quarantined'))
+            DELETE FROM shares s WHERE s.poolid = @poolId AND s.miner = @miner
+               AND s.blockheight <= @height AND s.created <= @through
+               AND NOT EXISTS (
+                    SELECT FROM protected b WHERE s.blockheight = b.blockheight OR
+                       (s.created <= b.created AND (b.preceding IS NULL OR s.created > b.preceding)))",
+            new { poolId, miner, height, through }, tx, cancellationToken: ct));
 
     public async Task DeleteSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct)
     {
@@ -1211,18 +1283,18 @@ public class ShareRepository : IShareRepository
         return con.QuerySingleAsync<double?>(new CommandDefinition(query, new { poolId, start, end }, cancellationToken: ct));
     }
 
-    public Task<double?> GetMinerShareDifficultyBetweenAsync(IDbConnection con, string poolId, string miner, DateTime start, DateTime end, CancellationToken ct)
+    public Task<double?> GetMinerShareDifficultyBetweenAsync(IDbConnection con, string poolId, string miner, DateTime start, DateTime end, CancellationToken ct, IDbTransaction tx = null)
     {
         const string query = "SELECT SUM(difficulty / networkdifficulty) FROM shares WHERE poolid = @poolId AND miner = @miner AND created > @start AND created <= @end";
 
-        return con.QuerySingleAsync<double?>(new CommandDefinition(query, new { poolId, miner, start, end }, cancellationToken: ct));
+        return con.QuerySingleAsync<double?>(new CommandDefinition(query, new { poolId, miner, start, end }, tx, cancellationToken: ct));
     }
 
-    public Task<double?> GetEffectiveAccumulatedShareDifficultyBetweenAsync(IDbConnection con, string poolId, DateTime start, DateTime end, CancellationToken ct)
+    public Task<double?> GetEffectiveAccumulatedShareDifficultyBetweenAsync(IDbConnection con, string poolId, DateTime start, DateTime end, CancellationToken ct, IDbTransaction tx = null)
     {
         const string query = "SELECT SUM(difficulty / networkdifficulty) FROM shares WHERE poolid = @poolId AND created > @start AND created <= @end";
 
-        return con.QuerySingleAsync<double?>(new CommandDefinition(query, new { poolId, start, end }, cancellationToken: ct));
+        return con.QuerySingleAsync<double?>(new CommandDefinition(query, new { poolId, start, end }, tx, cancellationToken: ct));
     }
 
     public async Task<MinerWorkerHashes[]> GetHashAccumulationBetweenAsync(IDbConnection con, string poolId, DateTime start, DateTime end, CancellationToken ct)
@@ -1253,7 +1325,7 @@ public class ShareRepository : IShareRepository
     public async Task<string[]> GetRecentyUsedIpAddressesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner, CancellationToken ct)
     {
         const string query = @"SELECT DISTINCT s.ipaddress FROM (SELECT * FROM shares
-            WHERE poolid = @poolId and miner = @miner ORDER BY CREATED DESC LIMIT 100) s";
+            WHERE poolid = @poolId AND miner = @miner AND ipaddress <> '' ORDER BY created DESC LIMIT 100) s";
 
         return (await con.QueryAsync<string>(new CommandDefinition(query, new { poolId, miner }, tx, cancellationToken: ct)))
             .ToArray();

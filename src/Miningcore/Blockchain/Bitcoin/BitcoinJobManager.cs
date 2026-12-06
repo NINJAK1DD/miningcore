@@ -283,23 +283,15 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
         return job?.GetJobParams(isNew);
     }
 
-    public override BitcoinJob GetJobForStratum()
-    {
-        var job = currentJob;
-        return job;
-    }
+    public override BitcoinJob GetJobForStratum() => Volatile.Read(ref currentJob);
 
     // Read the current template directly, without constructing worker work or
     // using height-only stats (the aux target can change within a parent block).
-    internal double? EasiestNetworkDifficulty
-    {
-        get
-        {
-            var job = Volatile.Read(ref currentJob);
-            return job is MergedMining.MergedMiningBitcoinJob merged
-                ? Math.Min(merged.Difficulty, merged.AuxiliaryDifficulty) : job?.Difficulty;
-        }
-    }
+    internal double? EasiestNetworkDifficulty => EasiestDifficultyOf(Volatile.Read(ref currentJob));
+
+    internal static double? EasiestDifficultyOf(BitcoinJob source) =>
+        source is MergedMining.MergedMiningBitcoinJob merged
+            ? Math.Min(merged.Difficulty, merged.AuxiliaryDifficulty) : source?.Difficulty;
 
     protected override async Task PostStartInitAsync(CancellationToken ct)
     {
@@ -475,6 +467,10 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
     }
 
     public BitcoinJob GetDirectJobForStratum(string minerAddress,
+        IDestination minerDestination, long authorizationGeneration) =>
+        GetDirectJobForStratum(Volatile.Read(ref currentJob), minerAddress, minerDestination, authorizationGeneration);
+
+    internal BitcoinJob GetDirectJobForStratum(BitcoinJob source, string minerAddress,
         IDestination minerDestination, long authorizationGeneration)
     {
         if(!DirectCoinbasePayoutEnabled)
@@ -483,8 +479,8 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
         ArgumentException.ThrowIfNullOrWhiteSpace(minerAddress);
         ArgumentNullException.ThrowIfNull(minerDestination);
 
-        var source = currentJob ?? throw new InvalidOperationException(
-            "No Bitcoin block template is available");
+        if(source == null)
+            throw new InvalidOperationException("No Bitcoin block template is available");
         var directTemplate = new BitcoinDirectCoinbaseTemplate
         {
             AuthorizationGeneration = authorizationGeneration,
