@@ -630,6 +630,20 @@ public class BeamSettlementTests
                 SELECT poolid,blockheight,networkdifficulty,status,type,transactionconfirmationdata,miner,reward,source,hash,created
                 FROM blocks WHERE id=@Id", pending);
             var replayed = (await blocks.GetPendingBlocksForPoolAsync(db.Observer, config.Id)).Single(b => b.Id != pending.Id);
+            if(mode==PayoutScheme.PPLNS)
+            {
+                Assert.True(pending.Id<replayed.Id);
+                var newer=(await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id)).Single(b=>b.Id==replayed.Id);
+                await Observe(newer);
+                // Pause intake after it owns the lower id. Concurrent settlement
+                // must yield before taking the higher id or deleting its sibling.
+                using var intake=db.Observer.BeginTransaction();
+                await db.Observer.ExecuteAsync("SELECT id FROM blocks WHERE id=@Id FOR UPDATE",pending,intake);
+                await Settle(newer).WaitAsync(TimeSpan.FromSeconds(3));
+                await blocks.RecordBeamOutcomeAsync(db.Observer,intake,mapper.Map<Block>(evidence),"duplicate-rejection",false);
+                Assert.Equal(2,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id AND status='orphaned'",config,intake));
+                intake.Rollback();
+            }
             // Exercise the ordering in which the pre-upgrade duplicate wins.
             // Settlement must carry the original receipt binding to the survivor.
             if(mode==PayoutScheme.SOLO)

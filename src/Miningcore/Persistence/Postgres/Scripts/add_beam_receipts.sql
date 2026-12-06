@@ -56,6 +56,20 @@ ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS blockid bigint;
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS withheldweight double precision
     CHECK(withheldweight > 0 AND withheldweight < 'Infinity'::double precision);
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS ordinaryposted boolean;
+-- Height alone is not a proof. Refuse an ambiguous historical install before
+-- backfilling permanent holds; the restricted binding recipe verifies the receipt.
+DO $$ BEGIN
+    IF to_regclass('blocks') IS NOT NULL THEN
+        IF EXISTS(SELECT FROM beam_proof_claims c WHERE (c.outcomes & 2)=2
+            AND EXISTS(SELECT FROM blocks b WHERE b.poolid=c.poolid AND b.blockheight::text=split_part(c.proofkey,':',1)
+                AND b.status='confirmed' AND starts_with(b.transactionconfirmationdata,'beam-released-v1:'))
+            AND NOT EXISTS(SELECT FROM blocks own WHERE own.poolid=c.poolid AND own.id=c.blockid
+                AND own.blockheight::text=split_part(c.proofkey,':',1))) THEN
+            RAISE EXCEPTION 'Unbound historical Beam rejection: verify the original receipt with bind-beam-legacy-claim.sql before retrying'
+                USING ERRCODE='55000';
+        END IF;
+    END IF;
+END $$;
 -- DROP COLUMN also removes both historical versions of its dependent CHECK,
 -- including the intermediate CHECK that rejected normal outcomes with NULL resolution.
 DO $$ BEGIN
@@ -86,7 +100,8 @@ DO $$ BEGIN
             IF to_regclass('blocks') IS NOT NULL THEN
                 IF EXISTS(SELECT FROM miningcore_beam_control.legacy_archive a
                     JOIN shares s ON s.poolid=a.poolid AND s.beamproof=a.proofkey
-                    JOIN blocks b ON b.poolid=s.poolid AND b.blockheight=s.blockheight
+                    JOIN beam_proof_claims c ON (c.poolid,c.proofkey,c.claimkey)=(a.poolid,a.proofkey,a.claimkey)
+                    JOIN blocks b ON b.poolid=s.poolid AND b.blockheight=s.blockheight AND b.id=c.blockid
                     WHERE a.ledger=current_schema() AND a.resolution=2 AND b.status='confirmed'
                     AND starts_with(b.transactionconfirmationdata,'beam-released-v1:')) THEN
                     RAISE EXCEPTION 'Rejected historical deferred credit is still in a reward window' USING ERRCODE='55000';
@@ -159,6 +174,18 @@ BEGIN
         OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.holds'::regclass AND attacl IS NOT NULL) THEN
         RAISE EXCEPTION 'Review unsafe privileges on the Beam hold store before continuing';
     END IF;
+    -- Shared databases can contain more than one ledger. An INSERT grant is
+    -- insufficient to register a hold in a ledger this writer cannot populate.
+    ALTER TABLE miningcore_beam_control.holds ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS beam_hold_reader ON miningcore_beam_control.holds;
+    DROP POLICY IF EXISTS beam_hold_writer ON miningcore_beam_control.holds;
+    DROP POLICY IF EXISTS beam_hold_ledger ON miningcore_beam_control.holds;
+    CREATE POLICY beam_hold_reader ON miningcore_beam_control.holds FOR SELECT USING (true);
+    CREATE POLICY beam_hold_writer ON miningcore_beam_control.holds FOR INSERT WITH CHECK (true);
+    CREATE POLICY beam_hold_ledger ON miningcore_beam_control.holds AS RESTRICTIVE FOR INSERT WITH CHECK (
+        EXISTS(SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname=ledger AND c.relname='beam_proof_claims' AND c.relkind='r'
+              AND pg_catalog.has_table_privilege(current_user,c.oid,'INSERT')));
     EXECUTE format('GRANT SELECT, INSERT ON miningcore_beam_control.holds TO %I',app);
     EXECUTE format('GRANT USAGE ON SCHEMA miningcore_beam_control TO %I',app);
     EXECUTE format('GRANT SELECT ON miningcore_beam_control.decisions TO %I',app);
@@ -188,7 +215,7 @@ DO $$ BEGIN
             JOIN blocks b ON b.poolid=c.poolid AND b.blockheight::text=split_part(c.proofkey,':',1)
             WHERE c.outcomes=2 AND b.status='confirmed'
               AND starts_with(b.transactionconfirmationdata,'beam-released-v1:')
-              AND (c.blockid IS NULL OR c.blockid=b.id)
+              AND c.blockid=b.id
             ON CONFLICT DO NOTHING;
     END IF;
 END $$;

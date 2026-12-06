@@ -121,6 +121,18 @@ BEGIN
         OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.holds'::regclass AND attacl IS NOT NULL) THEN
         RAISE EXCEPTION 'Review unsafe privileges on the Beam hold store before continuing';
     END IF;
+    -- Shared databases can contain more than one ledger. An INSERT grant is
+    -- insufficient to register a hold in a ledger this writer cannot populate.
+    ALTER TABLE miningcore_beam_control.holds ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS beam_hold_reader ON miningcore_beam_control.holds;
+    DROP POLICY IF EXISTS beam_hold_writer ON miningcore_beam_control.holds;
+    DROP POLICY IF EXISTS beam_hold_ledger ON miningcore_beam_control.holds;
+    CREATE POLICY beam_hold_reader ON miningcore_beam_control.holds FOR SELECT USING (true);
+    CREATE POLICY beam_hold_writer ON miningcore_beam_control.holds FOR INSERT WITH CHECK (true);
+    CREATE POLICY beam_hold_ledger ON miningcore_beam_control.holds AS RESTRICTIVE FOR INSERT WITH CHECK (
+        EXISTS(SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname=ledger AND c.relname='beam_proof_claims' AND c.relkind='r'
+              AND pg_catalog.has_table_privilege(current_user,c.oid,'INSERT')));
     EXECUTE format('GRANT SELECT, INSERT ON miningcore_beam_control.holds TO %I',app);
     EXECUTE format('GRANT USAGE ON SCHEMA miningcore_beam_control TO %I',app);
     EXECUTE format('GRANT SELECT ON miningcore_beam_control.decisions TO %I',app);

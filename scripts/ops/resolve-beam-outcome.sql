@@ -5,9 +5,15 @@ SET LOCAL search_path=pg_catalog,pg_temp;
 -- This private function is created, called and dropped in this transaction;
 -- its SECURITY DEFINER identity is the restricted owner, NOT the administrator.
 CREATE FUNCTION pg_temp.beam_apply_ledger(pool text,proof text,claim text,target bigint,decision text,original text)
-RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $ledger$
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp SET row_security=off AS $ledger$
 DECLARE
     old_status text; old_marker text; withheld double precision; posted boolean;
+    before_block public.blocks%ROWTYPE;
+    final_block public.blocks%ROWTYPE;
+    original_mask smallint;
+    rawproof text:=current_setting('beam_case.proof_hex',true);
+    weight_text text:=current_setting('beam_case.weight_text',true);
+    retired bigint[];
 BEGIN
     IF EXISTS(SELECT FROM public.beam_journal_receipts j WHERE j.poolid=pool
         AND (j.proofkey IS NULL OR (j.proofkey=proof AND j.claimkey IS DISTINCT FROM claim)))
@@ -40,6 +46,9 @@ BEGIN
         AND c.outcomes IN (2,3)
         AND (b.status='confirmed' OR (b.status IN ('pending','quarantined') AND b.type='beam-submission-uncertain'))
     FOR UPDATE OF b,c;
+    SELECT * INTO STRICT before_block FROM public.blocks WHERE id=target;
+    SELECT outcomes INTO STRICT original_mask FROM public.beam_proof_claims
+        WHERE poolid=pool AND proofkey=proof AND claimkey=claim;
     -- Retire only identical, unpaid quarantined copies. Anything else with
     -- this physical proof requires independent attribution; never hide it.
     IF EXISTS(SELECT FROM public.blocks s JOIN public.blocks b ON b.id=target
@@ -54,6 +63,9 @@ BEGIN
             AND coalesce(s.reward,0)=0 AND NOT EXISTS(SELECT FROM public.beam_proof_claims WHERE blockid=s.id))) THEN
         RAISE EXCEPTION 'Non-identical or independently bound Beam proof row; retain the hold';
     END IF;
+    SELECT array_agg(s.id) INTO retired FROM public.blocks s WHERE s.poolid=pool AND s.id<>target
+        AND s.blockheight=before_block.blockheight AND lower(s.hash)=lower(before_block.hash)
+        AND s.status='quarantined';
     DELETE FROM public.blocks s USING public.blocks b WHERE b.id=target AND s.id<>target
         AND s.poolid=b.poolid AND s.blockheight=b.blockheight AND s.status='quarantined'
         AND s.type='beam-submission-uncertain' AND coalesce(s.reward,0)=0
@@ -72,6 +84,20 @@ BEGIN
         RAISE EXCEPTION 'Inconsistent ordinary credit history';
     END IF;
     IF withheld IS NOT NULL THEN
+        -- Use the recorder's exact round-trip weight spelling, not a PostgreSQL
+        -- rendering of binary64. Both independent digests must match.
+        IF rawproof IS NULL OR rawproof !~ '^[0-9a-fA-F]{224}$' OR weight_text IS NULL
+            OR weight_text !~ '^[0-9]+([.][0-9]+)?([Ee][+-]?[0-9]+)?$'
+            OR weight_text::float8 IS DISTINCT FROM withheld OR NOT (withheld>0 AND withheld<=before_block.networkdifficulty AND withheld<'Infinity'::float8)
+            OR proof IS DISTINCT FROM before_block.blockheight::text||':'||upper(encode(sha256(decode(rawproof,'hex')),'hex'))
+            OR old_marker IS DISTINCT FROM 'beam-accepted-v1:'||upper(encode(sha256(convert_to(lower(rawproof)||':beam-late-credit-v1:'||weight_text,'UTF8')),'hex'))
+            OR claim IS DISTINCT FROM upper(encode(sha256(convert_to(original,'UTF8')),'hex'))
+            OR jsonb_array_length(original::jsonb)<>5
+            OR (before_block.miner,before_block.source,extract(epoch FROM before_block.created)*1000000+62135596800000000,
+                before_block.networkdifficulty,old_marker) IS DISTINCT FROM
+                (original::jsonb->>0,original::jsonb->>1,(original::jsonb->>2)::numeric,(original::jsonb->>3)::float8,original::jsonb->>4) THEN
+            RAISE EXCEPTION 'Withheld Beam credit does not match original proof, attribution and weight';
+        END IF;
         IF NOT starts_with(old_marker,'beam-accepted-v1:') OR EXISTS(
             SELECT FROM public.shares WHERE poolid=pool AND beamproof=proof) THEN
             RAISE EXCEPTION 'Withheld ordinary credit conflicts with the share ledger';
@@ -97,6 +123,34 @@ BEGIN
         AND observed IS NOT NULL AND accepted IS NOT NULL AND NOT outcomepending
         AND materializedminer=(SELECT miner FROM public.blocks WHERE id=target);
     SET CONSTRAINTS ALL IMMEDIATE;
+    -- Ledger-side DML may be suppressed or rewritten without a SQL error.
+    -- Inspect the final state before returning authority to the decision writer.
+    SELECT * INTO STRICT final_block FROM public.blocks WHERE id=target;
+    IF old_status<>'confirmed' THEN
+        before_block.status:=CASE decision WHEN 'accepted' THEN 'pending' ELSE 'orphaned' END;
+        IF decision='accepted' AND starts_with(old_marker,'beam-accepted-v1:') THEN before_block.type:=NULL; END IF;
+        before_block.reward:=0;
+        before_block.transactionconfirmationdata:=regexp_replace(old_marker,'^beam-ready-v1:','beam-late-credit-v1:');
+    END IF;
+    IF final_block IS DISTINCT FROM before_block OR EXISTS(SELECT FROM public.blocks WHERE id=ANY(retired))
+        OR EXISTS(SELECT FROM public.blocks b WHERE b.poolid=pool AND b.id<>target AND b.blockheight=final_block.blockheight
+            AND CASE WHEN b.hash ~ '^[0-9A-Fa-f]{224}$' THEN
+                proof=b.blockheight::text||':'||upper(encode(sha256(decode(b.hash,'hex')),'hex')) ELSE false END)
+        OR NOT EXISTS(SELECT FROM public.beam_proof_claims WHERE poolid=pool AND proofkey=proof AND claimkey=claim
+            AND blockid=target AND outcomes=original_mask AND withheldweight IS NULL
+            AND ordinaryposted IS NOT DISTINCT FROM (CASE WHEN withheld IS NOT NULL THEN true ELSE posted END))
+        OR (decision='rejected' AND starts_with(old_marker,'beam-released-v1:') AND
+            EXISTS(SELECT FROM public.shares WHERE poolid=pool AND beamproof=proof))
+        OR (withheld IS NOT NULL AND NOT (SELECT count(*)=1 AND count(*) FILTER(WHERE
+            (s.miner,s.source,s.created,s.blockheight,s.networkdifficulty,s.difficulty) IS NOT DISTINCT FROM
+            (final_block.miner,final_block.source,final_block.created,final_block.blockheight,final_block.networkdifficulty,withheld)
+            AND s.sharedifficulty IS NULL AND s.actualdifficulty IS NULL AND s.accountingid IS NULL
+            AND s.accountingrole IS NULL AND s.rewardbasissatoshis IS NULL)=1
+            FROM public.shares s WHERE s.poolid=pool AND s.beamproof=proof))
+        OR EXISTS(SELECT FROM public.beam_journal_receipts WHERE poolid=pool AND proofkey=proof AND claimkey=claim
+            AND observed IS NOT NULL AND accepted IS NOT NULL AND NOT outcomepending AND materializedminer=final_block.miner) THEN
+        RAISE EXCEPTION 'Beam ledger repair not verified; retain wallet hold';
+    END IF;
     RETURN jsonb_build_object('previous_status',old_status,'previous_marker',old_marker,'restored_weight',withheld);
 END
 $ledger$;

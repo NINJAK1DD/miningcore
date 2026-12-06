@@ -551,6 +551,11 @@ public class PayoutManager : ProcessStatusBackgroundService
             if(poolConfig.Template is BeamCoinTemplate && block.Status == BlockStatus.Confirmed)
             {
                 await blockRepo.LockBeamSettlementAsync(con, tx, poolConfig.Id);
+                try { await blockRepo.LockBeamProofRowsAsync(con,tx,block); }
+                catch(Npgsql.PostgresException ex) when(ex.SqlState==Npgsql.PostgresErrorCodes.LockNotAvailable)
+                {
+                    throw new BeamAdmissionChangedException();
+                }
                 revision = await blockRepo.BeamRevisionAsync(con,tx,block,false,solo);
             }
             async Task<bool> Allocate()

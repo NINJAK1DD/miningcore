@@ -684,16 +684,7 @@ public class Program : ProcessStatusBackgroundService
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_journal_receipts') AND attname='outcomepending' AND NOT attisdropped)
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid='shares'::regclass AND attname='beamproof' AND NOT attisdropped)")))
                     throw new PoolStartupException("Apply add_beam_receipts.sql to the Beam pool database before startup");
-                if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
-                    has_table_privilege(current_user,'miningcore_beam_control.decisions','SELECT')
-                    AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.decisions','INSERT,UPDATE,REFERENCES')
-                    AND NOT has_table_privilege(current_user,'miningcore_beam_control.decisions','DELETE,TRUNCATE,TRIGGER')
-                    AND has_table_privilege(current_user,'miningcore_beam_control.holds','SELECT')
-                    AND has_table_privilege(current_user,'miningcore_beam_control.holds','INSERT')
-                    AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.holds','UPDATE,REFERENCES')
-                    AND NOT has_table_privilege(current_user,'miningcore_beam_control.holds','DELETE,TRUNCATE,TRIGGER')
-                    AND NOT has_schema_privilege(current_user,'miningcore_beam_control','CREATE')")))
-                    throw new PoolStartupException("Unsafe or missing Beam control privileges: use a restricted runtime role with read-only decisions and append-only holds (docs/database.md)");
+                await EnsureBeamControlPrivilegesAsync(cf);
                 var blocks = container.Resolve<IBlockRepository>();
                 foreach(var beam in enabledPools.Where(p => p.Template is BeamCoinTemplate))
                     if(await cf.Run(c => blocks.HasAmbiguousLegacyBeamWeightAsync(c,beam.Id)))
@@ -2452,6 +2443,21 @@ public class Program : ProcessStatusBackgroundService
         ArgumentNullException.ThrowIfNull(config);
         return recoveryMode || config.ShareRelay == null || config.ShareRelay.PersistBeamCandidates ||
             RequiresSynchronousBlockCandidatePersistence(config);
+    }
+
+    internal static async Task EnsureBeamControlPrivilegesAsync(IConnectionFactory cf)
+    {
+        if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
+            row_security_active('miningcore_beam_control.holds')
+            AND has_table_privilege(current_user,'miningcore_beam_control.decisions','SELECT')
+            AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.decisions','INSERT,UPDATE,REFERENCES')
+            AND NOT has_table_privilege(current_user,'miningcore_beam_control.decisions','DELETE,TRUNCATE,TRIGGER')
+            AND has_table_privilege(current_user,'miningcore_beam_control.holds','SELECT')
+            AND has_table_privilege(current_user,'miningcore_beam_control.holds','INSERT')
+            AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.holds','UPDATE,REFERENCES')
+            AND NOT has_table_privilege(current_user,'miningcore_beam_control.holds','DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_schema_privilege(current_user,'miningcore_beam_control','CREATE')")))
+            throw new PoolStartupException("Unsafe or missing Beam control privileges: use a restricted runtime role with read-only decisions and append-only holds (docs/database.md)");
     }
 
     internal static async Task EnsureSharePartitionsAsync(bool recoveryMode,

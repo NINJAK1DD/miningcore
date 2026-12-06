@@ -284,6 +284,15 @@ public class BlockRepository : IBlockRepository
     public Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId) =>
         con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834957, hashtext(@poolId))", new { poolId }, tx);
 
+    // Classification has replaced Hash with the canonical header. Use the
+    // physical winning proof and include the selected row even if it is stale.
+    // Acquire the entire duplicate set in the same id order as outcome intake,
+    // before locking the survivor. Never wait here behind a multi-height import.
+    public Task LockBeamProofRowsAsync(IDbConnection con, IDbTransaction tx, Block block) =>
+        con.ExecuteAsync(@"SELECT id FROM blocks WHERE poolid=@PoolId AND blockheight=@height
+            AND (id=@Id OR lower(hash)=@proof) ORDER BY id FOR UPDATE NOWAIT",
+            new {block.PoolId,block.Id,height=checked((long)block.BlockHeight),proof=block.BeamWinningProof?.ToLowerInvariant()},tx);
+
     public async Task RecordBeamOrdinaryCreditAsync(IDbConnection con, IDbTransaction tx, Block block, double weight,bool posted)
     {
         if(!BeamUtils.IsInRange(weight) || weight>block.NetworkDifficulty ||

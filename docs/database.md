@@ -45,6 +45,9 @@ SELECT, INSERT on holds. Registration is append-only; do not grant TRIGGER,
 UPDATE, DELETE, TRUNCATE, schema CREATE or ownership. Use these same grants
 for a distinct remote runtime login. A missing database reservation still
 refuses new Beam work; other coin families are unaffected.
+Row-level security restricts new holds to ledgers in which the caller can
+insert proof claims. Do not grant a runtime login privileges on another
+ledger's claim table, BYPASSRLS, or ownership of the control schema.
 If an earlier development build already recorded operator decisions, stop and
 reconcile those records against independent evidence; do not copy runtime-owned
 approvals into the new store or delete them just to pass the migration.
@@ -65,6 +68,22 @@ For a historical development install using the standard public schema:
 3. Rerun the standalone migration. An absent archive entry or changed original
    stops the transaction; successful migration retains the historical record
    and independent decision. Do not clear the old fields by hand.
+
+**If the migration reports an unbound historical Beam rejection:** a released
+block at the same height might be a different proof. Keep writers stopped.
+For the standard public ledger, use the transaction below on a restored copy:
+select the non-superuser shares owner with `SET LOCAL ROLE`, supply
+`beam_case.database`, `pool`, `proof`, `claim`, `block_id` (all prefixed
+with `beam_case.`), `beam_case.original_claim` as described below, and
+`beam_case.proof_hex` (the original 224 hex characters: solution then nonce).
+Include [bind-beam-legacy-claim.sql](../scripts/ops/bind-beam-legacy-claim.sql)
+instead of the resolver. Dry-run with ROLLBACK and inspect the resulting
+binding **before** rolling back; repeat with COMMIT after verification.
+It only binds a matching receipt. For a confirmed released candidate it
+checks the stored commitment, not the public header hash. Rerun the migration.
+If the exact receipt or matching block is unavailable, preserve the backup and
+leave the writers stopped; do not guess an ID or remove a hold by hand.
+
 Allow a maintenance window for the partial index on existing shares. The Beam
 origin and payout process must use this same database; a relay sender must
 set `shareRelay.persistBeamCandidates` to `true`. Despite the historical flag
@@ -175,7 +194,8 @@ Use `psql -X -v ON_ERROR_STOP=1` on the intended database with the following tra
 Replace every placeholder, including the script's absolute path. Review the dry run;
 only after independent approval repeat the transaction with `COMMIT` instead of `ROLLBACK`.
 
-Only for an unsettled older claim with a missing block ID and the original physical proof, additionally set
+For an unsettled older claim with a missing block ID, or whenever ordinary
+share weight must be restored (including an already bound claim), additionally set
 `beam_case.original_claim` inside the transaction to the exact compact UTF-8
 JSON used by the recorder's claim digest: a Newtonsoft.Json array of miner,
 source (including null), UTC .NET ticks divided by ten (integer microseconds
@@ -185,6 +205,14 @@ The resolver checks its SHA-256, all five fields, the physical proof and a
 target row. Identical unpaid quarantined copies are retired in the same
 transaction; a competing attribution is not. A canonical confirmed hash
 cannot establish this fallback binding. If evidence is unavailable, keep the hold in place.
+
+To restore withheld ordinary credit also set `beam_case.proof_hex` to the
+original physical proof and `beam_case.weight_text` to the original assigned
+weight in the recorder's invariant round-trip spelling (e.g. `2`, not
+`2.0`). Neither the mutable withheld amount nor the block ID alone is evidence.
+The resolver checks the commitments and re-reads the final block, tagged
+shares, duplicate rows and claim after deferred constraints run. A mismatch
+rolls back the repair and leaves remote wallet admission closed.
 
 ```sql
 BEGIN;
