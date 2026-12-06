@@ -69,11 +69,12 @@ INSERT INTO beam_proof_claims(poolid,proofkey,claimkey,outcomes) VALUES('{pool}'
         return physical, claim, raw, original
 
     psql(legacy, f"""SET ROLE {role}; CREATE TABLE blocks(id bigint PRIMARY KEY,poolid text,blockheight bigint,
-        miner text,created timestamptz,source text,networkdifficulty float8,status text,transactionconfirmationdata text,hash text);""")
+        miner text,created timestamptz,source text,networkdifficulty float8,status text,transactionconfirmationdata text,hash text,
+        type text,reward numeric);""")
     ordinary = candidate("same-height", 1, "ab", False, 2)
     winner = candidate("same-height", 2, "cd", True, 2)
     psql(legacy, migration, failure="Unbound historical Beam rejection")
-    def bind(pool, target, row, wrong=False, previous=""):
+    def bind(pool, target, row, wrong=False, previous="", failure=None):
         proof, claim, raw, original = row
         psql(legacy, f"""BEGIN;
 SET LOCAL ROLE {role};
@@ -86,7 +87,7 @@ SET LOCAL beam_case.previous_block_id='{previous}';
 SET LOCAL beam_case.proof_hex='{raw}';
 SET LOCAL beam_case.original_claim='{original}';
 \\i {root / 'scripts/ops/bind-beam-legacy-claim.sql'}
-COMMIT;""", failure="query returned no rows" if wrong else None)
+COMMIT;""", failure="query returned no rows" if wrong else failure)
     bind("same-height", 2, ordinary, wrong=True)
     psql(legacy, f"SET ROLE {role}; UPDATE beam_proof_claims SET blockid=999 WHERE proofkey='{ordinary[0]}'")
     bind("same-height", 1, ordinary)
@@ -96,12 +97,19 @@ COMMIT;""", failure="query returned no rows" if wrong else None)
     psql(legacy, migration, failure="Unbound historical Beam rejection")
     bind("same-height", 2, winner, previous="1")
     psql(legacy, f"""SET ROLE {role}; INSERT INTO blocks SELECT 6,poolid,blockheight,miner,created,source,networkdifficulty,
-        'orphaned','beam-late-credit-v1:2','{winner[2]}' FROM blocks WHERE id=2;
+        'orphaned','beam-late-credit-v1:2','{winner[2]}','beam-submission-uncertain',0 FROM blocks WHERE id=2;
         UPDATE beam_proof_claims SET blockid=6 WHERE proofkey='{winner[0]}'""")
     psql(legacy, migration, failure="Unbound historical Beam rejection")
-    psql(legacy, f"SET ROLE {role}; DELETE FROM blocks WHERE id=6")
-    bind("same-height", 2, winner)
+    bind("same-height", 2, winner, failure="inconsistent Beam claim binding")
+    psql(legacy, f"SET ROLE {role}; UPDATE blocks SET reward=1 WHERE id=6")
+    bind("same-height", 2, winner, previous="6", failure="inconsistent Beam claim binding")
+    psql(legacy, f"SET ROLE {role}; UPDATE blocks SET reward=0 WHERE id=6")
+    snapshot_sql = "SELECT jsonb_agg(to_jsonb(b) ORDER BY id) FROM blocks b WHERE id IN (2,6)"
+    both_rows = psql(legacy, snapshot_sql)
+    bind("same-height", 2, winner, previous="6")
     psql(legacy, migration)
+    if psql(legacy, snapshot_sql) != both_rows:
+        raise RuntimeError("Binding changed original block evidence")
     if psql(legacy, "SELECT proofkey FROM miningcore_beam_control.holds WHERE poolid='same-height'") != winner[0]:
         raise RuntimeError("Late negative hold did not identify only the released proof")
     archived_ordinary = candidate("archived", 3, "aa", False, 3)
@@ -155,7 +163,7 @@ COMMIT;""")
         WHERE h.poolid='corrected' AND d.resolution IS NULL""") != "1":
         raise RuntimeError("An overturned rejection released the wallet before repairing the orphan")
     # Minimal historical ledger now exposes the current resolver's row shape.
-    psql(legacy, f"""SET ROLE {role}; ALTER TABLE blocks ADD type text, ADD reward numeric;
+    psql(legacy, f"""SET ROLE {role};
         UPDATE blocks SET type='beam-submission-uncertain',reward=0 WHERE poolid='corrected';
         ALTER TABLE shares ADD difficulty float8, ADD ipaddress text, ADD sharedifficulty float8,
           ADD actualdifficulty float8, ADD accountingid uuid, ADD accountingrole smallint, ADD rewardbasissatoshis bigint;""")
@@ -175,6 +183,38 @@ SET LOCAL beam_case.ledger_review='all origins, balances and wallet batches reco
 COMMIT;"""
     psql(legacy, resolution)
     psql(legacy, resolution, failure="open registered Beam hold")
+    winner_resolution = resolution.replace("='corrected'", "='same-height'").replace("='5'", "='2'").replace(
+        "='accepted'", "='rejected'")
+    for old, new in zip(overturned, winner):
+        winner_resolution = winner_resolution.replace(old, new)
+    def credit(action):
+        psql(legacy, f"SET ROLE {role}; " + action)
+    add_weight = f"INSERT INTO shares(poolid,beamproof,difficulty) VALUES('same-height','{winner[0]}',2)"
+    credit(add_weight)
+    psql(legacy, winner_resolution)
+    psql(legacy, migration)
+    psql(legacy, migration)
+    audit = "SELECT resolutionaudit FROM miningcore_beam_control.decisions WHERE poolid='same-height'"
+    decision = psql(legacy, audit)
+    if psql(legacy, snapshot_sql) != both_rows or json.loads(decision)["preserved_duplicate"] != 6:
+        raise RuntimeError("Resolution did not preserve and audit the original duplicate")
+    credit(add_weight)
+    psql(legacy, migration, failure="Stale protected Beam decision")
+    credit("DELETE FROM shares WHERE poolid='same-height'")
+    # A previous build decided against the wrong same-height locator. Exercise
+    # the real bind procedure AFTER that decision; do not rewrite its evidence.
+    stale_winner = candidate("stale", 7, "fc", True, 2)
+    credit("UPDATE beam_proof_claims SET blockid=1 WHERE poolid='stale'")
+    psql(legacy, f"""INSERT INTO miningcore_beam_control.holds VALUES('public','stale','{stale_winner[0]}','{stale_winner[1]}');
+        INSERT INTO miningcore_beam_control.decisions VALUES('public','stale','{stale_winner[0]}','{stale_winner[1]}',2,
+          jsonb_build_object('blockid',1,'case',gen_random_uuid()));
+        INSERT INTO shares(poolid,beamproof,difficulty) VALUES('stale','{stale_winner[0]}',2)""")
+    stale_sql = audit.replace("same-height", "stale")
+    stale = psql(legacy, stale_sql)
+    bind("stale", 7, stale_winner, previous="1")
+    psql(legacy, migration, failure="Stale protected Beam decision")
+    if psql(legacy, stale_sql) != stale or psql(legacy, "SELECT difficulty FROM shares WHERE poolid='stale'") != "2":
+        raise RuntimeError("Refused migration changed protected audit or original evidence")
     if psql(legacy, """SELECT count(*) FROM blocks b JOIN miningcore_beam_control.decisions d USING(poolid)
         WHERE b.poolid='corrected' AND b.status='pending' AND b.type IS NULL AND b.reward=0 AND d.resolution=1""") != "1":
         raise RuntimeError("Verified overturned orphan did not return once to normal maturity")

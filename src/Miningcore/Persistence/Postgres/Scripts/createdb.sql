@@ -69,7 +69,8 @@ ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS withheldweight double pre
     CHECK(withheldweight > 0 AND withheldweight < 'Infinity'::double precision);
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS ordinaryposted boolean;
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS legacyproof text,
-    ADD COLUMN IF NOT EXISTS legacyoriginal text, ADD COLUMN IF NOT EXISTS legacyweighttext text;
+    ADD COLUMN IF NOT EXISTS legacyoriginal text, ADD COLUMN IF NOT EXISTS legacyweighttext text,
+    ADD COLUMN IF NOT EXISTS legacysupersession jsonb;
 REVOKE ALL ON beam_proof_claims FROM PUBLIC;
 -- The ledger role cannot adjudicate its own conflicting observations.
 DO $$ BEGIN

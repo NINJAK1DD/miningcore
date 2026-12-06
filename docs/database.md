@@ -88,13 +88,34 @@ instead of the resolver. Dry-run with ROLLBACK and inspect the resulting
 binding **before** rolling back; repeat with COMMIT after verification.
 The helper accepts a missing or deleted ID. To replace a still-live, independently
 disproved ID, explicitly set `beam_case.previous_block_id` to that exact ID;
-an existing competing proof match is never overwritten. The helper retains the
+an existing competing claim is never overwritten. For an exact raw duplicate
+of a confirmed released commitment, the helper can supersede the named locator
+only if the duplicate is an unpaid orphan with the original receipt attribution
+and no independent binding. Both block rows remain intact. Inspect
+`beam_proof_claims.legacysupersession` for the previous and canonical IDs,
+actor and time; the final protected decision also records the preserved ID.
+Do not delete the orphan to make a migration pass. The helper retains the
 private original receipt fields so migration can verify them again against the
 current block, including when a previously bound row still exists.
 It only binds a matching receipt. For a confirmed released candidate it
 checks the stored commitment, not the public header hash. Rerun the migration.
 If the exact receipt or matching block is unavailable, preserve the backup and
 leave the writers stopped; do not guess an ID or remove a hold by hand.
+
+**Stale protected decision:** rebinding does not move an earlier decision to
+the new block. If the audited block ID differs, or rejected deferred credit
+is still eligible for payout, keep all writers stopped and preserve the original
+decision. Reconstruct the case on a restored pre-decision backup, reconcile all
+subsequent balances and wallet sends independently, and verify migration before
+activation. Never edit the protected decision or replay a wallet send to clear it.
+
+Treat the ledger schema name as part of the wallet-control configuration.
+Moving or renaming a ledger does not move its protected holds. A matching
+claim registered under another ledger name blocks admission, even if a decision
+exists under that name. An open hold for the same pool ID also blocks admission
+across schemas even if the local claim is missing; use distinct pool IDs for
+independent Beam ledgers in one database. Restore the original schema name and search path with
+writers stopped. Do not copy a decision into another namespace to release funds.
 
 Allow a maintenance window for the partial index on existing shares. The Beam
 origin and payout process must use this same database; a relay sender must
@@ -218,6 +239,16 @@ target row. Identical unpaid quarantined copies are retired in the same
 transaction; a competing attribution is not. A canonical confirmed header hash
 alone cannot establish a binding; its stored commitment must match the receipt.
 If evidence is unavailable, keep the hold in place.
+
+Find the raw solution and nonce in the **original candidate's** private inbox
+or recovery record. A matching Beam header's PoW also contains the packed
+difficulty after the nonce: exclude those final eight hex characters. A
+different winning header at the same height is not evidence for a rejected
+candidate. Reconstruct the JSON from the original record (or unmodified block
+attribution and original marker), retaining the recorder's types and spelling.
+For an extant tagged share, its assigned `difficulty`, formatted with .NET
+`ToString("R", CultureInfo.InvariantCulture)`, can supply `weight_text`;
+do not substitute network or actual difficulty.
 
 To restore withheld ordinary credit or verify a canonical confirmed ordinary
 block (including legacy binding), also set `beam_case.weight_text` to the original assigned

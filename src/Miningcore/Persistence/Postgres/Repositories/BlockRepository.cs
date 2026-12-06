@@ -174,12 +174,22 @@ public class BlockRepository : IBlockRepository
             new {claim.PoolId,claim.Miner,receipt,key=ClaimKey(claim),proof=BeamDeferredCredit.ProofKey(claim.BlockHeight,claim.Hash)},tx);
 
     private const string LedgerNamespace = "(SELECT nspname FROM pg_namespace WHERE oid=(SELECT relnamespace FROM pg_class WHERE oid='beam_proof_claims'::regclass))";
+    // Imported historical decisions have a separately reconciled archive.
+    // A direct decision cannot authorize a different block after a rebind.
+    private const string ValidDecision = @"(d.resolutionaudit ? 'legacy' OR
+        (d.resolutionaudit->'blockid'=to_jsonb(c.blockid) AND EXISTS(SELECT FROM blocks b
+          WHERE b.id=c.blockid AND b.poolid=c.poolid AND NOT (d.resolution=2
+          AND starts_with(coalesce(b.transactionconfirmationdata,''),'beam-released-v1:')
+          AND EXISTS(SELECT FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey)))))";
     private const string DecisionJoin = @" LEFT JOIN miningcore_beam_control.decisions d
         ON d.ledger=" + LedgerNamespace + @"
-        AND (d.poolid,d.proofkey,d.claimkey)=(c.poolid,c.proofkey,c.claimkey) ";
+        AND (d.poolid,d.proofkey,d.claimkey)=(c.poolid,c.proofkey,c.claimkey) AND " + ValidDecision + " ";
     private const string OpenHolds = @"SELECT h.* FROM miningcore_beam_control.holds h
-        LEFT JOIN miningcore_beam_control.decisions d USING(ledger,poolid,proofkey,claimkey)
-        WHERE h.ledger=" + LedgerNamespace + " AND h.poolid=@poolId AND d.resolution IS NULL";
+        LEFT JOIN beam_proof_claims c ON (c.poolid,c.proofkey,c.claimkey)=(h.poolid,h.proofkey,h.claimkey)
+        LEFT JOIN miningcore_beam_control.decisions d ON (d.ledger,d.poolid,d.proofkey,d.claimkey)=
+          (h.ledger,h.poolid,h.proofkey,h.claimkey)
+        WHERE h.poolid=@poolId AND ((h.ledger=" + LedgerNamespace + " AND NOT coalesce(" + ValidDecision + @",false))
+          OR (h.ledger<>" + LedgerNamespace + " AND (d.resolution IS NULL OR c.poolid IS NOT NULL)))";
     // Test the policy contract in the same statement as admission: an empty
     // filtered result is not proof that the protected hold table is empty.
     internal const string BeamHoldReadVisibility = @"(EXISTS(SELECT FROM pg_catalog.pg_policy p

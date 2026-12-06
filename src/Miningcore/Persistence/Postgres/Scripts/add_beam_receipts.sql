@@ -57,7 +57,8 @@ ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS withheldweight double pre
     CHECK(withheldweight > 0 AND withheldweight < 'Infinity'::double precision);
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS ordinaryposted boolean;
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS legacyproof text,
-    ADD COLUMN IF NOT EXISTS legacyoriginal text, ADD COLUMN IF NOT EXISTS legacyweighttext text;
+    ADD COLUMN IF NOT EXISTS legacyoriginal text, ADD COLUMN IF NOT EXISTS legacyweighttext text,
+    ADD COLUMN IF NOT EXISTS legacysupersession jsonb;
 -- Height alone is not a proof. Refuse an ambiguous historical install before
 -- backfilling permanent holds; the restricted binding recipe verifies the receipt.
 DO $$ BEGIN
@@ -245,6 +246,18 @@ INSERT INTO miningcore_beam_control.holds(ledger,poolid,proofkey,claimkey)
     SELECT current_schema(),poolid,proofkey,claimkey FROM beam_proof_claims WHERE outcomes=3 ON CONFLICT DO NOTHING;
 DO $$ BEGIN
     IF to_regclass('blocks') IS NOT NULL THEN
+        -- Revalidate protected direct decisions as the restricted ledger role.
+        -- A correct new binding does not retroactively repair the OLD decision.
+        IF EXISTS(SELECT FROM miningcore_beam_control.decisions d
+            LEFT JOIN beam_proof_claims c USING(poolid,proofkey,claimkey)
+            LEFT JOIN blocks b ON b.poolid=c.poolid AND b.id=c.blockid
+            WHERE d.ledger=current_schema() AND NOT (d.resolutionaudit ? 'legacy')
+              AND (b.id IS NULL OR d.resolutionaudit->'blockid' IS DISTINCT FROM to_jsonb(b.id)
+                OR (d.resolution=2 AND starts_with(b.transactionconfirmationdata,'beam-released-v1:')
+                    AND EXISTS(SELECT FROM shares s WHERE s.poolid=d.poolid AND s.beamproof=d.proofkey)))) THEN
+            RAISE EXCEPTION 'Stale protected Beam decision: retain audit and reconcile pre-decision backup before activation'
+                USING ERRCODE='55000';
+        END IF;
         INSERT INTO miningcore_beam_control.holds(ledger,poolid,proofkey,claimkey)
             SELECT current_schema(),c.poolid,c.proofkey,c.claimkey FROM beam_proof_claims c
             JOIN blocks b ON b.poolid=c.poolid AND b.blockheight::text=split_part(c.proofkey,':',1)

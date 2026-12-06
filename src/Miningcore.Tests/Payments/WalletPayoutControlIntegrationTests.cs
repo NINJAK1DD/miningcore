@@ -37,6 +37,24 @@ namespace Miningcore.Tests.Payments;
 [Collection(BitcoinCorePayoutIntegrationCollection.Name)]
 public partial class WalletPayoutControlIntegrationTests : TestBase
 {
+    private static async Task CheckRenamedBeamLedgerAsync()
+    {
+        await using var db=await Database.Create();
+        await db.SetPaused(false);
+        await db.Admin.ExecuteAsync(@"INSERT INTO beam_proof_claims(poolid,proofkey,claimkey,outcomes)
+            VALUES('renamed','proof','claim',2);
+            INSERT INTO miningcore_beam_control.holds VALUES('public','renamed','proof','claim');
+            ALTER SCHEMA public RENAME TO renamed_ledger");
+        var settings=new NpgsqlConnectionStringBuilder(db.ConnectionString){SearchPath="renamed_ledger"};
+        var factory=new PgConnectionFactory(settings.ConnectionString);
+        using var remote=await factory.OpenConnectionAsync();
+        Assert.Equal(2,await remote.ExecuteScalarAsync<int>("SELECT outcomes FROM beam_proof_claims WHERE poolid='renamed'"));
+        await using var guard=new PostgresPayoutManagerLease(factory);
+        Assert.True(await guard.TryAcquireAsync(default));
+        Assert.False(await guard.TryBeginWalletPayoutAsync(default,new WalletPayoutBatch("renamed",new string('a',64)){CheckBeamOutcomes=true}));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id='renamed'"));
+    }
+
     [WalletControlFact]
     public async Task ExplicitServerStatementTimeout_RollsBackAdmissionWithoutStrandingOwnership()
     {
@@ -87,6 +105,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
     [WalletControlFact]
     public async Task NonOwnerRuntime_PreflightAdmissionMetadataAndApiContract()
     {
+        await CheckRenamedBeamLedgerAsync();
         await using var db = await Database.Create();
         await WalletPayoutControlState.PreflightAsync(db.Factory, CancellationToken.None);
         using var app = await db.Factory.OpenConnectionAsync();
@@ -431,6 +450,21 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         }
         Assert.Equal("another-proof",await runtime.QuerySingleAsync<string>("SELECT beamproof FROM shares WHERE poolid=@id",new {id=deferred}));
         Assert.False(await blocks.HasBeamOutcomeConflictAsync(runtime,null,deferred));
+        var migration=(await File.ReadAllTextAsync(PostgresTestScripts.PathFor("add_beam_receipts.sql")))
+            .Replace("\\set ON_ERROR_STOP on","");
+        var audit=await runtime.QuerySingleAsync<string>("SELECT resolutionaudit::text FROM miningcore_beam_control.decisions WHERE poolid=@id",new {id=deferred});
+        var bound=await runtime.QuerySingleAsync<long>("SELECT blockid FROM beam_proof_claims WHERE poolid=@id",new {id=deferred});
+        await db.Admin.ExecuteAsync("UPDATE beam_proof_claims SET blockid=(SELECT id FROM blocks WHERE poolid=@id AND blockheight=81) WHERE poolid=@id",new {id=deferred});
+        Assert.False(await lease.TryBeginWalletPayoutAsync(default,new WalletPayoutBatch(deferred,new string('d',64)){CheckBeamOutcomes=true}));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@id",new {id=deferred}));
+        await db.Admin.ExecuteAsync("UPDATE beam_proof_claims SET blockid=@bound WHERE poolid=@id",new {id=deferred,bound});
+        for(var i=0;i<2;i++)
+        {
+            await db.Admin.ExecuteAsync($"SET ROLE {db.OwnerRole};\n"+migration+"\nRESET ROLE");
+            Assert.Equal(audit,await runtime.QuerySingleAsync<string>("SELECT resolutionaudit::text FROM miningcore_beam_control.decisions WHERE poolid=@id",new {id=deferred}));
+            Assert.Equal("another-proof",await runtime.QuerySingleAsync<string>("SELECT beamproof FROM shares WHERE poolid=@id",new {id=deferred}));
+            Assert.Equal(1m,await bal.GetBalanceAsync(runtime,deferred,"finder"));
+        }
         await Mature(config,81,window);
         Assert.Equal(1m,await bal.GetBalanceAsync(runtime,deferred,"control"));
         Assert.Equal(1m,await bal.GetBalanceAsync(runtime,deferred,"finder"));
