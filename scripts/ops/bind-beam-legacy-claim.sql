@@ -8,6 +8,7 @@ DECLARE
     claim text:=current_setting('beam_case.claim'); original text:=current_setting('beam_case.original_claim');
     rawproof text:=lower(current_setting('beam_case.proof_hex')); target bigint:=current_setting('beam_case.block_id')::bigint;
     fields jsonb:=original::jsonb; matched bigint; supersession jsonb;
+    duplicate_id bigint:=nullif(current_setting('beam_case.duplicate_block_id',true),'')::bigint;
     weight_text text:=current_setting('beam_case.weight_text',true);
 BEGIN
     IF current_user<>(SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid='public.shares'::regclass)
@@ -34,10 +35,16 @@ BEGIN
     -- Preserve the raw orphan, and record the old locator rather than deleting
     -- evidence to make the confirmed commitment the binding. No money moves.
     SELECT jsonb_build_object('previous',s.id,'canonical',b.id,'actor',session_user,'at',clock_timestamp())
-        INTO supersession FROM public.beam_proof_claims c JOIN public.blocks s ON s.id=c.blockid
+        INTO supersession FROM public.beam_proof_claims c JOIN public.blocks s
+          ON s.id=coalesce(duplicate_id,(c.legacysupersession->>'previous')::bigint,c.blockid)
         JOIN public.blocks b ON b.id=matched AND b.id<>s.id
-        WHERE (c.poolid,c.proofkey,c.claimkey)=(pool,proof,claim) AND c.legacysupersession IS NULL
-          AND s.id::text=current_setting('beam_case.previous_block_id',true)
+        WHERE (c.poolid,c.proofkey,c.claimkey)=(pool,proof,claim)
+          AND (c.legacysupersession IS NULL OR (c.legacysupersession->'previous'=to_jsonb(s.id)
+            AND c.legacysupersession->'canonical'=to_jsonb(b.id)))
+          AND (c.blockid IS NULL OR c.blockid=matched OR
+            (s.id=c.blockid AND s.id::text=current_setting('beam_case.previous_block_id',true)))
+          AND (s.id=duplicate_id OR s.id::text=current_setting('beam_case.previous_block_id',true)
+            OR c.legacysupersession->'previous'=to_jsonb(s.id))
           AND b.status='confirmed' AND b.hash ~ '^[0-9A-Fa-f]{64}$'
           AND starts_with(fields->>4,'beam-late-credit-v1:')
           AND b.transactionconfirmationdata='beam-released-v1:'||upper(encode(sha256(convert_to(rawproof||':'||(fields->>4),'UTF8')),'hex'))
@@ -53,6 +60,12 @@ BEGIN
           AND NOT EXISTS(SELECT FROM public.blocks other WHERE other.poolid=pool AND other.blockheight=b.blockheight
               AND other.id NOT IN (s.id,b.id) AND (lower(other.hash)=rawproof OR
                   (other.status='confirmed' AND other.transactionconfirmationdata=b.transactionconfirmationdata)));
+    IF supersession IS NULL AND (duplicate_id IS NOT NULL OR EXISTS(
+        SELECT FROM public.blocks b JOIN public.blocks s ON (s.poolid,s.blockheight)=(b.poolid,b.blockheight)
+        WHERE b.id=matched AND b.status='confirmed' AND starts_with(b.transactionconfirmationdata,'beam-released-v1:')
+          AND s.id<>b.id AND lower(s.hash)=rawproof)) THEN
+        RAISE EXCEPTION 'Missing or inconsistent Beam claim binding: verify and name the unpaid duplicate';
+    END IF;
     -- Retain the witness so migration can redo the comparison, not trust a
     -- prior assertion. A still-live conflicting locator needs an explicit CAS.
     UPDATE public.beam_proof_claims c SET blockid=matched,legacyproof=rawproof,legacyoriginal=original,legacyweighttext=weight_text,

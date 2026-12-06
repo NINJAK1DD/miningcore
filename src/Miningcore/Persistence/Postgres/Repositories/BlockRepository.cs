@@ -173,14 +173,10 @@ public class BlockRepository : IBlockRepository
             AND observed IS NOT NULL AND claimkey=@key AND EXISTS(SELECT FROM shares WHERE poolid=@PoolId AND beamproof=@proof)",
             new {claim.PoolId,claim.Miner,receipt,key=ClaimKey(claim),proof=BeamDeferredCredit.ProofKey(claim.BlockHeight,claim.Hash)},tx);
 
-    private const string LedgerNamespace = "(SELECT nspname FROM pg_namespace WHERE oid=(SELECT relnamespace FROM pg_class WHERE oid='beam_proof_claims'::regclass))";
-    // Imported historical decisions have a separately reconciled archive.
-    // A direct decision cannot authorize a different block after a rebind.
-    private const string ValidDecision = @"(d.resolutionaudit ? 'legacy' OR
-        (d.resolutionaudit->'blockid'=to_jsonb(c.blockid) AND EXISTS(SELECT FROM blocks b
-          WHERE b.id=c.blockid AND b.poolid=c.poolid AND NOT (d.resolution=2
-          AND starts_with(coalesce(b.transactionconfirmationdata,''),'beam-released-v1:')
-          AND EXISTS(SELECT FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey)))))";
+    private const string LedgerNamespace = "(SELECT ledger FROM miningcore_beam_control.ledgers WHERE claims='beam_proof_claims'::regclass)";
+    private const string ValidDecision = @"EXISTS(SELECT FROM blocks b WHERE b.id=c.blockid AND b.poolid=c.poolid
+        AND miningcore_beam_control.valid_decision(d.resolutionaudit,d.resolution,b.id,b.transactionconfirmationdata,
+          EXISTS(SELECT FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey)))";
     private const string DecisionJoin = @" LEFT JOIN miningcore_beam_control.decisions d
         ON d.ledger=" + LedgerNamespace + @"
         AND (d.poolid,d.proofkey,d.claimkey)=(c.poolid,c.proofkey,c.claimkey) AND " + ValidDecision + " ";
@@ -188,11 +184,10 @@ public class BlockRepository : IBlockRepository
         LEFT JOIN beam_proof_claims c ON (c.poolid,c.proofkey,c.claimkey)=(h.poolid,h.proofkey,h.claimkey)
         LEFT JOIN miningcore_beam_control.decisions d ON (d.ledger,d.poolid,d.proofkey,d.claimkey)=
           (h.ledger,h.poolid,h.proofkey,h.claimkey)
-        WHERE h.poolid=@poolId AND ((h.ledger=" + LedgerNamespace + " AND NOT coalesce(" + ValidDecision + @",false))
-          OR (h.ledger<>" + LedgerNamespace + " AND (d.resolution IS NULL OR c.poolid IS NOT NULL)))";
+        WHERE h.poolid=@poolId AND h.ledger=" + LedgerNamespace + " AND NOT " + ValidDecision;
     // Test the policy contract in the same statement as admission: an empty
     // filtered result is not proof that the protected hold table is empty.
-    internal const string BeamHoldReadVisibility = @"(EXISTS(SELECT FROM pg_catalog.pg_policy p
+    internal const string BeamHoldReadVisibility = "(" + LedgerNamespace + @" IS NOT NULL AND EXISTS(SELECT FROM pg_catalog.pg_policy p
         WHERE p.polrelid='miningcore_beam_control.holds'::regclass AND p.polcmd='r' AND p.polpermissive
         AND 0::oid=ANY(p.polroles) AND pg_catalog.pg_get_expr(p.polqual,p.polrelid)='true')
         AND NOT EXISTS(SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid='miningcore_beam_control.holds'::regclass
@@ -264,7 +259,10 @@ public class BlockRepository : IBlockRepository
             await con.ExecuteAsync($@"UPDATE blocks SET status='quarantined',type='beam-submission-uncertain',reward=0
                 WHERE {SameBeamAttribution} AND lower(hash)=lower(@Hash)
                 AND (transactionconfirmationdata=@TransactionConfirmationData OR transactionconfirmationdata=@ready)
-                AND status<>'confirmed'",ReceiptParameters(claim),tx);
+                AND status<>'confirmed' AND NOT (status='orphaned' AND EXISTS(
+                  SELECT FROM beam_proof_claims c WHERE c.poolid=@PoolId AND c.proofkey=@proof AND c.claimkey=@claim
+                    AND c.legacysupersession->'previous'=to_jsonb(blocks.id)
+                    AND c.legacysupersession->'canonical'=to_jsonb(c.blockid)))",ReceiptParameters(claim),tx);
             return false; // Commit the hold. Throwing here would roll it back.
         }
         var disputed = await IsBeamProofDisputedAsync(con,tx,claim);

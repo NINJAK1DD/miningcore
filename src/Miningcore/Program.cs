@@ -681,6 +681,8 @@ public class Program : ProcessStatusBackgroundService
                         AND attname IN ('blockid','withheldweight','ordinaryposted') AND NOT attisdropped)=3
                     AND to_regclass('miningcore_beam_control.decisions') IS NOT NULL
                     AND to_regclass('miningcore_beam_control.holds') IS NOT NULL
+                    AND to_regclass('miningcore_beam_control.ledgers') IS NOT NULL
+                    AND to_regprocedure('miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean)') IS NOT NULL
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_journal_receipts') AND attname='outcomepending' AND NOT attisdropped)
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid='shares'::regclass AND attname='beamproof' AND NOT attisdropped)")))
                     throw new PoolStartupException("Apply add_beam_receipts.sql to the Beam pool database before startup");

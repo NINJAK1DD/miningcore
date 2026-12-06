@@ -118,6 +118,46 @@ BEGIN
         RAISE EXCEPTION 'Unexpected Beam hold table owner';
     END IF;
     REVOKE ALL ON miningcore_beam_control.holds FROM PUBLIC;
+    -- regclass follows the physical relation across a schema rename. Pool IDs
+    -- are scoped to this administrator-registered ledger, never database-wide.
+    CREATE TABLE IF NOT EXISTS miningcore_beam_control.ledgers (
+        ledger name PRIMARY KEY, claims regclass NOT NULL UNIQUE);
+    IF (SELECT relowner<>session_user::regrole OR relrowsecurity FROM pg_class
+        WHERE oid='miningcore_beam_control.ledgers'::regclass) OR EXISTS(
+        SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a
+        WHERE c.oid='miningcore_beam_control.ledgers'::regclass AND a.grantee<>c.relowner
+          AND (a.privilege_type<>'SELECT' OR a.is_grantable)) OR EXISTS(
+        SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.ledgers'::regclass AND attacl IS NOT NULL) THEN
+        RAISE EXCEPTION 'Unsafe Beam ledger registry privileges';
+    END IF;
+    GRANT SELECT ON miningcore_beam_control.ledgers TO PUBLIC;
+    -- Older control records used names alone. Never infer a new registration
+    -- while a historical name has no corresponding claims table.
+    IF EXISTS(SELECT FROM (SELECT ledger FROM miningcore_beam_control.holds UNION
+              SELECT ledger FROM miningcore_beam_control.decisions) old
+          WHERE NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=old.ledger)
+          AND to_regclass(format('%I.beam_proof_claims',old.ledger)) IS NULL) THEN
+        RAISE EXCEPTION 'Unregistered historical Beam ledger: restore original schema names before installation';
+    END IF;
+    INSERT INTO miningcore_beam_control.ledgers VALUES(ns,format('%I.beam_proof_claims',ns)::regclass)
+        ON CONFLICT DO NOTHING;
+    IF NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=ns
+        AND l.claims=format('%I.beam_proof_claims',ns)::regclass) THEN
+        RAISE EXCEPTION 'Beam ledger registration changed: restore the original schema before migration';
+    END IF;
+    -- The obligation comes from the protected receipt, not just today's block
+    -- marker. A confirmed release cannot become a different commitment later.
+    CREATE OR REPLACE FUNCTION miningcore_beam_control.valid_decision(
+        audit jsonb, verdict smallint, bound bigint, marker text, tagged boolean)
+        RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path=pg_catalog AS $valid$
+        SELECT coalesce(bound IS NOT NULL AND audit->'blockid'=to_jsonb(bound)
+            AND nullif(audit->>'previous_marker','') IS NOT NULL
+            AND (NOT starts_with(audit->>'previous_marker','beam-released-v1:') OR marker=audit->>'previous_marker')
+            AND NOT (verdict=2 AND tagged AND (starts_with(audit->>'previous_marker','beam-released-v1:')
+                OR starts_with(audit->>'previous_marker','beam-late-credit-v1:')
+                OR starts_with(audit->>'previous_marker','beam-ready-v1:')
+                OR starts_with(coalesce(marker,''),'beam-released-v1:'))),false)
+        $valid$;
     IF EXISTS(SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a
         WHERE c.oid='miningcore_beam_control.holds'::regclass AND a.grantee<>c.relowner
         AND (a.privilege_type NOT IN ('SELECT','INSERT') OR a.is_grantable))
@@ -137,9 +177,8 @@ BEGIN
     CREATE POLICY beam_hold_reader ON miningcore_beam_control.holds FOR SELECT USING (true);
     CREATE POLICY beam_hold_writer ON miningcore_beam_control.holds FOR INSERT WITH CHECK (true);
     CREATE POLICY beam_hold_ledger ON miningcore_beam_control.holds AS RESTRICTIVE FOR INSERT WITH CHECK (
-        EXISTS(SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-            WHERE n.nspname=ledger AND c.relname='beam_proof_claims' AND c.relkind='r'
-              AND pg_catalog.has_table_privilege(current_user,c.oid,'INSERT')));
+        EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=holds.ledger
+            AND pg_catalog.has_table_privilege(current_user,l.claims,'INSERT')));
     EXECUTE format('GRANT SELECT, INSERT ON miningcore_beam_control.holds TO %I',app);
     EXECUTE format('GRANT USAGE ON SCHEMA miningcore_beam_control TO %I',app);
     EXECUTE format('GRANT SELECT ON miningcore_beam_control.decisions TO %I',app);

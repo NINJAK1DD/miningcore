@@ -8,11 +8,14 @@ DECLARE
     claim text:=current_setting('beam_case.claim'); ticket uuid:=current_setting('beam_case.case_id')::uuid;
     evidence text:=current_setting('beam_case.evidence_sha256'); verdict text:=current_setting('beam_case.decision');
     snapshot jsonb:=current_setting('beam_case.legacy_record')::jsonb;
+    target bigint:=current_setting('beam_case.block_id')::bigint;
+    marker text:=current_setting('beam_case.previous_marker');
 BEGIN
     IF current_user<>session_user OR current_database()<>current_setting('beam_case.database')
         OR current_setting('beam_case.ledger_review')<>'all origins, balances and wallet batches reconciled'
         OR proof!~'^[0-9]+:[0-9A-F]{64}$' OR claim!~'^[0-9A-F]{64}$' OR pool=''
-        OR evidence!~'^[0-9a-f]{64}$' OR verdict NOT IN ('accepted','rejected')
+        OR evidence!~'^[0-9a-f]{64}$' OR verdict NOT IN ('accepted','rejected') OR target<=0
+        OR marker !~ '^beam-(accepted|released|late-credit|ready)-v1:.+$'
         OR jsonb_typeof(snapshot)<>'array' OR jsonb_array_length(snapshot)<>2 OR snapshot='[null,null]'::jsonb THEN
         RAISE EXCEPTION 'Invalid historical Beam decision archive inputs';
     END IF;
@@ -34,7 +37,7 @@ BEGIN
     END IF;
     INSERT INTO miningcore_beam_control.legacy_archive VALUES('public',pool,proof,claim,snapshot,
         CASE verdict WHEN 'accepted' THEN 1 ELSE 2 END,jsonb_build_object('case',ticket,'evidence_sha256',evidence,
-        'decision',verdict,'legacy',snapshot,'actor',session_user,'at',clock_timestamp()));
+        'decision',verdict,'legacy',snapshot,'blockid',target,'previous_marker',marker,'actor',session_user,'at',clock_timestamp()));
 END
 $archive$;
 RELEASE SAVEPOINT beam_archive;

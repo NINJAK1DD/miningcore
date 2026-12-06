@@ -59,7 +59,10 @@ For a historical development install using the standard public schema:
    wallet batches, balances and remaining share weight. Do not approve a case
    while its ledger effects (including rejected deferred weight) remain uncertain.
 2. In a fresh independent administrator session use the reconciliation
-   transaction below, through the case settings. Set `beam_case.legacy_record`
+   transaction below, through the case settings. Bind each original proof first
+   using the restricted binding procedure below. Set `beam_case.block_id` and
+   `beam_case.previous_marker` to the independently verified block ID and its
+   exact pre-import confirmation marker. Set `beam_case.legacy_record`
    to the exported two-element JSON array. Include the independently adjudicated
    verdict and evidence digest. **Instead of the resolver**, include
    [archive-beam-legacy-decision.sql](../scripts/ops/archive-beam-legacy-decision.sql).
@@ -89,6 +92,10 @@ binding **before** rolling back; repeat with COMMIT after verification.
 The helper accepts a missing or deleted ID. To replace a still-live, independently
 disproved ID, explicitly set `beam_case.previous_block_id` to that exact ID;
 an existing competing claim is never overwritten. For an exact raw duplicate
+whose claim is already correctly bound or still unbound, set
+`beam_case.duplicate_block_id` to the independently verified orphan ID.
+It identifies evidence, not permission to replace a different live binding.
+For a duplicate
 of a confirmed released commitment, the helper can supersede the named locator
 only if the duplicate is an unpaid orphan with the original receipt attribution
 and no independent binding. Both block rows remain intact. Inspect
@@ -96,7 +103,9 @@ and no independent binding. Both block rows remain intact. Inspect
 actor and time; the final protected decision also records the preserved ID.
 Do not delete the orphan to make a migration pass. The helper retains the
 private original receipt fields so migration can verify them again against the
-current block, including when a previously bound row still exists.
+current block, including when a previously bound row still exists. Despite
+their historical names, `legacyproof`, `legacyoriginal` and `legacyweighttext`
+also store the verified witness for present-day resolutions.
 It only binds a matching receipt. For a confirmed released candidate it
 checks the stored commitment, not the public header hash. Rerun the migration.
 If the exact receipt or matching block is unavailable, preserve the backup and
@@ -107,15 +116,19 @@ the new block. If the audited block ID differs, or rejected deferred credit
 is still eligible for payout, keep all writers stopped and preserve the original
 decision. Reconstruct the case on a restored pre-decision backup, reconcile all
 subsequent balances and wallet sends independently, and verify migration before
-activation. Never edit the protected decision or replay a wallet send to clear it.
+activation. This also applies to an older imported verdict without a protected
+block ID and marker: repeat independent archival review on the pre-import
+backup rather than deriving missing evidence from mutable production rows.
+Never edit the protected decision or replay a wallet send to clear it.
 
-Treat the ledger schema name as part of the wallet-control configuration.
-Moving or renaming a ledger does not move its protected holds. A matching
-claim registered under another ledger name blocks admission, even if a decision
-exists under that name. An open hold for the same pool ID also blocks admission
-across schemas even if the local claim is missing; use distinct pool IDs for
-independent Beam ledgers in one database. Restore the original schema name and search path with
-writers stopped. Do not copy a decision into another namespace to release funds.
+Each pool belongs to its registered ledger: the logical key is the ledger plus
+pool ID. Installation binds the protected ledger name to the physical claims
+table. Renaming a schema does not change that identity, and a writer for an
+independent ledger cannot register a hold in this one. Missing registration
+blocks admission. Stop writers and restore the original schema name before
+running migration or public-schema reconciliation. For upgrades from builds
+predating registration, restore the original names **before the first registry
+installation**; never register a copy or transfer decisions to clear a hold.
 
 Allow a maintenance window for the partial index on existing shares. The Beam
 origin and payout process must use this same database; a relay sender must
@@ -195,12 +208,14 @@ claim has both a definitive acceptance and a definitive rejection. Settlement
 stays stopped for that Beam pool, including on other payout hosts. Preserve the
 database, journals and node evidence from all origins. Do not retry a send,
 delete the claim, or use the lost-reply override to choose between the notes.
-An operator can check the count without printing finder data:
+Use [report-beam-holds.sql](../scripts/ops/report-beam-holds.sql) with
+`psql -X -v ON_ERROR_STOP=1 -f /absolute/path/to/scripts/ops/report-beam-holds.sql`
+on the wallet's database, login and ledger search path. It counts blocking
+claims, including stale decisions, after verifying hold visibility and ledger
+identity. An error is not an all-clear. A zero-row report means no Beam
+outcome hold at that snapshot, not permission to send. For additional context:
 
 ```sql
-SELECT h.poolid,count(*) FROM miningcore_beam_control.holds h
-LEFT JOIN miningcore_beam_control.decisions d USING(ledger,poolid,proofkey,claimkey)
-WHERE h.ledger='public' AND d.resolution IS NULL GROUP BY h.poolid;
 SELECT poolid,count(*),sum(withheldweight) FROM public.beam_proof_claims
 WHERE withheldweight IS NOT NULL GROUP BY poolid;
 SELECT relname,n_live_tup AS estimated_rows,pg_size_pretty(pg_total_relation_size(relid)) AS storage
