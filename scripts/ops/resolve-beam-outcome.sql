@@ -208,6 +208,16 @@ BEGIN
         OR NOT pg_try_advisory_xact_lock(1111834959,hashtext(pool)) THEN
         RAISE EXCEPTION 'Beam writer active; stop all origins and payout writers first';
     END IF;
+    -- A table lock alone cannot prevent ALTER SCHEMA ... RENAME. Pin the
+    -- namespace row as well as the relation and its protected registration.
+    PERFORM oid FROM pg_catalog.pg_namespace WHERE nspname='public' FOR SHARE NOWAIT;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Cannot pin public ledger namespace; no repair attempted'; END IF;
+    LOCK TABLE ONLY public.beam_proof_claims IN ACCESS SHARE MODE NOWAIT;
+    PERFORM ledger FROM miningcore_beam_control.ledgers
+        WHERE ledger='public' AND claims='public.beam_proof_claims'::regclass FOR SHARE NOWAIT;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Public claims table is not the registered Beam ledger; no repair attempted';
+    END IF;
     IF to_regclass('miningcore_payout_control.batches') IS NOT NULL THEN
         IF EXISTS(SELECT FROM miningcore_payout_control.batches WHERE pool_id=pool AND completed IS NULL) THEN
             RAISE EXCEPTION 'Outstanding wallet batch: reconcile its outcome before resolving the proof';

@@ -213,6 +213,12 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
     {
         using var runtime=await db.Factory.OpenConnectionAsync();
         await Program.EnsureBeamControlPrivilegesAsync(db.Factory);
+        await db.Admin.ExecuteAsync($"REVOKE EXECUTE ON FUNCTION {BlockRepository.BeamValidator} FROM {db.AppRole}");
+        await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureBeamControlPrivilegesAsync(db.Factory));
+        await db.Admin.ExecuteAsync($"GRANT EXECUTE ON FUNCTION {BlockRepository.BeamValidator} TO {db.AppRole}");
+        await Program.EnsureBeamControlPrivilegesAsync(db.Factory);
+        var report=(await File.ReadAllTextAsync(PostgresTestScripts.OperatorPathFor("report-beam-holds.sql"))).Replace("\\set ON_ERROR_STOP on","");
+        var migration=(await File.ReadAllTextAsync(PostgresTestScripts.PathFor("add_beam_receipts.sql"))).Replace("\\set ON_ERROR_STOP on","");
         foreach(var privilege in new[]{"TRIGGER","UPDATE"})
         {
             await db.Admin.ExecuteAsync($"GRANT {privilege} ON miningcore_beam_control.decisions TO {db.AppRole}");
@@ -364,6 +370,20 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             Assert.True(expected==await balances.GetBalanceAsync(runtime,id,record.Miner),
                 await runtime.QuerySingleAsync<string>(@"SELECT @id||': '||string_agg(blockheight||'='||status,',') FROM blocks WHERE poolid=@id",new {id}));
             Assert.Equal(0d,await Weight()); // the real PROP cursor consumed it
+            if(!originalFirst)
+            {
+                Assert.False(await blocks.HasBeamOutcomeConflictAsync(runtime,null,id));
+                await runtime.ExecuteAsync("UPDATE beam_proof_claims SET ordinaryposted=false,withheldweight=2 WHERE poolid=@id",new {id});
+                Assert.True(await blocks.HasBeamOutcomeConflictAsync(runtime,null,id));
+                Assert.Contains(id,await runtime.QueryAsync<string>(report));
+                Assert.False(await lease.TryBeginWalletPayoutAsync(default,new WalletPayoutBatch(id,new string('d',64)){CheckBeamOutcomes=true}));
+                Assert.Equal(0,await runtime.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@id",new {id}));
+                var invalid=await Assert.ThrowsAsync<PostgresException>(()=>db.Admin.ExecuteAsync($"SET ROLE {db.OwnerRole};\n"+migration));
+                Assert.Equal("55000",invalid.SqlState);
+                await db.Admin.ExecuteAsync("ROLLBACK; RESET ROLE");
+                await runtime.ExecuteAsync("UPDATE beam_proof_claims SET ordinaryposted=true,withheldweight=NULL WHERE poolid=@id",new {id});
+                Assert.False(await blocks.HasBeamOutcomeConflictAsync(runtime,null,id));
+            }
             await recorder.PersistSharesAsync([record]);
             await Assert.ThrowsAsync<PostgresException>(()=>Decide(commit:true));
             Assert.Equal(0d,await Weight());
@@ -468,11 +488,24 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         }
         Assert.Equal("another-proof",await runtime.QuerySingleAsync<string>("SELECT beamproof FROM shares WHERE poolid=@id",new {id=deferred}));
         Assert.False(await blocks.HasBeamOutcomeConflictAsync(runtime,null,deferred));
-        var migration=(await File.ReadAllTextAsync(PostgresTestScripts.PathFor("add_beam_receipts.sql")))
-            .Replace("\\set ON_ERROR_STOP on","");
         var audit=await runtime.QuerySingleAsync<string>("SELECT resolutionaudit::text FROM miningcore_beam_control.decisions WHERE poolid=@id",new {id=deferred});
         Assert.Equal(originalOrphan,await SnapshotOrphan());
         var releasedMarker=await runtime.QuerySingleAsync<string>("SELECT transactionconfirmationdata FROM blocks WHERE poolid=@id AND status='confirmed'",new {id=deferred});
+        await db.Admin.ExecuteAsync(@"INSERT INTO public.shares(poolid,blockheight,miner,difficulty,networkdifficulty,created,ipaddress,beamproof)
+            VALUES(@id,80,'finder',2,4,now(),'',@key);
+            ALTER TABLE public.shares ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY visible_control ON public.shares FOR SELECT USING (beamproof='another-proof')",new {id=deferred,key});
+        const string tagged="SELECT count(*) FROM public.shares WHERE poolid=@id AND beamproof=@key";
+        Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>(tagged,new {id=deferred,key}));
+        Assert.Equal(0,await runtime.ExecuteScalarAsync<int>(tagged,new {id=deferred,key}));
+        await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureBeamControlPrivilegesAsync(db.Factory));
+        Assert.False(await lease.TryBeginWalletPayoutAsync(default,new WalletPayoutBatch(deferred,new string('d',64)){CheckBeamOutcomes=true}));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@id",new {id=deferred}));
+        var filtered=await Assert.ThrowsAsync<PostgresException>(()=>runtime.QueryAsync<string>(report));
+        Assert.Contains("visibility",filtered.MessageText);
+        await runtime.ExecuteAsync("ROLLBACK");
+        await db.Admin.ExecuteAsync(@"DROP POLICY visible_control ON public.shares; ALTER TABLE public.shares DISABLE ROW LEVEL SECURITY;
+            DELETE FROM public.shares WHERE poolid=@id AND beamproof=@key",new {id=deferred,key});
         foreach(var imported in new[]{false,true})
         {
             if(imported)
@@ -1012,7 +1045,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
                 // runtime login too. The general accounting grants must not make
                 // arithmetic cutover evidence writable by a service process.
                 await db.Admin.ExecuteAsync($"REVOKE ALL ON pps_arithmetic_transitions FROM {db.AppRole}; GRANT SELECT ON pps_arithmetic_transitions TO {db.AppRole}");
-                await db.Admin.ExecuteAsync($"GRANT USAGE ON SCHEMA miningcore_beam_control TO {db.AppRole}; GRANT SELECT ON miningcore_beam_control.decisions TO {db.AppRole}; GRANT INSERT,SELECT ON miningcore_beam_control.holds TO {db.AppRole}");
+                await db.Admin.ExecuteAsync($"GRANT USAGE ON SCHEMA miningcore_beam_control TO {db.AppRole}; GRANT SELECT ON miningcore_beam_control.decisions TO {db.AppRole}; GRANT INSERT,SELECT ON miningcore_beam_control.holds TO {db.AppRole}; GRANT EXECUTE ON FUNCTION {BlockRepository.BeamValidator} TO {db.AppRole}");
                 if(installControl) await db.InstallControl();
                 settings.Username = db.AppRole; settings.Password = password;
                 db.appConnectionString = settings.ConnectionString;

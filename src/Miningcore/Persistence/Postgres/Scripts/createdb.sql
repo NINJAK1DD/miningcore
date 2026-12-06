@@ -141,16 +141,21 @@ BEGIN
     END IF;
     INSERT INTO miningcore_beam_control.ledgers VALUES(ns,format('%I.beam_proof_claims',ns)::regclass)
         ON CONFLICT DO NOTHING;
+    PERFORM set_config('miningcore.new_beam_registration',FOUND::text,true);
     IF NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=ns
         AND l.claims=format('%I.beam_proof_claims',ns)::regclass) THEN
         RAISE EXCEPTION 'Beam ledger registration changed: restore the original schema before migration';
     END IF;
     -- The obligation comes from the protected receipt, not just today's block
     -- marker. A confirmed release cannot become a different commitment later.
+    DROP FUNCTION IF EXISTS miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean);
     CREATE OR REPLACE FUNCTION miningcore_beam_control.valid_decision(
-        audit jsonb, verdict smallint, bound bigint, marker text, tagged boolean)
+        audit jsonb, verdict smallint, bound bigint, marker text, tagged boolean,
+        posted boolean, withheld double precision)
         RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path=pg_catalog AS $valid$
         SELECT coalesce(bound IS NOT NULL AND audit->'blockid'=to_jsonb(bound)
+            AND withheld IS NULL AND posted IS DISTINCT FROM false
+            AND (audit->>'restored_weight' IS NULL OR posted IS TRUE)
             AND nullif(audit->>'previous_marker','') IS NOT NULL
             AND (NOT starts_with(audit->>'previous_marker','beam-released-v1:') OR marker=audit->>'previous_marker')
             AND NOT (verdict=2 AND tagged AND (starts_with(audit->>'previous_marker','beam-released-v1:')
@@ -158,6 +163,8 @@ BEGIN
                 OR starts_with(audit->>'previous_marker','beam-ready-v1:')
                 OR starts_with(coalesce(marker,''),'beam-released-v1:'))),false)
         $valid$;
+    REVOKE ALL ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision) FROM PUBLIC;
+    EXECUTE format('GRANT EXECUTE ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision) TO %I',app);
     IF EXISTS(SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a
         WHERE c.oid='miningcore_beam_control.holds'::regclass AND a.grantee<>c.relowner
         AND (a.privilege_type NOT IN ('SELECT','INSERT') OR a.is_grantable))
@@ -185,6 +192,17 @@ BEGIN
 END $$;
 SELECT pg_catalog.set_config('role',current_setting('miningcore.install_role'),true),
     pg_catalog.set_config('search_path',current_setting('miningcore.install_path'),true);
+-- Compare untrusted claim rows only as the ledger owner, not the installer.
+DO $$ BEGIN
+    IF current_setting('miningcore.new_beam_registration')::boolean AND EXISTS(
+        SELECT FROM (SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.holds
+                     UNION ALL SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.decisions) old
+        JOIN beam_proof_claims c USING(poolid,proofkey,claimkey)
+        WHERE NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=old.ledger)) THEN
+        RAISE EXCEPTION 'Historical Beam keys overlap an unregistered ledger; verify original schema identities'
+            USING ERRCODE='55000';
+    END IF;
+END $$;
 CREATE INDEX IDX_SHARES_POOL_CREATED ON shares(poolid, created);
 CREATE INDEX IDX_SHARES_POOL_MINER_DIFFICULTY on shares(poolid, miner, difficulty);
 CREATE INDEX IDX_SHARES_POOL_MINER_SHAREDIFFICULTY on shares(poolid, miner, sharedifficulty);

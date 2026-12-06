@@ -41,7 +41,7 @@ BEGIN
         WHERE (c.poolid,c.proofkey,c.claimkey)=(pool,proof,claim)
           AND (c.legacysupersession IS NULL OR (c.legacysupersession->'previous'=to_jsonb(s.id)
             AND c.legacysupersession->'canonical'=to_jsonb(b.id)))
-          AND (c.blockid IS NULL OR c.blockid=matched OR
+          AND (c.blockid IS NULL OR c.blockid=matched OR NOT EXISTS(SELECT FROM public.blocks old WHERE old.id=c.blockid) OR
             (s.id=c.blockid AND s.id::text=current_setting('beam_case.previous_block_id',true)))
           AND (s.id=duplicate_id OR s.id::text=current_setting('beam_case.previous_block_id',true)
             OR c.legacysupersession->'previous'=to_jsonb(s.id))

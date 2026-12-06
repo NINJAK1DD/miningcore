@@ -119,6 +119,11 @@ subsequent balances and wallet sends independently, and verify migration before
 activation. This also applies to an older imported verdict without a protected
 block ID and marker: repeat independent archival review on the pre-import
 backup rather than deriving missing evidence from mutable production rows.
+If the backup already contains an archive entry without a block ID or marker,
+run the archive procedure on that restored copy with a **new case UUID**, the
+same original verdict, and independently verified binding evidence. It can
+append one binding review linked to the digest of the original audit. It cannot
+replace the original evidence, change the verdict, or replace a prior supplement.
 Never edit the protected decision or replay a wallet send to clear it.
 
 Each pool belongs to its registered ledger: the logical key is the ledger plus
@@ -129,6 +134,27 @@ blocks admission. Stop writers and restore the original schema name before
 running migration or public-schema reconciliation. For upgrades from builds
 predating registration, restore the original names **before the first registry
 installation**; never register a copy or transfer decisions to clear a hold.
+The resolver locks the public namespace and the registered claims relation for
+the transaction. If the identity or locks cannot be verified, stop: use the
+original ledger and an authorized database administrator, not broader runtime
+privileges. A deleted historical block ID alone is not evidence for a new
+binding; independently identify both the canonical block and the raw orphan.
+
+Stop Beam writers during the validator upgrade. The installer grants the
+ledger role execution explicitly. For a separate, restricted wallet login,
+the administrator must also grant the exact validator signature (substitute
+the actual role for `beam_wallet`):
+
+```sql
+GRANT EXECUTE ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision) TO beam_wallet;
+```
+
+The wallet login and the hold report must see unfiltered shares, blocks and
+claims. Active row-level security on any of these relations is refused: a
+hidden share must not be mistaken for withdrawn credit. Keep the protected
+hold policies intact; do not grant superuser or BYPASSRLS to make a check
+pass. A restore that reintroduces withheld weight reopens the hold; ordinary
+shares already consumed by a completed payout must not be recreated.
 
 Allow a maintenance window for the partial index on existing shares. The Beam
 origin and payout process must use this same database; a relay sender must

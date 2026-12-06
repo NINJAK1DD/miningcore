@@ -21,7 +21,7 @@ internal static class PostgresTestCleanup
             AND to_regclass('miningcore_beam_control.decisions') IS NOT NULL",new {role=retiringAppRole}))
         {
             var reader=new NpgsqlCommandBuilder().QuoteIdentifier(retiringAppRole);
-            await db.ExecuteAsync($"REVOKE ALL ON ALL TABLES IN SCHEMA miningcore_beam_control FROM {reader}; REVOKE ALL ON SCHEMA miningcore_beam_control FROM {reader}");
+            await db.ExecuteAsync($"REVOKE ALL ON ALL TABLES IN SCHEMA miningcore_beam_control FROM {reader}; REVOKE ALL ON ALL FUNCTIONS IN SCHEMA miningcore_beam_control FROM {reader}; REVOKE ALL ON SCHEMA miningcore_beam_control FROM {reader}");
         }
         var relation = await db.ExecuteScalarAsync<long?>(
             "SELECT to_regclass(@table)::oid::bigint", new { table = schema + ".payout_manager_ownership" });

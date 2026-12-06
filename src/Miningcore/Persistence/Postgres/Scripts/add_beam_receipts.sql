@@ -6,6 +6,10 @@ DO $$ BEGIN
        OR (SELECT rolsuper FROM pg_roles WHERE rolname=current_user) THEN
         RAISE EXCEPTION 'Run as the non-superuser owner of shares';
     END IF;
+    IF EXISTS(SELECT FROM unnest(ARRAY[to_regclass('shares'),to_regclass('blocks'),to_regclass('beam_proof_claims')]) r
+              WHERE row_security_active(r)) THEN
+        RAISE EXCEPTION 'Beam migration requires unfiltered ledger reads' USING ERRCODE='55000';
+    END IF;
 END $$;
 CREATE TABLE IF NOT EXISTS beam_receipt_gate (
     poolid text PRIMARY KEY, revision bigint NOT NULL DEFAULT 0
@@ -124,8 +128,10 @@ DO $$ BEGIN
                     JOIN beam_proof_claims c USING(poolid,proofkey,claimkey)
                     LEFT JOIN blocks b ON b.poolid=c.poolid AND b.id=c.blockid
                     WHERE a.ledger=current_schema() AND (b.id IS NULL
-                      OR a.resolutionaudit->'blockid' IS DISTINCT FROM to_jsonb(b.id)
-                      OR a.resolutionaudit->>'previous_marker' IS DISTINCT FROM b.transactionconfirmationdata)) THEN
+                      OR coalesce(to_jsonb(a)->'binding_review'->'blockid',a.resolutionaudit->'blockid') IS DISTINCT FROM to_jsonb(b.id)
+                      OR coalesce(to_jsonb(a)->'binding_review'->>'previous_marker',a.resolutionaudit->>'previous_marker') IS DISTINCT FROM b.transactionconfirmationdata
+                      OR (jsonb_typeof(to_jsonb(a)->'binding_review')='object' AND
+                        to_jsonb(a)->'binding_review'->>'prior_audit_sha256' IS DISTINCT FROM encode(sha256(convert_to(a.resolutionaudit::text,'UTF8')),'hex')))) THEN
                     RAISE EXCEPTION 'Historical Beam decision requires verified original block and marker before import' USING ERRCODE='55000';
                 END IF;
                 IF EXISTS(SELECT FROM miningcore_beam_control.legacy_archive a
@@ -161,6 +167,7 @@ SET LOCAL search_path=pg_catalog,pg_temp;
 DO $$ DECLARE
     ns name := current_setting('miningcore.beam_namespace');
     app name;
+    conflict boolean;
 BEGIN
     SELECT pg_get_userbyid(relowner) INTO STRICT app FROM pg_class WHERE oid=format('%I.shares',ns)::regclass;
     IF pg_has_role(app,session_user,'MEMBER') AND NOT (app=session_user AND
@@ -225,16 +232,21 @@ BEGIN
     END IF;
     INSERT INTO miningcore_beam_control.ledgers VALUES(ns,format('%I.beam_proof_claims',ns)::regclass)
         ON CONFLICT DO NOTHING;
+    PERFORM set_config('miningcore.new_beam_registration',FOUND::text,true);
     IF NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=ns
         AND l.claims=format('%I.beam_proof_claims',ns)::regclass) THEN
         RAISE EXCEPTION 'Beam ledger registration changed: restore the original schema before migration';
     END IF;
     -- The obligation comes from the protected receipt, not just today's block
     -- marker. A confirmed release cannot become a different commitment later.
+    DROP FUNCTION IF EXISTS miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean);
     CREATE OR REPLACE FUNCTION miningcore_beam_control.valid_decision(
-        audit jsonb, verdict smallint, bound bigint, marker text, tagged boolean)
+        audit jsonb, verdict smallint, bound bigint, marker text, tagged boolean,
+        posted boolean, withheld double precision)
         RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path=pg_catalog AS $valid$
         SELECT coalesce(bound IS NOT NULL AND audit->'blockid'=to_jsonb(bound)
+            AND withheld IS NULL AND posted IS DISTINCT FROM false
+            AND (audit->>'restored_weight' IS NULL OR posted IS TRUE)
             AND nullif(audit->>'previous_marker','') IS NOT NULL
             AND (NOT starts_with(audit->>'previous_marker','beam-released-v1:') OR marker=audit->>'previous_marker')
             AND NOT (verdict=2 AND tagged AND (starts_with(audit->>'previous_marker','beam-released-v1:')
@@ -242,6 +254,8 @@ BEGIN
                 OR starts_with(audit->>'previous_marker','beam-ready-v1:')
                 OR starts_with(coalesce(marker,''),'beam-released-v1:'))),false)
         $valid$;
+    REVOKE ALL ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision) FROM PUBLIC;
+    EXECUTE format('GRANT EXECUTE ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision) TO %I',app);
     IF EXISTS(SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a
         WHERE c.oid='miningcore_beam_control.holds'::regclass AND a.grantee<>c.relowner
         AND (a.privilege_type NOT IN ('SELECT','INSERT') OR a.is_grantable))
@@ -279,16 +293,34 @@ BEGIN
         INSERT INTO miningcore_beam_control.holds
             SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.legacy_archive
             WHERE ledger=ns ON CONFLICT DO NOTHING;
-        INSERT INTO miningcore_beam_control.decisions
-            SELECT ledger,poolid,proofkey,claimkey,resolution,resolutionaudit FROM miningcore_beam_control.legacy_archive
-            WHERE ledger=ns AND (original->>0)::smallint=resolution ON CONFLICT DO NOTHING;
-        IF EXISTS(SELECT FROM miningcore_beam_control.legacy_archive a JOIN miningcore_beam_control.decisions d
-            USING(ledger,poolid,proofkey,claimkey) WHERE a.ledger=ns AND (a.resolution,a.resolutionaudit)
-            IS DISTINCT FROM (d.resolution,d.resolutionaudit)) THEN RAISE EXCEPTION 'Historical Beam decision conflicts with protected store'; END IF;
+        WITH reviewed AS MATERIALIZED (
+            SELECT ledger,poolid,proofkey,claimkey,resolution,original,
+                resolutionaudit || CASE WHEN jsonb_typeof(to_jsonb(a)->'binding_review')='object' THEN
+                    jsonb_build_object('binding_review',to_jsonb(a)->'binding_review',
+                        'blockid',to_jsonb(a)->'binding_review'->'blockid',
+                        'previous_marker',to_jsonb(a)->'binding_review'->'previous_marker') ELSE '{}'::jsonb END AS audit
+            FROM miningcore_beam_control.legacy_archive a WHERE ledger=ns),
+        imported AS (INSERT INTO miningcore_beam_control.decisions
+            SELECT ledger,poolid,proofkey,claimkey,resolution,audit FROM reviewed
+            WHERE (original->>0)::smallint=resolution ON CONFLICT DO NOTHING)
+        SELECT EXISTS(SELECT FROM reviewed a JOIN miningcore_beam_control.decisions d USING(ledger,poolid,proofkey,claimkey)
+            WHERE (a.resolution,a.audit) IS DISTINCT FROM (d.resolution,d.resolutionaudit)) INTO conflict;
+        IF conflict THEN RAISE EXCEPTION 'Historical Beam decision conflicts with protected store'; END IF;
     END IF;
 END $$;
 SELECT pg_catalog.set_config('role',current_setting('miningcore.beam_app'),true),
     pg_catalog.set_config('search_path',current_setting('miningcore.beam_path'),true);
+-- Compare untrusted claim rows only as the ledger owner, not the installer.
+DO $$ BEGIN
+    IF current_setting('miningcore.new_beam_registration')::boolean AND EXISTS(
+        SELECT FROM (SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.holds
+                     UNION ALL SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.decisions) old
+        JOIN beam_proof_claims c USING(poolid,proofkey,claimkey)
+        WHERE NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.ledger=old.ledger)) THEN
+        RAISE EXCEPTION 'Historical Beam keys overlap an unregistered ledger; verify original schema identities'
+            USING ERRCODE='55000';
+    END IF;
+END $$;
 INSERT INTO miningcore_beam_control.holds(ledger,poolid,proofkey,claimkey)
     SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.decisions
     WHERE ledger=current_schema() ON CONFLICT DO NOTHING;
@@ -303,7 +335,7 @@ DO $$ BEGIN
             LEFT JOIN blocks b ON b.poolid=c.poolid AND b.id=c.blockid
             WHERE d.ledger=current_schema() AND NOT miningcore_beam_control.valid_decision(
                 d.resolutionaudit,d.resolution,b.id,b.transactionconfirmationdata,
-                EXISTS(SELECT FROM shares s WHERE s.poolid=d.poolid AND s.beamproof=d.proofkey))) THEN
+                EXISTS(SELECT FROM shares s WHERE s.poolid=d.poolid AND s.beamproof=d.proofkey),c.ordinaryposted,c.withheldweight)) THEN
             RAISE EXCEPTION 'Stale protected Beam decision: retain audit and reconcile pre-decision backup before activation'
                 USING ERRCODE='55000';
         END IF;

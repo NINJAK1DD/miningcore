@@ -10,6 +10,7 @@ DECLARE
     snapshot jsonb:=current_setting('beam_case.legacy_record')::jsonb;
     target bigint:=current_setting('beam_case.block_id')::bigint;
     marker text:=current_setting('beam_case.previous_marker');
+    review jsonb;
 BEGIN
     IF current_user<>session_user OR current_database()<>current_setting('beam_case.database')
         OR current_setting('beam_case.ledger_review')<>'all origins, balances and wallet batches reconciled'
@@ -35,9 +36,25 @@ BEGIN
         OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.legacy_archive'::regclass AND attacl IS NOT NULL) THEN
         RAISE EXCEPTION 'Unsafe historical Beam archive privileges';
     END IF;
-    INSERT INTO miningcore_beam_control.legacy_archive VALUES('public',pool,proof,claim,snapshot,
-        CASE verdict WHEN 'accepted' THEN 1 ELSE 2 END,jsonb_build_object('case',ticket,'evidence_sha256',evidence,
-        'decision',verdict,'legacy',snapshot,'blockid',target,'previous_marker',marker,'actor',session_user,'at',clock_timestamp()));
+    ALTER TABLE miningcore_beam_control.legacy_archive ADD COLUMN IF NOT EXISTS binding_review jsonb;
+    review:=jsonb_build_object('case',ticket,'evidence_sha256',evidence,'decision',verdict,
+        'blockid',target,'previous_marker',marker,'actor',session_user,'at',clock_timestamp());
+    INSERT INTO miningcore_beam_control.legacy_archive(ledger,poolid,proofkey,claimkey,original,resolution,resolutionaudit)
+        VALUES('public',pool,proof,claim,snapshot,CASE verdict WHEN 'accepted' THEN 1 ELSE 2 END,
+            review||jsonb_build_object('legacy',snapshot)) ON CONFLICT DO NOTHING;
+    IF NOT FOUND THEN
+        -- Append exactly one independent binding review alongside an older,
+        -- otherwise identical verdict. Never replace or merge into the original.
+        UPDATE miningcore_beam_control.legacy_archive a
+        SET binding_review=review||jsonb_build_object('prior_audit_sha256',
+                encode(sha256(convert_to(a.resolutionaudit::text,'UTF8')),'hex'))
+        WHERE (a.ledger,a.poolid,a.proofkey,a.claimkey)=('public',pool,proof,claim)
+          AND a.original=snapshot AND a.resolutionaudit->'legacy'=snapshot
+          AND a.resolution=CASE verdict WHEN 'accepted' THEN 1 ELSE 2 END
+          AND a.resolutionaudit->>'case'<>ticket::text AND a.binding_review IS NULL
+          AND NOT (a.resolutionaudit ?| ARRAY['blockid','previous_marker']);
+        IF NOT FOUND THEN RAISE EXCEPTION 'Archive differs or already has a binding review; original evidence retained'; END IF;
+    END IF;
 END
 $archive$;
 RELEASE SAVEPOINT beam_archive;

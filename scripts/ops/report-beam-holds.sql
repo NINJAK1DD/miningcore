@@ -1,8 +1,12 @@
 -- Use the runtime login, database and ledger search_path. No finder data.
 \set ON_ERROR_STOP on
-BEGIN READ ONLY;
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+-- Fail even on policy drift after the explicit diagnostic preflight. Holds
+-- intentionally use RLS; lock their policy against concurrent DDL while reading.
+LOCK TABLE miningcore_beam_control.holds, shares, blocks, beam_proof_claims IN ACCESS SHARE MODE;
 DO $$ BEGIN
-    IF NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers WHERE claims='beam_proof_claims'::regclass)
+    IF row_security_active('shares') OR row_security_active('blocks') OR row_security_active('beam_proof_claims')
+        OR NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers WHERE claims='beam_proof_claims'::regclass)
         OR NOT EXISTS(SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid='miningcore_beam_control.holds'::regclass
             AND p.polcmd='r' AND p.polpermissive AND 0::oid=ANY(p.polroles) AND pg_catalog.pg_get_expr(p.polqual,p.polrelid)='true')
         OR EXISTS(SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid='miningcore_beam_control.holds'::regclass
@@ -21,6 +25,6 @@ LEFT JOIN blocks b ON b.poolid=c.poolid AND b.id=c.blockid
 LEFT JOIN miningcore_beam_control.decisions d ON d.ledger=l.ledger
     AND (d.poolid,d.proofkey,d.claimkey)=(k.poolid,k.proofkey,k.claimkey)
 WHERE NOT miningcore_beam_control.valid_decision(d.resolutionaudit,d.resolution,b.id,b.transactionconfirmationdata,
-    EXISTS(SELECT FROM shares s WHERE s.poolid=k.poolid AND s.beamproof=k.proofkey))
+    EXISTS(SELECT FROM shares s WHERE s.poolid=k.poolid AND s.beamproof=k.proofkey),c.ordinaryposted,c.withheldweight)
 GROUP BY k.poolid ORDER BY k.poolid;
 COMMIT;

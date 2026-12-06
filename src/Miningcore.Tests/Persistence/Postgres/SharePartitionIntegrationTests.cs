@@ -141,7 +141,7 @@ public class SharePartitionIntegrationTests
             if(createdOwner)
             {
                 if(await connection.ExecuteScalarAsync<bool>("SELECT to_regclass('miningcore_beam_control.decisions') IS NOT NULL"))
-                    await connection.ExecuteAsync($"REVOKE ALL ON ALL TABLES IN SCHEMA miningcore_beam_control FROM {owner}; REVOKE ALL ON SCHEMA miningcore_beam_control FROM {owner}");
+                    await connection.ExecuteAsync($"REVOKE ALL ON ALL TABLES IN SCHEMA miningcore_beam_control FROM {owner}; REVOKE ALL ON ALL FUNCTIONS IN SCHEMA miningcore_beam_control FROM {owner}; REVOKE ALL ON SCHEMA miningcore_beam_control FROM {owner}");
                 await connection.ExecuteAsync($"DROP ROLE {owner}");
             }
         }

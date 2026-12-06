@@ -176,7 +176,7 @@ public class BlockRepository : IBlockRepository
     private const string LedgerNamespace = "(SELECT ledger FROM miningcore_beam_control.ledgers WHERE claims='beam_proof_claims'::regclass)";
     private const string ValidDecision = @"EXISTS(SELECT FROM blocks b WHERE b.id=c.blockid AND b.poolid=c.poolid
         AND miningcore_beam_control.valid_decision(d.resolutionaudit,d.resolution,b.id,b.transactionconfirmationdata,
-          EXISTS(SELECT FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey)))";
+          EXISTS(SELECT FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey),c.ordinaryposted,c.withheldweight))";
     private const string DecisionJoin = @" LEFT JOIN miningcore_beam_control.decisions d
         ON d.ledger=" + LedgerNamespace + @"
         AND (d.poolid,d.proofkey,d.claimkey)=(c.poolid,c.proofkey,c.claimkey) AND " + ValidDecision + " ";
@@ -187,7 +187,10 @@ public class BlockRepository : IBlockRepository
         WHERE h.poolid=@poolId AND h.ledger=" + LedgerNamespace + " AND NOT " + ValidDecision;
     // Test the policy contract in the same statement as admission: an empty
     // filtered result is not proof that the protected hold table is empty.
-    internal const string BeamHoldReadVisibility = "(" + LedgerNamespace + @" IS NOT NULL AND EXISTS(SELECT FROM pg_catalog.pg_policy p
+    internal const string BeamValidator = "miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision)";
+    internal const string BeamHoldReadVisibility = "(" + LedgerNamespace + @" IS NOT NULL
+        AND NOT row_security_active('shares') AND NOT row_security_active('blocks')
+        AND NOT row_security_active('beam_proof_claims') AND EXISTS(SELECT FROM pg_catalog.pg_policy p
         WHERE p.polrelid='miningcore_beam_control.holds'::regclass AND p.polcmd='r' AND p.polpermissive
         AND 0::oid=ANY(p.polroles) AND pg_catalog.pg_get_expr(p.polqual,p.polrelid)='true')
         AND NOT EXISTS(SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid='miningcore_beam_control.holds'::regclass

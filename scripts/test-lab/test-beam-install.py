@@ -33,6 +33,8 @@ suffix = uuid.uuid4().hex
 fresh, legacy, role = (p + suffix for p in ("fresh_", "legacy_", "ledger_"))
 psql(base, f"CREATE ROLE {role}; CREATE DATABASE {fresh}; CREATE DATABASE {legacy} OWNER {role};")
 try:
+    for db in (fresh, legacy):
+        psql(db, "ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC")
     # Use unchanged packaged SQL and file-input arguments. The pre-existing
     # sentinel blocks table causes a failure *after* the Beam control DDL.
     install = ("--single-transaction", "-f", str(sql / "createdb.sql"))
@@ -110,7 +112,7 @@ COMMIT;""", failure="query returned no rows" if wrong else failure)
     snapshot_sql = "SELECT jsonb_agg(to_jsonb(b) ORDER BY id) FROM blocks b WHERE id IN (2,6)"
     both_rows = psql(legacy, snapshot_sql)
     bind("same-height", 2, winner, previous="6")
-    for locator in ("NULL", "2"):
+    for locator in ("NULL", "2", "999"):
         psql(legacy, f"SET ROLE {role}; UPDATE beam_proof_claims SET blockid={locator},legacysupersession=NULL WHERE proofkey='{winner[0]}'")
         bind("same-height", 2, winner, failure="name the unpaid duplicate")
         bind("same-height", 2, winner, duplicate="1", failure="name the unpaid duplicate")
@@ -142,7 +144,7 @@ COMMIT;""", failure="query returned no rows" if wrong else failure)
         record = json.dumps(snapshot)
         target = (3, 4, 5)[index]
         marker = psql(legacy, f"SELECT transactionconfirmationdata FROM blocks WHERE id={target}")
-        psql(legacy, f"""BEGIN;
+        archive_review = f"""BEGIN;
 SET LOCAL beam_case.database='{legacy}';
 SET LOCAL beam_case.pool='{pool}';
 SET LOCAL beam_case.proof='{proof}';
@@ -156,8 +158,21 @@ SET LOCAL beam_case.previous_marker='{marker}';
 SET LOCAL beam_case.ledger_review='all origins, balances and wallet batches reconciled';
 \\i {archive}
 GRANT SELECT ON miningcore_beam_control.legacy_archive TO {role};
-COMMIT;""")
+COMMIT;"""
+        psql(legacy, archive_review)
         if index == 0:
+            # Shape of a backup taken by the old tool after archival but before
+            # import. Only the original historical audit exists at this point.
+            psql(legacy, "ALTER TABLE miningcore_beam_control.legacy_archive DROP COLUMN binding_review; "
+                 "UPDATE miningcore_beam_control.legacy_archive SET resolutionaudit=resolutionaudit-'blockid'-'previous_marker'")
+            prior_sql = "SELECT resolutionaudit::text FROM miningcore_beam_control.legacy_archive"
+            prior = psql(legacy, prior_sql)
+            new_review = archive_review.replace(json.loads(prior)["case"], str(uuid.uuid4()))
+            psql(legacy, new_review.replace("='rejected'", "='accepted'"), failure="original evidence retained")
+            psql(legacy, new_review)
+            psql(legacy, new_review, failure="already has a binding review")
+            if psql(legacy, prior_sql) != prior:
+                raise RuntimeError("Supplemental review replaced the historical audit")
             psql(legacy, migration, failure="missing or changed")
     psql(legacy, migration, failure="Rejected historical deferred credit")
     psql(legacy, f"SET ROLE {role}; DELETE FROM shares WHERE poolid='archived' AND beamproof='{archived_winner[0]}'")
@@ -203,6 +218,18 @@ SET LOCAL beam_case.decision='accepted';
 SET LOCAL beam_case.ledger_review='all origins, balances and wallet batches reconciled';
 \\i {root / 'scripts/ops/resolve-beam-outcome.sql'}
 COMMIT;"""
+    # A renamed registered ledger and a public copy can have identical case
+    # keys and IDs. Refuse before changing either copy or the protected store.
+    psql(legacy, f"""ALTER SCHEMA public RENAME TO original_ledger;
+        CREATE SCHEMA public AUTHORIZATION {role}; SET ROLE {role};
+        CREATE TABLE public.beam_proof_claims AS TABLE original_ledger.beam_proof_claims;
+        CREATE TABLE public.blocks AS TABLE original_ledger.blocks;
+        CREATE TABLE public.shares AS TABLE original_ledger.shares;
+        CREATE TABLE public.beam_journal_receipts AS TABLE original_ledger.beam_journal_receipts""")
+    psql(legacy, resolution, failure="not the registered Beam ledger")
+    if psql(legacy, "SELECT count(*) FROM miningcore_beam_control.decisions WHERE poolid='corrected'") != "0":
+        raise RuntimeError("Replacement schema released the original hold")
+    psql(legacy, "DROP SCHEMA public CASCADE; ALTER SCHEMA original_ledger RENAME TO public")
     psql(legacy, resolution)
     psql(legacy, resolution, failure="open registered Beam hold")
     winner_resolution = resolution.replace("='corrected'", "='same-height'").replace("='5'", "='2'").replace(
@@ -242,6 +269,15 @@ COMMIT;"""
     if psql(legacy, """SELECT count(*) FROM blocks b JOIN miningcore_beam_control.decisions d USING(poolid)
         WHERE b.poolid='corrected' AND b.status='pending' AND b.type IS NULL AND b.reward=0 AND d.resolution=1""") != "1":
         raise RuntimeError("Verified overturned orphan did not return once to normal maturity")
+    # A pre-registry backup need not have an empty namespace at the old name.
+    # The existence of that replacement table is not proof of ledger identity.
+    psql(legacy, f"""DELETE FROM miningcore_beam_control.ledgers WHERE ledger='public';
+        ALTER SCHEMA public RENAME TO prod;
+        CREATE SCHEMA public AUTHORIZATION {role};
+        SET ROLE {role}; CREATE TABLE public.beam_proof_claims(dummy int)""")
+    psql(legacy, "SET search_path=prod; " + migration, failure="Historical Beam keys overlap an unregistered ledger")
+    if psql(legacy, "SELECT count(*) FROM miningcore_beam_control.ledgers") != "0" or psql(legacy, stale_sql) != stale:
+        raise RuntimeError("Refused registration retained a mapping or rewrote a protected decision")
 finally:
     psql(base, f"DROP DATABASE {fresh}; DROP DATABASE {legacy}; DROP ROLE {role};")
 print("PASS: atomic install, exact historical bindings, same-height proof separation and adjudicated credit migration")
