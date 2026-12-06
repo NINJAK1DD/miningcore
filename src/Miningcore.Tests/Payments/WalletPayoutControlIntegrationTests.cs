@@ -22,6 +22,7 @@ using Miningcore.Payments.PaymentSchemes;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Postgres.Repositories;
+using Miningcore.Persistence.Repositories;
 using Miningcore.Rpc;
 using Miningcore.Tests.Blockchain.Bitcoin;
 using Miningcore.Tests.Util.Postgres;
@@ -118,6 +119,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
     {
         await CheckRenamedBeamLedgerAsync();
         await CheckPartialBeamLedgerAsync();
+        await CheckPartialBeamLedgerAsync(true);
         await using var db = await Database.Create();
         await WalletPayoutControlState.PreflightAsync(db.Factory, CancellationToken.None);
         using var app = await db.Factory.OpenConnectionAsync();
@@ -212,7 +214,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
     private static string OriginalClaim(Block b) => Newtonsoft.Json.JsonConvert.SerializeObject(new object[]{
         b.Miner,b.Source,b.Created.Ticks/10,b.NetworkDifficulty,BeamDeferredCredit.PendingMarker(b.TransactionConfirmationData)});
 
-    private static async Task CheckPartialBeamLedgerAsync()
+    private static async Task CheckPartialBeamLedgerAsync(bool renameDuringDebit=false)
     {
         await using var db=await Database.Create();
         await db.SetPaused(false);
@@ -246,6 +248,33 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         await db.Admin.ExecuteAsync("DROP TABLE overlay.shares");
         var mapper=AutoMapperFactory.CreateMapper();
         var blocks=new BlockRepository(mapper);
+        var recovery=new ShareRepository(mapper);
+        await db.Admin.ExecuteAsync($@"CREATE TABLE overlay.share_recovery_imports (LIKE public.share_recovery_imports INCLUDING ALL);
+            GRANT ALL ON overlay.share_recovery_imports TO {db.AppRole};
+            INSERT INTO overlay.share_recovery_imports(filehash,filename,recordcount,created) VALUES('fixture','mixed',2,now())");
+        Assert.False(await recovery.HasMatchingRecoveryImportAsync(remote,"fixture","mixed",2,default));
+        await Assert.ThrowsAsync<InvalidDataException>(()=>factory.RunTx((c,t)=>recovery.TryRegisterRecoveryImportAsync(c,t,"fixture","mixed",2,default)));
+        var journalDir=Directory.CreateTempSubdirectory("mixed-manifest-");
+        try
+        {
+            var cfg=new ClusterConfig {Pools=[new PoolConfig {Id="journal-beam",Template=new BeamCoinTemplate()},
+                    new PoolConfig {Id="journal-btc",Template=new BitcoinTemplate()}],
+                ShareRecoveryFile=Path.Combine(journalDir.FullName,"shares.txt"),
+                ShareRecoveryStateDirectory=Path.Combine(journalDir.FullName,"state")};
+            using var recorder=new ShareRecorder(factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),recovery,blocks,cfg,new MessageBus());
+            await recorder.WriteRecoveryJournalAsync(cfg.Pools.Select(p=>new Miningcore.Blockchain.Share {
+                PoolId=p.Id,BlockHeight=1,Miner="fixture",IpAddress="",Created=DateTime.UtcNow,Difficulty=1,NetworkDifficulty=1}).ToArray());
+            await Assert.ThrowsAsync<InvalidDataException>(()=>recorder.RecoverSharesAsync(cfg.ShareRecoveryFile));
+            var importMarker=new ShareRecoveryImportState(cfg.ShareRecoveryFile,cfg.ShareRecoveryStateDirectory).TryRead();
+            Assert.NotNull(importMarker);
+            await db.Admin.ExecuteAsync(@"INSERT INTO overlay.share_recovery_imports VALUES(@FileHash,'shares.txt',2,now())",importMarker);
+            await Assert.ThrowsAsync<InvalidDataException>(()=>recorder.RecoverSharesAsync(cfg.ShareRecoveryFile));
+            Assert.True(File.Exists(cfg.ShareRecoveryFile));
+            Assert.False(File.Exists(importMarker.ArchiveFilename));
+            Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM public.shares WHERE poolid IN ('journal-beam','journal-btc')"));
+        }
+        finally {journalDir.Delete(true);}
+        await db.Admin.ExecuteAsync("DROP TABLE overlay.share_recovery_imports");
         foreach(var name in new[]{"beam_journal_receipts","beam_receipt_windows","beam_receipt_gate"})
         {
             await db.Admin.ExecuteAsync($"CREATE TABLE overlay.{name} (LIKE public.{name}); GRANT ALL ON overlay.{name} TO {db.AppRole}");
@@ -311,11 +340,27 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
 
         // A conclusive wallet receipt is not a conclusive debit. The real
         // handler must leave the batch outstanding if its new connection differs.
+        var payments=new PaymentRepository(mapper);
+        IPaymentRepository testedPayments=payments;
+        if(renameDuringDebit)
+        {
+            var proxy=Substitute.For<IPaymentRepository>();
+            proxy.TryBeginPaymentBatchAsync(default,default,default,default,default).ReturnsForAnyArgs(async call=>{
+                // Change only namespace metadata after binding, without touching any money.
+                // Even returning to the same spelling must not hide an intervening replacement.
+                await db.Admin.ExecuteAsync("ALTER SCHEMA public RENAME TO debit_ledger; ALTER SCHEMA debit_ledger RENAME TO public");
+                return await payments.TryBeginPaymentBatchAsync(call.ArgAt<IDbConnection>(0),call.ArgAt<IDbTransaction>(1),
+                    call.ArgAt<string>(2),call.ArgAt<string>(3),call.ArgAt<DateTime>(4));
+            });
+            proxy.InsertAsync(default,default,default).ReturnsForAnyArgs(call=>payments.InsertAsync(
+                call.ArgAt<IDbConnection>(0),call.ArgAt<IDbTransaction>(1),call.ArgAt<Payment>(2)));
+            testedPayments=proxy;
+        }
         var real=new Blockchain.BeamPayoutHandlerTests.TestBeamPayoutHandler(services,factory,mapper,new ShareRepository(mapper),
-            blocks,balances,new PaymentRepository(mapper),new StandardClock(),Substitute.For<System.Net.Http.IHttpClientFactory>(),new MessageBus());
+            blocks,balances,testedPayments,new StandardClock(),Substitute.For<System.Net.Http.IHttpClientFactory>(),new MessageBus());
         real.Configure(config);
         real.EnqueueSubmission(async (_,_)=>{
-            await ShadowBalances();
+            if(!renameDuringDebit) await ShadowBalances();
             return new RpcResponse<SendTransactionResponse>(new SendTransactionResponse {TxId="fixture-wallet-receipt"});
         });
         var sender=Substitute.For<IPayoutHandler>();
@@ -323,7 +368,8 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(()=>boundManager.PayoutPoolBalancesAsync(pool,config,sender,default));
         Assert.Equal(1,real.SubmissionCalls);
         Assert.Equal(3m,await balances.GetBalanceAsync(db.Admin,shared,"worker"));
-        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM overlay.balances"));
+        if(!renameDuringDebit) Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM overlay.balances"));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM public.payment_batches WHERE poolid=@shared",new {shared}));
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM public.payments WHERE poolid=@shared",new {shared}));
         Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@shared",new {shared}));
     }

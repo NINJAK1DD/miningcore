@@ -27,6 +27,22 @@ CREATE TABLE IF NOT EXISTS beam_receipt_windows (
     poolid text NOT NULL REFERENCES beam_receipt_gate(poolid), height bigint NOT NULL,
     earliest timestamptz, revision bigint NOT NULL, PRIMARY KEY(poolid,height)
 );
+ALTER TABLE beam_receipt_windows ADD COLUMN IF NOT EXISTS allocatedmarker text;
+CREATE INDEX IF NOT EXISTS idx_beam_allocated_heights ON beam_receipt_windows(poolid,height) WHERE allocatedmarker IS NOT NULL;
+-- Previously released weights may already have been consumed. Preserve the
+-- financial fact by height independently of mutable block and share rows.
+DO $$ BEGIN
+    IF to_regclass('blocks') IS NOT NULL THEN
+        INSERT INTO beam_receipt_gate(poolid)
+            SELECT DISTINCT poolid FROM blocks WHERE status='confirmed' AND starts_with(transactionconfirmationdata,'beam-released-v1:')
+            ON CONFLICT DO NOTHING;
+        INSERT INTO beam_receipt_windows(poolid,height,revision,allocatedmarker)
+            SELECT poolid,blockheight,0,transactionconfirmationdata FROM blocks
+            WHERE status='confirmed' AND starts_with(transactionconfirmationdata,'beam-released-v1:')
+            ON CONFLICT(poolid,height) DO UPDATE SET allocatedmarker=excluded.allocatedmarker
+            WHERE beam_receipt_windows.allocatedmarker IS NULL;
+    END IF;
+END $$;
 ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS height bigint;
 ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS observed timestamptz;
 ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS accepted boolean;
@@ -360,7 +376,14 @@ BEGIN
                 resolutionaudit || CASE WHEN jsonb_typeof(to_jsonb(a)->'binding_review')='object' THEN
                     jsonb_build_object('binding_review',to_jsonb(a)->'binding_review',
                         'blockid',to_jsonb(a)->'binding_review'->'blockid',
-                        'previous_marker',to_jsonb(a)->'binding_review'->'previous_marker') ELSE '{}'::jsonb END AS audit
+                        'previous_marker',to_jsonb(a)->'binding_review'->'previous_marker') ||
+                        jsonb_strip_nulls(jsonb_build_object('previous_status',to_jsonb(a)->'binding_review'->'previous_status'))
+                        ELSE '{}'::jsonb END ||
+                    CASE WHEN jsonb_typeof(to_jsonb(a)->'status_review')='object' AND
+                        to_jsonb(a)->'status_review'->>'prior_audit_sha256'=encode(sha256(convert_to(
+                            jsonb_build_array(a.resolutionaudit,to_jsonb(a)->'binding_review')::text,'UTF8')),'hex')
+                        THEN jsonb_build_object('status_review',to_jsonb(a)->'status_review',
+                            'previous_status',to_jsonb(a)->'status_review'->'previous_status') ELSE '{}'::jsonb END AS audit
             FROM miningcore_beam_control.legacy_archive a WHERE ledger=ns),
         imported AS (INSERT INTO miningcore_beam_control.decisions
             SELECT ledger,poolid,proofkey,claimkey,resolution,audit FROM reviewed
@@ -427,6 +450,12 @@ DO $$ BEGIN
             CASE WHEN d.resolution IS NOT NULL THEN ARRAY(SELECT to_jsonb(s) FROM shares s
                 WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey LIMIT 2) END)) THEN
             RAISE EXCEPTION 'Stale protected Beam decision: retain audit and reconcile pre-decision backup before activation'
+                USING ERRCODE='55000';
+        END IF;
+        IF EXISTS(SELECT FROM beam_receipt_windows w WHERE w.allocatedmarker IS NOT NULL AND NOT EXISTS(
+            SELECT FROM blocks b WHERE b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed'
+                AND b.transactionconfirmationdata=w.allocatedmarker)) THEN
+            RAISE EXCEPTION 'Beam allocation receipt no longer matches the block ledger: reconcile before activation'
                 USING ERRCODE='55000';
         END IF;
         INSERT INTO miningcore_beam_control.holds(ledger,poolid,proofkey,claimkey)

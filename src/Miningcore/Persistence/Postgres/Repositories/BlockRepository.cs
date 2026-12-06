@@ -80,14 +80,15 @@ public class BlockRepository : IBlockRepository
         // Inspect the caller's actual path BEFORE narrowing it. Subsequent
         // statements must not pick up a newly visible earlier schema.
         var predicate=BeamStorageIdentity+(financial ? " AND "+BalanceRepository.BeamBalanceLedger+" IS NOT NULL" : "");
-        var binding=await con.QuerySingleOrDefaultAsync<(long Claims,string Path)>(@"SELECT c.oid::bigint,
+        var binding=await con.QuerySingleOrDefaultAsync<(long Claims,string Version,string Path)>("SELECT c.oid::bigint,"+LedgerNamespaceGuard.VersionSql+@",
             pg_catalog.set_config('search_path',pg_catalog.format('pg_catalog,%I,pg_temp',n.nspname),true)
             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "+
             "ON n.oid=c.relnamespace WHERE c.oid='beam_proof_claims'::regclass AND "+predicate,transaction:tx);
         if(binding.Claims==0)
             throw new InvalidDataException("Beam storage is not bound to one registered ledger; check the database search path");
-        await con.ExecuteAsync("LOCK TABLE beam_proof_claims,shares,blocks,beam_journal_receipts,beam_receipt_gate,beam_receipt_windows"+
-            (financial ? ",balances,miner_settings,balance_changes,payments,payment_batches" : "")+" IN ACCESS SHARE MODE",transaction:tx);
+        LedgerNamespaceGuard.Remember(tx,binding.Version);
+        await con.ExecuteAsync("LOCK TABLE ONLY beam_proof_claims, ONLY shares, ONLY blocks, ONLY beam_journal_receipts, ONLY beam_receipt_gate, ONLY beam_receipt_windows"+
+            (financial ? ", ONLY balances, ONLY miner_settings, ONLY balance_changes, ONLY payments, ONLY payment_batches" : "")+" IN ACCESS SHARE MODE",transaction:tx);
         if(!await con.ExecuteScalarAsync<bool>("SELECT 'beam_proof_claims'::regclass::oid::bigint=@claims AND "+predicate+
             (expectedLedger==null ? "" : " AND "+BalanceRepository.BeamBalanceLedger+"=@expectedLedger"),
             new {claims=binding.Claims,expectedLedger},tx))
@@ -226,7 +227,10 @@ public class BlockRepository : IBlockRepository
         AND 0::oid=ANY(p.polroles) AND pg_catalog.pg_get_expr(p.polqual,p.polrelid)='true')
         AND NOT EXISTS(SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid='miningcore_beam_control.holds'::regclass
             AND p.polcmd IN ('r','*') AND NOT p.polpermissive))";
-    internal const string BeamConflictSql = "SELECT NOT " + BeamHoldReadVisibility + " OR EXISTS(" + OpenHolds + ") OR EXISTS(SELECT FROM beam_proof_claims c" +
+    internal const string BeamConflictSql = "SELECT NOT " + BeamHoldReadVisibility + @" OR EXISTS(SELECT FROM beam_receipt_windows w
+        WHERE w.poolid=@poolId AND w.allocatedmarker IS NOT NULL AND NOT EXISTS(SELECT FROM blocks b
+            WHERE b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed' AND b.transactionconfirmationdata=w.allocatedmarker))
+        OR EXISTS(" + OpenHolds + ") OR EXISTS(SELECT FROM beam_proof_claims c" +
         DecisionJoin + "WHERE c.poolid=@poolId AND c.outcomes=3 AND d.resolution IS NULL)";
     internal const int BeamWalletFence = 1111834959;
     public Task<bool> HasBeamOutcomeConflictAsync(IDbConnection con, IDbTransaction tx,string poolId) =>
@@ -334,6 +338,16 @@ public class BlockRepository : IBlockRepository
     {
         await RequireBeamStorageAsync(con,tx,true);
         await con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834957, hashtext(@poolId))", new { poolId }, tx);
+    }
+
+    public async Task RecordBeamAllocationAsync(IDbConnection con, IDbTransaction tx, Block block)
+    {
+        await con.ExecuteAsync("INSERT INTO beam_receipt_gate(poolid) VALUES(@PoolId) ON CONFLICT DO NOTHING",new {block.PoolId},tx);
+        if(await con.ExecuteAsync(@"INSERT INTO beam_receipt_windows(poolid,height,revision,allocatedmarker)
+            VALUES(@PoolId,@height,0,@TransactionConfirmationData) ON CONFLICT(poolid,height) DO UPDATE
+            SET allocatedmarker=excluded.allocatedmarker WHERE beam_receipt_windows.allocatedmarker IS NULL",
+            new {block.PoolId,height=checked((long)block.BlockHeight),block.TransactionConfirmationData},tx)!=1)
+            throw new InvalidDataException("Deferred Beam reward was previously allocated; retain for reconciliation");
     }
 
     // Classification has replaced Hash with the canonical header. Use the

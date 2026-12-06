@@ -62,7 +62,11 @@ For a historical development install using the standard public schema:
    transaction below, through the case settings. Bind each original proof first
    using the restricted binding procedure below. Set `beam_case.block_id` and
    `beam_case.previous_marker` to the independently verified block ID and its
-   exact pre-import confirmation marker. Set `beam_case.legacy_record`
+   exact pre-import confirmation marker. Set `beam_case.previous_status` from independent evidence of
+   the block's status at the historical decision (not its status after a restore).
+   If an older archive lacks that status, repeat the archive procedure with a fresh case UUID
+   and the same original binding and verdict. This appends evidence without replacing the original.
+   If the prior status cannot be established, leave the hold in place. Set `beam_case.legacy_record`
    to the exported two-element JSON array. Include the independently adjudicated
    verdict and evidence digest. **Instead of the resolver**, include
    [archive-beam-legacy-decision.sql](../scripts/ops/archive-beam-legacy-decision.sql).
@@ -155,6 +159,13 @@ history, or overlap stops registration. Restore any temporary read grants
 after review. Use a fresh session without the setting for the second
 migration; verify both registry mappings and both hold reports before restarting.
 Never reuse OIDs after a restore.
+If the peer was genuinely never used, keep both writers stopped and retain a backup. Verify
+that its claims, blocks, shares, balances and receipt history contain no Beam work, and that
+there are no protected holds, decisions or registry entry for it. In a restored rehearsal,
+move that unused claims table (and its indexes) to a separate archival schema under a
+different table name. Register the populated original, then run the unused ledger's own
+migration to create its fresh claims table. Verify both mappings before restarting.
+An empty table by itself is not evidence that a ledger was never used.
 The resolver binds its work to the registered public ledger using temporary
 security-invoker views. A concurrent schema rename cannot redirect a write to
 a replacement table. No write permission on PostgreSQL catalogs is needed.
@@ -288,6 +299,21 @@ FROM pg_stat_user_tables WHERE schemaname='public' AND relname IN ('beam_proof_c
 Keep the evidence for manual reconciliation; the importer never reverses
 posted balances. Proof claims and per-height revision windows are durable
 records, not a cache: monitor their storage and do not prune them by age.
+
+A `premature-deferred-credit` alert means a tagged share exists before its recorded release.
+Stop Beam writers, including remote payout writers; preserve the journal, database and wallet
+history. On a restored copy, trace that exact pool and proof through the original receipt,
+share window, balances and payment batches. If independent evidence proves the tagged rows
+are premature and unspent, archive them and remove only those rows in a reviewed transaction.
+Otherwise retain the hold. Rerun the hold report **and settlement check** before restarting;
+a clear outcome report alone does not clear a premature-weight alert.
+
+The allocation transaction records the released reward commitment in the per-height window.
+If a partial restore rewinds the block but leaves that receipt, new wallet batches and
+settlement stay on hold. Restore consistent evidence or reconcile balances and wallet sends;
+never delete the allocation marker, replay a send, or infer nonpayment from an empty share table.
+Recovery manifest checks also require the manifest and shares to resolve to the same ledger.
+Keep the original file and marker on failure; correct the recovery database and search path.
 
 The first explicit rejection of an already released deferred proof also holds
 future allocations, even without an earlier positive node reply. The hold

@@ -23,7 +23,7 @@ cases AS (
     SELECT poolid,proofkey,claimkey FROM miningcore_beam_control.holds JOIN identity USING(ledger)
     UNION SELECT poolid,proofkey,claimkey FROM beam_proof_claims WHERE outcomes=3
 )
-SELECT k.poolid,count(*) AS blocking_claims FROM cases k CROSS JOIN identity l
+, blocking AS (SELECT k.poolid FROM cases k CROSS JOIN identity l
 LEFT JOIN beam_proof_claims c USING(poolid,proofkey,claimkey)
 LEFT JOIN blocks b ON b.poolid=c.poolid AND b.id=c.blockid
 LEFT JOIN miningcore_beam_control.decisions d ON d.ledger=l.ledger
@@ -31,5 +31,8 @@ LEFT JOIN miningcore_beam_control.decisions d ON d.ledger=l.ledger
 WHERE NOT miningcore_beam_control.valid_decision(d.resolutionaudit,d.resolution,to_jsonb(b),to_jsonb(c),
             CASE WHEN d.resolution IS NOT NULL THEN ARRAY(SELECT to_jsonb(s) FROM shares s
                 WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey LIMIT 2) END)
-GROUP BY k.poolid ORDER BY k.poolid;
+UNION ALL SELECT w.poolid FROM beam_receipt_windows w WHERE w.allocatedmarker IS NOT NULL AND NOT EXISTS(
+    SELECT FROM blocks b WHERE b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed'
+        AND b.transactionconfirmationdata=w.allocatedmarker))
+SELECT poolid,count(*) AS blocking_claims FROM blocking GROUP BY poolid ORDER BY poolid;
 COMMIT;

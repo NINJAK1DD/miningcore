@@ -16,6 +16,7 @@ public interface IBlockRepository
     Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id);
     Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId);
+    Task RecordBeamAllocationAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task LockBeamProofRowsAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task BeginBeamRecoveryAsync(IDbConnection con, IDbTransaction tx, string poolId);
     Task<bool> InsertFencedRecoveryBlockAsync(IDbConnection con, IDbTransaction tx, Block block, CancellationToken ct);

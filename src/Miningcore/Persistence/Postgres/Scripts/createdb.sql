@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS beam_receipt_windows (
     poolid text NOT NULL REFERENCES beam_receipt_gate(poolid), height bigint NOT NULL,
     earliest timestamptz, revision bigint NOT NULL, PRIMARY KEY(poolid,height)
 );
+ALTER TABLE beam_receipt_windows ADD COLUMN IF NOT EXISTS allocatedmarker text;
+CREATE INDEX IF NOT EXISTS idx_beam_allocated_heights ON beam_receipt_windows(poolid,height) WHERE allocatedmarker IS NOT NULL;
 ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS height bigint;
 ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS observed timestamptz;
 ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS accepted boolean;

@@ -3,6 +3,7 @@ using System.Data.Common;
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using Miningcore.Persistence;
+using Miningcore.Persistence.Postgres.Repositories;
 using NLog;
 using Npgsql;
 
@@ -93,6 +94,7 @@ public static class ConnectionFactoryExtensions
         {
             con = await OpenConnectionAsync(factory, ct);
             tx = await BeginTransactionAsync(con, isolation, ct);
+            LedgerNamespaceGuard.Forget(tx); // a provider can reuse its transaction object
 
             try
             {
@@ -100,6 +102,7 @@ public static class ConnectionFactoryExtensions
 
                 if(autoCommit)
                 {
+                    await LedgerNamespaceGuard.VerifyAsync(con,tx,ct);
                     try
                     {
                         await CommitAsync(tx, ct, classifyCommitOutcome);

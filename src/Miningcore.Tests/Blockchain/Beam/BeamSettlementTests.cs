@@ -685,6 +685,24 @@ public class BeamSettlementTests
             Assert.Empty(await blocks.GetPendingBlocksForPoolAsync(db.Observer, config.Id));
             Assert.Equal(1, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id", config));
             Assert.Equal(1m, await db.Observer.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances WHERE poolid=@Id", config));
+            if(mode==PayoutScheme.SOLO)
+            {
+                Assert.Equal(0,await CreditRows());
+                var canonical=await db.Observer.QuerySingleAsync<(string Hash,string Marker)>(
+                    "SELECT hash,transactionconfirmationdata FROM blocks WHERE poolid=@Id AND status='confirmed'",config);
+                await db.Observer.ExecuteAsync(@"UPDATE blocks SET status='pending',type='beam-submission-uncertain',
+                    hash=@proof,transactionconfirmationdata=@ready WHERE poolid=@Id",
+                    new {config.Id,proof,ready=BeamDeferredCredit.Ready(evidence.TransactionConfirmationData)});
+                var rolledBackBlock=await Load();
+                await Observe(rolledBackBlock);
+                await Settle(rolledBackBlock);
+                Assert.True(await blocks.HasBeamOutcomeConflictAsync(db.Observer,null,config.Id));
+                Assert.Equal(0,await CreditRows());
+                Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id",config));
+                Assert.Equal(1m,await Balance(rolledBackBlock));
+                await db.Observer.ExecuteAsync(@"UPDATE blocks SET status='confirmed',type=NULL,hash=@Hash,
+                    transactionconfirmationdata=@Marker WHERE poolid=@Id",new {config.Id,canonical.Hash,canonical.Marker});
+            }
             if(mode is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
             {
                 var rival=evidence.SnapshotForBeamReceipt();

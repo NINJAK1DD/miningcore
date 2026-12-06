@@ -676,6 +676,8 @@ public class Program : ProcessStatusBackgroundService
                 if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
                     to_regclass('beam_receipt_gate') IS NOT NULL AND to_regclass('beam_journal_receipts') IS NOT NULL
                     AND to_regclass('beam_receipt_windows') IS NOT NULL
+                    AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_receipt_windows')
+                        AND attname='allocatedmarker' AND atttypid='text'::regtype AND NOT attisdropped)
                     AND to_regclass('beam_proof_claims') IS NOT NULL
                     AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('beam_proof_claims')
                         AND attname IN ('blockid','withheldweight','ordinaryposted') AND NOT attisdropped)=3

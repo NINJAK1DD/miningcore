@@ -508,10 +508,33 @@ public class ShareRepository : IShareRepository
             cancellationToken: ct));
     }
 
+    // Both deduplication and permission to retire the file must refer to the
+    // manifest belonging to the very same shares table, also on crash resume.
+    private const string ManifestLedger = @" FROM pg_catalog.pg_class m
+        JOIN pg_catalog.pg_class s ON s.relnamespace=m.relnamespace
+        JOIN pg_catalog.pg_namespace n ON n.oid=s.relnamespace
+        WHERE m.oid='share_recovery_imports'::regclass AND s.oid='shares'::regclass
+        AND m.relkind='r' AND s.relkind IN ('r','p')
+        AND NOT row_security_active(m.oid) AND NOT row_security_active(s.oid)
+        AND NOT EXISTS(SELECT FROM pg_catalog.pg_class c WHERE c.oid=to_regclass('beam_proof_claims')
+                       AND c.relnamespace<>s.relnamespace)";
+
     public async Task<bool> TryRegisterRecoveryImportAsync(IDbConnection con,
         IDbTransaction tx, string fileHash, string filename, int recordCount,
         CancellationToken ct)
     {
+        var ledger=await con.QuerySingleOrDefaultAsync<(string Version,long Manifest,string Path)>(new CommandDefinition(
+            "SELECT "+LedgerNamespaceGuard.VersionSql+@",m.oid::bigint,
+            set_config('search_path',format('%I,pg_temp',n.nspname),true)"+ManifestLedger,
+            transaction:tx,cancellationToken:ct));
+        if(ledger.Manifest==0)
+            throw new InvalidDataException("Recovery manifest and shares belong to different ledgers; preserve the source");
+        LedgerNamespaceGuard.Remember(tx,ledger.Version);
+        await con.ExecuteAsync(new CommandDefinition("LOCK TABLE ONLY share_recovery_imports, ONLY shares IN ACCESS SHARE MODE",
+            transaction:tx,cancellationToken:ct));
+        if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT EXISTS(SELECT 1"+ManifestLedger+" AND m.oid::bigint=@manifest)",
+            new {manifest=ledger.Manifest},tx,cancellationToken:ct)))
+            throw new InvalidDataException("Recovery manifest identity changed; preserve the source");
         const string query = @"INSERT INTO share_recovery_imports(
                 filehash, filename, recordcount, created)
             VALUES(@fileHash, @filename, @recordCount, now())
@@ -534,7 +557,7 @@ public class ShareRepository : IShareRepository
             FROM share_recovery_imports
             WHERE filehash = @fileHash
               AND filename = @filename
-              AND recordcount = @recordCount)";
+              AND recordcount = @recordCount) AND EXISTS(SELECT 1"+ManifestLedger+")";
 
         return con.QuerySingleAsync<bool>(new CommandDefinition(query, new
         {

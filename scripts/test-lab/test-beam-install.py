@@ -134,6 +134,7 @@ COMMIT;""", failure="query returned no rows" if wrong else failure)
     bind("corrected", 5, overturned)
     bind("archived", 3, archived_ordinary)
     bind("archived", 4, archived_winner)
+    psql(legacy,"UPDATE blocks SET status='confirmed',hash=repeat('a',64),reward=1 WHERE id=3")
     for row in (archived_ordinary, archived_winner):
         psql(legacy, f"SET ROLE {role}; INSERT INTO shares(poolid,blockheight,miner,created,networkdifficulty,difficulty,beamproof)"
              f" VALUES('archived',42,'finder',to_timestamp(0),4,2,'{row[0]}')")
@@ -158,6 +159,7 @@ SET LOCAL beam_case.evidence_sha256='{'c' * 64}';
 SET LOCAL beam_case.legacy_record='{record}';
 SET LOCAL beam_case.block_id='{target}';
 SET LOCAL beam_case.previous_marker='{marker}';
+SET LOCAL beam_case.previous_status='{"confirmed" if index < 2 else "orphaned"}';
 SET LOCAL beam_case.ledger_review='all origins, balances and wallet batches reconciled';
 \\i {archive}
 GRANT SELECT ON miningcore_beam_control.legacy_archive TO {role};
@@ -167,7 +169,7 @@ COMMIT;"""
             # Shape of a backup taken by the old tool after archival but before
             # import. Only the original historical audit exists at this point.
             psql(legacy, "ALTER TABLE miningcore_beam_control.legacy_archive DROP COLUMN binding_review; "
-                 "UPDATE miningcore_beam_control.legacy_archive SET resolutionaudit=resolutionaudit-'blockid'-'previous_marker'")
+                 "UPDATE miningcore_beam_control.legacy_archive SET resolutionaudit=resolutionaudit-'previous_status'")
             prior_sql = "SELECT resolutionaudit::text FROM miningcore_beam_control.legacy_archive"
             prior = psql(legacy, prior_sql)
             new_review = archive_review.replace(json.loads(prior)["case"], str(uuid.uuid4()))
@@ -317,19 +319,19 @@ COMMIT;"""
         (confirmed, None),
     ):
         credit("UPDATE blocks SET " + assignments + predicate)
-        if ("decided-pending|1" in report()) != (refusal is not None):
+        if any(line.startswith("decided-pending|") for line in report()) != (refusal is not None):
             raise RuntimeError("Incorrect hold after deferred proof transition: " + assignments.split("=")[0])
         psql(legacy, migration, failure=refusal)
     tagged = f"""INSERT INTO shares(poolid,beamproof,blockheight,created,miner,difficulty,networkdifficulty)
         VALUES('decided-pending','{pending[0]}',42,to_timestamp(0),'finder',2,4)"""
     credit(tagged)
-    if "decided-pending|1" in report():
+    if any(line.startswith("decided-pending|") for line in report()):
         raise RuntimeError("One valid surviving released share was refused")
     for tamper in (tagged, "UPDATE shares SET difficulty=3 WHERE poolid='decided-pending'",
                    "UPDATE shares SET miner='wrong' WHERE poolid='decided-pending'",
                    pending_row + predicate):
         credit(tamper)
-        if "decided-pending|1" not in report():
+        if not any(line.startswith("decided-pending|") for line in report()):
             raise RuntimeError("Invalid deferred credit did not reopen hold")
         psql(legacy, migration, failure="Stale protected Beam decision")
         credit("DELETE FROM shares WHERE poolid='decided-pending'; UPDATE blocks SET " + confirmed + predicate)

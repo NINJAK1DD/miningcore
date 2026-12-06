@@ -10,6 +10,7 @@ DECLARE
     snapshot jsonb:=current_setting('beam_case.legacy_record')::jsonb;
     target bigint:=current_setting('beam_case.block_id')::bigint;
     marker text:=current_setting('beam_case.previous_marker');
+    status text:=current_setting('beam_case.previous_status');
     review jsonb;
 BEGIN
     IF current_user<>session_user OR current_database()<>current_setting('beam_case.database')
@@ -17,6 +18,7 @@ BEGIN
         OR proof!~'^[0-9]+:[0-9A-F]{64}$' OR claim!~'^[0-9A-F]{64}$' OR pool=''
         OR evidence!~'^[0-9a-f]{64}$' OR verdict NOT IN ('accepted','rejected') OR target<=0
         OR marker !~ '^beam-(accepted|released|late-credit|ready)-v1:.+$'
+        OR status NOT IN ('confirmed','orphaned','pending','quarantined')
         OR jsonb_typeof(snapshot)<>'array' OR jsonb_array_length(snapshot)<>2 OR snapshot='[null,null]'::jsonb THEN
         RAISE EXCEPTION 'Invalid historical Beam decision archive inputs';
     END IF;
@@ -37,8 +39,9 @@ BEGIN
         RAISE EXCEPTION 'Unsafe historical Beam archive privileges';
     END IF;
     ALTER TABLE miningcore_beam_control.legacy_archive ADD COLUMN IF NOT EXISTS binding_review jsonb;
+    ALTER TABLE miningcore_beam_control.legacy_archive ADD COLUMN IF NOT EXISTS status_review jsonb;
     review:=jsonb_build_object('case',ticket,'evidence_sha256',evidence,'decision',verdict,
-        'blockid',target,'previous_marker',marker,'actor',session_user,'at',clock_timestamp());
+        'blockid',target,'previous_marker',marker,'previous_status',status,'actor',session_user,'at',clock_timestamp());
     INSERT INTO miningcore_beam_control.legacy_archive(ledger,poolid,proofkey,claimkey,original,resolution,resolutionaudit)
         VALUES('public',pool,proof,claim,snapshot,CASE verdict WHEN 'accepted' THEN 1 ELSE 2 END,
             review||jsonb_build_object('legacy',snapshot)) ON CONFLICT DO NOTHING;
@@ -53,7 +56,19 @@ BEGIN
           AND a.resolution=CASE verdict WHEN 'accepted' THEN 1 ELSE 2 END
           AND a.resolutionaudit->>'case'<>ticket::text AND a.binding_review IS NULL
           AND NOT (a.resolutionaudit ?| ARRAY['blockid','previous_marker']);
-        IF NOT FOUND THEN RAISE EXCEPTION 'Archive differs or already has a binding review; original evidence retained'; END IF;
+        IF NOT FOUND THEN
+            UPDATE miningcore_beam_control.legacy_archive a
+            SET status_review=review||jsonb_build_object('prior_audit_sha256',encode(sha256(convert_to(
+                jsonb_build_array(a.resolutionaudit,a.binding_review)::text,'UTF8')),'hex'))
+            WHERE (a.ledger,a.poolid,a.proofkey,a.claimkey)=('public',pool,proof,claim)
+              AND a.original=snapshot AND a.resolutionaudit->'legacy'=snapshot AND a.status_review IS NULL
+              AND a.resolution=CASE verdict WHEN 'accepted' THEN 1 ELSE 2 END
+              AND a.resolutionaudit->>'case'<>ticket::text AND a.binding_review->>'case' IS DISTINCT FROM ticket::text
+              AND coalesce(a.binding_review,a.resolutionaudit)->'blockid'=to_jsonb(target)
+              AND coalesce(a.binding_review,a.resolutionaudit)->>'previous_marker'=marker
+              AND NOT (coalesce(a.binding_review,'{}')||a.resolutionaudit ? 'previous_status');
+            IF NOT FOUND THEN RAISE EXCEPTION 'Archive differs or already has a binding review; original evidence retained'; END IF;
+        END IF;
     END IF;
 END
 $archive$;

@@ -644,6 +644,9 @@ public class PayoutManager : ProcessStatusBackgroundService
                         block.Effort = block.MinerEffort = null;
                         if(!await Allocate())
                             throw new InvalidOperationException("Could not finalize deferred Beam credit");
+                        // The revision seal is now held. Do not lock an intake window
+                        // while the allocation scan is still running.
+                        await blockRepo.RecordBeamAllocationAsync(con,tx,block);
                         return true;
                     }
                 }

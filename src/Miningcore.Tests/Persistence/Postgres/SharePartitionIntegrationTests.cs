@@ -5,6 +5,7 @@ using AutoMapper;
 using Dapper;
 using Miningcore.Persistence.Postgres.Repositories;
 using Miningcore.Configuration;
+using Miningcore.Extensions;
 using Miningcore.Mining;
 using Miningcore.Persistence.Postgres;
 using Npgsql;
@@ -127,6 +128,18 @@ public class SharePartitionIntegrationTests
                 Pools=[new PoolConfig {Id="beam",Enabled=true,Template=new BeamCoinTemplate()},
                     new PoolConfig {Id="remote-only",Enabled=true,Template=new BitcoinTemplate()}]};
             var factory=new PgConnectionFactory(new NpgsqlConnectionStringBuilder(connectionString) {SearchPath=schema+",public"}.ConnectionString);
+            await connection.ExecuteAsync("CREATE TABLE shares_maintenance PARTITION OF shares FOR VALUES IN ('maintenance')");
+            await using(var maintenance=await connection.BeginTransactionAsync())
+            {
+                await connection.ExecuteAsync("LOCK TABLE ONLY shares_maintenance IN ACCESS EXCLUSIVE MODE",transaction:maintenance);
+                await factory.RunTx(async(c,t)=>{
+                    await c.ExecuteAsync("SET LOCAL lock_timeout='2s'",transaction:t);
+                    await BlockRepository.RequireBeamStorageAsync(c,t);
+                    await c.ExecuteAsync(@"INSERT INTO shares(poolid,blockheight,difficulty,networkdifficulty,miner,ipaddress,created)
+                        VALUES ('beam',2,1,1,'active','',now())",transaction:t);
+                });
+                await maintenance.RollbackAsync();
+            }
             await Program.EnsureSharePartitionsAsync(false,mixed,factory,repository,default);
             await connection.ExecuteAsync("ALTER TABLE shares DETACH PARTITION shares_beam");
             var missing=await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureSharePartitionsAsync(false,mixed,factory,repository,default));
