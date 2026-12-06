@@ -83,11 +83,12 @@ public class SharePartitionIntegrationTests
                 .Replace("\\set ON_ERROR_STOP on",string.Empty,StringComparison.Ordinal);
             await connection.ExecuteAsync("CREATE INDEX idx_shares_beam_legacy_finder ON shares(poolid,blockheight,miner) WHERE beamproof IS NULL");
             await connection.ExecuteAsync(@"CREATE TABLE blocks(poolid text,blockheight bigint,miner text,created timestamptz,
-                    source text,networkdifficulty double precision,status text,transactionconfirmationdata text,id bigserial PRIMARY KEY);
+                    source text,networkdifficulty double precision,status text,transactionconfirmationdata text,id bigserial PRIMARY KEY,hash text);
                 CREATE TABLE shares_old PARTITION OF shares FOR VALUES IN ('old-beam');
                 INSERT INTO shares(poolid,blockheight,miner,ipaddress,difficulty,networkdifficulty,created)
                     VALUES('old-beam',10,'finder','',1,2,now());
-                INSERT INTO blocks SELECT poolid,blockheight,miner,created,source,networkdifficulty,'confirmed','beam-released-v1:old'
+                INSERT INTO blocks(poolid,blockheight,miner,created,source,networkdifficulty,status,transactionconfirmationdata,hash)
+                    SELECT poolid,blockheight,miner,created,source,networkdifficulty,'confirmed','beam-released-v1:old',repeat('a',64)
                     FROM shares WHERE poolid='old-beam'");
             var stopped=await Assert.ThrowsAsync<PostgresException>(()=>connection.ExecuteAsync(beamMigration));
             Assert.Equal("55000",stopped.SqlState);
