@@ -9,6 +9,9 @@ using AutoMapper;
 using Dapper;
 using Miningcore.Blockchain.Bitcoin;
 using Miningcore.Blockchain.Beam;
+using Miningcore.Blockchain.Beam.DaemonResponses;
+using System.Data;
+using System.Linq;
 using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.JsonRpc;
@@ -116,6 +119,9 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             await intake.CommitAsync();
         }
         await Pay(); // remote writer now sees the durable hold
+        await db.Admin.ExecuteAsync("UPDATE beam_proof_claims SET outcomes=1 WHERE poolid=@Id",config);
+        await Pay(); // restoring an older ledger snapshot must not clear a protected hold
+        await db.Admin.ExecuteAsync("UPDATE beam_proof_claims SET outcomes=3 WHERE poolid=@Id",config);
         await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
         Assert.Equal(3m,await balances.GetBalanceAsync(db.Admin,config.Id,"finder"));
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@Id",config));
@@ -149,8 +155,27 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
     private static async Task CheckBeamDecisionCasesAsync(Database db,BlockRepository blocks,string resolver,PostgresPayoutManagerLease lease)
     {
         using var runtime=await db.Factory.OpenConnectionAsync();
+        using var services=new ContainerBuilder().Build();
+        async Task Mature(PoolConfig cfg, long height, IPayoutScheme scheme)
+        {
+            var balances=new BalanceRepository(AutoMapperFactory.CreateMapper());
+            var manager=new PayoutManager(services,db.Factory,blocks,new ShareRepository(AutoMapperFactory.CreateMapper()),balances,
+                new ClusterConfig {PaymentProcessing=new ClusterPaymentProcessingConfig()},new MessageBus(),lease,new ProcessStatus());
+            var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(cfg);
+            var handler=Substitute.For<IPayoutHandler>();
+            handler.AdjustShareDifficulty(Arg.Any<double>()).Returns(c=>c.Arg<double>());
+            handler.UpdateBlockRewardBalancesAsync(Arg.Any<IDbConnection>(),Arg.Any<IDbTransaction>(),pool,Arg.Any<Block>(),Arg.Any<CancellationToken>())
+                .Returns(c=>Task.FromResult(c.Arg<Block>().Reward));
+            var block=(await blocks.GetPendingBlocksForPoolAsync(runtime,cfg.Id)).Single(b=>b.BlockHeight==(ulong)height);
+            var hash=new string('a',64);
+            Assert.True(await BeamPayoutHandler.ClassifyCandidateAsync(block,1000,
+                new GetBlockHeaderResponse {Height=block.BlockHeight,BlockHash=hash,Pow=block.Hash+"00000000"},
+                ()=>Task.FromResult(new GetBlockResponse {Height=block.BlockHeight,Hash=hash,Subsidy=100000000})));
+            await manager.RunBlockUpdateTransactionAsync(cfg,block,(c,t)=>manager.ApplyConfirmedBlockAsync(c,t,pool,block,handler,scheme,default));
+        }
         foreach(var statement in new[]{"UPDATE miningcore_beam_control.decisions SET resolution=2",
-                    "DELETE FROM miningcore_beam_control.decisions","UPDATE miningcore_beam_control.decisions SET resolutionaudit='{}'"})
+                    "DELETE FROM miningcore_beam_control.decisions","UPDATE miningcore_beam_control.decisions SET resolutionaudit='{}'",
+                    "DELETE FROM miningcore_beam_control.holds","TRUNCATE miningcore_beam_control.holds"})
             Assert.Equal("42501",(await Assert.ThrowsAsync<PostgresException>(()=>runtime.ExecuteAsync(statement))).SqlState);
         foreach(var originalFirst in new[]{true,false})
         foreach(var accepted in new[]{true,false})
@@ -175,6 +200,9 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             Assert.Equal(originalFirst ? 2d : 0d,await Weight());
             // Legacy unbound conflict: exact retained proof, original already imported.
             await db.Admin.ExecuteAsync("UPDATE beam_proof_claims SET blockid=NULL WHERE poolid=@id",new {id});
+            await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,type,transactionconfirmationdata,
+                miner,reward,source,hash,created) SELECT poolid,blockheight,networkdifficulty,'quarantined','beam-submission-uncertain',
+                transactionconfirmationdata,miner,0,source,hash,created FROM blocks WHERE poolid=@id",new {id});
             async Task Decide(string fault=null,bool commit=false)
             {
                 await using var tx=await db.Admin.BeginTransactionAsync();
@@ -185,7 +213,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
                     set_config('beam_case.evidence_sha256',repeat('a',64),true),set_config('beam_case.decision',@decision,true),
                     set_config('beam_case.original_claim',@original,true),
                     set_config('beam_case.ledger_review','all origins, balances and wallet batches reconciled',true)
-                    FROM public.beam_proof_claims c JOIN public.blocks b USING(poolid) WHERE c.poolid=@id",
+                    FROM public.beam_proof_claims c JOIN public.blocks b USING(poolid) WHERE c.poolid=@id ORDER BY b.id LIMIT 1",
                     new {id,decision=accepted ? "accepted":"rejected",original=Newtonsoft.Json.JsonConvert.SerializeObject(
                         new object[]{claim.Miner,claim.Source,claim.Created.Ticks/10,claim.NetworkDifficulty,claim.TransactionConfirmationData})},tx);
                 if(fault!=null) await db.Admin.ExecuteAsync(fault,new {id},tx);
@@ -209,28 +237,40 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             Assert.False(await lease.TryBeginWalletPayoutAsync(default,new WalletPayoutBatch(id,new string('d',64)) { CheckBeamOutcomes=true }));
             Assert.Equal(1,await runtime.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_journal_receipts WHERE poolid=@id AND receipt='rival'",new {id}));
             await db.Admin.ExecuteAsync("DELETE FROM beam_journal_receipts WHERE poolid=@id AND receipt='rival'",new {id});
+            await Assert.ThrowsAsync<PostgresException>(()=>Decide("UPDATE public.blocks SET miner='other' WHERE poolid=@id AND id=(SELECT max(id) FROM public.blocks WHERE poolid=@id)"));
+            await db.Admin.ExecuteAsync(@"CREATE OR REPLACE FUNCTION public.beam_check_actor() RETURNS trigger LANGUAGE plpgsql
+                AS $$ BEGIN IF current_user<>(SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid='public.shares'::regclass)
+                    THEN RAISE EXCEPTION 'Unexpected reconciliation role: %',current_user; END IF; RETURN OLD; END $$;
+                CREATE TRIGGER check_actor BEFORE DELETE ON public.blocks FOR EACH ROW EXECUTE FUNCTION public.beam_check_actor()");
             await db.Admin.ExecuteAsync(@"INSERT INTO beam_journal_receipts(poolid,receipt,record,proofkey,claimkey,observed,accepted)
                 SELECT poolid,'unmaterialized-copy','original',proofkey,claimkey,now(),true FROM beam_proof_claims WHERE poolid=@id",new {id});
             await Decide(); // rollback includes binding and any restored weight
             Assert.Equal(originalFirst ? 2d : 0d,await Weight());
             await Decide(commit:true);
+            await db.Admin.ExecuteAsync("DROP TRIGGER check_actor ON public.blocks");
             Assert.Equal(1,await runtime.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_journal_receipts WHERE poolid=@id AND receipt='unmaterialized-copy'",new {id}));
             Assert.Equal(2d,await Weight());
             Assert.Equal(accepted ? "pending":"orphaned",await runtime.ExecuteScalarAsync<string>("SELECT status FROM blocks WHERE poolid=@id",new {id}));
             var balances=new BalanceRepository(mapper);
             var scheme=new PROPPaymentScheme(db.Factory,new ShareRepository(mapper),blocks,balances);
-            var pool=Substitute.For<IMiningPool>();
-            pool.Config.Returns(cfg);
-            var handler=Substitute.For<IPayoutHandler>();
-            handler.AdjustShareDifficulty(Arg.Any<double>()).Returns(x=>(double)x[0]);
-            var winner=new Block {PoolId=id,BlockHeight=76,Created=record.Created.AddMinutes(1)};
-            await db.Factory.RunTx((c,t)=>scheme.UpdateBalancesAsync(c,t,pool,handler,winner,4m,default));
-            Assert.Equal(4m,await balances.GetBalanceAsync(runtime,id,record.Miner));
+            await recorder.PersistSharesAsync([record]); // normal original import, then acknowledge its inbox entry
+            await db.Factory.RunTx((c,t)=>blocks.ClearBeamJournalAsync(c,t,id,"unmaterialized-copy"));
+            await db.Factory.RunTx((c,t)=>blocks.ClearBeamJournalAsync(c,t,id,"original"));
+            if(accepted) await Mature(cfg,75,scheme);
+            var winner=new Block {PoolId=id,BlockHeight=76,Created=record.Created.AddMinutes(1),Miner=record.Miner,
+                Hash=new string('b',record.BlockHash.Length),TransactionConfirmationData="76",NetworkDifficulty=4,Status=BlockStatus.Pending};
+            await blocks.InsertAsync(db.Admin,null,winner);
+            if(accepted) await runtime.ExecuteAsync(@"INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,created,ipaddress)
+                VALUES(@PoolId,76,@Miner,2,4,@Created,'')",winner);
+            await Mature(cfg,76,scheme);
+            var expected=accepted ? 2m : 1m;
+            Assert.True(expected==await balances.GetBalanceAsync(runtime,id,record.Miner),
+                await runtime.QuerySingleAsync<string>(@"SELECT @id||': '||string_agg(blockheight||'='||status,',') FROM blocks WHERE poolid=@id",new {id}));
             Assert.Equal(0d,await Weight()); // the real PROP cursor consumed it
             await recorder.PersistSharesAsync([record]);
             await Assert.ThrowsAsync<PostgresException>(()=>Decide(commit:true));
             Assert.Equal(0d,await Weight());
-            Assert.Equal(4m,await balances.GetBalanceAsync(runtime,id,record.Miner));
+            Assert.Equal(expected,await balances.GetBalanceAsync(runtime,id,record.Miner));
         }
         // A PPLNS window retains earlier weight. Rejecting a deferred reward
         // excludes only that proof from future allocations, not other shares
@@ -240,13 +280,39 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             NetworkDifficulty=4,Hash=new string('b',BeamConstants.NonceSize+BeamConstants.SolutionSize),
             Type=BeamConstants.UncertainBlockType,Status=BlockStatus.Pending,TransactionConfirmationData=BeamDeferredCredit.Encode(2)};
         await db.Factory.RunTx((c,t)=>blocks.InsertAsync(c,t,old));
-        await db.Factory.RunTx((c,t)=>blocks.RecordBeamOutcomeAsync(c,t,old,"old",true));
+        // No definitive acceptance: the first recovered reply is negative.
         var key=BeamDeferredCredit.ProofKey(old.BlockHeight,old.Hash);
-        await db.Admin.ExecuteAsync(@"UPDATE blocks SET status='confirmed',hash=repeat('a',64),transactionconfirmationdata=@released WHERE poolid=@id;
-            INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,created,ipaddress,beamproof)
-            SELECT @id,80,'finder',2,4,now(),'',p FROM unnest(ARRAY[@key,'another-proof']) p",
-            new {id=deferred,key,released=BeamDeferredCredit.Released(old.Hash,old.TransactionConfirmationData)});
-        await db.Factory.RunTx((c,t)=>blocks.RecordBeamOutcomeAsync(c,t,old,"old",false));
+        var m=AutoMapperFactory.CreateMapper();
+        var bal=new BalanceRepository(m);
+        var window=new PPLNSPaymentScheme(db.Factory,new ShareRepository(m),blocks,bal);
+        var config=new PoolConfig {Id=deferred,Template=new BeamCoinTemplate(),PaymentProcessing=new PoolPaymentProcessingConfig
+            {PayoutScheme=PayoutScheme.PPLNS,PayoutSchemeConfig=JObject.FromObject(new {factor=0.5m})}};
+        await Mature(config,80,window);
+        await Mature(config,80,window);
+        Assert.Equal(1m,await bal.GetBalanceAsync(runtime,deferred,"finder"));
+        Assert.Equal(key,await runtime.QuerySingleAsync<string>("SELECT beamproof FROM shares WHERE poolid=@id",new {id=deferred}));
+        var next=new Block {PoolId=deferred,Miner="control",Created=old.Created.AddMinutes(1),BlockHeight=81,NetworkDifficulty=4,
+            Hash=new string('c',old.Hash.Length),Status=BlockStatus.Pending,TransactionConfirmationData="81"};
+        await blocks.InsertAsync(db.Admin,null,next);
+        await runtime.ExecuteAsync(@"INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,created,ipaddress,beamproof)
+            VALUES(@PoolId,@BlockHeight,@Miner,2,4,@Created,'','another-proof')",new {next.PoolId,BlockHeight=81,next.Miner,next.Created});
+        var dir=Directory.CreateTempSubdirectory("beam-negative-only-");
+        try
+        {
+            var cluster=new ClusterConfig {Pools=[config],ShareRecoveryFile=Path.Combine(dir.FullName,"shares.txt"),
+                ShareRecoveryStateDirectory=Path.Combine(dir.FullName,"state")};
+            using var recovery=new ShareRecorder(db.Factory,m,new Newtonsoft.Json.JsonSerializerSettings(),new ShareRepository(m),blocks,cluster,new MessageBus());
+            var note=new Miningcore.Blockchain.Share {PoolId=deferred,Miner=old.Miner,BlockHeight=80,Created=old.Created,NetworkDifficulty=4,
+                Difficulty=2,IsBlockCandidate=true,BlockOnly=true,BlockHash=old.Hash,BlockType=old.Type,
+                TransactionConfirmationData=old.TransactionConfirmationData,BeamJournalOutcome=false};
+            await File.WriteAllTextAsync(cluster.ShareRecoveryFile,Newtonsoft.Json.JsonConvert.SerializeObject(note)+Environment.NewLine);
+            await recovery.RecoverSharesAsync(cluster.ShareRecoveryFile);
+        }
+        finally { dir.Delete(true); }
+        Assert.Equal(2,await runtime.QuerySingleAsync<int>("SELECT outcomes FROM beam_proof_claims WHERE poolid=@id",new {id=deferred}));
+        Assert.True(await blocks.HasBeamOutcomeConflictAsync(runtime,null,deferred));
+        await Mature(config,81,window);
+        Assert.Equal(0m,await bal.GetBalanceAsync(runtime,deferred,"control"));
         await using(var tx=await db.Admin.BeginTransactionAsync())
         {
             await db.Admin.ExecuteAsync(@"SET LOCAL search_path=pg_catalog;
@@ -260,6 +326,9 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         }
         Assert.Equal("another-proof",await runtime.QuerySingleAsync<string>("SELECT beamproof FROM shares WHERE poolid=@id",new {id=deferred}));
         Assert.False(await blocks.HasBeamOutcomeConflictAsync(runtime,null,deferred));
+        await Mature(config,81,window);
+        Assert.Equal(1m,await bal.GetBalanceAsync(runtime,deferred,"control"));
+        Assert.Equal(1m,await bal.GetBalanceAsync(runtime,deferred,"finder"));
     }
 
     [WalletControlFact]
@@ -766,7 +835,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
                 // runtime login too. The general accounting grants must not make
                 // arithmetic cutover evidence writable by a service process.
                 await db.Admin.ExecuteAsync($"REVOKE ALL ON pps_arithmetic_transitions FROM {db.AppRole}; GRANT SELECT ON pps_arithmetic_transitions TO {db.AppRole}");
-                await db.Admin.ExecuteAsync($"GRANT USAGE ON SCHEMA miningcore_beam_control TO {db.AppRole}; GRANT SELECT ON miningcore_beam_control.decisions TO {db.AppRole}");
+                await db.Admin.ExecuteAsync($"GRANT USAGE ON SCHEMA miningcore_beam_control TO {db.AppRole}; GRANT SELECT ON miningcore_beam_control.decisions TO {db.AppRole}; GRANT INSERT,SELECT ON miningcore_beam_control.holds TO {db.AppRole}");
                 if(installControl) await db.InstallControl();
                 settings.Username = db.AppRole; settings.Password = password;
                 db.appConnectionString = settings.ConnectionString;

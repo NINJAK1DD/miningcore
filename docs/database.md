@@ -40,10 +40,31 @@ RC.3 archive. Connect to the intended database with `psql -X -v ON_ERROR_STOP=1`
 as a separate, trusted database administrator, then `SET ROLE` to the non-superuser
 owner of `shares` and run `\i /absolute/path/to/add_beam_receipts.sql` in that session.
 The migration switches back to the administrator inside its transaction to create
-the decision store. The runtime needs only schema USAGE and table SELECT there.
+the decision store. Grant the runtime schema USAGE, SELECT on decisions and
+SELECT, INSERT on holds. Registration is append-only; do not grant TRIGGER,
+UPDATE, DELETE, TRUNCATE, schema CREATE or ownership. Use these same grants
+for a distinct remote runtime login. A missing database reservation still
+refuses new Beam work; other coin families are unaffected.
 If an earlier development build already recorded operator decisions, stop and
 reconcile those records against independent evidence; do not copy runtime-owned
 approvals into the new store or delete them just to pass the migration.
+For a historical development install using the standard public schema:
+
+1. Stop all writers. Export each nonempty legacy decision with its exact
+   pool/proof/claim keys and `jsonb_build_array(resolution,resolutionaudit)`.
+   Save the original privately with backups. Independently reconcile chain,
+   wallet batches, balances and remaining share weight. Do not approve a case
+   while its ledger effects (including rejected deferred weight) remain uncertain.
+2. In a fresh independent administrator session use the reconciliation
+   transaction below, through the case settings. Set `beam_case.legacy_record`
+   to the exported two-element JSON array. Include the independently adjudicated
+   verdict and evidence digest. **Instead of the resolver**, include
+   [archive-beam-legacy-decision.sql](../scripts/ops/archive-beam-legacy-decision.sql).
+   Grant the shares owner USAGE on `miningcore_beam_control` and SELECT on
+   `miningcore_beam_control.legacy_archive`; dry-run, then commit each reviewed case.
+3. Rerun the standalone migration. An absent archive entry or changed original
+   stops the transaction; successful migration retains the historical record
+   and independent decision. Do not clear the old fields by hand.
 Allow a maintenance window for the partial index on existing shares. The Beam
 origin and payout process must use this same database; a relay sender must
 set `shareRelay.persistBeamCandidates` to `true`. Despite the historical flag
@@ -125,10 +146,11 @@ delete the claim, or use the lost-reply override to choose between the notes.
 An operator can check the count without printing finder data:
 
 ```sql
-SELECT c.poolid,count(*) FROM public.beam_proof_claims c
-LEFT JOIN miningcore_beam_control.decisions d ON d.ledger='public'
-  AND (d.poolid,d.proofkey,d.claimkey)=(c.poolid,c.proofkey,c.claimkey)
-WHERE c.outcomes=3 AND d.resolution IS NULL GROUP BY c.poolid;
+SELECT h.poolid,count(*) FROM miningcore_beam_control.holds h
+LEFT JOIN miningcore_beam_control.decisions d USING(ledger,poolid,proofkey,claimkey)
+WHERE h.ledger='public' AND d.resolution IS NULL GROUP BY h.poolid;
+SELECT poolid,count(*),sum(withheldweight) FROM public.beam_proof_claims
+WHERE withheldweight IS NOT NULL GROUP BY poolid;
 SELECT relname,n_live_tup AS estimated_rows,pg_size_pretty(pg_total_relation_size(relid)) AS storage
 FROM pg_stat_user_tables WHERE schemaname='public' AND relname IN ('beam_proof_claims','beam_receipt_windows');
 ```
@@ -137,7 +159,9 @@ Keep the evidence for manual reconciliation; the importer never reverses
 posted balances. Proof claims and per-height revision windows are durable
 records, not a cache: monitor their storage and do not prune them by age.
 
-The hold also refuses **new wallet batches** for that pool on every host.
+The first explicit rejection of an already released deferred proof also holds
+future allocations, even without an earlier positive node reply. The hold
+survives a missing or downgraded ledger claim and refuses **new wallet batches** for that pool on every host.
 It cannot recall a batch admitted before the conflict. Stop all origins,
 importers, exporters and payout writers. Preserve backups, both original
 node responses, wallet and explorer records, the exact receipt and wallet batch history.
@@ -151,14 +175,16 @@ Use `psql -X -v ON_ERROR_STOP=1` on the intended database with the following tra
 Replace every placeholder, including the script's absolute path. Review the dry run;
 only after independent approval repeat the transaction with `COMMIT` instead of `ROLLBACK`.
 
-Only for an older claim with a missing block ID, additionally set
+Only for an unsettled older claim with a missing block ID and the original physical proof, additionally set
 `beam_case.original_claim` inside the transaction to the exact compact UTF-8
 JSON used by the recorder's claim digest: a Newtonsoft.Json array of miner,
 source (including null), UTC .NET ticks divided by ten (integer microseconds
 since year 1), network difficulty (double), and the original confirmation
 marker. Use the original private receipt, not values guessed from a block.
 The resolver checks its SHA-256, all five fields, the physical proof and a
-unique block match. If that evidence is unavailable, keep the hold in place.
+target row. Identical unpaid quarantined copies are retired in the same
+transaction; a competing attribution is not. A canonical confirmed hash
+cannot establish this fallback binding. If evidence is unavailable, keep the hold in place.
 
 ```sql
 BEGIN;

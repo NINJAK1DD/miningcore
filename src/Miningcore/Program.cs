@@ -680,12 +680,20 @@ public class Program : ProcessStatusBackgroundService
                     AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('beam_proof_claims')
                         AND attname IN ('blockid','withheldweight','ordinaryposted') AND NOT attisdropped)=3
                     AND to_regclass('miningcore_beam_control.decisions') IS NOT NULL
-                    AND has_table_privilege(current_user,to_regclass('miningcore_beam_control.decisions'),'SELECT')
-                    AND NOT has_any_column_privilege(current_user,to_regclass('miningcore_beam_control.decisions'),'INSERT,UPDATE')
-                    AND NOT has_table_privilege(current_user,to_regclass('miningcore_beam_control.decisions'),'DELETE,TRUNCATE')
+                    AND to_regclass('miningcore_beam_control.holds') IS NOT NULL
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_journal_receipts') AND attname='outcomepending' AND NOT attisdropped)
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid='shares'::regclass AND attname='beamproof' AND NOT attisdropped)")))
                     throw new PoolStartupException("Apply add_beam_receipts.sql to the Beam pool database before startup");
+                if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
+                    has_table_privilege(current_user,'miningcore_beam_control.decisions','SELECT')
+                    AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.decisions','INSERT,UPDATE,REFERENCES')
+                    AND NOT has_table_privilege(current_user,'miningcore_beam_control.decisions','DELETE,TRUNCATE,TRIGGER')
+                    AND has_table_privilege(current_user,'miningcore_beam_control.holds','SELECT')
+                    AND has_table_privilege(current_user,'miningcore_beam_control.holds','INSERT')
+                    AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.holds','UPDATE,REFERENCES')
+                    AND NOT has_table_privilege(current_user,'miningcore_beam_control.holds','DELETE,TRUNCATE,TRIGGER')
+                    AND NOT has_schema_privilege(current_user,'miningcore_beam_control','CREATE')")))
+                    throw new PoolStartupException("Unsafe or missing Beam control privileges: use a restricted runtime role with read-only decisions and append-only holds (docs/database.md)");
                 var blocks = container.Resolve<IBlockRepository>();
                 foreach(var beam in enabledPools.Where(p => p.Template is BeamCoinTemplate))
                     if(await cf.Run(c => blocks.HasAmbiguousLegacyBeamWeightAsync(c,beam.Id)))

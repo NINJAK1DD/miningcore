@@ -741,7 +741,17 @@ public class PayoutManager : ProcessStatusBackgroundService
             return;
         }
 
-        if(beamHold != null)
+        if(beamHold?.Reason == "node-rejected")
+        {
+            if(updated)
+            {
+                var detail = $"Beam pool {poolConfig.Id}: row {block.Id} at height {block.BlockHeight} orphaned without allocation: node-rejected proof matched chain evidence. Reconcile the observations before intervening.";
+                logger.Warn(detail);
+                TryNotifyPostCommit(poolConfig.Id, block, "beam-rejection", () => messageBus.SendMessage(
+                    new AdminNotification("Beam proof orphaned", detail, AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id)));
+            }
+        }
+        else if(beamHold != null)
         {
             var alert = beamHold.Reason != "earlier-pending" || (beamHold.Height >= 0 &&
                 block.BeamObservedTip is {} tip && tip >= (ulong)beamHold.Height && tip - (ulong)beamHold.Height >= 300);

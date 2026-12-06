@@ -205,6 +205,12 @@ coin-daemon and PostgreSQL fixtures enabled. PostgreSQL TLS fixtures cannot run 
 root. Results are in `build/test-lab/build.log` and `build/test-lab/ubuntu-test-lab.trx`.
 Pass ordinary `dotnet test` options after the script path when focused checks are needed.
 
+For changes to the fresh installer or Beam decision migration, also run
+`bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-beam-install.py`
+from the same checkout. This uses psql and a separate disposable cluster to
+verify fresh-install rollback and retry, refusal of an incomplete decision
+archive, and idempotent migration of independently reviewed historical cases.
+
 By default, `with-postgres.sh` creates a disposable PostgreSQL cluster on a random
 loopback port and removes it after the command finishes. Its randomly authenticated test-only `miningcore`
 administrator is required by role-management and accounting-migration fixtures;

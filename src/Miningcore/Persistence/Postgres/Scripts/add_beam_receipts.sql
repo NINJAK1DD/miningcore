@@ -59,9 +59,40 @@ ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS ordinaryposted boolean;
 -- DROP COLUMN also removes both historical versions of its dependent CHECK,
 -- including the intermediate CHECK that rejected normal outcomes with NULL resolution.
 DO $$ BEGIN
+    PERFORM set_config('miningcore.import_legacy','false',true);
     IF EXISTS(SELECT FROM pg_attribute WHERE attrelid='beam_proof_claims'::regclass AND attname='resolution' AND NOT attisdropped) THEN
         IF EXISTS(SELECT FROM beam_proof_claims WHERE resolution IS NOT NULL OR resolutionaudit IS NOT NULL) THEN
-            RAISE EXCEPTION 'Preserve and independently reconcile existing Beam operator decisions before upgrading' USING ERRCODE='55000';
+            IF to_regclass('miningcore_beam_control.legacy_archive') IS NULL THEN
+                RAISE EXCEPTION 'Preserve and independently reconcile existing Beam operator decisions before upgrading' USING ERRCODE='55000';
+            END IF;
+            IF EXISTS(SELECT FROM beam_proof_claims c
+                LEFT JOIN miningcore_beam_control.legacy_archive a ON a.ledger=current_schema()
+                    AND (a.poolid,a.proofkey,a.claimkey)=(c.poolid,c.proofkey,c.claimkey)
+                WHERE (c.resolution IS NOT NULL OR c.resolutionaudit IS NOT NULL)
+                AND a.original IS DISTINCT FROM jsonb_build_array(c.resolution,c.resolutionaudit)) THEN
+                RAISE EXCEPTION 'Historical Beam decision missing or changed since independent reconciliation' USING ERRCODE='55000';
+            END IF;
+            IF EXISTS(SELECT FROM miningcore_beam_control.legacy_archive a
+                WHERE a.ledger=current_schema() AND NOT EXISTS(SELECT FROM beam_proof_claims c
+                    WHERE (c.poolid,c.proofkey,c.claimkey)=(a.poolid,a.proofkey,a.claimkey)
+                    AND jsonb_build_array(c.resolution,c.resolutionaudit)=a.original)) THEN
+                RAISE EXCEPTION 'Historical Beam archive does not describe this ledger' USING ERRCODE='55000';
+            END IF;
+            IF EXISTS(SELECT FROM beam_proof_claims c JOIN miningcore_beam_control.legacy_archive a
+                ON a.ledger=current_schema() AND (a.poolid,a.proofkey,a.claimkey)=(c.poolid,c.proofkey,c.claimkey)
+                WHERE c.withheldweight IS NOT NULL) THEN
+                RAISE EXCEPTION 'Historical ordinary credit still withheld: reconcile before migration' USING ERRCODE='55000';
+            END IF;
+            IF to_regclass('blocks') IS NOT NULL THEN
+                IF EXISTS(SELECT FROM miningcore_beam_control.legacy_archive a
+                    JOIN shares s ON s.poolid=a.poolid AND s.beamproof=a.proofkey
+                    JOIN blocks b ON b.poolid=s.poolid AND b.blockheight=s.blockheight
+                    WHERE a.ledger=current_schema() AND a.resolution=2 AND b.status='confirmed'
+                    AND starts_with(b.transactionconfirmationdata,'beam-released-v1:')) THEN
+                    RAISE EXCEPTION 'Rejected historical deferred credit is still in a reward window' USING ERRCODE='55000';
+                END IF;
+            END IF;
+            PERFORM set_config('miningcore.import_legacy','true',true);
         END IF;
     END IF;
 END $$;
@@ -77,6 +108,8 @@ END $$;
 -- The ledger role cannot adjudicate its own conflicting observations.
 DO $$ BEGIN
     PERFORM set_config('miningcore.beam_namespace',current_schema(),true);
+    PERFORM set_config('miningcore.beam_app',current_user,true);
+    PERFORM set_config('miningcore.beam_path',current_setting('search_path'),true);
 END $$;
 SET LOCAL ROLE NONE;
 SET LOCAL search_path=pg_catalog,pg_temp;
@@ -112,7 +145,51 @@ BEGIN
         OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.decisions'::regclass AND attacl IS NOT NULL) THEN
         RAISE EXCEPTION 'Review unsafe privileges on the Beam decision store before continuing';
     END IF;
+    CREATE TABLE IF NOT EXISTS miningcore_beam_control.holds (
+        ledger name NOT NULL, poolid text NOT NULL, proofkey text NOT NULL, claimkey text NOT NULL,
+        PRIMARY KEY(ledger,poolid,proofkey,claimkey)
+    );
+    IF (SELECT relowner<>session_user::regrole FROM pg_class WHERE oid='miningcore_beam_control.holds'::regclass) THEN
+        RAISE EXCEPTION 'Unexpected Beam hold table owner';
+    END IF;
+    REVOKE ALL ON miningcore_beam_control.holds FROM PUBLIC;
+    IF EXISTS(SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a
+        WHERE c.oid='miningcore_beam_control.holds'::regclass AND a.grantee<>c.relowner
+        AND (a.privilege_type NOT IN ('SELECT','INSERT') OR a.is_grantable))
+        OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.holds'::regclass AND attacl IS NOT NULL) THEN
+        RAISE EXCEPTION 'Review unsafe privileges on the Beam hold store before continuing';
+    END IF;
+    EXECUTE format('GRANT SELECT, INSERT ON miningcore_beam_control.holds TO %I',app);
     EXECUTE format('GRANT USAGE ON SCHEMA miningcore_beam_control TO %I',app);
     EXECUTE format('GRANT SELECT ON miningcore_beam_control.decisions TO %I',app);
+    IF current_setting('miningcore.import_legacy')='true' THEN
+        IF (SELECT relowner<>session_user::regrole FROM pg_class WHERE oid='miningcore_beam_control.legacy_archive'::regclass)
+            OR EXISTS(SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a WHERE c.oid='miningcore_beam_control.legacy_archive'::regclass
+                AND a.grantee<>c.relowner AND (a.privilege_type<>'SELECT' OR a.is_grantable))
+            OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.legacy_archive'::regclass AND attacl IS NOT NULL) THEN
+            RAISE EXCEPTION 'Unsafe historical Beam archive privileges';
+        END IF;
+        INSERT INTO miningcore_beam_control.decisions
+            SELECT ledger,poolid,proofkey,claimkey,resolution,resolutionaudit FROM miningcore_beam_control.legacy_archive
+            WHERE ledger=ns ON CONFLICT DO NOTHING;
+        IF EXISTS(SELECT FROM miningcore_beam_control.legacy_archive a JOIN miningcore_beam_control.decisions d
+            USING(ledger,poolid,proofkey,claimkey) WHERE a.ledger=ns AND (a.resolution,a.resolutionaudit)
+            IS DISTINCT FROM (d.resolution,d.resolutionaudit)) THEN RAISE EXCEPTION 'Historical Beam decision conflicts with protected store'; END IF;
+    END IF;
+END $$;
+SELECT pg_catalog.set_config('role',current_setting('miningcore.beam_app'),true),
+    pg_catalog.set_config('search_path',current_setting('miningcore.beam_path'),true);
+INSERT INTO miningcore_beam_control.holds(ledger,poolid,proofkey,claimkey)
+    SELECT current_schema(),poolid,proofkey,claimkey FROM beam_proof_claims WHERE outcomes=3 ON CONFLICT DO NOTHING;
+DO $$ BEGIN
+    IF to_regclass('blocks') IS NOT NULL THEN
+        INSERT INTO miningcore_beam_control.holds(ledger,poolid,proofkey,claimkey)
+            SELECT current_schema(),c.poolid,c.proofkey,c.claimkey FROM beam_proof_claims c
+            JOIN blocks b ON b.poolid=c.poolid AND b.blockheight::text=split_part(c.proofkey,':',1)
+            WHERE c.outcomes=2 AND b.status='confirmed'
+              AND starts_with(b.transactionconfirmationdata,'beam-released-v1:')
+              AND (c.blockid IS NULL OR c.blockid=b.id)
+            ON CONFLICT DO NOTHING;
+    END IF;
 END $$;
 COMMIT;

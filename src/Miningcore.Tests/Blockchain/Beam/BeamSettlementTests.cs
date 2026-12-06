@@ -379,10 +379,20 @@ public class BeamSettlementTests
                 (c,t)=>restarted.ApplyConfirmedBlockAsync(c,t,pool,ready,handler,scheme,ct));
             await Retry();
             Assert.Equal(1,rejectionAlerts);
-            // Even a ready row left by an older writer cannot bypass the durable outcome.
-            await db.Observer.ExecuteAsync("UPDATE blocks SET status='pending' WHERE poolid=@Id",config);
             await Retry();
+            Assert.Equal(1,rejectionAlerts); // stale classification did not transition again
             Assert.Equal("orphaned",await db.Observer.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@Id",config));
+            var secondReceipt=receipt.SnapshotForBeamReceipt();
+            secondReceipt.BlockHeight++; secondReceipt.Created=start.AddMinutes(1);
+            await recovery.PersistSharesAsync([secondReceipt]);
+            var secondPending=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id));
+            Assert.True(await Classify(secondPending,true));
+            await Settle(secondPending);
+            ready=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Observer,config.Id));
+            Assert.True(await Classify(ready,true));
+            await db.Factory.RunTx((c,t)=>blocks.RecordBeamOutcomeAsync(c,t,mapper.Map<Block>(secondReceipt),"second",false));
+            await Retry();
+            Assert.Equal(2,rejectionAlerts);
             Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id",config));
             Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@Id",config));
             Assert.Equal(0,found);

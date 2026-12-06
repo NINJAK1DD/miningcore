@@ -1,0 +1,40 @@
+-- Run in a fresh administrator session, inside the documented transaction.
+-- All inputs are independent operator literals; never run ledger code here.
+SAVEPOINT beam_archive;
+SET LOCAL search_path=pg_catalog,pg_temp;
+DO $archive$
+DECLARE
+    pool text:=current_setting('beam_case.pool'); proof text:=current_setting('beam_case.proof');
+    claim text:=current_setting('beam_case.claim'); ticket uuid:=current_setting('beam_case.case_id')::uuid;
+    evidence text:=current_setting('beam_case.evidence_sha256'); verdict text:=current_setting('beam_case.decision');
+    snapshot jsonb:=current_setting('beam_case.legacy_record')::jsonb;
+BEGIN
+    IF current_user<>session_user OR current_database()<>current_setting('beam_case.database')
+        OR current_setting('beam_case.ledger_review')<>'all origins, balances and wallet batches reconciled'
+        OR proof!~'^[0-9]+:[0-9A-F]{64}$' OR claim!~'^[0-9A-F]{64}$' OR pool=''
+        OR evidence!~'^[0-9a-f]{64}$' OR verdict NOT IN ('accepted','rejected')
+        OR jsonb_typeof(snapshot)<>'array' OR jsonb_array_length(snapshot)<>2 OR snapshot='[null,null]'::jsonb THEN
+        RAISE EXCEPTION 'Invalid historical Beam decision archive inputs';
+    END IF;
+    CREATE SCHEMA IF NOT EXISTS miningcore_beam_control;
+    IF (SELECT nspowner<>session_user::regrole FROM pg_namespace WHERE nspname='miningcore_beam_control')
+        OR EXISTS(SELECT FROM pg_namespace n,LATERAL aclexplode(n.nspacl) a WHERE n.nspname='miningcore_beam_control'
+              AND a.grantee<>n.nspowner AND (a.privilege_type<>'USAGE' OR a.is_grantable)) THEN
+        RAISE EXCEPTION 'Unsafe historical Beam archive namespace';
+    END IF;
+    CREATE TABLE IF NOT EXISTS miningcore_beam_control.legacy_archive (
+        ledger name NOT NULL,poolid text NOT NULL,proofkey text NOT NULL,claimkey text NOT NULL,
+        original jsonb NOT NULL,resolution smallint NOT NULL CHECK(resolution IN (1,2)),resolutionaudit jsonb NOT NULL,
+        PRIMARY KEY(ledger,poolid,proofkey,claimkey));
+    IF (SELECT relowner<>session_user::regrole FROM pg_class WHERE oid='miningcore_beam_control.legacy_archive'::regclass)
+        OR EXISTS(SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a WHERE c.oid='miningcore_beam_control.legacy_archive'::regclass
+            AND a.grantee<>c.relowner AND (a.privilege_type<>'SELECT' OR a.is_grantable))
+        OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.legacy_archive'::regclass AND attacl IS NOT NULL) THEN
+        RAISE EXCEPTION 'Unsafe historical Beam archive privileges';
+    END IF;
+    INSERT INTO miningcore_beam_control.legacy_archive VALUES('public',pool,proof,claim,snapshot,
+        CASE verdict WHEN 'accepted' THEN 1 ELSE 2 END,jsonb_build_object('case',ticket,'evidence_sha256',evidence,
+        'decision',verdict,'legacy',snapshot,'actor',session_user,'at',clock_timestamp()));
+END
+$archive$;
+RELEASE SAVEPOINT beam_archive;

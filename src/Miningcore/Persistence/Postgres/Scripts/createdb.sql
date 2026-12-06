@@ -1,4 +1,12 @@
 SET ROLE miningcore;
+-- The caller owns the single installation transaction (psql -1 -f).
+SELECT pg_catalog.set_config('miningcore.install_role',current_setting('role'),true),
+    pg_catalog.set_config('miningcore.install_path',current_setting('search_path'),true);
+DO $$ BEGIN
+    IF nullif(current_setting('miningcore.install_path',true),'') IS NULL THEN
+        RAISE EXCEPTION 'Install createdb.sql in one transaction (psql -X -v ON_ERROR_STOP=1 -1 -f)';
+    END IF;
+END $$;
 
 CREATE TABLE shares
 (
@@ -61,7 +69,6 @@ ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS withheldweight double pre
     CHECK(withheldweight > 0 AND withheldweight < 'Infinity'::double precision);
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS ordinaryposted boolean;
 REVOKE ALL ON beam_proof_claims FROM PUBLIC;
-BEGIN;
 -- The ledger role cannot adjudicate its own conflicting observations.
 DO $$ BEGIN
     PERFORM set_config('miningcore.beam_namespace',current_schema(),true);
@@ -100,10 +107,26 @@ BEGIN
         OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.decisions'::regclass AND attacl IS NOT NULL) THEN
         RAISE EXCEPTION 'Review unsafe privileges on the Beam decision store before continuing';
     END IF;
+    CREATE TABLE IF NOT EXISTS miningcore_beam_control.holds (
+        ledger name NOT NULL, poolid text NOT NULL, proofkey text NOT NULL, claimkey text NOT NULL,
+        PRIMARY KEY(ledger,poolid,proofkey,claimkey)
+    );
+    IF (SELECT relowner<>session_user::regrole FROM pg_class WHERE oid='miningcore_beam_control.holds'::regclass) THEN
+        RAISE EXCEPTION 'Unexpected Beam hold table owner';
+    END IF;
+    REVOKE ALL ON miningcore_beam_control.holds FROM PUBLIC;
+    IF EXISTS(SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a
+        WHERE c.oid='miningcore_beam_control.holds'::regclass AND a.grantee<>c.relowner
+        AND (a.privilege_type NOT IN ('SELECT','INSERT') OR a.is_grantable))
+        OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.holds'::regclass AND attacl IS NOT NULL) THEN
+        RAISE EXCEPTION 'Review unsafe privileges on the Beam hold store before continuing';
+    END IF;
+    EXECUTE format('GRANT SELECT, INSERT ON miningcore_beam_control.holds TO %I',app);
     EXECUTE format('GRANT USAGE ON SCHEMA miningcore_beam_control TO %I',app);
     EXECUTE format('GRANT SELECT ON miningcore_beam_control.decisions TO %I',app);
 END $$;
-COMMIT;
+SELECT pg_catalog.set_config('role',current_setting('miningcore.install_role'),true),
+    pg_catalog.set_config('search_path',current_setting('miningcore.install_path'),true);
 CREATE INDEX IDX_SHARES_POOL_CREATED ON shares(poolid, created);
 CREATE INDEX IDX_SHARES_POOL_MINER_DIFFICULTY on shares(poolid, miner, difficulty);
 CREATE INDEX IDX_SHARES_POOL_MINER_SHAREDIFFICULTY on shares(poolid, miner, sharedifficulty);
@@ -492,7 +515,6 @@ CREATE TABLE IF NOT EXISTS pearl_payout_intent_releases (
 
 -- BEGIN PEARL AUDIT PRIVILEGES
 -- Run with a separate administrator login. The pool-table owner is the app role.
-BEGIN;
 DO $$ BEGIN
     PERFORM set_config('search_path', format('%I, pg_catalog', current_schema()), true);
 END $$;
@@ -532,12 +554,12 @@ DO $$ DECLARE entry RECORD; BEGIN
             entry.attname, CASE WHEN entry.grantee=0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(entry.grantee)) END);
     END LOOP;
 END $$;
-COMMIT;
+SELECT pg_catalog.set_config('role',current_setting('miningcore.install_role'),true),
+    pg_catalog.set_config('search_path',current_setting('miningcore.install_path'),true);
 -- END PEARL AUDIT PRIVILEGES
 
 -- Stop payout managers. Run as a separate administrator with the application's search_path.
 -- Existing owner markers, payments and audit event identities are preserved.
-BEGIN;
 SET LOCAL ROLE NONE;
 DO $migration$
 DECLARE
@@ -707,13 +729,13 @@ BEGIN
     EXECUTE format('GRANT SELECT ON %I.payout_manager_recovery_events TO %I',audit_schema,app_role);
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO %I',signature,app_role);
 END $migration$;
-COMMIT;
+SELECT pg_catalog.set_config('role',current_setting('miningcore.install_role'),true),
+    pg_catalog.set_config('search_path',current_setting('miningcore.install_path'),true);
 
 -- BEGIN GENERATED PPS ARITHMETIC MIGRATION
 -- Source: add_pps_arithmetic_version.sql; run scripts/release/sync-pps-arithmetic-migration.py
 -- Stop all share producers/relays and drain recovery journals before upgrading.
 -- Additive metadata only: existing amounts, balances, remainders and hashes stay unchanged.
-BEGIN;
 -- The session login is the migration administrator, even when createdb.sql
 -- selected the application role. SET LOCAL restores the caller's role at COMMIT.
 -- Preserve the target schema before changing the role ($user may otherwise resolve differently).
@@ -818,4 +840,5 @@ DO $$ DECLARE app_role NAME; admin_role NAME := session_user; routine TEXT; BEGI
         EXECUTE format('REVOKE ALL ON FUNCTION %s FROM %I', routine, app_role);
     END LOOP;
 END $$;
-COMMIT;
+SELECT pg_catalog.set_config('role',current_setting('miningcore.install_role'),true),
+    pg_catalog.set_config('search_path',current_setting('miningcore.install_path'),true);

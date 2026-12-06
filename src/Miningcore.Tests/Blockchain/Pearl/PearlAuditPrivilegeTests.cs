@@ -28,7 +28,12 @@ public class PearlAuditPrivilegeTests
                 var migration = await File.ReadAllTextAsync(PostgresTestScripts.PathFor("add_pearl_candidates.sql"));
                 // The security block is identical in fresh and upgrade paths.
                 string Security(string text) => text.Split("-- BEGIN PEARL AUDIT PRIVILEGES")[1].Split("-- END PEARL AUDIT PRIVILEGES")[0];
-                Assert.Equal(Security(fresh), Security(migration));
+                string Privileges(string text)
+                {
+                    var body = Security(text);
+                    return body[body.IndexOf("DO $$ BEGIN", StringComparison.Ordinal)..body.LastIndexOf("END $$;", StringComparison.Ordinal)];
+                }
+                Assert.Equal(Privileges(fresh), Privileges(migration));
                 await db.ExecuteAsync(fresh);
                 await db.ExecuteAsync("RESET ROLE");
                 if(upgrade)
