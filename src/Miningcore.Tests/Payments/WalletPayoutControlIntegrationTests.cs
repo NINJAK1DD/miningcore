@@ -306,7 +306,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         using var services=new ContainerBuilder().Build();
         var manager=new PayoutManager(services,source,blocks,new ShareRepository(mapper),balances,
             new ClusterConfig {PaymentProcessing=new ClusterPaymentProcessingConfig()},new MessageBus(),lease,new ProcessStatus());
-        var config=new PoolConfig {Id=shared,Template=new BeamCoinTemplate(),PaymentProcessing=new PoolPaymentProcessingConfig {MinimumPayment=1}};
+        var config=new PoolConfig {Id=shared,Template=new BeamCoinTemplate {Symbol="BEAM"},PaymentProcessing=new PoolPaymentProcessingConfig {MinimumPayment=1}};
         var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(config);
         var handler=Substitute.For<IPayoutHandler>();
         await manager.PayoutPoolBalancesAsync(pool,config,handler,default);
@@ -365,7 +365,8 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         });
         var sender=Substitute.For<IPayoutHandler>();
         sender.PayoutAsync(pool,Arg.Any<Balance[]>(),Arg.Any<CancellationToken>()).Returns(c=>real.RunBalancesAsync(c.Arg<CancellationToken>(),c.Arg<Balance[]>()));
-        await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(()=>boundManager.PayoutPoolBalancesAsync(pool,config,sender,default));
+        var uncertain=await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(()=>boundManager.PayoutPoolBalancesAsync(pool,config,sender,default));
+        if(renameDuringDebit) Assert.Contains("namespace changed before commit",uncertain.GetBaseException().Message);
         Assert.Equal(1,real.SubmissionCalls);
         Assert.Equal(3m,await balances.GetBalanceAsync(db.Admin,shared,"worker"));
         if(!renameDuringDebit) Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM overlay.balances"));

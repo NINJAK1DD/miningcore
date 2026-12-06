@@ -523,13 +523,13 @@ public class ShareRepository : IShareRepository
         IDbTransaction tx, string fileHash, string filename, int recordCount,
         CancellationToken ct)
     {
-        var ledger=await con.QuerySingleOrDefaultAsync<(string Version,long Manifest,string Path)>(new CommandDefinition(
-            "SELECT "+LedgerNamespaceGuard.VersionSql+@",m.oid::bigint,
+        var ledger=await con.QuerySingleOrDefaultAsync<(string Version,long Manifest,long Xid,string Path)>(new CommandDefinition(
+            "SELECT "+LedgerNamespaceGuard.VersionSql+@",m.oid::bigint,pg_catalog.pg_current_xact_id()::text::bigint,
             set_config('search_path',format('%I,pg_temp',n.nspname),true)"+ManifestLedger,
             transaction:tx,cancellationToken:ct));
         if(ledger.Manifest==0)
             throw new InvalidDataException("Recovery manifest and shares belong to different ledgers; preserve the source");
-        LedgerNamespaceGuard.Remember(tx,ledger.Version);
+        LedgerNamespaceGuard.Remember(tx,ledger.Version,ledger.Xid);
         await con.ExecuteAsync(new CommandDefinition("LOCK TABLE ONLY share_recovery_imports, ONLY shares IN ACCESS SHARE MODE",
             transaction:tx,cancellationToken:ct));
         if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT EXISTS(SELECT 1"+ManifestLedger+" AND m.oid::bigint=@manifest)",

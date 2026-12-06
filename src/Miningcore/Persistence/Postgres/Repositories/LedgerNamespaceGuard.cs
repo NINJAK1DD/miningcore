@@ -10,15 +10,22 @@ namespace Miningcore.Persistence.Postgres.Repositories;
 // xmin also detects a rename followed by a rename back between statements.
 internal static class LedgerNamespaceGuard
 {
-    private sealed record Witness(string Version);
+    private sealed record Witness(string Version,long TransactionId);
     private static readonly ConditionalWeakTable<IDbTransaction,Witness> witnesses = new();
     internal const string VersionSql = "n.oid::text||':'||n.xmin::text";
 
-    internal static void Remember(IDbTransaction tx, string version)
+    internal static void Remember(IDbTransaction tx, string version,long transactionId)
     {
-        if(tx.IsolationLevel != IsolationLevel.ReadCommitted ||
-            witnesses.GetValue(tx,_=>new Witness(version)).Version != version)
-            throw new InvalidDataException("Ledger namespace changed or cannot be verified in this transaction");
+        if(tx.IsolationLevel != IsolationLevel.ReadCommitted)
+            throw new InvalidDataException("Ledger verification requires a READ COMMITTED transaction");
+        // Npgsql may reuse the public transaction object, including across
+        // independently managed transactions on an already-open connection.
+        if(witnesses.TryGetValue(tx,out var prior) && prior.TransactionId==transactionId)
+        {
+            if(prior.Version!=version) throw new InvalidDataException("Ledger namespace changed during transaction");
+            return;
+        }
+        witnesses.AddOrUpdate(tx,new Witness(version,transactionId));
     }
 
     internal static void Forget(IDbTransaction tx) => witnesses.Remove(tx);

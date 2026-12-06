@@ -80,13 +80,13 @@ public class BlockRepository : IBlockRepository
         // Inspect the caller's actual path BEFORE narrowing it. Subsequent
         // statements must not pick up a newly visible earlier schema.
         var predicate=BeamStorageIdentity+(financial ? " AND "+BalanceRepository.BeamBalanceLedger+" IS NOT NULL" : "");
-        var binding=await con.QuerySingleOrDefaultAsync<(long Claims,string Version,string Path)>("SELECT c.oid::bigint,"+LedgerNamespaceGuard.VersionSql+@",
+        var binding=await con.QuerySingleOrDefaultAsync<(long Claims,string Version,long Xid,string Path)>("SELECT c.oid::bigint,"+LedgerNamespaceGuard.VersionSql+@",pg_catalog.pg_current_xact_id()::text::bigint,
             pg_catalog.set_config('search_path',pg_catalog.format('pg_catalog,%I,pg_temp',n.nspname),true)
             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "+
             "ON n.oid=c.relnamespace WHERE c.oid='beam_proof_claims'::regclass AND "+predicate,transaction:tx);
         if(binding.Claims==0)
             throw new InvalidDataException("Beam storage is not bound to one registered ledger; check the database search path");
-        LedgerNamespaceGuard.Remember(tx,binding.Version);
+        LedgerNamespaceGuard.Remember(tx,binding.Version,binding.Xid);
         await con.ExecuteAsync("LOCK TABLE ONLY beam_proof_claims, ONLY shares, ONLY blocks, ONLY beam_journal_receipts, ONLY beam_receipt_gate, ONLY beam_receipt_windows"+
             (financial ? ", ONLY balances, ONLY miner_settings, ONLY balance_changes, ONLY payments, ONLY payment_batches" : "")+" IN ACCESS SHARE MODE",transaction:tx);
         if(!await con.ExecuteScalarAsync<bool>("SELECT 'beam_proof_claims'::regclass::oid::bigint=@claims AND "+predicate+
