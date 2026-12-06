@@ -23,6 +23,7 @@ public class BlockRepository : IBlockRepository
     {
         // Never wait behind intake while holding share/block locks: intake
         // may itself be waiting to withdraw a just-disputed statistical share.
+        await RequireBeamStorageAsync(con,tx);
         if(seal && !await con.ExecuteScalarAsync<bool>(@"SELECT bool_and(pg_try_advisory_xact_lock(
             hashtextextended(@PoolId || ':' || label,1111834958))) FROM unnest(@keys) k(label)",
             new {block.PoolId, keys=BeamWindowKeys(block,true,solo).ToArray()},tx))
@@ -73,8 +74,17 @@ public class BlockRepository : IBlockRepository
             throw new InvalidDataException("Legacy Beam candidate overlaps an existing record without a weight receipt; reconcile the journal against the block and share ledger before importing");
     }
 
-    private static Task LockIntakeAsync(IDbConnection con,IDbTransaction tx,string poolId) =>
-        con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834958,hashtext(@poolId))",new {poolId},tx);
+    private static async Task RequireBeamStorageAsync(IDbConnection con, IDbTransaction tx)
+    {
+        if(!await con.ExecuteScalarAsync<bool>("SELECT "+BeamStorageIdentity,transaction:tx))
+            throw new InvalidDataException("Beam storage is not bound to one registered ledger; check the database search path");
+    }
+
+    private static async Task LockIntakeAsync(IDbConnection con,IDbTransaction tx,string poolId)
+    {
+        await RequireBeamStorageAsync(con,tx);
+        await con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834958,hashtext(@poolId))",new {poolId},tx);
+    }
 
     // Cover [0, cutoff] with disjoint power-of-two intervals. A receipt takes shared
     // locks on the ancestors of its timestamp point. The seal intersects it iff the
@@ -118,8 +128,11 @@ public class BlockRepository : IBlockRepository
             new {poolId,height=claim == null ? -1L : checked((long)claim.BlockHeight),created=claim?.Created},tx);
     }
 
-    public Task FenceBeamShareBatchAsync(IDbConnection con, IDbTransaction tx, Block earliest) =>
-        AdvanceBeamRevisionAsync(con,tx,earliest.PoolId,earliest);
+    public async Task FenceBeamShareBatchAsync(IDbConnection con, IDbTransaction tx, Block earliest)
+    {
+        await RequireBeamStorageAsync(con,tx);
+        await AdvanceBeamRevisionAsync(con,tx,earliest.PoolId,earliest);
+    }
 
     private static string ClaimKey(Block b) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes(Newtonsoft.Json.JsonConvert.SerializeObject(new object[] {
@@ -175,14 +188,9 @@ public class BlockRepository : IBlockRepository
 
     private const string LedgerNamespace = "(SELECT ledger FROM miningcore_beam_control.ledgers WHERE claims='beam_proof_claims'::regclass)";
     private const string ValidDecision = @"EXISTS(SELECT FROM blocks b WHERE b.id=c.blockid AND b.poolid=c.poolid
-        AND miningcore_beam_control.valid_decision(d.resolutionaudit,d.resolution,b.id,b.transactionconfirmationdata,
-          EXISTS(SELECT FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey),c.ordinaryposted,c.withheldweight,
-          CASE WHEN d.resolutionaudit->>'restored_weight' IS NOT NULL THEN ARRAY(
-            SELECT jsonb_build_array(s.miner,s.source,extract(epoch FROM s.created)*1000000+62135596800000000,
-                s.networkdifficulty,s.blockheight,s.difficulty,(s.sharedifficulty IS NULL AND s.actualdifficulty IS NULL
-                AND s.accountingid IS NULL AND s.accountingrole IS NULL AND s.rewardbasissatoshis IS NULL))
-            FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey LIMIT 2) END,
-          c.legacyoriginal,c.claimkey,c.proofkey))";
+        AND miningcore_beam_control.valid_decision(d.resolutionaudit,d.resolution,to_jsonb(b),to_jsonb(c),
+            CASE WHEN d.resolution IS NOT NULL THEN ARRAY(SELECT to_jsonb(s) FROM shares s
+                WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey LIMIT 2) END))";
     private const string DecisionJoin = @" LEFT JOIN miningcore_beam_control.decisions d
         ON d.ledger=" + LedgerNamespace + @"
         AND (d.poolid,d.proofkey,d.claimkey)=(c.poolid,c.proofkey,c.claimkey) AND " + ValidDecision + " ";
@@ -193,15 +201,13 @@ public class BlockRepository : IBlockRepository
         WHERE h.poolid=@poolId AND h.ledger=" + LedgerNamespace + " AND NOT " + ValidDecision;
     // Test the policy contract in the same statement as admission: an empty
     // filtered result is not proof that the protected hold table is empty.
-    internal const string BeamValidator = "miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision,jsonb[],text,text,text)";
-    internal const string BeamHoldReadVisibility = "(" + LedgerNamespace + @" IS NOT NULL
-        AND EXISTS(SELECT FROM pg_catalog.pg_class claims
-            JOIN pg_catalog.pg_class s ON s.relnamespace=claims.relnamespace
-            JOIN pg_catalog.pg_class b ON b.relnamespace=claims.relnamespace
-            WHERE claims.oid='beam_proof_claims'::regclass AND s.oid='shares'::regclass AND b.oid='blocks'::regclass
-              AND claims.relkind IN ('r','p') AND s.relkind IN ('r','p') AND b.relkind IN ('r','p'))
-        AND NOT row_security_active('shares') AND NOT row_security_active('blocks')
-        AND NOT row_security_active('beam_proof_claims') AND EXISTS(SELECT FROM pg_catalog.pg_policy p
+    internal const string BeamValidator = "miningcore_beam_control.valid_decision(jsonb,smallint,jsonb,jsonb,jsonb[])";
+    private const string BeamStorageIdentity = "(" + LedgerNamespace + @" IS NOT NULL AND (SELECT count(*)=6 FROM pg_catalog.pg_class t
+            JOIN pg_catalog.pg_class claims ON claims.oid='beam_proof_claims'::regclass AND claims.relnamespace=t.relnamespace
+            WHERE t.oid=ANY(ARRAY['beam_proof_claims'::regclass,'shares'::regclass,'blocks'::regclass,
+                'beam_journal_receipts'::regclass,'beam_receipt_gate'::regclass,'beam_receipt_windows'::regclass])
+              AND t.relkind IN ('r','p') AND NOT row_security_active(t.oid)))";
+    internal const string BeamHoldReadVisibility = "(" + BeamStorageIdentity + @" AND EXISTS(SELECT FROM pg_catalog.pg_policy p
         WHERE p.polrelid='miningcore_beam_control.holds'::regclass AND p.polcmd='r' AND p.polpermissive
         AND 0::oid=ANY(p.polroles) AND pg_catalog.pg_get_expr(p.polqual,p.polrelid)='true')
         AND NOT EXISTS(SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid='miningcore_beam_control.holds'::regclass

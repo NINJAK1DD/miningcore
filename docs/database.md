@@ -134,6 +134,10 @@ blocks admission. Stop writers and restore the original schema name before
 running migration or public-schema reconciliation. For upgrades from builds
 predating registration, restore the original names **before the first registry
 installation**; never register a copy or transfer decisions to clear a hold.
+If more than one unregistered claims table could be the historical ledger,
+installation refuses even when the visible copy has identical claim keys.
+Keep writers stopped and identify the original from independent backups;
+do not discard holds or register whichever copy happens to be visible first.
 The resolver binds its work to the registered public ledger using temporary
 security-invoker views. A concurrent schema rename cannot redirect a write to
 a replacement table. No write permission on PostgreSQL catalogs is needed.
@@ -148,11 +152,13 @@ the administrator must also grant the exact validator signature (substitute
 the actual role for `beam_wallet`):
 
 ```sql
-GRANT EXECUTE ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision,jsonb[],text,text,text) TO beam_wallet;
+GRANT EXECUTE ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,jsonb,jsonb,jsonb[]) TO beam_wallet;
 ```
 
-The wallet login and the hold report must see unfiltered shares, blocks and
-claims, all in the same schema as the registered claims table. A search path
+The recorder, wallet login and hold report must see unfiltered shares, blocks,
+claims, receipt inbox, gate and windows in the same registered schema.
+The balance query and wallet lease must also agree on the physical balances,
+miner settings and claims tables; matching pool IDs alone do not identify a ledger. A search path
 that selects another schema's shares or blocks is refused even if the login
 can read both schemas. Active row-level security on any of these relations is refused: a
 hidden share must not be mistaken for withdrawn credit. Keep the protected
@@ -301,13 +307,16 @@ For an extant tagged share, its assigned `difficulty`, formatted with .NET
 `ToString("R", CultureInfo.InvariantCulture)`, can supply `weight_text`;
 do not substitute network or actual difficulty.
 
-To restore withheld ordinary credit or verify a canonical confirmed ordinary
-block (including legacy binding), also set `beam_case.weight_text` to the original assigned
+For every ordinary proof, whether its credit was posted first, withheld or
+already consumed (including legacy binding), set `beam_case.weight_text` to the original assigned
 weight in the recorder's invariant round-trip spelling (e.g. `2`, not
 `2.0`). Neither the mutable withheld amount nor the block ID alone is evidence.
 The resolver checks the commitments and re-reads the final block, tagged
 shares, duplicate rows and claim after deferred constraints run. A mismatch
 rolls back the repair and leaves remote wallet admission closed.
+For deferred credit the original raw proof and marker must still match while
+pending or ready; after confirmation the release digest must commit to that
+same proof and weight. A changed finder or commitment reopens the hold.
 
 The default public read policy on the protected holds table must remain
 unfiltered. Startup and wallet admission refuse a missing unconditional read
@@ -324,7 +333,7 @@ SET LOCAL beam_case.claim='EXACT_CLAIM_KEY';
 SET LOCAL beam_case.block_id='BLOCK_ID';
 SET LOCAL beam_case.proof_hex='ORIGINAL_SOLUTION_THEN_NONCE';
 SET LOCAL beam_case.original_claim='EXACT_ORIGINAL_COMPACT_JSON';
--- Required for withheld weight or a confirmed ordinary header:
+-- Required for every ordinary proof:
 -- SET LOCAL beam_case.weight_text='ORIGINAL_INVARIANT_WEIGHT';
 SET LOCAL beam_case.case_id='CASE_UUID';
 SET LOCAL beam_case.evidence_sha256='LOWERCASE_SHA256';

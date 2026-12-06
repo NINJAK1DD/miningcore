@@ -9,6 +9,7 @@ namespace Miningcore.Payments;
 public sealed record WalletPayoutBatch(string PoolId, string Digest)
 {
     internal bool CheckBeamOutcomes { get; init; }
+    internal string BeamBalanceLedger { get; init; }
     public static WalletPayoutBatch Create(string poolId, Balance[] balances)
     {
         if(string.IsNullOrWhiteSpace(poolId) || poolId.Length > 200)

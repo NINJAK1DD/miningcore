@@ -61,8 +61,9 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 using var tx = batch.CheckBeamOutcomes ? connection.BeginTransaction(IsolationLevel.ReadCommitted) : null;
                 if(tx != null && (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
                     "SELECT pg_try_advisory_xact_lock_shared(@ns,hashtext(@PoolId))",new { ns=BlockRepository.BeamWalletFence,batch.PoolId },tx,cancellationToken:ct)) ||
-                    await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.BeamConflictSql,
-                        new { batch.PoolId },tx,cancellationToken:ct))))
+                    await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.BeamConflictSql+
+                        " OR CAST(@ledger AS text) IS NULL OR CAST(@ledger AS text) IS DISTINCT FROM "+BalanceRepository.BeamBalanceLedger,
+                        new { batch.PoolId,ledger=batch.BeamBalanceLedger },tx,cancellationToken:ct))))
                 {
                     tx.Rollback();
                     CompleteFinancialOperation();

@@ -966,8 +966,10 @@ public class PayoutManager : ProcessStatusBackgroundService
             logger.Warn(() => $"Skipping wallet payments for isolated pool {config.Id}; balances and liabilities are retained");
             return;
         }
-        var poolBalancesOverMinimum = await cf.Run(con =>
-            balanceRepo.GetPoolBalancesOverThresholdAsync(con, config.Id, config.PaymentProcessing.MinimumPayment));
+        var beam=config.Template is BeamCoinTemplate;
+        var (balanceLedger,poolBalancesOverMinimum)=beam
+            ? await cf.Run(con=>balanceRepo.GetBeamBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment))
+            : ((string)null,await cf.Run(con=>balanceRepo.GetPoolBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment)));
         if(handler is Miningcore.Blockchain.Pearl.PearlPayoutHandler pearl)
             poolBalancesOverMinimum = await pearl.PendingRecipientsAsync(ct) ?? poolBalancesOverMinimum;
 
@@ -976,7 +978,12 @@ public class PayoutManager : ProcessStatusBackgroundService
             // Admission is serialized with the database stop. A successful durable
             // admission permits this entire handler batch, including later requests.
             // Pause cannot recall it; the outstanding batch blocks resume until resolved.
-            var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes = config.Template is BeamCoinTemplate };
+            if(beam && balanceLedger==null)
+            {
+                logger.Warn("Beam wallet batch not admitted: balance selection is not bound to the registered ledger");
+                return;
+            }
+            var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam, BeamBalanceLedger=balanceLedger };
             if(!await payoutLease.TryBeginWalletPayoutAsync(ct, batch))
                 return;
 

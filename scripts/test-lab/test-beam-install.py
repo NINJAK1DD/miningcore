@@ -93,6 +93,7 @@ SET LOCAL beam_case.previous_block_id='{previous}';
 SET LOCAL beam_case.duplicate_block_id='{duplicate}';
 SET LOCAL beam_case.proof_hex='{raw}';
 SET LOCAL beam_case.original_claim='{original}';
+SET LOCAL beam_case.weight_text='2';
 \\i {root / 'scripts/ops/bind-beam-legacy-claim.sql'}
 COMMIT;""", failure="query returned no rows" if wrong else failure)
     bind("same-height", 2, ordinary, wrong=True)
@@ -134,8 +135,8 @@ COMMIT;""", failure="query returned no rows" if wrong else failure)
     bind("archived", 3, archived_ordinary)
     bind("archived", 4, archived_winner)
     for row in (archived_ordinary, archived_winner):
-        psql(legacy, f"SET ROLE {role}; INSERT INTO shares(poolid,blockheight,miner,created,networkdifficulty,beamproof)"
-             f" VALUES('archived',42,'finder',to_timestamp(0),4,'{row[0]}')")
+        psql(legacy, f"SET ROLE {role}; INSERT INTO shares(poolid,blockheight,miner,created,networkdifficulty,difficulty,beamproof)"
+             f" VALUES('archived',42,'finder',to_timestamp(0),4,2,'{row[0]}')")
     psql(legacy, f"SET ROLE {role}; ALTER TABLE beam_proof_claims ADD resolution smallint, ADD resolutionaudit jsonb")
     psql(legacy, f"SET ROLE {role}; UPDATE beam_proof_claims SET resolution=2,resolutionaudit='{{}}' WHERE poolid='archived'")
     psql(legacy, f"SET ROLE {role}; UPDATE beam_proof_claims SET resolution=2,resolutionaudit='{{}}',ordinaryposted=true WHERE poolid='corrected'")
@@ -212,6 +213,7 @@ SET LOCAL beam_case.claim='{overturned[1]}';
 SET LOCAL beam_case.block_id='5';
 SET LOCAL beam_case.proof_hex='{overturned[2]}';
 SET LOCAL beam_case.original_claim='{overturned[3]}';
+SET LOCAL beam_case.weight_text='2';
 SET LOCAL beam_case.case_id='{uuid.uuid4()}';
 SET LOCAL beam_case.evidence_sha256='{'a' * 64}';
 SET LOCAL beam_case.decision='accepted';
@@ -288,6 +290,34 @@ COMMIT;"""
     credit(add_weight)
     psql(legacy, migration, failure="Stale protected Beam decision")
     credit("DELETE FROM shares WHERE poolid='same-height'")
+    # Decide on a raw deferred proof, before maturity. Every reader must follow
+    # this commitment (not merely the marker prefix) into the confirmed state.
+    pending = candidate("decided-pending", 8, "df", True, 3)
+    predicate = " WHERE id=8"
+    pending_row = ("UPDATE blocks SET status='quarantined',type='beam-submission-uncertain',"
+                   f"reward=0,hash='{pending[2]}',transactionconfirmationdata='beam-late-credit-v1:2'")
+    credit(pending_row + predicate)
+    bind("decided-pending", 8, pending)
+    psql(legacy, f"INSERT INTO miningcore_beam_control.holds VALUES('public','decided-pending','{pending[0]}','{pending[1]}')")
+    pending_resolution = resolution.replace("='corrected'", "='decided-pending'").replace("='5'", "='8'")
+    for old, new in zip(overturned, pending):
+        pending_resolution = pending_resolution.replace(old, new)
+    psql(legacy, pending_resolution)
+    released = "beam-released-v1:" + digest((pending[2] + ":beam-late-credit-v1:2").encode())
+    confirmed = f"status='confirmed',hash='{'a' * 64}',transactionconfirmationdata='{released}'"
+    for assignments, refusal in (
+        ("status='pending',transactionconfirmationdata='beam-ready-v1:2'", None),
+        ("transactionconfirmationdata='beam-ready-v1:3'", "Stale protected Beam decision"),
+        (f"transactionconfirmationdata='beam-ready-v1:2',hash='{'0' * 224}'", "Stale protected Beam decision"),
+        (confirmed, None),
+        ("miner='another-finder'", "Unbound historical Beam rejection"),
+        (f"miner='finder',transactionconfirmationdata='beam-released-v1:{'a' * 64}'", "Unbound historical Beam rejection"),
+        (confirmed, None),
+    ):
+        credit("UPDATE blocks SET " + assignments + predicate)
+        if ("decided-pending|1" in report()) != (refusal is not None):
+            raise RuntimeError("Incorrect hold after deferred proof transition: " + assignments.split("=")[0])
+        psql(legacy, migration, failure=refusal)
     # A previous build decided against the wrong same-height locator. Exercise
     # the real bind procedure AFTER that decision; do not rewrite its evidence.
     stale_winner = candidate("stale", 7, "fc", True, 2)
@@ -317,8 +347,11 @@ COMMIT;"""
         SET ROLE {role}; CREATE TABLE public.shares (LIKE prod.shares);
         CREATE TABLE public.beam_proof_claims (LIKE prod.beam_proof_claims INCLUDING ALL);
         INSERT INTO public.beam_proof_claims SELECT * FROM prod.beam_proof_claims WHERE poolid<>'hold-only'""")
-    psql(legacy, migration, failure="Historical Beam keys overlap an unregistered ledger")
-    psql(legacy, "SET search_path=prod; " + migration, failure="Historical Beam keys overlap an unregistered ledger")
+    for complete in (False, True):
+        if complete:
+            psql(legacy, f"SET ROLE {role}; INSERT INTO public.beam_proof_claims SELECT * FROM prod.beam_proof_claims WHERE poolid='hold-only'")
+        psql(legacy, migration, failure="Ambiguous historical Beam ledger copies")
+        psql(legacy, "SET search_path=prod; " + migration, failure="Historical Beam keys overlap an unregistered ledger")
     if psql(legacy, "SELECT count(*) FROM miningcore_beam_control.ledgers") != "0" or psql(legacy, stale_sql) != stale:
         raise RuntimeError("Refused registration retained a mapping or rewrote a protected decision")
 finally:

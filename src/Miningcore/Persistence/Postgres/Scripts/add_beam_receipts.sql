@@ -7,7 +7,7 @@ DO $$ BEGIN
         RAISE EXCEPTION 'Run as the non-superuser owner of shares';
     END IF;
     IF EXISTS(SELECT FROM pg_class WHERE oid=ANY(ARRAY[to_regclass('shares'),to_regclass('blocks'),
-            to_regclass('beam_proof_claims'),to_regclass('beam_journal_receipts')]) AND
+            to_regclass('beam_proof_claims'),to_regclass('beam_journal_receipts'),to_regclass('beam_receipt_windows'),to_regclass('beam_receipt_gate')]) AND
             (relnamespace<>current_schema()::regnamespace OR relkind NOT IN ('r','p'))) THEN
         RAISE EXCEPTION 'Beam migration requires one ledger schema; check search_path' USING ERRCODE='55000';
     END IF;
@@ -246,28 +246,57 @@ BEGIN
     -- marker. A confirmed release cannot become a different commitment later.
     DROP FUNCTION IF EXISTS miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean);
     DROP FUNCTION IF EXISTS miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision);
+    DROP FUNCTION IF EXISTS miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision,jsonb[],text,text,text);
+    -- Project surviving share evidence here, identically for all callers.
     CREATE OR REPLACE FUNCTION miningcore_beam_control.valid_decision(
-        audit jsonb, verdict smallint, bound bigint, marker text, tagged boolean,
-        posted boolean, withheld double precision, survivors jsonb[], original text, claim text, proof text)
-        RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE SET search_path=pg_catalog AS $valid$
-        SELECT coalesce(bound IS NOT NULL AND audit->'blockid'=to_jsonb(bound)
-            AND withheld IS NULL AND posted IS DISTINCT FROM false
-            AND (audit->>'restored_weight' IS NULL OR (posted IS TRUE
-                AND upper(encode(sha256(convert_to(original,'UTF8')),'hex'))=claim
-                AND original::jsonb->>4=audit->>'previous_marker'
-                AND (cardinality(survivors)=0 OR survivors=ARRAY[jsonb_build_array(
-                    original::jsonb->0, original::jsonb->1, original::jsonb->2, original::jsonb->3,
-                    split_part(proof,':',1)::bigint, audit->'restored_weight', true)])))
-            AND nullif(audit->>'previous_marker','') IS NOT NULL
-            AND (NOT (starts_with(audit->>'previous_marker','beam-released-v1:')
-                      OR starts_with(audit->>'previous_marker','beam-accepted-v1:')) OR marker=audit->>'previous_marker')
-            AND NOT (verdict=2 AND tagged AND (starts_with(audit->>'previous_marker','beam-released-v1:')
-                OR starts_with(audit->>'previous_marker','beam-late-credit-v1:')
-                OR starts_with(audit->>'previous_marker','beam-ready-v1:')
-                OR starts_with(coalesce(marker,''),'beam-released-v1:'))),false)
-        $valid$;
-    REVOKE ALL ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision,jsonb[],text,text,text) FROM PUBLIC;
-    EXECUTE format('GRANT EXECUTE ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,bigint,text,boolean,boolean,double precision,jsonb[],text,text,text) TO %I',app);
+        audit jsonb, verdict smallint, b jsonb, c jsonb, survivors jsonb[])
+    RETURNS boolean LANGUAGE plpgsql STABLE PARALLEL SAFE SET search_path=pg_catalog AS $valid$
+    DECLARE
+        orig jsonb := (c->>'legacyoriginal')::jsonb;
+        raw text := c->>'legacyproof'; baseline text := orig->>4;
+        prior text := audit->>'previous_marker'; live text := b->>'transactionconfirmationdata';
+        weight_text text := c->>'legacyweighttext'; weight float8; released text; s jsonb;
+    BEGIN
+        IF NOT coalesce(verdict IN (1,2) AND audit->'blockid'=b->'id' AND c->'blockid'=b->'id'
+            AND jsonb_array_length(orig)=5 AND c->>'claimkey'=upper(encode(sha256(convert_to(c->>'legacyoriginal','UTF8')),'hex'))
+            AND raw ~ '^[0-9a-f]{224}$' AND c->>'proofkey'=(b->>'blockheight')||':'||upper(encode(sha256(decode(raw,'hex')),'hex'))
+            AND jsonb_build_array(b->'miner',b->'source',extract(epoch FROM (b->>'created')::timestamptz)*1000000+62135596800000000,
+                                  b->'networkdifficulty')=orig-4
+            AND c->>'withheldweight' IS NULL AND (c->>'ordinaryposted')::boolean IS DISTINCT FROM false
+            AND cardinality(survivors) BETWEEN 0 AND 2,false) THEN RETURN false; END IF;
+        IF starts_with(baseline,'beam-accepted-v1:') THEN
+            IF NOT coalesce(weight_text ~ '^[0-9]+([.][0-9]+)?([Ee][+-]?[0-9]+)?$'
+                AND baseline='beam-accepted-v1:'||upper(encode(sha256(convert_to(raw||':beam-late-credit-v1:'||weight_text,'UTF8')),'hex'))
+                AND prior=baseline AND live=baseline AND (lower(b->>'hash')=raw OR
+                      (b->>'status'='confirmed' AND b->>'hash' ~ '^[0-9a-fA-F]{64}$')),false) THEN RETURN false; END IF;
+            weight:=weight_text::float8;
+            IF NOT (weight>0 AND weight<'Infinity'::float8 AND weight<=(b->>'networkdifficulty')::float8)
+                OR (audit->>'restored_weight' IS NOT NULL AND ((audit->>'restored_weight')::float8 IS DISTINCT FROM weight
+                    OR (c->>'ordinaryposted')::boolean IS DISTINCT FROM true))
+                OR (audit->>'verified_weight' IS NOT NULL AND (audit->>'verified_weight')::float8 IS DISTINCT FROM weight)
+                THEN RETURN false; END IF;
+            IF cardinality(survivors)=0 THEN RETURN true; END IF; -- completed allocation may consume credit
+            s:=survivors[1];
+            RETURN coalesce(cardinality(survivors)=1 AND (s->'miner',s->'source',s->'created',s->'networkdifficulty',s->'blockheight')
+                IS NOT DISTINCT FROM (b->'miner',b->'source',b->'created',b->'networkdifficulty',b->'blockheight')
+                AND (s->>'difficulty')::float8=weight
+                -- A recorder-posted row can retain achieved difficulty metrics.
+                -- Resolver-restored credit has only the independently proved assigned weight.
+                AND (audit->>'restored_weight' IS NULL OR (s->>'sharedifficulty' IS NULL AND s->>'actualdifficulty' IS NULL))
+                AND s->>'accountingid' IS NULL AND s->>'accountingrole' IS NULL AND s->>'rewardbasissatoshis' IS NULL,false);
+        END IF;
+        IF NOT coalesce(starts_with(baseline,'beam-late-credit-v1:'),false) THEN RETURN false; END IF;
+        released:='beam-released-v1:'||upper(encode(sha256(convert_to(raw||':'||baseline,'UTF8')),'hex'));
+        RETURN coalesce(prior IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:'),released)
+            AND (verdict<>2 OR cardinality(survivors)=0)
+            AND ((b->>'status'='confirmed' AND live=released AND b->>'hash' ~ '^[0-9A-Fa-f]{64}$'
+                   AND (prior=released OR verdict=1))
+                OR (prior<>released AND b->>'status'<>'confirmed' AND lower(b->>'hash')=raw
+                    AND live IN (baseline,replace(baseline,'beam-late-credit-v1:','beam-ready-v1:')))),false);
+    EXCEPTION WHEN data_exception THEN RETURN false;
+    END $valid$;
+    REVOKE ALL ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,jsonb,jsonb,jsonb[]) FROM PUBLIC;
+    EXECUTE format('GRANT EXECUTE ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,jsonb,jsonb,jsonb[]) TO %I',app);
     IF EXISTS(SELECT FROM pg_class c,LATERAL aclexplode(c.relacl) a
         WHERE c.oid='miningcore_beam_control.holds'::regclass AND a.grantee<>c.relowner
         AND (a.privilege_type NOT IN ('SELECT','INSERT') OR a.is_grantable))
@@ -324,6 +353,16 @@ SELECT pg_catalog.set_config('role',current_setting('miningcore.beam_app'),true)
     pg_catalog.set_config('search_path',current_setting('miningcore.beam_path'),true);
 -- Compare untrusted claim rows only as the ledger owner, not the installer.
 DO $$ BEGIN
+    -- Name and matching keys alone cannot distinguish pre-registry copies.
+    IF current_setting('miningcore.new_beam_registration')::boolean AND EXISTS(
+        SELECT FROM (SELECT ledger FROM miningcore_beam_control.holds UNION ALL
+                     SELECT ledger FROM miningcore_beam_control.decisions) h WHERE h.ledger=current_schema())
+        AND EXISTS(SELECT FROM pg_catalog.pg_class t
+            WHERE t.relname='beam_proof_claims' AND t.relkind IN ('r','p') AND t.relpersistence<>'t'
+              AND t.oid<>'beam_proof_claims'::regclass
+              AND NOT EXISTS(SELECT FROM miningcore_beam_control.ledgers l WHERE l.claims=t.oid)) THEN
+        RAISE EXCEPTION 'Ambiguous historical Beam ledger copies: verify independent backups before registration' USING ERRCODE='55000';
+    END IF;
     IF current_setting('miningcore.new_beam_registration')::boolean AND EXISTS(
         SELECT FROM (SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.holds
                      UNION ALL SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.decisions) old
@@ -346,15 +385,9 @@ DO $$ BEGIN
         IF EXISTS(SELECT FROM miningcore_beam_control.decisions d
             LEFT JOIN beam_proof_claims c USING(poolid,proofkey,claimkey)
             LEFT JOIN blocks b ON b.poolid=c.poolid AND b.id=c.blockid
-            WHERE d.ledger=current_schema() AND NOT miningcore_beam_control.valid_decision(
-                d.resolutionaudit,d.resolution,b.id,b.transactionconfirmationdata,
-                EXISTS(SELECT FROM shares s WHERE s.poolid=d.poolid AND s.beamproof=d.proofkey),c.ordinaryposted,c.withheldweight,
-                CASE WHEN d.resolutionaudit->>'restored_weight' IS NOT NULL THEN ARRAY(
-            SELECT jsonb_build_array(s.miner,s.source,extract(epoch FROM s.created)*1000000+62135596800000000,
-                s.networkdifficulty,s.blockheight,s.difficulty,(s.sharedifficulty IS NULL AND s.actualdifficulty IS NULL
-                AND s.accountingid IS NULL AND s.accountingrole IS NULL AND s.rewardbasissatoshis IS NULL))
-            FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey LIMIT 2) END,
-          c.legacyoriginal,c.claimkey,c.proofkey)) THEN
+            WHERE d.ledger=current_schema() AND NOT miningcore_beam_control.valid_decision(d.resolutionaudit,d.resolution,to_jsonb(b),to_jsonb(c),
+            CASE WHEN d.resolution IS NOT NULL THEN ARRAY(SELECT to_jsonb(s) FROM shares s
+                WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey LIMIT 2) END)) THEN
             RAISE EXCEPTION 'Stale protected Beam decision: retain audit and reconcile pre-decision backup before activation'
                 USING ERRCODE='55000';
         END IF;

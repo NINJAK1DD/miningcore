@@ -186,7 +186,15 @@ BEGIN
             AND observed IS NOT NULL AND accepted IS NOT NULL AND NOT outcomepending AND materializedminer=final_block.miner) THEN
         RAISE EXCEPTION 'Beam ledger repair not verified; retain wallet hold';
     END IF;
+    IF NOT EXISTS(SELECT FROM pg_temp.beam_proof_claims c JOIN pg_temp.blocks b ON b.id=c.blockid AND b.poolid=c.poolid
+        WHERE (c.poolid,c.proofkey,c.claimkey)=(pool,proof,claim) AND miningcore_beam_control.valid_decision(
+            jsonb_build_object('blockid',target,'previous_marker',old_marker,'restored_weight',withheld),
+            (CASE decision WHEN 'accepted' THEN 1 ELSE 2 END)::smallint,to_jsonb(b),to_jsonb(c),
+            ARRAY(SELECT to_jsonb(s) FROM pg_temp.shares s WHERE s.poolid=pool AND s.beamproof=proof LIMIT 2))) THEN
+        RAISE EXCEPTION 'Beam ledger repair not verified; check original attribution, weight and surviving credit';
+    END IF;
     RETURN jsonb_build_object('previous_status',old_status,'previous_marker',old_marker,'restored_weight',withheld,
+        'verified_weight',CASE WHEN starts_with(old_marker,'beam-accepted-v1:') THEN weight_text::float8 END,
         'preserved_duplicate',preserved.id);
 END
 $ledger$;

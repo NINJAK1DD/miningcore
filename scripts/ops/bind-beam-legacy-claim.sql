@@ -18,6 +18,11 @@ BEGIN
         OR upper(encode(sha256(convert_to(original,'UTF8')),'hex')) IS DISTINCT FROM claim THEN
         RAISE EXCEPTION 'Invalid restricted owner or original Beam attribution';
     END IF;
+    IF starts_with(fields->>4,'beam-accepted-v1:') AND (weight_text IS NULL OR
+        weight_text !~ '^[0-9]+([.][0-9]+)?([Ee][+-]?[0-9]+)?$' OR
+        fields->>4 IS DISTINCT FROM 'beam-accepted-v1:'||upper(encode(sha256(convert_to(rawproof||':beam-late-credit-v1:'||weight_text,'UTF8')),'hex'))) THEN
+        RAISE EXCEPTION 'Ordinary Beam binding requires the original committed weight_text';
+    END IF;
     LOCK TABLE public.blocks, public.beam_proof_claims, public.beam_journal_receipts IN SHARE ROW EXCLUSIVE MODE NOWAIT;
     SELECT b.id INTO STRICT matched FROM public.blocks b WHERE b.poolid=pool AND b.id=target
         AND proof=b.blockheight::text||':'||upper(encode(sha256(decode(rawproof,'hex')),'hex'))
