@@ -12,9 +12,17 @@ namespace Miningcore.Tests.Util.Postgres;
 // the original test failure rather than replacing it or silently passing a damaged fixture.
 internal static class PostgresTestCleanup
 {
-    internal static async Task DropRecoveryAuditAsync(NpgsqlConnection db, string schema)
+    internal static async Task DropRecoveryAuditAsync(NpgsqlConnection db, string schema,string retiringAppRole=null)
     {
         await db.ExecuteAsync("ROLLBACK; RESET SESSION AUTHORIZATION; RESET ROLE");
+        // A fresh-schema fixture grants its disposable reader access outside
+        // the fixture namespace. Remove just those ACLs, never the shared store.
+        if(retiringAppRole!=null && await db.ExecuteScalarAsync<bool>(@"SELECT to_regrole(@role) IS NOT NULL
+            AND to_regclass('miningcore_beam_control.decisions') IS NOT NULL",new {role=retiringAppRole}))
+        {
+            var reader=new NpgsqlCommandBuilder().QuoteIdentifier(retiringAppRole);
+            await db.ExecuteAsync($"REVOKE ALL ON miningcore_beam_control.decisions FROM {reader}; REVOKE ALL ON SCHEMA miningcore_beam_control FROM {reader}");
+        }
         var relation = await db.ExecuteScalarAsync<long?>(
             "SELECT to_regclass(@table)::oid::bigint", new { table = schema + ".payout_manager_ownership" });
         if(relation.HasValue)
