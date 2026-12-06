@@ -305,7 +305,11 @@ public class BlockRepository : IBlockRepository
     // Older writers could append the very same journal record twice. Only collapse
     // unspent, pending copies, inside the settlement lock, before checking chronology.
     public Task CollapsePendingBeamReplaysAsync(IDbConnection con, IDbTransaction tx, Block block) =>
-        con.ExecuteAsync($"DELETE FROM blocks WHERE id<>@Id AND status='pending' AND {SameBeamAttribution} AND {SamePendingProof}",
+        con.ExecuteAsync($@"WITH retired AS (
+            DELETE FROM blocks WHERE id<>@Id AND status='pending' AND {SameBeamAttribution} AND {SamePendingProof}
+            RETURNING id)
+            UPDATE beam_proof_claims SET blockid=@Id
+            WHERE poolid=@PoolId AND proofkey=@proof AND claimkey=@claim AND blockid IN (SELECT id FROM retired)",
             ReceiptParameters(block), tx);
 
     public async Task<BeamSettlementBlocker> GetBeamSettlementBlockerAsync(IDbConnection con, IDbTransaction tx,

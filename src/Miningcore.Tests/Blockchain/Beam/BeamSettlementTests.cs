@@ -620,6 +620,16 @@ public class BeamSettlementTests
                 SELECT poolid,blockheight,networkdifficulty,status,type,transactionconfirmationdata,miner,reward,source,hash,created
                 FROM blocks WHERE id=@Id", pending);
             var replayed = (await blocks.GetPendingBlocksForPoolAsync(db.Observer, config.Id)).Single(b => b.Id != pending.Id);
+            // Exercise the ordering in which the pre-upgrade duplicate wins.
+            // Settlement must carry the original receipt binding to the survivor.
+            if(mode==PayoutScheme.SOLO)
+            {
+                await db.Factory.RunTx(async(c,t)=>{
+                    await blocks.LockBeamSettlementAsync(c,t,config.Id);
+                    await blocks.CollapsePendingBeamReplaysAsync(c,t,replayed);
+                });
+                Assert.Equal(replayed.Id,await db.Observer.QuerySingleAsync<long>("SELECT blockid FROM beam_proof_claims WHERE poolid=@Id",new {config.Id}));
+            }
             await Observe(replayed);
             await Task.WhenAll(Settle(pending), Settle(replayed));
             Assert.Equal(0, await CreditRows()); // provisional weight is not public
