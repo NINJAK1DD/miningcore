@@ -73,7 +73,7 @@ INSERT INTO beam_proof_claims(poolid,proofkey,claimkey,outcomes) VALUES('{pool}'
     ordinary = candidate("same-height", 1, "ab", False, 2)
     winner = candidate("same-height", 2, "cd", True, 2)
     psql(legacy, migration, failure="Unbound historical Beam rejection")
-    def bind(pool, target, row, wrong=False):
+    def bind(pool, target, row, wrong=False, previous=""):
         proof, claim, raw, original = row
         psql(legacy, f"""BEGIN;
 SET LOCAL ROLE {role};
@@ -82,19 +82,32 @@ SET LOCAL beam_case.pool='{pool}';
 SET LOCAL beam_case.proof='{proof}';
 SET LOCAL beam_case.claim='{claim}';
 SET LOCAL beam_case.block_id='{target}';
+SET LOCAL beam_case.previous_block_id='{previous}';
 SET LOCAL beam_case.proof_hex='{raw}';
 SET LOCAL beam_case.original_claim='{original}';
 \\i {root / 'scripts/ops/bind-beam-legacy-claim.sql'}
 COMMIT;""", failure="query returned no rows" if wrong else None)
     bind("same-height", 2, ordinary, wrong=True)
+    psql(legacy, f"SET ROLE {role}; UPDATE beam_proof_claims SET blockid=999 WHERE proofkey='{ordinary[0]}'")
     bind("same-height", 1, ordinary)
     psql(legacy, migration, failure="Unbound historical Beam rejection")
+    bind("same-height", 2, winner)
+    psql(legacy, f"SET ROLE {role}; UPDATE beam_proof_claims SET blockid=1 WHERE proofkey='{winner[0]}'")
+    psql(legacy, migration, failure="Unbound historical Beam rejection")
+    bind("same-height", 2, winner, previous="1")
+    psql(legacy, f"""SET ROLE {role}; INSERT INTO blocks SELECT 6,poolid,blockheight,miner,created,source,networkdifficulty,
+        'orphaned','beam-late-credit-v1:2','{winner[2]}' FROM blocks WHERE id=2;
+        UPDATE beam_proof_claims SET blockid=6 WHERE proofkey='{winner[0]}'""")
+    psql(legacy, migration, failure="Unbound historical Beam rejection")
+    psql(legacy, f"SET ROLE {role}; DELETE FROM blocks WHERE id=6")
     bind("same-height", 2, winner)
     psql(legacy, migration)
     if psql(legacy, "SELECT proofkey FROM miningcore_beam_control.holds WHERE poolid='same-height'") != winner[0]:
         raise RuntimeError("Late negative hold did not identify only the released proof")
     archived_ordinary = candidate("archived", 3, "aa", False, 3)
     archived_winner = candidate("archived", 4, "cc", True, 3)
+    overturned = candidate("corrected", 5, "ef", False, 3)
+    bind("corrected", 5, overturned)
     bind("archived", 3, archived_ordinary)
     bind("archived", 4, archived_winner)
     for row in (archived_ordinary, archived_winner):
@@ -104,10 +117,12 @@ COMMIT;""", failure="query returned no rows" if wrong else None)
          "INSERT INTO beam_proof_claims(poolid,proofkey,claimkey,outcomes,resolution,resolutionaudit) "
          "SELECT 'test',n||':'||repeat('A',64),repeat('B',64),3,n,jsonb_build_object('prior',n) FROM generate_series(1,2) n")
     psql(legacy, f"SET ROLE {role}; UPDATE beam_proof_claims SET resolution=2,resolutionaudit='{{}}' WHERE poolid='archived'")
+    psql(legacy, f"SET ROLE {role}; UPDATE beam_proof_claims SET resolution=2,resolutionaudit='{{}}',ordinaryposted=true WHERE poolid='corrected'")
     psql(legacy, migration, failure="independently reconcile")
     cases = [("test", f"{n}:{'A' * 64}", "B" * 64, verdict, [n, {"prior": n}])
              for n, verdict in enumerate(("accepted", "rejected"), 1)]
     cases += [("archived", row[0], row[1], "rejected", [2, {}]) for row in (archived_ordinary, archived_winner)]
+    cases.append(("corrected", *overturned[:2], "accepted", [2, {}]))
     for index, (pool, proof, claim, verdict, snapshot) in enumerate(cases):
         record = json.dumps(snapshot)
         psql(legacy, f"""BEGIN;
@@ -133,8 +148,36 @@ COMMIT;""")
         raise RuntimeError("Migration removed legitimate ordinary credit")
     if psql(legacy, """SELECT count(*) FROM miningcore_beam_control.decisions d
         JOIN miningcore_beam_control.legacy_archive a USING(ledger,poolid,proofkey,claimkey)
-        WHERE d.resolution=a.resolution AND d.resolutionaudit->'legacy'=a.original""") != str(len(cases)):
+        WHERE d.resolution=a.resolution AND d.resolutionaudit->'legacy'=a.original""") != str(len(cases)-1):
         raise RuntimeError("Reviewed historical decisions did not survive replay")
+    if psql(legacy, """SELECT count(*) FROM miningcore_beam_control.holds h
+        LEFT JOIN miningcore_beam_control.decisions d USING(ledger,poolid,proofkey,claimkey)
+        WHERE h.poolid='corrected' AND d.resolution IS NULL""") != "1":
+        raise RuntimeError("An overturned rejection released the wallet before repairing the orphan")
+    # Minimal historical ledger now exposes the current resolver's row shape.
+    psql(legacy, f"""SET ROLE {role}; ALTER TABLE blocks ADD type text, ADD reward numeric;
+        UPDATE blocks SET type='beam-submission-uncertain',reward=0 WHERE poolid='corrected';
+        ALTER TABLE shares ADD difficulty float8, ADD ipaddress text, ADD sharedifficulty float8,
+          ADD actualdifficulty float8, ADD accountingid uuid, ADD accountingrole smallint, ADD rewardbasissatoshis bigint;""")
+    resolution = f"""BEGIN;
+SET LOCAL beam_case.database='{legacy}';
+SET LOCAL beam_case.pool='corrected';
+SET LOCAL beam_case.proof='{overturned[0]}';
+SET LOCAL beam_case.claim='{overturned[1]}';
+SET LOCAL beam_case.block_id='5';
+SET LOCAL beam_case.proof_hex='{overturned[2]}';
+SET LOCAL beam_case.original_claim='{overturned[3]}';
+SET LOCAL beam_case.case_id='{uuid.uuid4()}';
+SET LOCAL beam_case.evidence_sha256='{'a' * 64}';
+SET LOCAL beam_case.decision='accepted';
+SET LOCAL beam_case.ledger_review='all origins, balances and wallet batches reconciled';
+\\i {root / 'scripts/ops/resolve-beam-outcome.sql'}
+COMMIT;"""
+    psql(legacy, resolution)
+    psql(legacy, resolution, failure="open registered Beam hold")
+    if psql(legacy, """SELECT count(*) FROM blocks b JOIN miningcore_beam_control.decisions d USING(poolid)
+        WHERE b.poolid='corrected' AND b.status='pending' AND b.type IS NULL AND b.reward=0 AND d.resolution=1""") != "1":
+        raise RuntimeError("Verified overturned orphan did not return once to normal maturity")
 finally:
     psql(base, f"DROP DATABASE {fresh}; DROP DATABASE {legacy}; DROP ROLE {role};")
 print("PASS: atomic install, exact historical bindings, same-height proof separation and adjudicated credit migration")

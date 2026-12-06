@@ -67,7 +67,14 @@ For a historical development install using the standard public schema:
    `miningcore_beam_control.legacy_archive`; dry-run, then commit each reviewed case.
 3. Rerun the standalone migration. An absent archive entry or changed original
    stops the transaction; successful migration retains the historical record
-   and independent decision. Do not clear the old fields by hand.
+   and independent decision. An overturned historical verdict is archived but
+   **not** activated: the migration registers a wallet hold instead. Run the
+   proof-verified resolver below with the archived verdict; a verified unpaid
+   orphan accepted on review returns to normal maturity processing, not directly
+   to balances. Do not clear the old fields by hand. If an earlier development
+   build already imported an overturned verdict, keep writers stopped and
+   reconcile on a restored pre-import backup, including all subsequent wallet
+   batches and balances; never restore an old balance database over a live one.
 
 **If the migration reports an unbound historical Beam rejection:** a released
 block at the same height might be a different proof. Keep writers stopped.
@@ -79,6 +86,11 @@ with `beam_case.`), `beam_case.original_claim` as described below, and
 Include [bind-beam-legacy-claim.sql](../scripts/ops/bind-beam-legacy-claim.sql)
 instead of the resolver. Dry-run with ROLLBACK and inspect the resulting
 binding **before** rolling back; repeat with COMMIT after verification.
+The helper accepts a missing or deleted ID. To replace a still-live, independently
+disproved ID, explicitly set `beam_case.previous_block_id` to that exact ID;
+an existing competing proof match is never overwritten. The helper retains the
+private original receipt fields so migration can verify them again against the
+current block, including when a previously bound row still exists.
 It only binds a matching receipt. For a confirmed released candidate it
 checks the stored commitment, not the public header hash. Rerun the migration.
 If the exact receipt or matching block is unavailable, preserve the backup and
@@ -194,8 +206,8 @@ Use `psql -X -v ON_ERROR_STOP=1` on the intended database with the following tra
 Replace every placeholder, including the script's absolute path. Review the dry run;
 only after independent approval repeat the transaction with `COMMIT` instead of `ROLLBACK`.
 
-For an unsettled older claim with a missing block ID, or whenever ordinary
-share weight must be restored (including an already bound claim), additionally set
+For **every** decision, including an already bound or confirmed block, set
+`beam_case.proof_hex` to the original 224-character physical proof and set
 `beam_case.original_claim` inside the transaction to the exact compact UTF-8
 JSON used by the recorder's claim digest: a Newtonsoft.Json array of miner,
 source (including null), UTC .NET ticks divided by ten (integer microseconds
@@ -203,16 +215,22 @@ since year 1), network difficulty (double), and the original confirmation
 marker. Use the original private receipt, not values guessed from a block.
 The resolver checks its SHA-256, all five fields, the physical proof and a
 target row. Identical unpaid quarantined copies are retired in the same
-transaction; a competing attribution is not. A canonical confirmed hash
-cannot establish this fallback binding. If evidence is unavailable, keep the hold in place.
+transaction; a competing attribution is not. A canonical confirmed header hash
+alone cannot establish a binding; its stored commitment must match the receipt.
+If evidence is unavailable, keep the hold in place.
 
-To restore withheld ordinary credit also set `beam_case.proof_hex` to the
-original physical proof and `beam_case.weight_text` to the original assigned
+To restore withheld ordinary credit or verify a canonical confirmed ordinary
+block (including legacy binding), also set `beam_case.weight_text` to the original assigned
 weight in the recorder's invariant round-trip spelling (e.g. `2`, not
 `2.0`). Neither the mutable withheld amount nor the block ID alone is evidence.
 The resolver checks the commitments and re-reads the final block, tagged
 shares, duplicate rows and claim after deferred constraints run. A mismatch
 rolls back the repair and leaves remote wallet admission closed.
+
+The default public read policy on the protected holds table must remain
+unfiltered. Startup and wallet admission refuse a missing unconditional read
+policy or an extra restrictive SELECT/ALL policy. Review policy drift with the
+independent database administrator rather than granting the wallet BYPASSRLS.
 
 ```sql
 BEGIN;
@@ -222,6 +240,10 @@ SET LOCAL beam_case.pool='POOL_ID';
 SET LOCAL beam_case.proof='EXACT_PROOF_KEY';
 SET LOCAL beam_case.claim='EXACT_CLAIM_KEY';
 SET LOCAL beam_case.block_id='BLOCK_ID';
+SET LOCAL beam_case.proof_hex='ORIGINAL_SOLUTION_THEN_NONCE';
+SET LOCAL beam_case.original_claim='EXACT_ORIGINAL_COMPACT_JSON';
+-- Required for withheld weight or a confirmed ordinary header:
+-- SET LOCAL beam_case.weight_text='ORIGINAL_INVARIANT_WEIGHT';
 SET LOCAL beam_case.case_id='CASE_UUID';
 SET LOCAL beam_case.evidence_sha256='LOWERCASE_SHA256';
 SET LOCAL beam_case.decision='accepted-or-rejected';

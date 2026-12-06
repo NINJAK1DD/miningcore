@@ -56,6 +56,8 @@ ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS blockid bigint;
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS withheldweight double precision
     CHECK(withheldweight > 0 AND withheldweight < 'Infinity'::double precision);
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS ordinaryposted boolean;
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS legacyproof text,
+    ADD COLUMN IF NOT EXISTS legacyoriginal text, ADD COLUMN IF NOT EXISTS legacyweighttext text;
 -- Height alone is not a proof. Refuse an ambiguous historical install before
 -- backfilling permanent holds; the restricted binding recipe verifies the receipt.
 DO $$ BEGIN
@@ -64,7 +66,26 @@ DO $$ BEGIN
             AND EXISTS(SELECT FROM blocks b WHERE b.poolid=c.poolid AND b.blockheight::text=split_part(c.proofkey,':',1)
                 AND b.status='confirmed' AND starts_with(b.transactionconfirmationdata,'beam-released-v1:'))
             AND NOT EXISTS(SELECT FROM blocks own WHERE own.poolid=c.poolid AND own.id=c.blockid
-                AND own.blockheight::text=split_part(c.proofkey,':',1))) THEN
+                AND CASE WHEN c.legacyproof ~ '^[0-9a-f]{224}$' THEN
+                    c.proofkey=own.blockheight::text||':'||upper(encode(sha256(decode(c.legacyproof,'hex')),'hex'))
+                    AND c.claimkey=upper(encode(sha256(convert_to(c.legacyoriginal,'UTF8')),'hex'))
+                    AND jsonb_array_length(c.legacyoriginal::jsonb)=5
+                    AND (own.miner,own.source,extract(epoch FROM own.created)*1000000+62135596800000000,own.networkdifficulty)
+                        IS NOT DISTINCT FROM (c.legacyoriginal::jsonb->>0,c.legacyoriginal::jsonb->>1,
+                          (c.legacyoriginal::jsonb->>2)::numeric,(c.legacyoriginal::jsonb->>3)::float8)
+                    AND ((lower(own.hash)=c.legacyproof AND regexp_replace(own.transactionconfirmationdata,'^beam-ready-v1:','beam-late-credit-v1:')=c.legacyoriginal::jsonb->>4)
+                      OR (own.status='confirmed' AND own.hash ~ '^[0-9A-Fa-f]{64}$' AND starts_with(c.legacyoriginal::jsonb->>4,'beam-late-credit-v1:') AND own.transactionconfirmationdata=
+                        'beam-released-v1:'||upper(encode(sha256(convert_to(c.legacyproof||':'||(c.legacyoriginal::jsonb->>4),'UTF8')),'hex')))
+                      OR (own.status='confirmed' AND own.hash ~ '^[0-9A-Fa-f]{64}$' AND own.transactionconfirmationdata=c.legacyoriginal::jsonb->>4 AND own.transactionconfirmationdata=
+                        'beam-accepted-v1:'||upper(encode(sha256(convert_to(c.legacyproof||':beam-late-credit-v1:'||c.legacyweighttext,'UTF8')),'hex'))))
+                    ELSE false END
+                -- A surviving raw duplicate is not an alternative to the
+                -- same receipt's already-paid canonical row.
+                AND NOT EXISTS(SELECT FROM blocks paid WHERE paid.poolid=own.poolid
+                    AND paid.blockheight=own.blockheight AND paid.id<>own.id AND paid.status='confirmed'
+                    AND starts_with(c.legacyoriginal::jsonb->>4,'beam-late-credit-v1:')
+                    AND paid.transactionconfirmationdata='beam-released-v1:'||upper(encode(sha256(convert_to(
+                        c.legacyproof||':'||(c.legacyoriginal::jsonb->>4),'UTF8')),'hex'))))) THEN
             RAISE EXCEPTION 'Unbound historical Beam rejection: verify the original receipt with bind-beam-legacy-claim.sql before retrying'
                 USING ERRCODE='55000';
         END IF;
@@ -94,7 +115,7 @@ DO $$ BEGIN
             END IF;
             IF EXISTS(SELECT FROM beam_proof_claims c JOIN miningcore_beam_control.legacy_archive a
                 ON a.ledger=current_schema() AND (a.poolid,a.proofkey,a.claimkey)=(c.poolid,c.proofkey,c.claimkey)
-                WHERE c.withheldweight IS NOT NULL) THEN
+                WHERE c.withheldweight IS NOT NULL AND c.resolution=a.resolution) THEN
                 RAISE EXCEPTION 'Historical ordinary credit still withheld: reconcile before migration' USING ERRCODE='55000';
             END IF;
             IF to_regclass('blocks') IS NOT NULL THEN
@@ -102,7 +123,7 @@ DO $$ BEGIN
                     JOIN shares s ON s.poolid=a.poolid AND s.beamproof=a.proofkey
                     JOIN beam_proof_claims c ON (c.poolid,c.proofkey,c.claimkey)=(a.poolid,a.proofkey,a.claimkey)
                     JOIN blocks b ON b.poolid=s.poolid AND b.blockheight=s.blockheight AND b.id=c.blockid
-                    WHERE a.ledger=current_schema() AND a.resolution=2 AND b.status='confirmed'
+                    WHERE a.ledger=current_schema() AND a.resolution=2 AND c.resolution=a.resolution AND b.status='confirmed'
                     AND starts_with(b.transactionconfirmationdata,'beam-released-v1:')) THEN
                     RAISE EXCEPTION 'Rejected historical deferred credit is still in a reward window' USING ERRCODE='55000';
                 END IF;
@@ -151,6 +172,10 @@ BEGIN
         RAISE EXCEPTION 'Unexpected Beam decision table owner';
     END IF;
     -- Reject unsafe historical/default grants instead of silently adopting writable evidence.
+    IF EXISTS(SELECT FROM miningcore_beam_control.decisions WHERE ledger=ns AND resolutionaudit ? 'legacy'
+        AND (resolutionaudit->'legacy'->>0)::smallint IS DISTINCT FROM resolution) THEN
+        RAISE EXCEPTION 'Previously imported overturned Beam verdict: restore and reconcile the pre-import backup before activation';
+    END IF;
     REVOKE ALL ON SCHEMA miningcore_beam_control FROM PUBLIC;
     REVOKE ALL ON miningcore_beam_control.decisions FROM PUBLIC;
     IF EXISTS(SELECT FROM pg_namespace n,LATERAL aclexplode(n.nspacl) a
@@ -178,6 +203,10 @@ BEGIN
     -- insufficient to register a hold in a ledger this writer cannot populate.
     ALTER TABLE miningcore_beam_control.holds ENABLE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS beam_hold_reader ON miningcore_beam_control.holds;
+    IF EXISTS(SELECT FROM pg_policy WHERE polrelid='miningcore_beam_control.holds'::regclass
+        AND polcmd IN ('r','*') AND NOT polpermissive) THEN
+        RAISE EXCEPTION 'Unexpected restrictive Beam hold read policy; review visibility before continuing';
+    END IF;
     DROP POLICY IF EXISTS beam_hold_writer ON miningcore_beam_control.holds;
     DROP POLICY IF EXISTS beam_hold_ledger ON miningcore_beam_control.holds;
     CREATE POLICY beam_hold_reader ON miningcore_beam_control.holds FOR SELECT USING (true);
@@ -196,9 +225,15 @@ BEGIN
             OR EXISTS(SELECT FROM pg_attribute WHERE attrelid='miningcore_beam_control.legacy_archive'::regclass AND attacl IS NOT NULL) THEN
             RAISE EXCEPTION 'Unsafe historical Beam archive privileges';
         END IF;
+        -- An overturned verdict is evidence, not proof that the ledger was
+        -- repaired. Keep the remote wallet closed until the operator resolver
+        -- verifies the original, repairs the row and records its decision.
+        INSERT INTO miningcore_beam_control.holds
+            SELECT ledger,poolid,proofkey,claimkey FROM miningcore_beam_control.legacy_archive
+            WHERE ledger=ns AND (original->>0)::smallint IS DISTINCT FROM resolution ON CONFLICT DO NOTHING;
         INSERT INTO miningcore_beam_control.decisions
             SELECT ledger,poolid,proofkey,claimkey,resolution,resolutionaudit FROM miningcore_beam_control.legacy_archive
-            WHERE ledger=ns ON CONFLICT DO NOTHING;
+            WHERE ledger=ns AND (original->>0)::smallint=resolution ON CONFLICT DO NOTHING;
         IF EXISTS(SELECT FROM miningcore_beam_control.legacy_archive a JOIN miningcore_beam_control.decisions d
             USING(ledger,poolid,proofkey,claimkey) WHERE a.ledger=ns AND (a.resolution,a.resolutionaudit)
             IS DISTINCT FROM (d.resolution,d.resolutionaudit)) THEN RAISE EXCEPTION 'Historical Beam decision conflicts with protected store'; END IF;

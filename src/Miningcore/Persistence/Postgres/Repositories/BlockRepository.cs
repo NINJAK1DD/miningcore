@@ -180,7 +180,14 @@ public class BlockRepository : IBlockRepository
     private const string OpenHolds = @"SELECT h.* FROM miningcore_beam_control.holds h
         LEFT JOIN miningcore_beam_control.decisions d USING(ledger,poolid,proofkey,claimkey)
         WHERE h.ledger=" + LedgerNamespace + " AND h.poolid=@poolId AND d.resolution IS NULL";
-    internal const string BeamConflictSql = "SELECT EXISTS(" + OpenHolds + ") OR EXISTS(SELECT FROM beam_proof_claims c" +
+    // Test the policy contract in the same statement as admission: an empty
+    // filtered result is not proof that the protected hold table is empty.
+    internal const string BeamHoldReadVisibility = @"(EXISTS(SELECT FROM pg_catalog.pg_policy p
+        WHERE p.polrelid='miningcore_beam_control.holds'::regclass AND p.polcmd='r' AND p.polpermissive
+        AND 0::oid=ANY(p.polroles) AND pg_catalog.pg_get_expr(p.polqual,p.polrelid)='true')
+        AND NOT EXISTS(SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid='miningcore_beam_control.holds'::regclass
+            AND p.polcmd IN ('r','*') AND NOT p.polpermissive))";
+    internal const string BeamConflictSql = "SELECT NOT " + BeamHoldReadVisibility + " OR EXISTS(" + OpenHolds + ") OR EXISTS(SELECT FROM beam_proof_claims c" +
         DecisionJoin + "WHERE c.poolid=@poolId AND c.outcomes=3 AND d.resolution IS NULL)";
     internal const int BeamWalletFence = 1111834959;
     public Task<bool> HasBeamOutcomeConflictAsync(IDbConnection con, IDbTransaction tx,string poolId) =>
@@ -327,11 +334,15 @@ public class BlockRepository : IBlockRepository
     // Older writers could append the very same journal record twice. Only collapse
     // unspent, pending copies, inside the settlement lock, before checking chronology.
     public Task CollapsePendingBeamReplaysAsync(IDbConnection con, IDbTransaction tx, Block block) =>
-        con.ExecuteAsync($@"WITH retired AS (
-            DELETE FROM blocks WHERE id<>@Id AND status='pending' AND {SameBeamAttribution} AND {SamePendingProof}
-            RETURNING id)
+        con.ExecuteAsync($@"WITH copies AS MATERIALIZED (
+            SELECT id FROM blocks WHERE id<>@Id AND status='pending' AND {SameBeamAttribution} AND {SamePendingProof}
+            ORDER BY id FOR UPDATE NOWAIT), bound AS MATERIALIZED (
+            SELECT poolid,proofkey,claimkey FROM beam_proof_claims
+            WHERE poolid=@PoolId AND proofkey=@proof AND claimkey=@claim AND blockid IN (SELECT id FROM copies)
+            FOR UPDATE NOWAIT), retired AS (
+            DELETE FROM blocks WHERE id IN (SELECT id FROM copies) RETURNING id)
             UPDATE beam_proof_claims SET blockid=@Id
-            WHERE poolid=@PoolId AND proofkey=@proof AND claimkey=@claim AND blockid IN (SELECT id FROM retired)",
+            WHERE (poolid,proofkey,claimkey) IN (SELECT * FROM bound) AND blockid IN (SELECT id FROM retired)",
             ReceiptParameters(block), tx);
 
     public async Task<BeamSettlementBlocker> GetBeamSettlementBlockerAsync(IDbConnection con, IDbTransaction tx,

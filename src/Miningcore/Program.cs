@@ -2448,7 +2448,7 @@ public class Program : ProcessStatusBackgroundService
     internal static async Task EnsureBeamControlPrivilegesAsync(IConnectionFactory cf)
     {
         if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
-            row_security_active('miningcore_beam_control.holds')
+            row_security_active('miningcore_beam_control.holds') AND " + BlockRepository.BeamHoldReadVisibility + @"
             AND has_table_privilege(current_user,'miningcore_beam_control.decisions','SELECT')
             AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.decisions','INSERT,UPDATE,REFERENCES')
             AND NOT has_table_privilege(current_user,'miningcore_beam_control.decisions','DELETE,TRUNCATE,TRIGGER')

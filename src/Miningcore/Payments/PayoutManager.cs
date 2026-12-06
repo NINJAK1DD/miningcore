@@ -599,7 +599,13 @@ public class PayoutManager : ProcessStatusBackgroundService
                     {
                         if(block.BeamWinningProof == null || !string.Equals(block.BeamWinningProof, persisted.Hash, StringComparison.OrdinalIgnoreCase))
                             return false;
-                        await blockRepo.CollapsePendingBeamReplaysAsync(con, tx, persisted);
+                        try { await blockRepo.CollapsePendingBeamReplaysAsync(con, tx, persisted); }
+                        catch(Npgsql.PostgresException ex) when(ex.SqlState==Npgsql.PostgresErrorCodes.LockNotAvailable)
+                        {
+                            // A recovery manifest can already own the claim and
+                            // its next record may need one of our block locks.
+                            throw new BeamAdmissionChangedException();
+                        }
                     }
                     beamHold = await blockRepo.GetBeamSettlementBlockerAsync(con, tx, persisted,
                         poolConfig.PaymentProcessing.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF,

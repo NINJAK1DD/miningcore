@@ -643,6 +643,14 @@ public class BeamSettlementTests
                 await blocks.RecordBeamOutcomeAsync(db.Observer,intake,mapper.Map<Block>(evidence),"duplicate-rejection",false);
                 Assert.Equal(2,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id AND status='orphaned'",config,intake));
                 intake.Rollback();
+                using var claimFirst=db.Observer.BeginTransaction();
+                var origin=mapper.Map<Block>(evidence);
+                await blocks.RecordBeamOutcomeAsync(db.Observer,claimFirst,origin,"duplicate-acceptance",true);
+                await Settle(newer).WaitAsync(TimeSpan.FromSeconds(3));
+                Assert.Equal(2,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id",config,claimFirst));
+                await blocks.RecordBeamOutcomeAsync(db.Observer,claimFirst,origin,"duplicate-rejection",false);
+                Assert.Equal(2,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id AND status='quarantined'",config,claimFirst));
+                claimFirst.Rollback();
             }
             // Exercise the ordering in which the pre-upgrade duplicate wins.
             // Settlement must carry the original receipt binding to the survivor.

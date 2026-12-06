@@ -68,6 +68,8 @@ ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS blockid bigint;
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS withheldweight double precision
     CHECK(withheldweight > 0 AND withheldweight < 'Infinity'::double precision);
 ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS ordinaryposted boolean;
+ALTER TABLE beam_proof_claims ADD COLUMN IF NOT EXISTS legacyproof text,
+    ADD COLUMN IF NOT EXISTS legacyoriginal text, ADD COLUMN IF NOT EXISTS legacyweighttext text;
 REVOKE ALL ON beam_proof_claims FROM PUBLIC;
 -- The ledger role cannot adjudicate its own conflicting observations.
 DO $$ BEGIN
@@ -125,6 +127,10 @@ BEGIN
     -- insufficient to register a hold in a ledger this writer cannot populate.
     ALTER TABLE miningcore_beam_control.holds ENABLE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS beam_hold_reader ON miningcore_beam_control.holds;
+    IF EXISTS(SELECT FROM pg_policy WHERE polrelid='miningcore_beam_control.holds'::regclass
+        AND polcmd IN ('r','*') AND NOT polpermissive) THEN
+        RAISE EXCEPTION 'Unexpected restrictive Beam hold read policy; review visibility before continuing';
+    END IF;
     DROP POLICY IF EXISTS beam_hold_writer ON miningcore_beam_control.holds;
     DROP POLICY IF EXISTS beam_hold_ledger ON miningcore_beam_control.holds;
     CREATE POLICY beam_hold_reader ON miningcore_beam_control.holds FOR SELECT USING (true);
