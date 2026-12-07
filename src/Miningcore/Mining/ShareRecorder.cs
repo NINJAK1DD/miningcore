@@ -2163,17 +2163,14 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                 var needsBeam = recoveryFences.Count!=0 || matchedReservation;
                 if(needsBeam && importLedger?.StartsWith("shares:",StringComparison.Ordinal)==true)
                     throw new InvalidDataException("Beam obligations differ from the pending recovery scope; preserve the journal and reconcile the reservation");
-                if(pendingImportAlreadyCommitted && !matchedReservation)
+                if(pendingImportAlreadyCommitted)
                 {
-                    // Begin proves the locked source matches the existing pending marker. Advance
-                    // it without replay or current-schema checks; retirement independently proves
-                    // the manifest again before changing the source or anchor. New imports take
-                    // the branch below and still check required indexes before marker publication.
+                    // Reconcile under the same intake fence as fresh imports even if
+                    // the preliminary connection observed an empty inbox. Never replay.
                     marker = importState.Begin(fileHash, validatedCount,
                         reservedArchiveFilename, configuredTail?.Sequence,
                         configuredTail?.FrameDigest,
                         configuredSource && configuredTail?.IsChainedFormat == true, importLedger);
-                    marker = importState.MarkCommitted(marker);
                 }
                 else
                 {
@@ -2234,17 +2231,24 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                     operationOwnership.EnsureJournalPathIsExclusive();
                     var importResult = await cf.RunTx(async (con, tx) =>
                     {
-                        var registered = await shareRepo.TryRegisterRecoveryImportAsync(con,
-                            tx, fileHash, Path.GetFileName(filename), validatedCount,
-                            CancellationToken.None, marker.Ledger);
-
-                        if(registered && pendingImportAlreadyCommitted)
-                            throw new InvalidDataException("Previously committed recovery manifest disappeared; keep the journal and reconcile");
+                        var registered = false;
+                        if(pendingImportAlreadyCommitted)
+                        {
+                            await shareRepo.PinRecoveryLedgerAsync(con,tx,CancellationToken.None,marker.Ledger);
+                            if(!await shareRepo.HasMatchingRecoveryImportAsync(con,fileHash,Path.GetFileName(filename),
+                                validatedCount,CancellationToken.None,marker.Ledger))
+                                throw new InvalidDataException("Previously committed recovery manifest disappeared; keep the journal and reconcile");
+                        }
+                        else
+                            registered = await shareRepo.TryRegisterRecoveryImportAsync(con,tx,fileHash,
+                                Path.GetFileName(filename),validatedCount,CancellationToken.None,marker.Ledger);
 
                         // Pool templates are optional for importing ordinary statistics.
                         // Match reservations by the exact input digest, not by runtime coin metadata.
-                        var hasInbox = recoveryFences.Count != 0 || await blockRepo.HasBeamJournalAsync(con,tx);
-                        if(matchedReservation && !hasInbox)
+                        var beamScope = needsBeam || marker.Ledger.StartsWith("beam:",StringComparison.Ordinal);
+                        await blockRepo.LockRecoveryIntakeAsync(con,tx,journalPools.ToArray(),beamScope);
+                        var hasInbox = await blockRepo.HasBeamJournalAsync(con,tx);
+                        if(beamScope && !hasInbox)
                             throw new InvalidDataException("Previously visible Beam inbox disappeared; preserve the manifest and journal");
                         if(registered)
                             foreach(var id in recoveryFences.Order(StringComparer.Ordinal))
@@ -2253,7 +2257,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                             return (Blocks: new List<(string PoolId, Block Block)>(),
                                 Accounting: new List<ShareAccountingTelemetryEvent>(),
                                 Inserted: false);
-                        var manifestVerified = registered;
+                        var manifestVerified = registered || pendingImportAlreadyCommitted;
 
                         var result = new List<(string PoolId, Block Block)>();
                         var accounting = new List<ShareAccountingTelemetryEvent>();

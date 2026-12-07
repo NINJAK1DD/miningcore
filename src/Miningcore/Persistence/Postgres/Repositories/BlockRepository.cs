@@ -36,15 +36,33 @@ public class BlockRepository : IBlockRepository
         WHERE poolid=@PoolId AND (height=-1 OR height=@height OR (@solo AND height<=@height) OR earliest<=@Created)
         ORDER BY revision DESC LIMIT 1),0)";
 
+    public async Task LockRecoveryIntakeAsync(IDbConnection con, IDbTransaction tx, string[] poolIds, bool requireBeam)
+    {
+        ArgumentNullException.ThrowIfNull(tx);
+        if(requireBeam)
+            await RequireBeamStorageAsync(con,tx);
+        // Same lock as FenceBeamJournalAsync. Order by actual key (including
+        // hash collisions), not by the journal's or a particular client's ID order.
+        await con.ExecuteAsync(@"SELECT pg_catalog.pg_advisory_xact_lock(1111834958,k)
+            FROM (SELECT DISTINCT pg_catalog.hashtext(p) AS k FROM pg_catalog.unnest(@poolIds) p ORDER BY k) keys",
+            new {poolIds},tx);
+    }
+
     public async Task<bool> HasBeamJournalAsync(IDbConnection con, IDbTransaction tx)
     {
         // Ordinary recovery needs no control-schema privileges, but a hidden or
         // shadowed inbox is not evidence that these exact records have no holds.
-        var visible=await con.ExecuteScalarAsync<int>(@"SELECT CASE
+        const string check=@"SELECT CASE
             WHEN j.oid IS NULL AND to_regclass('beam_journal_receipts') IS NULL THEN 0
             WHEN j.oid=to_regclass('beam_journal_receipts') AND j.relkind='r' AND NOT row_security_active(j.oid) THEN 1
             ELSE -1 END FROM pg_catalog.pg_class s LEFT JOIN pg_catalog.pg_class j
-            ON j.relnamespace=s.relnamespace AND j.relname='beam_journal_receipts' WHERE s.oid='shares'::regclass",transaction:tx);
+            ON j.relnamespace=s.relnamespace AND j.relname='beam_journal_receipts' WHERE s.oid='shares'::regclass";
+        var visible=await con.ExecuteScalarAsync<int>(check,transaction:tx);
+        if(tx != null && visible == 1)
+        {
+            await con.ExecuteAsync("LOCK TABLE ONLY beam_journal_receipts IN ACCESS SHARE MODE",transaction:tx);
+            visible=await con.ExecuteScalarAsync<int>(check,transaction:tx);
+        }
         return visible switch { 0=>false, 1=>true, _=>throw new InvalidDataException("Cannot verify recovery inbox visibility; preserve the journal") };
     }
 

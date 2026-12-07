@@ -547,6 +547,15 @@ jobs:
         dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj
         -p:MiningcoreStratumListenerSmoke=true
         --filter "FullyQualifiedName~PpsArithmeticSchema|FullyQualifiedName~ShareAccountingIntegrationTests|FullyQualifiedName~PayoutOwnershipRecoveryIntegrationTests"
+    - name: Verify socket-bound journal recovery on this PostgreSQL major
+      env:
+        SERVICE_ID: ${{ job.services.postgres.id }}
+        MININGCORE_TEST_POSTGRES_BIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
+      run: |
+        export MININGCORE_SOCKET_TEST_IMAGE="$(docker inspect --format '{{.Image}}' "$SERVICE_ID")"
+        test -n "$MININGCORE_SOCKET_TEST_IMAGE"
+        python3 scripts/test-lab/test-recovery-socket-copy.py src/Miningcore/bin/Debug/net10.0/Miningcore.dll
+
     - name: Verify restricted operator provisioning on this PostgreSQL major
       env:
         POSTGRES_MAJOR: ${{ matrix.postgres }}

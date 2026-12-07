@@ -12,23 +12,80 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
     public PgConnectionFactory(string connectionString)
     {
         this.connectionString = connectionString;
+        configuredHost = new Lazy<string>(() => new NpgsqlConnectionStringBuilder(connectionString).Host);
     }
 
     private readonly string connectionString;
+    private readonly Lazy<string> configuredHost;
 
     public Task<IDbConnection> OpenConnectionAsync() =>
         OpenConnectionAsync(CancellationToken.None);
 
+    // Resolve before selecting a physical connector. An open socket does not follow
+    // later symlink changes, and Npgsql pools must be keyed by the resolved endpoint.
+    private sealed record SocketEndpoint(string Directory, string LegacyDataSource, bool FollowedLink);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<NpgsqlConnection, SocketEndpoint> Sockets = new();
+
+    internal static string SocketDirectory(NpgsqlConnection con) =>
+        Sockets.TryGetValue(con, out var socket) ? socket.Directory : null;
+
+    internal static string LegacyDataSource(NpgsqlConnection con)
+    {
+        if(!Sockets.TryGetValue(con, out var socket))
+            return con.Host != null && Path.IsPathFullyQualified(con.Host)
+                ? throw new InvalidDataException("Recovery requires a pinned Unix socket endpoint") : con.DataSource;
+        // A v3 digest only recorded the spelling. It cannot prove which target
+        // a symbolic link named at marker creation, even with matching catalog OIDs.
+        if(socket.FollowedLink)
+            throw new InvalidDataException("A legacy recovery marker cannot prove an aliased socket destination; preserve source and marker");
+        return socket.LegacyDataSource;
+    }
+
+    private NpgsqlConnection CreateConnection(bool dedicated)
+    {
+        var host = configuredHost.Value;
+        // A multi-host connector still works normally, but cannot supply a pinned
+        // directory for socket recovery. Use an explicit single host for that case.
+        var singleSocket = host != null && !host.Contains(',') && Path.IsPathFullyQualified(host);
+        if(!singleSocket && !dedicated)
+            return new NpgsqlConnection(connectionString);
+        var settings = new NpgsqlConnectionStringBuilder(connectionString);
+        if(dedicated) settings.Pooling = false;
+        if(!singleSocket)
+            return new NpgsqlConnection(settings.ConnectionString);
+
+        using var historical = new NpgsqlConnection(settings.ConnectionString);
+        var root = Path.GetPathRoot(host);
+        var directory = new DirectoryInfo(root);
+        var followedLink = false;
+        foreach(var part in host[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if(part == ".") continue;
+            if(part == "..")
+                directory = directory.Parent ?? directory;
+            else
+            {
+                directory = new DirectoryInfo(Path.Combine(directory.FullName, part));
+                if(directory.ResolveLinkTarget(true) is DirectoryInfo resolved)
+                {
+                    followedLink = true;
+                    directory = resolved;
+                }
+            }
+        }
+        settings.Host = directory.FullName;
+        var result = new NpgsqlConnection(settings.ConnectionString);
+        Sockets.Add(result, new SocketEndpoint(settings.Host, historical.DataSource, followedLink));
+        return result;
+    }
+
     public Task<IDbConnection> OpenConnectionAsync(CancellationToken ct) =>
-        OpenConnectionAsync(() => new NpgsqlConnection(connectionString), ct);
+        OpenConnectionAsync(() => CreateConnection(false), ct);
 
     // The payout guard's backend identity is completion authority. Never return
     // it to a pool where another logical connection could inherit that authority.
     internal Task<IDbConnection> OpenDedicatedConnectionAsync(CancellationToken ct) =>
-        OpenConnectionAsync(() => new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connectionString)
-        {
-            Pooling = false,
-        }.ConnectionString), ct);
+        OpenConnectionAsync(() => CreateConnection(true), ct);
 
     // Keep construction, opening and failed-open cleanup inside one sanitization boundary.
     // The internal seam permits deterministic fault injection, including failing disposal.

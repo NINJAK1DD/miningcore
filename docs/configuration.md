@@ -791,12 +791,16 @@ enable it for production pools.
 Recovery pins each import to its original PostgreSQL destination before inserting any shares.
 For TCP, resume on the same PostgreSQL server address, port and physical ledger. A hostname
 alias works only if it reaches the same server address: IPv4 and IPv6 loopback are distinct.
-For Unix sockets, use the same absolute socket directory and port. New socket markers (v5)
-bind that directory; switching directories or switching between TCP and a socket is refused.
+For Unix sockets, configure one absolute socket directory and port. The connection opens
+against the resolved directory, and its pool key and v5 marker use that same endpoint.
+Redirecting a directory alias cannot relabel a connected backend. Switching physical
+directories or switching between TCP and a socket is refused.
 A v4 marker created over a Unix socket did not record its directory. Do not retry it against
 a guessed destination or rewrite the marker: preserve the source, archive and state directory
 and reconcile the manifest and shares on the independently verified original ledger.
-Older v3 markers retain their original endpoint and registry checks.
+A v3 socket marker retains its historical endpoint spelling, including a parent-directory
+component. If that path traverses a symbolic link, the original target cannot be proven:
+preserve the evidence for reconciliation rather than recreating the marker.
 Ordinary BTC/LTC recovery does not require access to the Beam control schema. On a database
 with a Beam inbox, the importer still needs to read it to check for matching reservations.
 A Beam journal or an exact reservation also requires the registered Beam claims ledger.

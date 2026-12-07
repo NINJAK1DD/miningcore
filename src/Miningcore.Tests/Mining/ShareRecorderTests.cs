@@ -8688,6 +8688,7 @@ public class ShareRecorderTests
     [InlineData(true, false, false)]
     [InlineData(true, true, false)]
     [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
     public async Task CommittedMixedJournal_ReconcilesOnlyReservedProof(bool accepted, bool missingAttribution, bool inboxDisappeared)
     {
         var dir = Directory.CreateTempSubdirectory("mixed-recovery-");
@@ -8718,12 +8719,13 @@ public class ShareRecorderTests
                 .Returns(new HashSet<string>{digest});
             f.BlockRepository.ReadBeamOutcomeAsync(f.Connection,f.Transaction,"beam",digest).Returns(accepted);
 
-            if(missingAttribution)
+            if(missingAttribution || inboxDisappeared)
             {
                 var error=await Assert.ThrowsAsync<InvalidDataException>(()=>f.Recorder.RecoverSharesAsync(file));
                 Assert.Contains(inboxDisappeared ? "inbox disappeared" : "original Beam pool attribution",error.Message);
                 Assert.True(File.Exists(file));
                 Assert.Equal(ShareRecoveryImportState.ImportPhase.Pending,state.TryRead().Phase);
+                Assert.False(File.Exists(file+".imported-fixture"));
                 await f.BlockRepository.DidNotReceiveWithAnyArgs().ClearBeamJournalAsync(default,default,default,default);
                 f.Transaction.DidNotReceive().Commit();
                 return;
@@ -8743,9 +8745,11 @@ public class ShareRecorderTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task OrdinaryRecovery_EmptyInboxSkipsPreliminaryBatchesButChecksInTransaction(bool lateReservation)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task OrdinaryRecovery_EmptyInboxSkipsPreliminaryBatchesButChecksInTransaction(bool lateReservation, bool committed)
     {
         var dir=Directory.CreateTempSubdirectory("empty-inbox-");
         try
@@ -8754,7 +8758,14 @@ public class ShareRecorderTests
             var cfg=new ClusterConfig {Pools=[new PoolConfig {Id="ltc-solo"}],
                 ShareRecoveryFile=Path.Combine(dir.FullName,"active.txt"),ShareRecoveryStateDirectory=Path.Combine(dir.FullName,"state")};
             var f=CreateConfiguredRecoveryFixture(cfg);
-            await File.WriteAllLinesAsync(file,Enumerable.Range(0,1001).Select(i=>RecoveryShareJson(i)));
+            var lines=Enumerable.Range(0,1001).Select(i=>RecoveryShareJson(i)).ToArray();
+            await File.WriteAllLinesAsync(file,lines);
+            if(committed)
+            {
+                var hash=new ShareRecorder.RecoveryContentHasher(new JsonSerializerSettings());
+                hash.Append(lines.Select(s=>JsonConvert.DeserializeObject<Share>(s)));
+                new ShareRecoveryImportState(file,cfg.ShareRecoveryStateDirectory).Begin(hash.GetHash(),lines.Length,file+".imported-test",ledger:FixtureLedger);
+            }
             f.BlockRepository.HasBeamJournalAsync(f.Connection,Arg.Any<IDbTransaction>()).Returns(true);
             f.BlockRepository.FindBeamReservationsAsync(f.Connection,f.Transaction,Arg.Any<string[]>(),Arg.Any<string[]>())
                 .Returns(call=>lateReservation ? new HashSet<string>{call.ArgAt<string[]>(3)[0]} : new HashSet<string>());
@@ -8767,6 +8778,10 @@ public class ShareRecorderTests
             else
                 Assert.True(File.Exists(await f.Recorder.RecoverSharesAsync(file)));
 
+            await f.BlockRepository.Received(1).LockRecoveryIntakeAsync(f.Connection,f.Transaction,
+                Arg.Is<string[]>(p=>p.Length==1 && p[0]=="ltc-solo"),false);
+            if(committed)
+                await f.ShareRepository.DidNotReceiveWithAnyArgs().BatchInsertAsync(default,default,default,default);
             await f.BlockRepository.Received(1).HasBeamReservationsForPoolsAsync(f.Connection,
                 Arg.Is<string[]>(p=>p.Length==1 && p[0]=="ltc-solo"));
             await f.BlockRepository.DidNotReceive().FindBeamReservationsAsync(f.Connection,null,Arg.Any<string[]>(),Arg.Any<string[]>());

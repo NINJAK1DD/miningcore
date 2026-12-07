@@ -899,7 +899,10 @@ does not require current AuxPoW indexes because it never replays a block. In a m
 an outstanding matching Beam reservation is reconciled on the original ledger without reimporting
 unrelated blocks or shares. If a reserved candidate lacks its own Beam attribution, supply the
 original Beam pool ID and template rather than clearing its hold. An empty inbox for the journal's pools skips the preliminary scan;
-a fresh import still checks exact reservations inside its transaction. Fresh or unproven AuxPoW
+both fresh imports and committed resumes lock intake for the journal's pool IDs before
+checking exact reservations on the transaction connection. An inbox hidden by row security
+is not an empty inbox. Keep origins stopped until retirement: a reservation after commit is
+new work, not part of the finished import. Fresh or unproven AuxPoW
 imports still require those indexes before Miningcore publishes a pending marker or opens the
 import transaction.
 

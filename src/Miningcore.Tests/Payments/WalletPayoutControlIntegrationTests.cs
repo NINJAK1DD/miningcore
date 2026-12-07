@@ -246,9 +246,49 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         }
     }
 
+    private static async Task CheckRecoveryIntakeFenceAsync(Database db)
+    {
+        var repo=new BlockRepository(AutoMapperFactory.CreateMapper());
+        using var recovery=await db.Factory.OpenConnectionAsync();
+        using var writer=await db.Factory.OpenConnectionAsync();
+        foreach(var beamScope in new[]{false,true})
+        {
+            var id="recovery-lock-"+beamScope;
+            using(var tx=recovery.BeginTransaction())
+            {
+                await repo.LockRecoveryIntakeAsync(recovery,tx,[id],beamScope);
+                Assert.True(await repo.HasBeamJournalAsync(recovery,tx));
+                Assert.Empty(await repo.FindBeamReservationsAsync(recovery,tx,[id],["fixture"]));
+                // After a negative scan, a real second intake transaction cannot insert
+                // the same receipt before commit (including on the committed-resume path).
+                using var concurrent=writer.BeginTransaction();
+                await writer.ExecuteAsync("SET LOCAL lock_timeout='250ms'",transaction:concurrent);
+                var blocked=await Assert.ThrowsAsync<PostgresException>(()=>
+                    repo.FenceBeamJournalAsync(writer,concurrent,id,"fixture","{}",null));
+                Assert.Equal("55P03",blocked.SqlState);
+                concurrent.Rollback();
+                tx.Commit();
+            }
+            using var after=writer.BeginTransaction();
+            await repo.FenceBeamJournalAsync(writer,after,id,"fixture","{}",null);
+            Assert.Contains("fixture",await repo.FindBeamReservationsAsync(writer,after,[id],["fixture"]));
+            after.Rollback();
+        }
+
+        await db.Admin.ExecuteAsync("ALTER TABLE beam_journal_receipts ENABLE ROW LEVEL SECURITY");
+        try
+        {
+            using var tx=recovery.BeginTransaction();
+            await Assert.ThrowsAsync<InvalidDataException>(()=>repo.HasBeamJournalAsync(recovery,tx));
+            tx.Rollback();
+        }
+        finally { await db.Admin.ExecuteAsync("ALTER TABLE beam_journal_receipts DISABLE ROW LEVEL SECURITY"); }
+    }
+
     private static async Task CheckRestrictedJournalResumeAsync()
     {
         await using var db=await Database.Create();
+        await CheckRecoveryIntakeFenceAsync(db);
         await db.Admin.ExecuteAsync($"REVOKE USAGE ON SCHEMA miningcore_beam_control FROM {db.AppRole}");
         var mapper=AutoMapperFactory.CreateMapper();
         var shares=new ShareRepository(mapper);
