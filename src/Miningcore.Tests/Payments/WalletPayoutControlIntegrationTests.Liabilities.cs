@@ -292,10 +292,12 @@ public partial class WalletPayoutControlIntegrationTests
         var cfg = new { pools=new[]{new {id=pool.Id,coin=pool.Coin}}, shareRecoveryFile=cluster.ShareRecoveryFile,
             shareRecoveryStateDirectory=cluster.ShareRecoveryStateDirectory, persistence=new { postgres=new {
                 host=pg.Host,port=pg.Port,database=pg.Database,user=pg.Username,password=pg.Password } } };
-        var json=Newtonsoft.Json.JsonConvert.SerializeObject(cfg);
-        await File.WriteAllTextAsync(file,json);
+        var options=new FileStreamOptions { Mode=FileMode.CreateNew, Access=FileAccess.Write, Share=FileShare.None };
+        if(!OperatingSystem.IsWindows()) options.UnixCreateMode=UnixFileMode.UserRead | UnixFileMode.UserWrite;
         try
         {
+            await using(var stream=new FileStream(file,options))
+                await System.Text.Json.JsonSerializer.SerializeAsync(stream,cfg);
             var start=new ProcessStartInfo("dotnet") {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
             foreach(var arg in new[]{"exec","--runtimeconfig",Path.Combine(AppContext.BaseDirectory,"Miningcore.Tests.runtimeconfig.json"),
                 "--depsfile",Path.Combine(AppContext.BaseDirectory,"Miningcore.Tests.deps.json"),
@@ -351,9 +353,17 @@ public partial class WalletPayoutControlIntegrationTests
             VALUES('pps',1,1,1,'old-evidence','',now()-interval '60 days');
             CREATE TABLE overlay.share_accounting_prune_state AS SELECT * FROM public.share_accounting_prune_state;
             GRANT ALL ON overlay.share_accounting_prune_state TO {db.AppRole}");
-        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.MaintainShareAccountingRetentionAsync(default));
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.ProcessPoolsAsync(default));
         Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE miner='old-evidence'"));
         await db.Admin.ExecuteAsync("DROP TABLE overlay.share_accounting_prune_state");
+        await db.Admin.ExecuteAsync($@"CREATE TABLE overlay.shares AS SELECT * FROM public.shares WHERE miner='old-evidence';
+            GRANT ALL ON overlay.shares TO {db.AppRole};
+            UPDATE public.share_accounting_prune_state SET cursorcreated=now(),cursoraccountingid=gen_random_uuid()");
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.ProcessPoolsAsync(default));
+        Assert.Equal((1L,1L,true),await db.Admin.QuerySingleAsync<(long,long,bool)>(@"SELECT
+            (SELECT count(*) FROM public.shares WHERE miner='old-evidence'),(SELECT count(*) FROM overlay.shares),
+            cursoraccountingid IS NOT NULL FROM public.share_accounting_prune_state"));
+        await db.Admin.ExecuteAsync("DROP TABLE overlay.shares");
         await manager.MaintainShareAccountingRetentionAsync(default);
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE miner='old-evidence'"));
 

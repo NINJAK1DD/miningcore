@@ -3,6 +3,7 @@ using System.Data.Common;
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using Miningcore.Persistence;
+using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Postgres.Repositories;
 using NLog;
 using Npgsql;
@@ -390,6 +391,16 @@ public static class ConnectionFactoryExtensions
         ct.ThrowIfCancellationRequested();
         return await action(con);
     }
+
+    // Classification must never keep a database transaction open over daemon RPC.
+    // This also covers a classifier's later sibling / duplicate evidence queries.
+    internal static Task<T> ReadBlockLedgerAsync<T>(this IConnectionFactory factory, CancellationToken ct,
+        Func<IDbConnection, Task<T>> read) => factory is PgConnectionFactory { RequiresWalletBinding: true } financial
+        ? factory.RunTx(async (con, tx) =>
+        {
+            await financial.PinWalletLedgerAsync(con, tx, ct, WalletLedger.Scope.Intake);
+            return await read(con);
+        }, ct: ct) : factory.Run(ct, read);
 
     private static async Task<IDbTransaction> BeginTransactionAsync(
         IDbConnection connection, IsolationLevel isolation,

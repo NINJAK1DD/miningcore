@@ -1160,7 +1160,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
     protected virtual Task<Block> GetFinalizedAuxPowBlockAsync(string poolId, string blockHash,
         CancellationToken ct)
     {
-        return cf.Run(con => blockRepo.GetBlockByPoolHashAndTypeAsync(con, poolId, blockHash,
+        return cf.ReadBlockLedgerAsync(ct, con => blockRepo.GetBlockByPoolHashAndTypeAsync(con, poolId, blockHash,
             "auxpow"));
     }
 

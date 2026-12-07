@@ -458,17 +458,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
     {
         ArgumentNullException.ThrowIfNull(pool);
         var poolConfig = pool.Config;
-        Task<T> ReadLedger<T>(Func<IDbConnection,Task<T>> read) =>
-            cf is PgConnectionFactory { RequiresWalletBinding: true } financial
-                ? cf.RunTx(async (con, tx) =>
-                {
-                    await financial.PinWalletLedgerAsync(con, tx, ct, WalletLedger.Scope.Intake);
-                    return await read(con);
-                }, ct: ct) : cf.Run(read);
         // Pending rows remain the ordinary classification source. Confirmed and
         // orphaned direct settlements are additionally revisited in a bounded,
         // persisted rotation so later reorgs and reactivations remain visible.
-        var pendingBlocks = await ReadLedger(con =>
+        var pendingBlocks = await cf.ReadBlockLedgerAsync(ct, con =>
             blockRepo.GetPendingBlocksForPoolAsync(con, poolConfig.Id));
         if(poolConfig.Template is BitcoinBlake2bTemplate)
         {
@@ -476,7 +469,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             var minHeight = tipHeight <= long.MaxValue && tipHeight > Blake2bOrphanReconciliationDepth
                 ? (long) (tipHeight - Blake2bOrphanReconciliationDepth) : 0L;
             blake2bOrphanCursors.TryGetValue(poolConfig.Id, out var cursor);
-            Task<Block[]> Read(long afterId) => ReadLedger(con =>
+            Task<Block[]> Read(long afterId) => cf.ReadBlockLedgerAsync(ct, con =>
                 blockRepo.GetBitcoinBlake2bOrphanedBlocksForReconciliationAsync(con,
                     poolConfig.Id, minHeight, afterId, Blake2bOrphanReconciliationBatchSize, ct));
             var orphaned = await Read(cursor);
@@ -515,7 +508,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         // must keep reconciling after an operator disables new direct work.
         if(!directSettlementSchemaReady.HasValue)
         {
-            directSettlementSchemaReady = await ReadLedger(con =>
+            directSettlementSchemaReady = await cf.ReadBlockLedgerAsync(ct, con =>
                 blockRepo.HasBitcoinDirectSoloSchemaAsync(con, ct));
         }
 
@@ -529,11 +522,11 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             tip > DirectSettlementReconciliationDepth
             ? (long) (tip - DirectSettlementReconciliationDepth)
             : 0L;
-        var terminalDirectBlocks = await ReadLedger(con =>
+        var terminalDirectBlocks = await cf.ReadBlockLedgerAsync(ct, con =>
             blockRepo.GetBitcoinDirectBlocksForReconciliationAsync(
                 con, poolConfig.Id, minimumBlockHeight, checkedBefore,
                 DirectSettlementReconciliationBatchSize, ct));
-        return pendingBlocks.Concat(terminalDirectBlocks).ToArray();
+        return pendingBlocks.Concat(terminalDirectBlocks).DistinctBy(x => x.Id).ToArray();
     }
 
     internal static bool ShouldDeferMergedParentShareSettlement(Block block,
