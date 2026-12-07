@@ -895,7 +895,11 @@ the retained journal.
 After a committed import, crash-resume retirement revalidates the marker,
 manifest, record count and content hash without requiring those historical IDs to remain in the
 current configuration; it cannot replay the already-committed data. Committed cleanup likewise
-does not require current AuxPoW indexes because it never replays a block. Fresh or unproven AuxPoW
+does not require current AuxPoW indexes because it never replays a block. In a mixed journal,
+an outstanding matching Beam reservation is reconciled on the original ledger without reimporting
+unrelated blocks or shares. If a reserved candidate lacks its own Beam attribution, supply the
+original Beam pool ID and template rather than clearing its hold. An empty inbox for the journal's pools skips the preliminary scan;
+a fresh import still checks exact reservations inside its transaction. Fresh or unproven AuxPoW
 imports still require those indexes before Miningcore publishes a pending marker or opens the
 import transaction.
 

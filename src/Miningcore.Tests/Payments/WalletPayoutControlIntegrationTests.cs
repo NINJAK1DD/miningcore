@@ -283,7 +283,11 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             var state=new ShareRecoveryImportState(file,cfg.ShareRecoveryStateDirectory);
             var pending=state.TryRead();
             Assert.Equal(ShareRecoveryImportState.ImportPhase.Pending,pending.Phase);
-            Assert.StartsWith("shares:",pending.Ledger);
+            // Compare against the original v4 TCP formula, not two calls to the new implementation.
+            Assert.Equal(await con.QuerySingleAsync<string>(@"SELECT 'shares:'||encode(sha256(convert_to(jsonb_build_array(
+                inet_server_addr(),current_setting('port'),current_database(),(SELECT oid::text FROM pg_database WHERE datname=current_database()),
+                c.relnamespace::text,c.oid::text,'share_recovery_imports'::regclass::oid::text)::text,'UTF8')),'hex')
+                FROM pg_class c WHERE c.oid='shares'::regclass"),pending.Ledger);
             var saved=await File.ReadAllLinesAsync(state.Filename);
             await File.WriteAllLinesAsync(state.Filename,saved.Take(9).Select(s=>s.Replace("import-v4","import-v2")));
             await Assert.ThrowsAsync<InvalidDataException>(()=>recorder.RecoverSharesAsync(file));

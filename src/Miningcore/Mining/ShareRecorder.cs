@@ -2120,10 +2120,13 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                 var requiresBlockIdempotencyIndexes = false;
                 var requiresBitcoinDirectSoloSchema = false;
                 var recoveryFences = new HashSet<string>(StringComparer.Ordinal);
+                var journalPools = new HashSet<string>(StringComparer.Ordinal);
                 var matchedReservation = false;
                 validatedCount = await ProcessRecoveryRecordsAsync(reader, shares =>
                 {
                     validationHash.Append(shares);
+                    foreach(var s in shares)
+                        journalPools.Add(s.PoolId);
                     foreach(var s in shares.Where(s => IsBeamEnvelope(s) || s.BeamJournalOutcome.HasValue ||
                         s.BlockType == Blockchain.Beam.BeamConstants.UncertainBlockType))
                         recoveryFences.Add(s.PoolId);
@@ -2145,7 +2148,8 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                 if(recoveryFences.Count==0 || pendingImportAlreadyCommitted)
                 {
                     using var probe=await cf.OpenConnectionAsync();
-                    if(await blockRepo.HasBeamJournalAsync(probe,null))
+                    if(await blockRepo.HasBeamJournalAsync(probe,null) &&
+                        await blockRepo.HasBeamReservationsForPoolsAsync(probe,journalPools.ToArray()))
                     {
                         reader.DiscardBufferedData();
                         stream.Seek(0,SeekOrigin.Begin);
@@ -2177,7 +2181,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                     // evidence—not deployment configuration—decides whether these indexes are
                     // required. Check before publishing the pending marker or opening the import
                     // transaction, while the locked handle still pins the validated journal.
-                    if(requiresBlockIdempotencyIndexes)
+                    if(!pendingImportAlreadyCommitted && requiresBlockIdempotencyIndexes)
                     {
                         var schemaReady = await cf.Run(con =>
                             blockRepo.HasMergedMiningBlockIndexesAsync(con,
@@ -2189,7 +2193,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                         operationOwnership.EnsureJournalPathIsExclusive();
                     }
 
-                    if(requiresBitcoinDirectSoloSchema)
+                    if(!pendingImportAlreadyCommitted && requiresBitcoinDirectSoloSchema)
                     {
                         var schemaReady = await cf.Run(con =>
                             blockRepo.HasBitcoinDirectSoloSchemaAsync(con,
@@ -2240,6 +2244,8 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                         // Pool templates are optional for importing ordinary statistics.
                         // Match reservations by the exact input digest, not by runtime coin metadata.
                         var hasInbox = recoveryFences.Count != 0 || await blockRepo.HasBeamJournalAsync(con,tx);
+                        if(matchedReservation && !hasInbox)
+                            throw new InvalidDataException("Previously visible Beam inbox disappeared; preserve the manifest and journal");
                         if(registered)
                             foreach(var id in recoveryFences.Order(StringComparer.Ordinal))
                                 await blockRepo.BeginBeamRecoveryAsync(con,tx,id);
@@ -2294,6 +2300,8 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                                     }
                                     foreach(var s in shares.Where(s => reservations.Contains(s.ImportedRecordDigest)))
                                     {
+                                        if(pendingImportAlreadyCommitted && s.IsBlockCandidate && !IsBeamEnvelope(s))
+                                            throw new InvalidDataException("A reserved candidate requires its original Beam pool attribution; preserve the manifest, journal and inbox");
                                         if(s.IsBlockCandidate && IsBeamEnvelope(s) &&
                                             await blockRepo.ReadBeamOutcomeAsync(con,tx,s.PoolId,s.ImportedRecordDigest) is {} accepted)
                                         {
@@ -2314,7 +2322,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                                         await blockRepo.ClearBeamJournalAsync(con,tx,s.PoolId,s.ImportedRecordDigest);
                                     }
                                 }
-                            });
+                            }, requireConfiguredPool: !pendingImportAlreadyCommitted);
                         var importedHash = importHash.GetHash();
 
                         if(importedCount != validatedCount ||

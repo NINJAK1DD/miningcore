@@ -8683,6 +8683,98 @@ public class ShareRecorderTests
             transaction, shareRepository, blockRepository, messageBus);
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task CommittedMixedJournal_ReconcilesOnlyReservedProof(bool accepted, bool missingAttribution, bool inboxDisappeared)
+    {
+        var dir = Directory.CreateTempSubdirectory("mixed-recovery-");
+        try
+        {
+            var file = Path.Combine(dir.FullName, "mixed.txt");
+            var cfg = new ClusterConfig { Pools = [new PoolConfig { Id=missingAttribution ? "current" : "beam", Template=new BeamCoinTemplate() }],
+                ShareRecoveryFile=Path.Combine(dir.FullName,"active.txt"), ShareRecoveryStateDirectory=Path.Combine(dir.FullName,"state") };
+            var f = CreateConfiguredRecoveryFixture(cfg);
+            var beam = new Share { PoolId="beam", Miner="finder", IsBlockCandidate=true, BeamOriginReceipt=false,
+                BlockHash=new string('a', Miningcore.Blockchain.Beam.BeamConstants.SolutionSize + Miningcore.Blockchain.Beam.BeamConstants.NonceSize),
+                Difficulty=1, NetworkDifficulty=2, BlockHeight=7, TransactionConfirmationData="7", Created=DateTime.UnixEpoch };
+            Share[] records = [CreateDurableCandidate("retired-aux", "auxpow"), new Share {PoolId="retired",Miner="old"}, beam];
+            var lines = records.Select(s=>JsonConvert.SerializeObject(s)).ToArray();
+            await File.WriteAllLinesAsync(file,lines);
+            var digest=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(lines[^1])));
+            var ledger="beam:"+new string('b',64);
+            var hash=new ShareRecorder.RecoveryContentHasher(new JsonSerializerSettings());
+            hash.Append(records);
+            var state=new ShareRecoveryImportState(file,cfg.ShareRecoveryStateDirectory);
+            state.Begin(hash.GetHash(),records.Length,file+".imported-fixture",ledger:ledger);
+            f.ShareRepository.GetRecoveryLedgerAsync(f.Connection,true,default).ReturnsForAnyArgs(ledger);
+            f.ShareRepository.HasMatchingRecoveryImportAsync(f.Connection,hash.GetHash(),"mixed.txt",3,default,ledger).Returns(true);
+            f.BlockRepository.HasBeamJournalAsync(f.Connection,null).Returns(true);
+            f.BlockRepository.HasBeamJournalAsync(f.Connection,f.Transaction).Returns(!inboxDisappeared);
+            f.BlockRepository.HasBeamReservationsForPoolsAsync(f.Connection,Arg.Any<string[]>()).Returns(true);
+            f.BlockRepository.FindBeamReservationsAsync(f.Connection,Arg.Any<IDbTransaction>(),Arg.Any<string[]>(),Arg.Any<string[]>())
+                .Returns(new HashSet<string>{digest});
+            f.BlockRepository.ReadBeamOutcomeAsync(f.Connection,f.Transaction,"beam",digest).Returns(accepted);
+
+            if(missingAttribution)
+            {
+                var error=await Assert.ThrowsAsync<InvalidDataException>(()=>f.Recorder.RecoverSharesAsync(file));
+                Assert.Contains(inboxDisappeared ? "inbox disappeared" : "original Beam pool attribution",error.Message);
+                Assert.True(File.Exists(file));
+                Assert.Equal(ShareRecoveryImportState.ImportPhase.Pending,state.TryRead().Phase);
+                await f.BlockRepository.DidNotReceiveWithAnyArgs().ClearBeamJournalAsync(default,default,default,default);
+                f.Transaction.DidNotReceive().Commit();
+                return;
+            }
+
+            var archive=await f.Recorder.RecoverSharesAsync(file);
+            Assert.True(File.Exists(archive));
+            Assert.False(File.Exists(file));
+            Assert.Null(state.TryRead());
+            await f.BlockRepository.Received(1).RecordBeamOutcomeAsync(f.Connection,f.Transaction,Arg.Is<Block>(b=>b.Hash==beam.BlockHash),digest,accepted);
+            await f.BlockRepository.Received(1).ClearBeamJournalAsync(f.Connection,f.Transaction,"beam",digest);
+            await f.BlockRepository.DidNotReceiveWithAnyArgs().HasMergedMiningBlockIndexesAsync(default,default);
+            await f.BlockRepository.DidNotReceiveWithAnyArgs().InsertAsync(default,default,default,default);
+            await f.ShareRepository.DidNotReceiveWithAnyArgs().BatchInsertAsync(default,default,default,default);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OrdinaryRecovery_EmptyInboxSkipsPreliminaryBatchesButChecksInTransaction(bool lateReservation)
+    {
+        var dir=Directory.CreateTempSubdirectory("empty-inbox-");
+        try
+        {
+            var file=Path.Combine(dir.FullName,"ordinary.txt");
+            var cfg=new ClusterConfig {Pools=[new PoolConfig {Id="ltc-solo"}],
+                ShareRecoveryFile=Path.Combine(dir.FullName,"active.txt"),ShareRecoveryStateDirectory=Path.Combine(dir.FullName,"state")};
+            var f=CreateConfiguredRecoveryFixture(cfg);
+            await File.WriteAllLinesAsync(file,Enumerable.Range(0,1001).Select(i=>RecoveryShareJson(i)));
+            f.BlockRepository.HasBeamJournalAsync(f.Connection,Arg.Any<IDbTransaction>()).Returns(true);
+            f.BlockRepository.FindBeamReservationsAsync(f.Connection,f.Transaction,Arg.Any<string[]>(),Arg.Any<string[]>())
+                .Returns(call=>lateReservation ? new HashSet<string>{call.ArgAt<string[]>(3)[0]} : new HashSet<string>());
+            if(lateReservation)
+            {
+                await Assert.ThrowsAsync<InvalidDataException>(()=>f.Recorder.RecoverSharesAsync(file));
+                Assert.True(File.Exists(file));
+                f.Transaction.DidNotReceive().Commit();
+            }
+            else
+                Assert.True(File.Exists(await f.Recorder.RecoverSharesAsync(file)));
+
+            await f.BlockRepository.Received(1).HasBeamReservationsForPoolsAsync(f.Connection,
+                Arg.Is<string[]>(p=>p.Length==1 && p[0]=="ltc-solo"));
+            await f.BlockRepository.DidNotReceive().FindBeamReservationsAsync(f.Connection,null,Arg.Any<string[]>(),Arg.Any<string[]>());
+            await f.BlockRepository.Received(lateReservation ? 1 : 11).FindBeamReservationsAsync(f.Connection,f.Transaction,Arg.Any<string[]>(),Arg.Any<string[]>());
+        }
+        finally { dir.Delete(true); }
+    }
+
     private static string RecoveryShareJson(int index, bool blockOnly = false)
     {
         return JsonConvert.SerializeObject(new Share

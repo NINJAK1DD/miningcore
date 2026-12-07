@@ -190,7 +190,8 @@ internal sealed class ShareRecoveryImportState
         var archiveBytes = Encoding.UTF8.GetBytes(marker.ArchiveFilename);
         var content = string.Join('\n',
             marker.Ledger == null ? "miningcore-share-recovery-import-v2" :
-                marker.Ledger.Length==64 ? "miningcore-share-recovery-import-v3" : "miningcore-share-recovery-import-v4",
+                marker.Ledger.Length==64 ? "miningcore-share-recovery-import-v3" :
+                IsSocketLedger(marker.Ledger) ? "miningcore-share-recovery-import-v5" : "miningcore-share-recovery-import-v4",
             $"recoveryPathSha256={ShareRecoveryFatalState.ComputeRecoveryPathHash(RecoveryFilename)}",
             $"phase={marker.Phase.ToString().ToLowerInvariant()}",
             $"fileHash={marker.FileHash.ToUpperInvariant()}",
@@ -240,10 +241,11 @@ internal sealed class ShareRecoveryImportState
         var bound = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v3";
         string ledger = null;
         var scoped = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v4";
-        if(bound || scoped)
+        var socket = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v5";
+        if(bound || scoped || socket)
         {
             if(!lines[9].StartsWith("ledger=", StringComparison.Ordinal) || !ValidLedger(ledger = lines[9][7..]) ||
-               bound != (ledger.Length==64))
+               bound != (ledger.Length==64) || socket != IsSocketLedger(ledger))
                 throw new InvalidDataException("Malformed recovery ledger identity; preserve source and marker");
             current = true;
         }
@@ -375,10 +377,15 @@ internal sealed class ShareRecoveryImportState
         AnchorRetired,
     }
 
+    private static bool IsSocketLedger(string ledger) =>
+        ledger.StartsWith("beam:unix:", StringComparison.Ordinal) || ledger.StartsWith("shares:unix:", StringComparison.Ordinal);
+
     private static bool ValidLedger(string ledger)
     {
         var digest=ledger.StartsWith("beam:",StringComparison.Ordinal) ? ledger[5..] :
             ledger.StartsWith("shares:",StringComparison.Ordinal) ? ledger[7..] : ledger;
+        if(IsSocketLedger(ledger))
+            digest=digest[5..];
         return digest.Length==64 && digest.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
     }
 

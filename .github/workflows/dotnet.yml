@@ -481,6 +481,9 @@ jobs:
         tar -xzf "$xelis_root/archive.tar.gz" -C "$xelis_root"
         echo "MININGCORE_TEST_XELISD=$xelis_root/x86_64-unknown-linux-gnu/xelis_daemon" >> "$GITHUB_ENV"
 
+    - name: Verify journal recovery on physically copied socket-only ledgers
+      run: python3 scripts/test-lab/test-recovery-socket-copy.py src/Miningcore/bin/Debug/net10.0/Miningcore.dll
+
     - name: Verify SMTP TLS fail-closed transport
       shell: bash
       run: >-

@@ -26,5 +26,6 @@ mkdir -p build/test-lab
 : > build/test-lab/build.log
 bash scripts/release/run-warning-audited-dotnet.sh build/test-lab/build.log \
   build src --no-restore --no-incremental
+python3 scripts/test-lab/test-recovery-socket-copy.py src/Miningcore/bin/Debug/net10.0/Miningcore.dll
 dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build --no-restore \
   --logger 'trx;LogFileName=ubuntu-test-lab.trx' --results-directory build/test-lab "$@"

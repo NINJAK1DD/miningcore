@@ -204,6 +204,10 @@ managed/native build, audits warnings and runs the complete .NET suite with real
 coin-daemon and PostgreSQL fixtures enabled. PostgreSQL TLS fixtures cannot run as
 root. Results are in `build/test-lab/build.log` and `build/test-lab/ubuntu-test-lab.trx`.
 Pass ordinary `dotnet test` options after the script path when focused checks are needed.
+The runner also invokes `test-recovery-socket-copy.py`: two private socket-only
+PostgreSQL instances at the same port exercise interrupted journal recovery with a
+physical database copy, a redirected socket-directory alias and a legacy socket marker.
+Only the original ledger may complete the import.
 
 For changes to the fresh installer or Beam decision migration, also run
 `bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-beam-install.py`
