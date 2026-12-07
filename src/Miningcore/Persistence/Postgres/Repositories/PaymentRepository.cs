@@ -120,7 +120,7 @@ public class PaymentRepository : IPaymentRepository
         return con.ExecuteScalarAsync<uint>(new CommandDefinition(query.ToString(), new { poolId, address }, cancellationToken: ct));
     }
 
-    public Task<uint> GetMinerPaymentsByDayCountAsync(IDbConnection con, string poolId, string address)
+    public Task<uint> GetMinerPaymentsByDayCountAsync(IDbConnection con, string poolId, string address, CancellationToken ct = default)
     {
         const string query =
             @"SELECT COUNT(*) FROM (SELECT SUM(amount) AS amount, date_trunc('day', created) AS date FROM payments WHERE poolid = @poolid
@@ -128,16 +128,16 @@ public class PaymentRepository : IPaymentRepository
             GROUP BY date
             ORDER BY date DESC) s";
 
-        return con.ExecuteScalarAsync<uint>(query, new { poolId, address });
+        return con.ExecuteScalarAsync<uint>(new CommandDefinition(query, new { poolId, address }, cancellationToken: ct));
     }
 
-    public Task<uint> GetBalanceChangesCountAsync(IDbConnection con, string poolId, string address = null)
+    public Task<uint> GetBalanceChangesCountAsync(IDbConnection con, string poolId, string address = null, CancellationToken ct = default)
     {
         var query = new StringBuilder("SELECT COUNT(*) FROM balance_changes WHERE poolid = @poolId");
 
         if(!string.IsNullOrEmpty(address))
             query.Append(" AND address = @address ");
 
-        return con.ExecuteScalarAsync<uint>(query.ToString(), new { poolId, address });
+        return con.ExecuteScalarAsync<uint>(new CommandDefinition(query.ToString(), new { poolId, address }, cancellationToken: ct));
     }
 }

@@ -52,12 +52,12 @@ public class PoolApiController : ApiControllerBase
 
     #region Actions
 
-    private Task<T> FinancialRead<T>(Func<IDbConnection,Task<T>> read) =>
-        WithAccountingLedgerAsync((con,tx) => read(con));
+    private Task<T> FinancialRead<T>(CancellationToken ct, Func<IDbConnection,Task<T>> read) =>
+        WithAccountingLedgerAsync((con,tx) => read(con), ct: ct);
 
     private async Task<decimal?> SummaryTotalPaidAsync(string poolId,CancellationToken ct)
     {
-        try { return await FinancialRead(con => statsRepo.GetTotalPoolPaymentsAsync(con,poolId,ct)); }
+        try { return await FinancialRead(ct, con => statsRepo.GetTotalPoolPaymentsAsync(con,poolId,ct)); }
         catch(ApiException ex) when(ex.ResponseStatusCode == (int)HttpStatusCode.ServiceUnavailable) { return null; }
     }
 
@@ -370,7 +370,7 @@ public class PoolApiController : ApiControllerBase
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
-        var payments = (await FinancialRead(con => paymentsRepo.PagePaymentsAsync(
+        var payments = (await FinancialRead(ct, con => paymentsRepo.PagePaymentsAsync(
                 con, pool.Id, null, page, pageSize, ct)))
             .Select(mapper.Map<Responses.Payment>)
             .ToArray();
@@ -400,13 +400,11 @@ public class PoolApiController : ApiControllerBase
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
-        uint itemCount = await FinancialRead(con => paymentsRepo.GetPaymentsCountAsync(con, poolId, null, ct));
+        var (itemCount, rows) = await FinancialRead(ct, async con => (
+            await paymentsRepo.GetPaymentsCountAsync(con, poolId, null, ct),
+            await paymentsRepo.PagePaymentsAsync(con, pool.Id, null, page, pageSize, ct)));
         uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var payments = (await FinancialRead(con => paymentsRepo.PagePaymentsAsync(
-                con, pool.Id, null, page, pageSize, ct)))
-            .Select(mapper.Map<Responses.Payment>)
-            .ToArray();
+        var payments = rows.Select(mapper.Map<Responses.Payment>).ToArray();
 
         // enrich payments
         var txInfobaseUrl = pool.Template.ExplorerTxLink;
@@ -439,6 +437,8 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
+        // Standalone uses Serializable. The combined node needs fresh catalog
+        // snapshots for verification; the financial figures share one SQL statement.
         var statsResult = await WithAccountingLedgerAsync((con, tx) =>
             statsRepo.GetMinerStatsAsync(con, tx, pool.Id, address, ct), IsolationLevel.Serializable,ct);
 
@@ -599,7 +599,7 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var payments = (await FinancialRead(con => paymentsRepo.PagePaymentsAsync(
+        var payments = (await FinancialRead(ct, con => paymentsRepo.PagePaymentsAsync(
                 con, pool.Id, address, page, pageSize, ct)))
             .Select(mapper.Map<Responses.Payment>)
             .ToArray();
@@ -634,13 +634,11 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
         
-        uint itemCount = await FinancialRead(con => paymentsRepo.GetPaymentsCountAsync(con, poolId, address, ct));
+        var (itemCount, rows) = await FinancialRead(ct, async con => (
+            await paymentsRepo.GetPaymentsCountAsync(con, poolId, address, ct),
+            await paymentsRepo.PagePaymentsAsync(con, pool.Id, address, page, pageSize, ct)));
         uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var payments = (await FinancialRead(con => paymentsRepo.PagePaymentsAsync(
-                con, pool.Id, address, page, pageSize, ct)))
-            .Select(mapper.Map<Responses.Payment>)
-            .ToArray();
+        var payments = rows.Select(mapper.Map<Responses.Payment>).ToArray();
 
         // enrich payments
         var txInfobaseUrl = pool.Template.ExplorerTxLink;
@@ -673,7 +671,7 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var balanceChanges = (await FinancialRead(con => paymentsRepo.PageBalanceChangesAsync(
+        var balanceChanges = (await FinancialRead(ct, con => paymentsRepo.PageBalanceChangesAsync(
                 con, pool.Id, address, page, pageSize, ct)))
             .Select(mapper.Map<Responses.BalanceChange>)
             .ToArray();
@@ -693,13 +691,11 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
         
-        uint itemCount = await FinancialRead(con => paymentsRepo.GetBalanceChangesCountAsync(con, poolId, address));
+        var (itemCount, rows) = await FinancialRead(ct, async con => (
+            await paymentsRepo.GetBalanceChangesCountAsync(con, poolId, address, ct),
+            await paymentsRepo.PageBalanceChangesAsync(con, pool.Id, address, page, pageSize, ct)));
         uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var balanceChanges = (await FinancialRead(con => paymentsRepo.PageBalanceChangesAsync(
-                con, pool.Id, address, page, pageSize, ct)))
-            .Select(mapper.Map<Responses.BalanceChange>)
-            .ToArray();
+        var balanceChanges = rows.Select(mapper.Map<Responses.BalanceChange>).ToArray();
 
         var response = new PagedResultResponse<Responses.BalanceChange[]>(balanceChanges, itemCount, pageCount);
         return response;
@@ -717,7 +713,7 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var earnings = (await FinancialRead(con => paymentsRepo.PageMinerPaymentsByDayAsync(
+        var earnings = (await FinancialRead(ct, con => paymentsRepo.PageMinerPaymentsByDayAsync(
                 con, pool.Id, address, page, pageSize, ct)))
             .ToArray();
 
@@ -736,12 +732,11 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        uint itemCount = await FinancialRead(con => paymentsRepo.GetMinerPaymentsByDayCountAsync(con, poolId, address));
+        var (itemCount, rows) = await FinancialRead(ct, async con => (
+            await paymentsRepo.GetMinerPaymentsByDayCountAsync(con, poolId, address, ct),
+            await paymentsRepo.PageMinerPaymentsByDayAsync(con, pool.Id, address, page, pageSize, ct)));
         uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var earnings = (await FinancialRead(con => paymentsRepo.PageMinerPaymentsByDayAsync(
-                con, pool.Id, address, page, pageSize, ct)))
-            .ToArray();
+        var earnings = rows.ToArray();
 
         var response = new PagedResultResponse<AmountByDate[]>(earnings, itemCount, pageCount);
         return response;
@@ -774,7 +769,7 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var result = await WithAccountingLedgerAsync((con,tx) => minerRepo.GetSettingsAsync(con, tx, pool.Id, address));
+        var result = await WithAccountingLedgerAsync((con,tx) => minerRepo.GetSettingsAsync(con, tx, pool.Id, address), ct: HttpContext?.RequestAborted ?? default);
 
         if(result == null)
             throw new ApiException("No settings found", HttpStatusCode.NotFound);

@@ -19,6 +19,7 @@ using Miningcore.Messaging;
 using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Model;
+using WalletLedger = Miningcore.Persistence.Postgres.Repositories.WalletLedger;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Time;
 using Newtonsoft.Json;
@@ -712,6 +713,16 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         Task<bool> Insert(Block block) => recoveryFences?.Contains(block.PoolId) == true
             ? blockRepo.InsertFencedRecoveryBlockAsync(con,tx,block,ct) : blockRepo.InsertAsync(con,tx,block,ct);
 
+        // Verify the destination before any write, including the early Beam receipt
+        // and block-only paths. A destination failure is not malformed miner evidence.
+        if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial)
+        {
+            var scope = shares.Any(ShareAccounting.HasPpsLiability) ? WalletLedger.Scope.Pps :
+                shares.Any(s => !s.BlockOnly && !string.IsNullOrEmpty(s.AccountingId)) ? WalletLedger.Scope.AccountedIntake :
+                WalletLedger.Scope.Intake;
+            await financial.PinWalletLedgerAsync(con, tx, ct, scope);
+        }
+
         foreach(var envelope in shares.Where(x => !x.BlockOnly))
         {
             var projections = ShareAccounting.ValidateAndFlatten(envelope, pools);
@@ -765,10 +776,6 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                         .ShareAccountingRetentionDays ?? 30)),
             });
         }
-
-        if(accounted.Any(batch => batch.PpsCredits.Length > 0) &&
-            cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial)
-            await financial.PinWalletLedgerAsync(con,tx,ct,Persistence.Postgres.Repositories.WalletLedger.Scope.Pps);
 
         if(ordinary.Count > 0)
             await shareRepo.BatchInsertAsync(con, tx, ordinary, ct);

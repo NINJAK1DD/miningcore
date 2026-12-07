@@ -33,13 +33,18 @@ public abstract class ApiControllerBase : ControllerBase
         {
             var db = PgConnectionFactory.ForLocalAccounting(cf);
             if(db is not PgConnectionFactory { RequiresWalletBinding: true } financial)
-                return standaloneIsolation.HasValue
-                    ? await db.RunTx(action,isolation:standaloneIsolation.Value,ct:ct)
-                    : await db.Run(con => action(con,null));
+            {
+                if(standaloneIsolation.HasValue)
+                    return await db.RunTx(action,isolation:standaloneIsolation.Value,ct:ct);
+                using var con = db is ICancellableConnectionFactory cancellable
+                    ? await cancellable.OpenConnectionAsync(ct) : await db.OpenConnectionAsync();
+                ct.ThrowIfCancellationRequested();
+                return await action(con,null);
+            }
             return await db.RunTx(async (con,tx) =>
             {
                 try { await financial.PinWalletLedgerAsync(con,tx,ct); }
-                catch(InvalidDataException) { throw new ApiException("The accounting tables cannot be verified", HttpStatusCode.ServiceUnavailable); }
+                catch(LedgerVerificationException) { throw new ApiException("The accounting tables cannot be verified", HttpStatusCode.ServiceUnavailable); }
                 catch(Npgsql.NpgsqlException) when(!ct.IsCancellationRequested)
                 {
                     throw new ApiException("The accounting tables cannot be verified", HttpStatusCode.ServiceUnavailable);

@@ -89,6 +89,11 @@ send leaves the outstanding batch for reconciliation, not another send. Custodia
 block credits, combined-node PPS credits, and Pearl payout holds and intents
 also verify their accounting tables. Stop writers before schema migrations
 and restart the payout owner after a table is replaced.
+Ordinary shares and block-only candidates on combined mining/payout nodes also
+verify their destination before writing. A mismatch preserves valid work in the
+normal recovery journal, not the malformed-record quarantine. Correct the
+ledger before importing that journal. Pool API clients must treat a null or
+omitted `totalPaid` as unknown, not zero; do not format it as a number until verified.
 
 An undisputed valid current-job proof earns one ordinary share even if the
 node rejects the block. Exact replays do not earn another. Competing claims

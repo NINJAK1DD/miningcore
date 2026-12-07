@@ -13,6 +13,9 @@ zero, including when changing a miner's payout threshold. In pool summaries only
 an unavailable `totalPaid` is unknown (null or omitted), so mining statistics can
 still be returned. Each pool's total requires an ownership and live-lock check
 and a short table-verification transaction: retain API rate limiting and avoid aggressive polling.
+On the miner dashboard, pending balance, lifetime and daily paid totals, and the latest
+payment describe one database snapshot, even if a payout commits while the request is
+running. Hashrate and other nonfinancial statistics can be sampled separately.
 API-only nodes still read their configured database; point them at the same primary.
 
 This guide describes the API implemented by the current repository. The root URL is normally

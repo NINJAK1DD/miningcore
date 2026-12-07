@@ -17,12 +17,12 @@ internal static class LedgerNamespaceGuard
     internal static void Remember(IDbTransaction tx, string version,long transactionId)
     {
         if(tx.IsolationLevel != IsolationLevel.ReadCommitted)
-            throw new InvalidDataException("Ledger verification requires a READ COMMITTED transaction");
+            throw new LedgerVerificationException("Ledger verification requires a READ COMMITTED transaction");
         // Npgsql may reuse the public transaction object, including across
         // independently managed transactions on an already-open connection.
         if(witnesses.TryGetValue(tx,out var prior) && prior.TransactionId==transactionId)
         {
-            if(prior.Version!=version) throw new InvalidDataException("Ledger namespace changed during transaction");
+            if(prior.Version!=version) throw new LedgerNamespaceChangedException();
             return;
         }
         witnesses.AddOrUpdate(tx,new Witness(version,transactionId));
@@ -40,5 +40,7 @@ internal static class LedgerNamespaceGuard
 }
 
 // This can only originate before CommitAsync, never from an unknown commit outcome.
+internal class LedgerVerificationException(string message) : Exception(message);
+
 internal sealed class LedgerNamespaceChangedException() :
-    Exception("Ledger namespace changed before commit; transaction rolled back");
+    LedgerVerificationException("Ledger namespace changed before commit; transaction rolled back");

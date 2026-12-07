@@ -8,23 +8,28 @@ namespace Miningcore.Persistence.Postgres.Repositories;
 // in the ownership namespace. Missing tables never authorize a wallet send.
 internal static class WalletLedger
 {
-    internal enum Scope { Wallet, Reward, Pps, Pearl }
-    internal sealed record Snapshot(string Wallet, string Reward, string Pps, string Pearl)
+    internal enum Scope { Wallet, Intake, AccountedIntake, Reward, Pps, Pearl }
+    internal sealed record Snapshot(string Wallet, string Intake, string AccountedIntake, string Reward, string Pps, string Pearl)
     {
         internal string For(Scope scope) => scope switch
         {
-            Scope.Wallet => Wallet, Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl,
+            Scope.Wallet => Wallet, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
+            Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl,
             _ => throw new ArgumentOutOfRangeException(nameof(scope))
         };
     }
 
     private static readonly string[] Common = ["payout_manager_ownership", "balances", "miner_settings", "balance_changes", "payments", "payment_batches"];
     private static readonly string[] Reward = [.. Common, "blocks", "shares"];
+    private static readonly string[] Intake = ["payout_manager_ownership", "blocks", "shares"];
+    // A replay of an identified non-PPS envelope checks the receipt and credit evidence.
+    private static readonly string[] AccountedIntake = [.. Intake, "share_accounting_groups", "pps_share_credits"];
     private static readonly string[] Pps = [.. Reward, "share_accounting_groups", "pps_credit_remainders", "pps_share_credits", "pps_arithmetic_transitions"];
     private static readonly string[] Pearl = [.. Reward, "pearl_payout_intents", "pearl_payout_holds"];
     private static string[] Names(Scope scope) => scope switch
     {
-        Scope.Wallet => Common, Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl,
+        Scope.Wallet => Common, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
+        Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl,
         _ => throw new ArgumentOutOfRangeException(nameof(scope))
     };
     private const string Relations = @" FROM pg_catalog.pg_class o
@@ -53,7 +58,7 @@ internal static class WalletLedger
             new {names},tx,cancellationToken:ct))).ToDictionary(x=>x.Name,x=>x.Id,StringComparer.Ordinal);
         string Id(string[] required) => required.All(relations.ContainsKey)
             ? string.Join("/",required.Select(name=>relations[name])) : null;
-        return new Snapshot(Id(Common),Id(Reward),Id(Pps),Id(Pearl));
+        return new Snapshot(Id(Common),Id(Intake),Id(AccountedIntake),Id(Reward),Id(Pps),Id(Pearl));
     }
 
     internal static async Task PinAsync(IDbConnection con,IDbTransaction tx,Snapshot snapshot,Scope scope,CancellationToken ct)
@@ -64,12 +69,12 @@ internal static class WalletLedger
             "SELECT "+LedgerNamespaceGuard.VersionSql+@",pg_catalog.pg_current_xact_id()::text::bigint,
             pg_catalog.set_config('search_path',pg_catalog.format('pg_catalog,%I,pg_temp',n.nspname),true)"+
             Relations+" AND ids.ids=@expected",new {expected,names},tx,cancellationToken:ct));
-        if(binding.Version==null) throw new InvalidDataException("Wallet accounting tables do not match the payout owner's ledger; verify the schema and restart the payout owner after schema changes");
+        if(binding.Version==null) throw new LedgerVerificationException("Wallet accounting tables do not match the payout owner's ledger; verify the schema and restart the payout owner after schema changes");
         LedgerNamespaceGuard.Remember(tx,binding.Version,binding.Xid);
         // All identifiers come exclusively from the closed lists above.
         await con.ExecuteAsync(new CommandDefinition("LOCK TABLE ONLY "+string.Join(", ONLY ",names)+" IN ACCESS SHARE MODE",
             transaction:tx,cancellationToken:ct));
         if(await CaptureAsync(con,tx,names,ct)!=expected)
-            throw new InvalidDataException("Wallet accounting tables changed while binding the payout ledger");
+            throw new LedgerVerificationException("Wallet accounting tables changed while binding the payout ledger");
     }
 }

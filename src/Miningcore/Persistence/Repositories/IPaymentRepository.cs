@@ -15,6 +15,6 @@ public interface IPaymentRepository
     Task<BalanceChange[]> PageBalanceChangesAsync(IDbConnection con, string poolId, string address, int page, int pageSize, CancellationToken ct);
     Task<AmountByDate[]> PageMinerPaymentsByDayAsync(IDbConnection con, string poolId, string address, int page, int pageSize, CancellationToken ct);
     Task<uint> GetPaymentsCountAsync(IDbConnection con, string poolId, string address, CancellationToken ct);
-    Task<uint> GetMinerPaymentsByDayCountAsync(IDbConnection con, string poolId, string address);
-    Task<uint> GetBalanceChangesCountAsync(IDbConnection con, string poolId, string address = null);
+    Task<uint> GetMinerPaymentsByDayCountAsync(IDbConnection con, string poolId, string address, CancellationToken ct = default);
+    Task<uint> GetBalanceChangesCountAsync(IDbConnection con, string poolId, string address = null, CancellationToken ct = default);
 }

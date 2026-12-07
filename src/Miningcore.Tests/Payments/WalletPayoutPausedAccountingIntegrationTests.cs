@@ -350,7 +350,7 @@ public partial class WalletPayoutControlIntegrationTests
             using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(40));
             try { await Recorder.StopAsync(stop.Token); }
             catch(IOException) when(Coordinator.IsFailStopRequested) { }
-            started = false;
+            finally { started = false; }
         }
         public async ValueTask DisposeAsync()
         {

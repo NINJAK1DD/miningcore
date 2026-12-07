@@ -479,11 +479,23 @@ describe the WSL virtual disk and may include other host activity; they are not 
 production storage SLA. Repeat on the intended deployment hardware before sizing
 it beyond the measured workload.
 
-To isolate the checkout cost on a combined payout node, run the local PPS capacity
+To measure the combined checkout and transaction-verification cost, run the local PPS capacity
 case twice on an otherwise idle lab, with `MININGCORE_TEST_PPS_LOCAL_LEDGER=pooled`
 and then `witnessed`. Both use connection pooling; only the second acquires the
-live payout lease and verifies its ownership on recorder checkout. Retain the
+live payout lease, verifies its ownership on recorder checkout and pins the PPS tables before writing. Retain the
 sustained rate, p95 acknowledgement latency and queue high-water mark from both runs.
+
+On 7 December 2026 both modes recorded 60,000 local PPS shares in 60 seconds,
+then drained a 10,000-share burst. The same loopback PostgreSQL lab ran them sequentially:
+
+| Recorder | Sustained ack p95 / p99 | Sustained queue peak (of 65,536) | Drain after burst submission |
+| --- | ---: | ---: | ---: |
+| Pooled, no payout owner | 4.96 / 6.41 ms | 103 | 0.835 s |
+| Pooled, verified payout owner | 9.91 / 11.96 ms | 105 | 0.909 s |
+
+Both queues returned to zero, with exact share counts and liabilities, no overflow,
+and no recovery fallback. These are local measurements, not a latency guarantee
+for a pool using a remote PostgreSQL primary.
 
 `PpsRelayOverload_BoundsMemoryAndPreservesAcknowledgedLiabilities` independently
 holds transport processing, saturates an eight-message test queue with no receiver,
