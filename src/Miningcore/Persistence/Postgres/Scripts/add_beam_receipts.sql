@@ -461,10 +461,12 @@ DO $$ BEGIN
             RAISE EXCEPTION 'Stale protected Beam decision: retain audit and reconcile pre-decision backup before activation'
                 USING ERRCODE='55000';
         END IF;
-        IF EXISTS(SELECT FROM beam_receipt_windows w WHERE w.allocatedmarker IS NOT NULL AND NOT EXISTS(
-            SELECT FROM blocks b WHERE b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed'
-                AND (CASE WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
-                ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END)=w.allocatedmarker)) THEN
+        IF EXISTS(SELECT FROM beam_receipt_windows w LEFT JOIN blocks b
+            ON b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed'
+        WHERE w.allocatedmarker IS NOT NULL GROUP BY w.poolid,w.height,w.allocatedmarker
+        HAVING count(b.id)<>1 OR NOT bool_and(w.allocatedmarker=CASE
+            WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
+            ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END)) THEN
             RAISE EXCEPTION 'Beam allocation receipt no longer matches the block ledger: reconcile before activation'
                 USING ERRCODE='55000';
         END IF;

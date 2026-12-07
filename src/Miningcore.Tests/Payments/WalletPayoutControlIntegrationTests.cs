@@ -117,6 +117,8 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
     [WalletControlFact]
     public async Task NonOwnerRuntime_PreflightAdmissionMetadataAndApiContract()
     {
+        await CheckAllocatedHeightCardinalityAsync();
+        await CheckRestrictedJournalResumeAsync();
         await CheckRenamedBeamLedgerAsync();
         await CheckPartialBeamLedgerAsync();
         await CheckPartialBeamLedgerAsync(true);
@@ -214,6 +216,105 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
 
     private static string OriginalClaim(Block b) => Newtonsoft.Json.JsonConvert.SerializeObject(new object[]{
         b.Miner,b.Source,b.Created.Ticks/10,b.NetworkDifficulty,BeamDeferredCredit.PendingMarker(b.TransactionConfirmationData)});
+
+    private static async Task CheckAllocatedHeightCardinalityAsync()
+    {
+        await using var db=await Database.Create();
+        await db.SetPaused(false);
+        var blocks=new BlockRepository(AutoMapperFactory.CreateMapper());
+        var report=(await File.ReadAllTextAsync(PostgresTestScripts.OperatorPathFor("report-beam-holds.sql"))).Replace("\\set ON_ERROR_STOP on","");
+        using var remote=await db.Factory.OpenConnectionAsync();
+        var ledger=await remote.ExecuteScalarAsync<string>("SELECT "+BalanceRepository.BeamBalanceLedger);
+        await using var lease=new PostgresPayoutManagerLease(db.Factory);
+        Assert.True(await lease.TryAcquireAsync(default));
+        foreach(var released in new[]{false,true})
+        {
+            var pool=released ? "duplicate-released":"different-ordinary";
+            var marker=(released ? BeamDeferredCredit.ReleasedPrefix : BeamDeferredCredit.AcceptedPrefix)+new string('a',64);
+            const string insert=@"INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,hash,transactionconfirmationdata)
+                VALUES(@pool,42,now(),'confirmed',1,repeat('b',64),@marker) RETURNING id";
+            var id=await db.Admin.ExecuteScalarAsync<long>(insert,new {pool,marker});
+            await db.Factory.RunTx((c,t)=>blocks.RecordBeamAllocationAsync(c,t,new Block {Id=id,PoolId=pool,BlockHeight=42}));
+            var batch=new WalletPayoutBatch(pool,new string('d',64)){CheckBeamOutcomes=true,BeamBalanceLedger=ledger};
+            Assert.DoesNotContain(pool,await remote.QueryAsync<string>(report));
+            Assert.True(await lease.TryBeginWalletPayoutAsync(default,batch));
+            await lease.CompleteWalletPayoutAsync(default);
+            await db.Admin.ExecuteScalarAsync<long>(insert,new {pool,marker=released ? marker : BeamDeferredCredit.AcceptedPrefix+new string('c',64)});
+            Assert.Contains(pool,await remote.QueryAsync<string>(report));
+            Assert.False(await lease.TryBeginWalletPayoutAsync(default,batch with {Digest=new string('e',64)}));
+            Assert.Equal(1,await remote.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@pool",new {pool}));
+        }
+    }
+
+    private static async Task CheckRestrictedJournalResumeAsync()
+    {
+        await using var db=await Database.Create();
+        await db.Admin.ExecuteAsync($"REVOKE USAGE ON SCHEMA miningcore_beam_control FROM {db.AppRole}");
+        var mapper=AutoMapperFactory.CreateMapper();
+        var shares=new ShareRepository(mapper);
+        var dir=Directory.CreateTempSubdirectory("ordinary-journal-");
+        try
+        {
+            var file=Path.Combine(dir.FullName,"shares.txt");
+            var cfg=new ClusterConfig {Pools=[new PoolConfig {Id="solo-btc",Coin="bitcoin",Template=new BitcoinTemplate()}],
+                ShareRecoveryFile=file,ShareRecoveryStateDirectory=Path.Combine(dir.FullName,"state")};
+            var builder=new ContainerBuilder();
+            builder.RegisterModule(new AutofacModule());
+            using var services=builder.Build();
+            using var recorder=new ShareRecorder(db.Factory,mapper,services.Resolve<Newtonsoft.Json.JsonSerializerSettings>(),
+                shares,new BlockRepository(mapper),cfg,new MessageBus());
+            using var con=await db.Factory.OpenConnectionAsync();
+            Assert.False(await con.ExecuteScalarAsync<bool>("SELECT has_schema_privilege('miningcore_beam_control','USAGE')"));
+            await recorder.WriteRecoveryJournalAsync([new Miningcore.Blockchain.Share {PoolId="solo-btc",Miner="fixture",IpAddress="",
+                BlockHeight=1,Created=DateTime.UtcNow,Difficulty=1,NetworkDifficulty=1}]);
+
+            // A matching reservation, even without a Beam template, requires the registry.
+            var line=File.ReadLines(file).Single(s=>s.StartsWith("{",StringComparison.Ordinal));
+            var digest=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(line)));
+            await db.Admin.ExecuteAsync(@"INSERT INTO beam_receipt_gate(poolid) VALUES('solo-btc');
+                INSERT INTO beam_journal_receipts(poolid,receipt,record) VALUES('solo-btc',@digest,'fixture')",new {digest});
+            Assert.Equal("42501",(await Assert.ThrowsAsync<PostgresException>(()=>recorder.RecoverSharesAsync(file))).SqlState);
+            Assert.False(File.Exists(recorder.RecoveryImportStateFilename));
+            await db.Admin.ExecuteAsync("DELETE FROM beam_journal_receipts WHERE poolid='solo-btc'");
+            recorder.RecoveryImportStateWriteCheckpoint=phase=>{
+                if(phase==ShareRecoveryImportState.ImportPhase.Committed) throw new IOException("pause after manifest commit");
+            };
+            await Assert.ThrowsAsync<IOException>(()=>recorder.RecoverSharesAsync(file));
+            var state=new ShareRecoveryImportState(file,cfg.ShareRecoveryStateDirectory);
+            var pending=state.TryRead();
+            Assert.Equal(ShareRecoveryImportState.ImportPhase.Pending,pending.Phase);
+            Assert.StartsWith("shares:",pending.Ledger);
+            var saved=await File.ReadAllLinesAsync(state.Filename);
+            await File.WriteAllLinesAsync(state.Filename,saved.Take(9).Select(s=>s.Replace("import-v4","import-v2")));
+            await Assert.ThrowsAsync<InvalidDataException>(()=>recorder.RecoverSharesAsync(file));
+            Assert.True(File.Exists(file));
+            await File.WriteAllLinesAsync(state.Filename,saved);
+            var pg=new NpgsqlConnectionStringBuilder(db.ConnectionString);
+            if(pg.Host=="127.0.0.1") pg.Host="localhost";
+            var config=Path.Combine(dir.FullName,"recovery.json");
+            await File.WriteAllTextAsync(config, Newtonsoft.Json.JsonConvert.SerializeObject(new {
+                pools=new[]{new {id="solo-btc",coin="bitcoin"}},shareRecoveryFile=file,shareRecoveryStateDirectory=cfg.ShareRecoveryStateDirectory,
+                persistence=new {postgres=new {host=pg.Host,port=pg.Port,user=pg.Username,password=pg.Password,database=pg.Database}}}));
+            var start=new ProcessStartInfo("dotnet"){UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
+            foreach(var arg in new[]{"exec","--runtimeconfig",Path.Combine(AppContext.BaseDirectory,"Miningcore.Tests.runtimeconfig.json"),
+                        "--depsfile",Path.Combine(AppContext.BaseDirectory,"Miningcore.Tests.deps.json"),
+                        Path.Combine(AppContext.BaseDirectory,"Miningcore.dll"),"-c",config,"-rs",file})
+                start.ArgumentList.Add(arg);
+            using var cli=Process.Start(start);
+            var stdout=cli.StandardOutput.ReadToEndAsync();
+            var stderr=cli.StandardError.ReadToEndAsync();
+            try { await cli.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30)); }
+            catch { cli.Kill(true); throw; }
+            var output=(await stdout+await stderr).Replace(pg.Password,"[redacted]");
+            Assert.True(cli.ExitCode==0,output);
+            Assert.True(File.Exists(pending.ArchiveFilename),output);
+            Assert.False(File.Exists(file));
+            Assert.Null(state.TryRead());
+            Assert.Equal(1,await con.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid='solo-btc'"));
+            Assert.Equal(1,await con.ExecuteScalarAsync<int>("SELECT count(*) FROM share_recovery_imports WHERE filehash=@FileHash",pending));
+        }
+        finally {dir.Delete(true);}
+    }
 
     private static async Task CheckPartialBeamLedgerAsync(bool renameDuringDebit=false,bool aclDuringDebit=false)
     {

@@ -314,8 +314,9 @@ identifiable accepted or released Beam commitments. Untagged historical rows can
 attributed to Beam from their height alone: do not mix financial tables from different backups.
 A pending or ready deferred marker with a missing or incompatible block type is a hold,
 not an ordinary share. Verify the original proof and ledger before correcting the row.
-If a partial restore rewinds the block but leaves that receipt, new wallet batches and
-settlement stay on hold. Restore consistent evidence or reconcile balances and wallet sends;
+A marked height must have exactly one confirmed block, and it must match the receipt.
+A missing winner or a second confirmed block (even an identical copy) holds new wallet
+batches and settlement after a partial restore. Restore consistent evidence or reconcile balances and wallet sends;
 never delete the allocation marker, replay a send, or infer nonpayment from an empty share table.
 Recovery manifest checks also require the manifest and shares to resolve to the same ledger.
 Keep the original file and marker on failure; correct the recovery database and search path.

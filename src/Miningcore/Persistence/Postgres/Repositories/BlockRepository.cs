@@ -36,8 +36,17 @@ public class BlockRepository : IBlockRepository
         WHERE poolid=@PoolId AND (height=-1 OR height=@height OR (@solo AND height<=@height) OR earliest<=@Created)
         ORDER BY revision DESC LIMIT 1),0)";
 
-    public Task<bool> HasBeamJournalAsync(IDbConnection con, IDbTransaction tx) =>
-        con.ExecuteScalarAsync<bool>("SELECT to_regclass('beam_journal_receipts') IS NOT NULL",transaction:tx);
+    public async Task<bool> HasBeamJournalAsync(IDbConnection con, IDbTransaction tx)
+    {
+        // Ordinary recovery needs no control-schema privileges, but a hidden or
+        // shadowed inbox is not evidence that these exact records have no holds.
+        var visible=await con.ExecuteScalarAsync<int>(@"SELECT CASE
+            WHEN j.oid IS NULL AND to_regclass('beam_journal_receipts') IS NULL THEN 0
+            WHEN j.oid=to_regclass('beam_journal_receipts') AND j.relkind='r' AND NOT row_security_active(j.oid) THEN 1
+            ELSE -1 END FROM pg_catalog.pg_class s LEFT JOIN pg_catalog.pg_class j
+            ON j.relnamespace=s.relnamespace AND j.relname='beam_journal_receipts' WHERE s.oid='shares'::regclass",transaction:tx);
+        return visible switch { 0=>false, 1=>true, _=>throw new InvalidDataException("Cannot verify recovery inbox visibility; preserve the journal") };
+    }
 
     public async Task<HashSet<string>> FindBeamReservationsAsync(IDbConnection con, IDbTransaction tx, string[] poolIds, string[] digests) =>
         (await con.QueryAsync<string>("SELECT receipt FROM beam_journal_receipts WHERE poolid=ANY(@poolIds) AND receipt=ANY(@digests)",
@@ -227,10 +236,12 @@ public class BlockRepository : IBlockRepository
         AND 0::oid=ANY(p.polroles) AND pg_catalog.pg_get_expr(p.polqual,p.polrelid)='true')
         AND NOT EXISTS(SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid='miningcore_beam_control.holds'::regclass
             AND p.polcmd IN ('r','*') AND NOT p.polpermissive))";
-    internal const string BeamConflictSql = "SELECT NOT " + BeamHoldReadVisibility + @" OR EXISTS(SELECT FROM beam_receipt_windows w
-        WHERE w.poolid=@poolId AND w.allocatedmarker IS NOT NULL AND NOT EXISTS(SELECT FROM blocks b
-            WHERE b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed' AND (CASE WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
-                ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END)=w.allocatedmarker))
+    internal const string BeamConflictSql = "SELECT NOT " + BeamHoldReadVisibility + @" OR EXISTS(SELECT FROM beam_receipt_windows w LEFT JOIN blocks b
+            ON b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed'
+        WHERE w.poolid=@poolId AND w.allocatedmarker IS NOT NULL GROUP BY w.poolid,w.height,w.allocatedmarker
+        HAVING count(b.id)<>1 OR NOT bool_and(w.allocatedmarker=CASE
+            WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
+            ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END))
         OR EXISTS(SELECT FROM blocks WHERE poolid=@poolId AND status IN ('pending','quarantined')
             AND type IS DISTINCT FROM 'beam-submission-uncertain' AND
             (starts_with(transactionconfirmationdata,'beam-late-credit-v1:') OR starts_with(transactionconfirmationdata,'beam-ready-v1:')))

@@ -189,7 +189,8 @@ internal sealed class ShareRecoveryImportState
             $".{Path.GetFileName(Filename)}.{Guid.NewGuid():N}.tmp");
         var archiveBytes = Encoding.UTF8.GetBytes(marker.ArchiveFilename);
         var content = string.Join('\n',
-            marker.Ledger == null ? "miningcore-share-recovery-import-v2" : "miningcore-share-recovery-import-v3",
+            marker.Ledger == null ? "miningcore-share-recovery-import-v2" :
+                marker.Ledger.Length==64 ? "miningcore-share-recovery-import-v3" : "miningcore-share-recovery-import-v4",
             $"recoveryPathSha256={ShareRecoveryFatalState.ComputeRecoveryPathHash(RecoveryFilename)}",
             $"phase={marker.Phase.ToString().ToLowerInvariant()}",
             $"fileHash={marker.FileHash.ToUpperInvariant()}",
@@ -238,9 +239,11 @@ internal sealed class ShareRecoveryImportState
             lines[0] == "miningcore-share-recovery-import-v2";
         var bound = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v3";
         string ledger = null;
-        if(bound)
+        var scoped = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v4";
+        if(bound || scoped)
         {
-            if(!lines[9].StartsWith("ledger=", StringComparison.Ordinal) || !ValidLedger(ledger = lines[9][7..]))
+            if(!lines[9].StartsWith("ledger=", StringComparison.Ordinal) || !ValidLedger(ledger = lines[9][7..]) ||
+               bound != (ledger.Length==64))
                 throw new InvalidDataException("Malformed recovery ledger identity; preserve source and marker");
             current = true;
         }
@@ -372,8 +375,12 @@ internal sealed class ShareRecoveryImportState
         AnchorRetired,
     }
 
-    private static bool ValidLedger(string ledger) =>
-        ledger.Length == 64 && ledger.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+    private static bool ValidLedger(string ledger)
+    {
+        var digest=ledger.StartsWith("beam:",StringComparison.Ordinal) ? ledger[5..] :
+            ledger.StartsWith("shares:",StringComparison.Ordinal) ? ledger[7..] : ledger;
+        return digest.Length==64 && digest.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+    }
 
     internal sealed record ImportMarker(ImportPhase Phase, string FileHash,
         int RecordCount, string ArchiveFilename, long? TerminalSequence = null,

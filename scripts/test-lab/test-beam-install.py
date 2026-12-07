@@ -324,6 +324,18 @@ COMMIT;"""
         if any(line.startswith("decided-pending|") for line in report()) != (refusal is not None):
             raise RuntimeError("Incorrect hold after deferred proof transition: " + assignments.split("=")[0])
         psql(legacy, migration, failure=refusal)
+    # The matching receipt row is still present. An untagged confirmed sibling
+    # must also block; the tagged-only pre-backfill duplicate guard cannot see it.
+    for marker, refusal in (("42", "Beam allocation receipt no longer matches"),
+                            ("beam-accepted-v1:" + "D"*64, "Multiple confirmed Beam allocations"),
+                            (released, "Multiple confirmed Beam allocations")):
+        credit("INSERT INTO blocks(id,poolid,blockheight,status,transactionconfirmationdata,hash) "
+               f"VALUES(98,'decided-pending',42,'confirmed','{marker}',repeat('c',64))")
+        if "decided-pending|1" not in report():
+            raise RuntimeError("Matching receipt concealed a second confirmed block")
+        psql(legacy, migration, failure=refusal)
+        credit("DELETE FROM blocks WHERE id=98")
+    psql(legacy, migration)
     tagged = f"""INSERT INTO shares(poolid,beamproof,blockheight,created,miner,difficulty,networkdifficulty)
         VALUES('decided-pending','{pending[0]}',42,to_timestamp(0),'finder',2,4)"""
     credit(tagged)

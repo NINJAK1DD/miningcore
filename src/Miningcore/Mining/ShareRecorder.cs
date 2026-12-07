@@ -2049,7 +2049,10 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
             string importLedger = null;
             if(existingMarker != null)
             {
-                importLedger = await cf.Run(con => shareRepo.GetRecoveryLedgerAsync(con,false,CancellationToken.None));
+                if(existingMarker.Ledger == null)
+                    throw new InvalidDataException("Recovery marker does not identify its original ledger; preserve the journal and marker");
+                importLedger = await cf.Run(con => shareRepo.GetRecoveryLedgerAsync(con,
+                    existingMarker.Ledger.StartsWith("beam:",StringComparison.Ordinal),CancellationToken.None,existingMarker.Ledger.Length==64));
                 if(existingMarker.Ledger != importLedger)
                     throw new InvalidDataException("Recovery marker does not identify this ledger; preserve the journal and marker and verify the original destination");
             }
@@ -2088,7 +2091,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
             RecoveryJournalTail? configuredTail = null;
             var insertedNewContent = false;
 
-            // Hold one read-only handle across both passes. FileShare.Read permits diagnostics
+            // Hold one read-only handle across validation, reservation lookup and import. FileShare.Read permits diagnostics
             // and backups, but prevents the recovery source from being changed between validation
             // and import.
             await using(var stream = operationOwnership.OpenRecoveryEntry(filename,
@@ -2117,10 +2120,12 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                 var requiresBlockIdempotencyIndexes = false;
                 var requiresBitcoinDirectSoloSchema = false;
                 var recoveryFences = new HashSet<string>(StringComparer.Ordinal);
+                var matchedReservation = false;
                 validatedCount = await ProcessRecoveryRecordsAsync(reader, shares =>
                 {
                     validationHash.Append(shares);
-                    foreach(var s in shares.Where(s => IsBeamEnvelope(s) || s.BlockType == Blockchain.Beam.BeamConstants.UncertainBlockType))
+                    foreach(var s in shares.Where(s => IsBeamEnvelope(s) || s.BeamJournalOutcome.HasValue ||
+                        s.BlockType == Blockchain.Beam.BeamConstants.UncertainBlockType))
                         recoveryFences.Add(s.PoolId);
                     requiresBlockIdempotencyIndexes |= shares.Any(
                         BlockOnlyCandidatePersistenceRules.RequiresIdempotencyIndexes);
@@ -2135,7 +2140,26 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                 var reservedArchiveFilename = existingMarker?.ArchiveFilename ??
                     BuildRecoveryArchiveFilename(filename);
 
-                if(pendingImportAlreadyCommitted)
+                // Do not touch the database for a malformed new journal, or retain an
+                // unbounded digest list. Probe exact records on the same locked file.
+                if(recoveryFences.Count==0 || pendingImportAlreadyCommitted)
+                {
+                    using var probe=await cf.OpenConnectionAsync();
+                    if(await blockRepo.HasBeamJournalAsync(probe,null))
+                    {
+                        reader.DiscardBufferedData();
+                        stream.Seek(0,SeekOrigin.Begin);
+                        await ProcessRecoveryRecordsAsync(reader,async batch=>{
+                            if(!matchedReservation)
+                                matchedReservation=(await blockRepo.FindBeamReservationsAsync(probe,null,
+                                    batch.Select(s=>s.PoolId).Distinct().ToArray(),batch.Select(s=>s.ImportedRecordDigest).ToArray())).Count!=0;
+                        },false);
+                    }
+                }
+                var needsBeam = recoveryFences.Count!=0 || matchedReservation;
+                if(needsBeam && importLedger?.StartsWith("shares:",StringComparison.Ordinal)==true)
+                    throw new InvalidDataException("Beam obligations differ from the pending recovery scope; preserve the journal and reconcile the reservation");
+                if(pendingImportAlreadyCommitted && !matchedReservation)
                 {
                     // Begin proves the locked source matches the existing pending marker. Advance
                     // it without replay or current-schema checks; retirement independently proves
@@ -2180,7 +2204,9 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                         operationOwnership.EnsureJournalPathIsExclusive();
                     }
 
-                    var destination = await cf.Run(con => shareRepo.GetRecoveryLedgerAsync(con,recoveryFences.Count != 0,CancellationToken.None));
+                    var destination = await cf.Run(con => shareRepo.GetRecoveryLedgerAsync(con,
+                        needsBeam || importLedger?.StartsWith("beam:",StringComparison.Ordinal)==true,
+                        CancellationToken.None,importLedger?.Length==64));
                     if(existingMarker != null && destination != importLedger)
                         throw new InvalidDataException("Recovery destination changed; preserve source and marker");
                     importLedger = destination;
@@ -2207,6 +2233,9 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                         var registered = await shareRepo.TryRegisterRecoveryImportAsync(con,
                             tx, fileHash, Path.GetFileName(filename), validatedCount,
                             CancellationToken.None, marker.Ledger);
+
+                        if(registered && pendingImportAlreadyCommitted)
+                            throw new InvalidDataException("Previously committed recovery manifest disappeared; keep the journal and reconcile");
 
                         // Pool templates are optional for importing ordinary statistics.
                         // Match reservations by the exact input digest, not by runtime coin metadata.
@@ -2254,6 +2283,8 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                                 {
                                     var reservations = await blockRepo.FindBeamReservationsAsync(con,tx,
                                         shares.Select(s => s.PoolId).Distinct().ToArray(),shares.Select(s => s.ImportedRecordDigest).ToArray());
+                                    if(reservations.Count != 0 && marker.Ledger.StartsWith("shares:",StringComparison.Ordinal))
+                                        throw new InvalidDataException("Beam reservation appeared during ordinary recovery; roll back and retain the journal");
                                     if(reservations.Count != 0 && !manifestVerified)
                                     {
                                         manifestVerified = await shareRepo.HasMatchingRecoveryImportAsync(con,fileHash,

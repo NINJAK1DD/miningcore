@@ -14,7 +14,7 @@ public interface IShareRepository
         CancellationToken ct);
     Task<bool> HasMatchingPpsArithmeticTransitionAsync(IDbConnection con,
         string poolId, DateTime? activation, CancellationToken ct);
-    Task<string> GetRecoveryLedgerAsync(IDbConnection con, bool requireBeam, CancellationToken ct);
+    Task<string> GetRecoveryLedgerAsync(IDbConnection con, bool requireBeam, CancellationToken ct, bool legacy=false);
     Task<bool> HasMatchingRecoveryImportAsync(IDbConnection con,
         string fileHash, string filename, int recordCount,
         CancellationToken ct, string ledger);

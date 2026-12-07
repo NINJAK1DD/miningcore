@@ -31,10 +31,12 @@ LEFT JOIN miningcore_beam_control.decisions d ON d.ledger=l.ledger
 WHERE NOT miningcore_beam_control.valid_decision(d.resolutionaudit,d.resolution,to_jsonb(b),to_jsonb(c),
             CASE WHEN d.resolution IS NOT NULL THEN ARRAY(SELECT to_jsonb(s) FROM shares s
                 WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey LIMIT 2) END)
-UNION ALL SELECT w.poolid FROM beam_receipt_windows w WHERE w.allocatedmarker IS NOT NULL AND NOT EXISTS(
-    SELECT FROM blocks b WHERE b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed'
-        AND (CASE WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
-                ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END)=w.allocatedmarker)
+UNION ALL SELECT w.poolid FROM beam_receipt_windows w LEFT JOIN blocks b
+            ON b.poolid=w.poolid AND b.blockheight=w.height AND b.status='confirmed'
+        WHERE w.allocatedmarker IS NOT NULL GROUP BY w.poolid,w.height,w.allocatedmarker
+        HAVING count(b.id)<>1 OR NOT bool_and(w.allocatedmarker=CASE
+            WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
+            ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END)
 UNION ALL SELECT poolid FROM blocks WHERE status IN ('pending','quarantined') AND type IS DISTINCT FROM 'beam-submission-uncertain'
     AND (starts_with(transactionconfirmationdata,'beam-late-credit-v1:') OR starts_with(transactionconfirmationdata,'beam-ready-v1:')))
 SELECT poolid,count(*) AS blocking_claims FROM blocking GROUP BY poolid ORDER BY poolid;

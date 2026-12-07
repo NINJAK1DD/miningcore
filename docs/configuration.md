@@ -789,7 +789,14 @@ enable it for production pools.
 ## Share recovery storage
 
 Recovery pins each import to its original PostgreSQL destination before inserting any shares.
-Keep the same database endpoint and physical ledger when resuming an interrupted import.
+Resume on the same PostgreSQL server address, port and physical ledger. New markers tolerate a
+different client hostname that reaches that same address. Older bound markers retain their
+original endpoint and registry checks; they are never silently rebound.
+Ordinary BTC/LTC recovery does not require access to the Beam control schema. On a database
+with a Beam inbox, the importer still needs to read it to check for matching reservations.
+A Beam journal or an exact reservation also requires the registered Beam claims ledger.
+If the recorded scope no longer covers the live obligations, preserve the source and marker
+and reconcile the reservation before retrying; do not broaden database grants to bypass a hold.
 All Miningcore tables and helper functions used by recovery (including non-Beam pools) must
 resolve in the shares schema or `pg_catalog`; a custom secondary search-path schema is not used.
 A copied manifest is not proof of import. If the destination changed or an older unfinished
