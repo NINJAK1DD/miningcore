@@ -794,7 +794,12 @@ alias works only if it reaches the same server address: IPv4 and IPv6 loopback a
 For Unix sockets, configure one absolute socket directory and port. The connection opens
 against the resolved directory, and its pool key and v5 marker use that same endpoint.
 Redirecting a directory alias cannot relabel a connected backend. Switching physical
-directories or switching between TCP and a socket is refused.
+directories or switching between TCP and a socket is refused. Ordinary pooled traffic
+can still use a short socket alias. Recovery and dedicated connections require the full
+resolved socket filename to fit the operating system limit. If it is too long, configure
+PostgreSQL to listen in a shorter **real** directory; a shorter alias alone cannot fix it.
+For an outstanding recovery marker, preserve the original evidence and reconcile the
+destination before moving a socket or changing the recovery configuration.
 A v4 marker created over a Unix socket did not record its directory. Do not retry it against
 a guessed destination or rewrite the marker: preserve the source, archive and state directory
 and reconcile the manifest and shares on the independently verified original ledger.

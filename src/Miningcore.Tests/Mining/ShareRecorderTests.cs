@@ -8714,7 +8714,7 @@ public class ShareRecorderTests
             f.ShareRepository.HasMatchingRecoveryImportAsync(f.Connection,hash.GetHash(),"mixed.txt",3,default,ledger).Returns(true);
             f.BlockRepository.HasBeamJournalAsync(f.Connection,null).Returns(true);
             f.BlockRepository.HasBeamJournalAsync(f.Connection,f.Transaction).Returns(!inboxDisappeared);
-            f.BlockRepository.HasBeamReservationsForPoolsAsync(f.Connection,Arg.Any<string[]>()).Returns(true);
+            f.BlockRepository.HasBeamReservationsForPoolsAsync(f.Connection,Arg.Any<string[]>(),Arg.Any<IDbTransaction>()).Returns(true);
             f.BlockRepository.FindBeamReservationsAsync(f.Connection,Arg.Any<IDbTransaction>(),Arg.Any<string[]>(),Arg.Any<string[]>())
                 .Returns(new HashSet<string>{digest});
             f.BlockRepository.ReadBeamOutcomeAsync(f.Connection,f.Transaction,"beam",digest).Returns(accepted);
@@ -8767,6 +8767,7 @@ public class ShareRecorderTests
                 new ShareRecoveryImportState(file,cfg.ShareRecoveryStateDirectory).Begin(hash.GetHash(),lines.Length,file+".imported-test",ledger:FixtureLedger);
             }
             f.BlockRepository.HasBeamJournalAsync(f.Connection,Arg.Any<IDbTransaction>()).Returns(true);
+            f.BlockRepository.HasBeamReservationsForPoolsAsync(f.Connection,Arg.Any<string[]>(),f.Transaction).Returns(lateReservation);
             f.BlockRepository.FindBeamReservationsAsync(f.Connection,f.Transaction,Arg.Any<string[]>(),Arg.Any<string[]>())
                 .Returns(call=>lateReservation ? new HashSet<string>{call.ArgAt<string[]>(3)[0]} : new HashSet<string>());
             if(lateReservation)
@@ -8785,7 +8786,9 @@ public class ShareRecorderTests
             await f.BlockRepository.Received(1).HasBeamReservationsForPoolsAsync(f.Connection,
                 Arg.Is<string[]>(p=>p.Length==1 && p[0]=="ltc-solo"));
             await f.BlockRepository.DidNotReceive().FindBeamReservationsAsync(f.Connection,null,Arg.Any<string[]>(),Arg.Any<string[]>());
-            await f.BlockRepository.Received(lateReservation ? 1 : 11).FindBeamReservationsAsync(f.Connection,f.Transaction,Arg.Any<string[]>(),Arg.Any<string[]>());
+            await f.BlockRepository.Received(committed ? 1 : 0).HasBeamReservationsForPoolsAsync(f.Connection,
+                Arg.Is<string[]>(p=>p.Length==1 && p[0]=="ltc-solo"),f.Transaction);
+            await f.BlockRepository.Received(lateReservation ? 1 : committed ? 0 : 11).FindBeamReservationsAsync(f.Connection,f.Transaction,Arg.Any<string[]>(),Arg.Any<string[]>());
         }
         finally { dir.Delete(true); }
     }

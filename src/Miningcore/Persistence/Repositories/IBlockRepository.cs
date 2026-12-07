@@ -24,7 +24,7 @@ public interface IBlockRepository
     Task FenceBeamShareBatchAsync(IDbConnection con, IDbTransaction tx, Block earliest);
     Task<bool> HasBeamJournalAsync(IDbConnection con, IDbTransaction tx);
     Task LockRecoveryIntakeAsync(IDbConnection con, IDbTransaction tx, string[] poolIds, bool requireBeam);
-    Task<bool> HasBeamReservationsForPoolsAsync(IDbConnection con, string[] poolIds);
+    Task<bool> HasBeamReservationsForPoolsAsync(IDbConnection con, string[] poolIds, IDbTransaction tx = null);
     Task<HashSet<string>> FindBeamReservationsAsync(IDbConnection con, IDbTransaction tx, string[] poolIds, string[] digests);
     Task<bool> HasAmbiguousLegacyBeamWeightAsync(IDbConnection con, string poolId);
     Task FenceBeamJournalAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt, string record, Block claim);

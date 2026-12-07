@@ -246,6 +246,71 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         }
     }
 
+    private static async Task CheckMixedJournalLockOrderAsync(Database db)
+    {
+        // Pick the inversion from this server's actual hash function. In journal order
+        // ids[0] comes first; in advisory-key order ids[1] must be acquired first.
+        var ids=await db.Admin.QuerySingleAsync<string[]>(@"WITH p AS (
+            SELECT 'mixed-lock-'||i AS id FROM generate_series(1,32) i)
+            SELECT ARRAY[a.id,b.id] FROM p a,p b WHERE a.id COLLATE ""C"" < b.id
+            AND hashtext(a.id)>hashtext(b.id) ORDER BY a.id,b.id LIMIT 1");
+        var dir=Directory.CreateTempSubdirectory("mixed-intake-");
+        try
+        {
+            var mapper=AutoMapperFactory.CreateMapper();
+            var repo=new BlockRepository(mapper);
+            ShareRecorder Recorder(string file) => new(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),
+                new ShareRepository(mapper),repo,new ClusterConfig {
+                    Pools=ids.Select(id=>new PoolConfig {Id=id,Template=new BeamCoinTemplate()}).ToArray(),
+                    ShareRecoveryFile=Path.Combine(dir.FullName,file),ShareRecoveryStateDirectory=Path.Combine(dir.FullName,"state-"+file)
+                },new MessageBus());
+            Miningcore.Blockchain.Share[] Batch(string miner) => ids.Select(id=>new Miningcore.Blockchain.Share {
+                PoolId=id,Miner=miner,BlockHeight=1,Difficulty=1,NetworkDifficulty=1,IpAddress="",Created=DateTime.UtcNow
+            }).ToArray();
+            using var recovery=Recorder("seed");
+            using var writer=Recorder("new");
+            await recovery.WriteRecoveryJournalAsync(Batch("seed"));
+            using var guard=await db.Factory.OpenConnectionAsync();
+            using var tx=guard.BeginTransaction();
+            await repo.LockRecoveryIntakeAsync(guard,tx,[ids[1]],true);
+            async Task WaitQueued(int count)
+            {
+                var timer=Stopwatch.StartNew();
+                while(await db.Admin.ExecuteScalarAsync<int>(@"SELECT count(*) FROM pg_locks WHERE locktype='advisory'
+                    AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                    AND classid=1111834958 AND objsubid=2 AND objid::bigint=(hashtext(@id)::bigint & 4294967295) AND NOT granted",
+                    new {id=ids[1]}) < count)
+                {
+                    if(timer.Elapsed>TimeSpan.FromSeconds(10)) throw new TimeoutException("Missing queued journal/recovery intake");
+                    await Task.Delay(20);
+                }
+            }
+            var writing=writer.WriteRecoveryJournalAsync(Batch("new"));
+            Task<string> importing=null;
+            try
+            {
+                await WaitQueued(1);
+                // Under the old order the writer was already holding this second key.
+                Assert.True(await guard.ExecuteScalarAsync<bool>("SELECT pg_try_advisory_xact_lock(1111834958,hashtext(@id))",
+                    new {id=ids[0]},tx));
+                importing=recovery.RecoverSharesAsync(Path.Combine(dir.FullName,"seed"));
+                await WaitQueued(2);
+            }
+            finally
+            {
+                tx.Rollback();
+                await writing.WaitAsync(TimeSpan.FromSeconds(30));
+                if(importing!=null) await importing.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+            Assert.True(File.Exists(await importing));
+            Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM share_recovery_imports WHERE filename='seed' AND recordcount=2"));
+            Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(DISTINCT poolid) FROM shares WHERE poolid=ANY(@ids) AND miner='seed'",new {ids}));
+            Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_journal_receipts WHERE poolid=ANY(@ids)",new {ids}));
+            Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(DISTINCT poolid) FROM beam_journal_receipts WHERE poolid=ANY(@ids) AND record::jsonb->>'Miner'='new'",new {ids}));
+        }
+        finally { dir.Delete(true); }
+    }
+
     private static async Task CheckRecoveryIntakeFenceAsync(Database db)
     {
         var repo=new BlockRepository(AutoMapperFactory.CreateMapper());
@@ -289,6 +354,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
     {
         await using var db=await Database.Create();
         await CheckRecoveryIntakeFenceAsync(db);
+        await CheckMixedJournalLockOrderAsync(db);
         await db.Admin.ExecuteAsync($"REVOKE USAGE ON SCHEMA miningcore_beam_control FROM {db.AppRole}");
         var mapper=AutoMapperFactory.CreateMapper();
         var shares=new ShareRepository(mapper);

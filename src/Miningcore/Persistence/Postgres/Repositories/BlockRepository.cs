@@ -66,8 +66,8 @@ public class BlockRepository : IBlockRepository
         return visible switch { 0=>false, 1=>true, _=>throw new InvalidDataException("Cannot verify recovery inbox visibility; preserve the journal") };
     }
 
-    public Task<bool> HasBeamReservationsForPoolsAsync(IDbConnection con, string[] poolIds) =>
-        con.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM beam_journal_receipts WHERE poolid=ANY(@poolIds))", new {poolIds});
+    public Task<bool> HasBeamReservationsForPoolsAsync(IDbConnection con, string[] poolIds, IDbTransaction tx = null) =>
+        con.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM beam_journal_receipts WHERE poolid=ANY(@poolIds))", new {poolIds}, tx);
 
     public async Task<HashSet<string>> FindBeamReservationsAsync(IDbConnection con, IDbTransaction tx, string[] poolIds, string[] digests) =>
         (await con.QueryAsync<string>("SELECT receipt FROM beam_journal_receipts WHERE poolid=ANY(@poolIds) AND receipt=ANY(@digests)",

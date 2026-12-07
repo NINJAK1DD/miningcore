@@ -9,12 +9,16 @@ namespace Miningcore.Persistence.Postgres;
 
 public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFactory
 {
-    public PgConnectionFactory(string connectionString)
+    public PgConnectionFactory(string connectionString) : this(connectionString, false) { }
+
+    internal PgConnectionFactory(string connectionString, bool pinRecoverySocket)
     {
+        this.pinRecoverySocket = pinRecoverySocket;
         this.connectionString = connectionString;
         configuredHost = new Lazy<string>(() => new NpgsqlConnectionStringBuilder(connectionString).Host);
     }
 
+    private readonly bool pinRecoverySocket;
     private readonly string connectionString;
     private readonly Lazy<string> configuredHost;
 
@@ -43,6 +47,10 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
 
     private NpgsqlConnection CreateConnection(bool dedicated)
     {
+        // Ordinary pooled traffic can use a short alias even when its resolved
+        // directory is too long for sockaddr_un. Ledger recovery must never fall back.
+        if(!pinRecoverySocket && !dedicated)
+            return new NpgsqlConnection(connectionString);
         var host = configuredHost.Value;
         // A multi-host connector still works normally, but cannot supply a pinned
         // directory for socket recovery. Use an explicit single host for that case.
@@ -73,6 +81,9 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
                 }
             }
         }
+        // Ask the platform about the full socket filename (including encoded byte length).
+        try { _ = new UnixDomainSocketEndPoint(Path.Combine(directory.FullName, $".s.PGSQL.{settings.Port}")); }
+        catch(ArgumentOutOfRangeException) { throw new PinnedSocketPathTooLongException(); }
         settings.Host = directory.FullName;
         var result = new NpgsqlConnection(settings.ConnectionString);
         Sockets.Add(result, new SocketEndpoint(settings.Host, historical.DataSource, followedLink));
@@ -127,6 +138,8 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
     }
 }
 
+internal sealed class PinnedSocketPathTooLongException : Exception { }
+
 internal enum PostgresConnectFailure
 {
     Other,
@@ -136,6 +149,7 @@ internal enum PostgresConnectFailure
     Authentication,
     TlsHandshake,
     LocalFileAccess,
+    PinnedSocketPathTooLong,
     SecurityMaterial,
     DatabaseNotFound,
     ConnectionLimit,
@@ -146,7 +160,9 @@ internal sealed class PostgresConnectionException(PostgresConnectFailure categor
     $"PostgreSQL connection failed ({category}). " +
     (category == PostgresConnectFailure.Other
         ? "If the SSL mode requires TLS, check that the server supports TLS; other connection or authentication failures can also cause this result. "
-        : string.Empty) +
+        : category == PostgresConnectFailure.PinnedSocketPathTooLong
+            ? "The resolved PostgreSQL Unix socket path is too long. Use a shorter real socket directory; shortening only the alias does not help. "
+            : string.Empty) +
     "Check the PostgreSQL connection troubleshooting guide; connection details omitted.")
 {
     public PostgresConnectFailure Category { get; } = category;
@@ -176,6 +192,7 @@ internal sealed class PostgresConnectionException(PostgresConnectFailure categor
                 SocketException => PostgresConnectFailure.Network,
                 // An IOException alone can originate from a passfile, TLS material or a
                 // transport stream. Only a structured inner cause establishes provenance.
+                PinnedSocketPathTooLongException => PostgresConnectFailure.PinnedSocketPathTooLong,
                 ArgumentException => PostgresConnectFailure.Configuration,
                 _ => PostgresConnectFailure.Other,
             };
@@ -197,6 +214,7 @@ internal sealed class PostgresConnectionException(PostgresConnectFailure categor
 
     private static int Priority(PostgresConnectFailure category) => category switch
     {
+        PostgresConnectFailure.PinnedSocketPathTooLong => 8,
         PostgresConnectFailure.LocalFileAccess => 7,
         PostgresConnectFailure.TlsHandshake => 6,
         PostgresConnectFailure.Authentication or PostgresConnectFailure.DatabaseNotFound or

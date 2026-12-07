@@ -9,7 +9,29 @@ internal static class SocketLedgerProbe
     {
         static string Settings(string host) => new NpgsqlConnectionStringBuilder {
             Host=host, Database="postgres", Username="miningcore", Port=5432 }.ConnectionString;
-        var factory=new PgConnectionFactory(Settings(alias));
+        // A short socket pathname is usable even if its physical directory name
+        // exceeds the kernel's byte (not character) limit. Ordinary traffic must
+        // still connect; a pinned operation must explain the failure without paths.
+        var parent=Path.GetDirectoryName(alias)!;
+        var longDir=Directory.CreateDirectory(Path.Combine(parent,new string('é',52))).FullName;
+        var shortAlias=Path.Combine(parent,"short");
+        Directory.CreateSymbolicLink(shortAlias,longDir);
+        File.CreateSymbolicLink(Path.Combine(longDir,".s.PGSQL.5432"),Path.Combine(original,".s.PGSQL.5432"));
+        var ordinary=new PgConnectionFactory(Settings(shortAlias));
+        using(var con=await ordinary.OpenConnectionAsync())
+            if(await con.ExecuteScalarAsync<int>("SELECT 1")!=1) return 6;
+        foreach(var dedicated in new[]{false,true})
+        {
+            try
+            {
+                using var con=dedicated ? await ordinary.OpenDedicatedConnectionAsync(default)
+                    : await new PgConnectionFactory(Settings(shortAlias),pinRecoverySocket:true).OpenConnectionAsync();
+                return 7;
+            }
+            catch(PostgresConnectionException ex) when(ex.Category==PostgresConnectFailure.PinnedSocketPathTooLong &&
+                ex.Message.Contains("shorter real socket directory") && !ex.Message.Contains(parent) && ex.InnerException==null) { }
+        }
+        var factory=new PgConnectionFactory(Settings(alias), pinRecoverySocket:true);
         var repository=new ShareRepository(null);
         using(var attached=await factory.OpenConnectionAsync())
         {

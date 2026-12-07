@@ -941,6 +941,13 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
             {
                 await cf.RunTx(async (con,tx) =>
                 {
+                    // Reserve the entire key set before the first receipt, in the same
+                    // PostgreSQL advisory-key order used by concurrent recovery.
+                    if(financial[0].PoolId != financial[^1].PoolId) // already ordered by pool ID
+                    {
+                        var poolIds = financial.Select(s=>s.PoolId).Distinct(StringComparer.Ordinal).ToArray();
+                        await blockRepo.LockRecoveryIntakeAsync(con,tx,poolIds,true);
+                    }
                     foreach(var s in financial)
                     {
                         var record = JsonConvert.SerializeObject(s,jsonSerializerSettings);
@@ -2253,7 +2260,10 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                         if(registered)
                             foreach(var id in recoveryFences.Order(StringComparer.Ordinal))
                                 await blockRepo.BeginBeamRecoveryAsync(con,tx,id);
-                        if(!registered && !hasInbox)
+                        // Only a proven manifest may skip the exact scan. This negative
+                        // snapshot is taken after visibility checks, with intake locked through commit.
+                        if(!registered && (!hasInbox || (pendingImportAlreadyCommitted &&
+                            !await blockRepo.HasBeamReservationsForPoolsAsync(con,journalPools.ToArray(),tx))))
                             return (Blocks: new List<(string PoolId, Block Block)>(),
                                 Accounting: new List<ShareAccountingTelemetryEvent>(),
                                 Inserted: false);
