@@ -69,6 +69,21 @@ internal sealed record CustodialBlockIdentity(long Id, string PoolId, ulong Heig
     string Hash, string Coinbase, string Type, string Miner, DateTime Created,
     string Source, double NetworkDifficulty, string SettlementMode)
 {
+    // Report field names, never miner identities or proof contents.
+    public string FirstChangedField(CustodialBlockIdentity other) =>
+        Id != other.Id ? nameof(Id) :
+        PoolId != other.PoolId ? nameof(PoolId) :
+        Height != other.Height ? nameof(Height) :
+        Hash != other.Hash ? nameof(Hash) :
+        Coinbase != other.Coinbase ? nameof(Coinbase) :
+        Type != other.Type ? nameof(Type) :
+        Miner != other.Miner ? nameof(Miner) :
+        Created != other.Created ? nameof(Created) :
+        Source != other.Source ? nameof(Source) :
+        NetworkDifficulty != other.NetworkDifficulty ? nameof(NetworkDifficulty) :
+        SettlementMode != other.SettlementMode ? nameof(SettlementMode) :
+        "identity";
+
     public static CustodialBlockIdentity Capture(Block block) => new(block.Id,
         block.PoolId, block.BlockHeight, block.Hash, block.TransactionConfirmationData,
         block.Type, block.Miner, block.Created, block.Source, block.NetworkDifficulty,

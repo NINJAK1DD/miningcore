@@ -861,7 +861,7 @@ public class BitcoinJobManagerBaseTests
         recorder.GetDirectBlockSubmissionsForReplayAsync(
                 malformed.PoolId, 0, 32, Arg.Any<CancellationToken>())
             .Returns(new[] { malformed, valid });
-        recorder.QuarantineDirectBlockSubmissionAsync(malformed.Id,
+        recorder.QuarantineDirectBlockSubmissionAsync(malformed.PoolId, malformed.Id,
                 Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
@@ -890,7 +890,7 @@ public class BitcoinJobManagerBaseTests
             malformed.DirectSubmissionState);
         Assert.Equal(1, manager.SubmissionCount);
         await recorder.Received(1).QuarantineDirectBlockSubmissionAsync(
-            malformed.Id, Arg.Any<CancellationToken>());
+            malformed.PoolId, malformed.Id, Arg.Any<CancellationToken>());
         await recorder.Received(1).RecordDirectBlockSubmissionAttemptAsync(
             Arg.Is<Share>(share => share.BlockHash == valid.Hash),
             BitcoinDirectSubmissionOutcome.ObservedActive,

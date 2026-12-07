@@ -272,6 +272,13 @@ public class BlockRepository : IBlockRepository
     public Task<bool> HasBeamOutcomeConflictAsync(IDbConnection con, IDbTransaction tx,string poolId) =>
         con.ExecuteScalarAsync<bool>(BeamConflictSql,new {poolId},tx);
 
+    public async Task RecordUnknownBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt)
+    {
+        await LockIntakeAsync(con, tx, claim.PoolId);
+        await SetBeamOutcomePendingAsync(con, tx, claim.PoolId, receipt, false);
+        await ReleaseMaterializedBeamReservationAsync(con, tx, claim, receipt);
+    }
+
     // If the inbox is still the sole recovery owner, retain it and its node result.
     public Task ReleaseMaterializedBeamReservationAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt) =>
         con.ExecuteAsync($@"DELETE FROM beam_journal_receipts WHERE poolid=@PoolId AND receipt=@receipt
@@ -954,18 +961,19 @@ public class BlockRepository : IBlockRepository
         return entity == null ? null : mapper.Map<Block>(entity);
     }
 
-    public async Task<Block> GetBlockBeforeAsync(IDbConnection con, string poolId, BlockStatus[] status, DateTime before)
+    public async Task<Block> GetBlockBeforeAsync(IDbConnection con, string poolId, BlockStatus[] status, DateTime before,
+        IDbTransaction tx = null, CancellationToken ct = default)
     {
         var query = $@"SELECT created FROM blocks WHERE poolid = @poolid AND status = ANY(@status) AND created < @before
             AND {PublicBlockTypesFilter}
             ORDER BY created DESC FETCH NEXT 1 ROWS ONLY";
 
-        return (await con.QueryAsync<Entities.Block>(query, new
+        return (await con.QueryAsync<Entities.Block>(new CommandDefinition(query, new
         {
             poolId,
             status = status.Select(x => x.ToString().ToLower()).ToArray(),
             before
-        }))
+        }, tx, cancellationToken: ct)))
             .Select(mapper.Map<Block>)
             .FirstOrDefault();
     }

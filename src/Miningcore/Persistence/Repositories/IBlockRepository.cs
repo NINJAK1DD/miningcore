@@ -32,6 +32,7 @@ public interface IBlockRepository
     Task SetBeamOutcomePendingAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt, bool pending);
     Task MarkBeamCreditMaterializedAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt);
     Task<bool> HasBeamOutcomeConflictAsync(IDbConnection con, IDbTransaction tx, string poolId);
+    Task RecordUnknownBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt);
     Task ReleaseMaterializedBeamReservationAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt);
     Task<bool> RecordBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt, bool accepted);
     Task<bool?> ReadBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt);
@@ -63,7 +64,7 @@ public interface IBlockRepository
         BitcoinDirectSubmissionOutcome outcome, DateTime attemptedAt,
         int minimumDefinitiveMisses, DateTime rejectBefore,
         CancellationToken ct = default);
-    Task<Block> GetBlockBeforeAsync(IDbConnection con, string poolId, BlockStatus[] status, DateTime before);
+    Task<Block> GetBlockBeforeAsync(IDbConnection con, string poolId, BlockStatus[] status, DateTime before, IDbTransaction tx = null, CancellationToken ct = default);
     Task<uint> GetBlockBeforeCountAsync(IDbConnection con, string poolId, BlockStatus[] status, DateTime before);
     Task<uint> GetPoolBlockCountAsync(IDbConnection con, string poolId, CancellationToken ct);
     Task<uint> GetTotalConfirmedBlocksAsync(IDbConnection con, string poolId, CancellationToken ct);

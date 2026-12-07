@@ -398,7 +398,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             foreach(var block in updatedBlocks.OrderBy(x => x.Created))
             {
                 if(!observed.TryGetValue(block.Id, out var identity))
+                {
+                    logger.Info(() => $"Skipping classification for pool {poolConfig.Id}, block ID {block.Id}: not in the observed batch");
                     continue;
+                }
                 block.CustodialClassificationIdentity = identity;
                 if(ShouldDeferMergedParentShareSettlement(block, DateTime.UtcNow))
                 {
@@ -415,11 +418,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                         if(block.Status == BlockStatus.Quarantined)
                             return await blockRepo.UpdateBlockAsync(con, tx, block);
 
-                        if(!block.Effort.HasValue)  // fill block effort if empty
-                            await CalculateBlockEffortAsync(pool, poolConfig, block, handler, ct, con, tx);
-
-                        if(!block.MinerEffort.HasValue)  // fill block miner effort if empty
-                            await CalculateMinerEffortAsync(pool, poolConfig, block, handler, ct, con, tx);
+                        await CalculateMissingEffortAsync(poolConfig, block, handler, con, tx, ct);
 
                         switch(block.Status)
                         {
@@ -598,7 +597,12 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
 
             if(block.CustodialClassificationIdentity is {} input &&
                 (input.PoolId != poolConfig.Id || input != CustodialBlockIdentity.Capture(persisted)))
+            {
+                var field = input.PoolId != poolConfig.Id ? nameof(input.PoolId) :
+                    input.FirstChangedField(CustodialBlockIdentity.Capture(persisted));
+                logger.Info(() => $"Skipping stale classification for pool {poolConfig.Id}, block ID {block.Id}: {field} changed");
                 return false;
+            }
 
             if(poolConfig.Template is BeamCoinTemplate)
             {
@@ -1161,59 +1165,26 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         return Task.CompletedTask;
     }
 
-    private async Task CalculateBlockEffortAsync(IMiningPool pool, PoolConfig poolConfig, Block block, IPayoutHandler handler, CancellationToken ct, IDbConnection writer, IDbTransaction tx)
+    private async Task CalculateMissingEffortAsync(PoolConfig config, Block block, IPayoutHandler handler,
+        IDbConnection writer, IDbTransaction tx, CancellationToken ct)
     {
-        // get share date-range
-        var from = DateTime.MinValue;
-        var to = block.Created;
+        if(block.Effort.HasValue && block.MinerEffort.HasValue)
+            return;
 
-        // get last block for pool
-        var lastBlock = await cf.Run(con => blockRepo.GetBlockBeforeAsync(con, poolConfig.Id, new[]
+        var previous = await blockRepo.GetBlockBeforeAsync(writer, config.Id,
+            [BlockStatus.Confirmed, BlockStatus.Orphaned, BlockStatus.Pending, BlockStatus.Quarantined],
+            block.Created, tx, ct);
+        var from = previous?.Created ?? DateTime.MinValue;
+        if(!block.Effort.HasValue)
         {
-            BlockStatus.Confirmed,
-            BlockStatus.Orphaned,
-            BlockStatus.Pending,
-            BlockStatus.Quarantined,
-        }, block.Created));
-
-        if(lastBlock != null)
-            from = lastBlock.Created;
-
-        block.Effort = block.BeamWinningProof != null
-            ? await shareRepo.GetEffectiveAccumulatedShareDifficultyBetweenAsync(writer, pool.Config.Id, from, to, ct, tx)
-            : await cf.Run(con =>
-            shareRepo.GetEffectiveAccumulatedShareDifficultyBetweenAsync(con, pool.Config.Id, from, to, ct));
-
-        if(block.Effort.HasValue)
-            block.Effort = handler.AdjustBlockEffort(block.Effort.Value);
-    }
-
-    private async Task CalculateMinerEffortAsync(IMiningPool pool, PoolConfig poolConfig, Block block, IPayoutHandler handler, CancellationToken ct, IDbConnection writer, IDbTransaction tx)
-    {
-        // get share date-range
-        var from = DateTime.MinValue;
-        var to = block.Created;
-
-	var miner = block.Miner;
-
-        // get last block for pool even for "MinerEffort". We use the same method as pool effort because adding miner address in the equation will just create an overlap in the final calculation
-        var lastBlock = await cf.Run(con => blockRepo.GetBlockBeforeAsync(con, poolConfig.Id, new[]
+            var sum = await shareRepo.GetEffectiveAccumulatedShareDifficultyBetweenAsync(writer, config.Id, from, block.Created, ct, tx);
+            if(sum.HasValue) block.Effort = handler.AdjustBlockEffort(sum.Value);
+        }
+        if(!block.MinerEffort.HasValue)
         {
-            BlockStatus.Confirmed,
-            BlockStatus.Orphaned,
-            BlockStatus.Pending,
-            BlockStatus.Quarantined,
-        }, block.Created));
-
-        if(lastBlock != null)
-            from = lastBlock.Created;
-
-        block.MinerEffort = block.BeamWinningProof != null
-            ? await shareRepo.GetMinerShareDifficultyBetweenAsync(writer, pool.Config.Id, miner, from, to, ct, tx)
-            : await cf.Run(con => shareRepo.GetMinerShareDifficultyBetweenAsync(con, pool.Config.Id, miner, from, to, ct));
-
-        if(block.MinerEffort.HasValue)
-            block.MinerEffort = handler.AdjustBlockEffort(block.MinerEffort.Value);
+            var sum = await shareRepo.GetMinerShareDifficultyBetweenAsync(writer, config.Id, block.Miner, from, block.Created, ct, tx);
+            if(sum.HasValue) block.MinerEffort = handler.AdjustBlockEffort(sum.Value);
+        }
     }
 
     protected override async Task ExecuteCoreAsync(CancellationToken ct)

@@ -71,14 +71,20 @@ ledger. A reachable database copy cannot reopen Beam intake. Miner threshold
 changes must likewise reach that ledger, and normal shutdown flushes queued
 shares there before releasing payout ownership.
 Direct-SOLO submission attempts, replay and quarantine use that same ledger.
+Startup revalidates the locked row before quarantine so a repaired candidate can still be replayed.
 Block classification checks the original finder and proof again before settlement;
-retention refuses to prune if its evidence tables or cursor resolve elsewhere.
+pool and miner effort use the writer's ledger and the same previous-block cutoff.
+Unlock and progress notifications follow commit. Retention refuses to prune if its evidence tables or cursor resolve elsewhere.
 A rolled-back namespace change is retried once on share intake. If the destination
 still cannot be verified, preserve the journal and correct the ledger before import.
 Invalid PPS liabilities are kept separately from the replayable shares; preserve
-the quarantine for reconciliation rather than importing it with `-rs`.
+the quarantine for reconciliation rather than importing it with `-rs`. This includes negative
+accounting heights and legacy PPS divisors that round to zero at decimal precision.
 A definitive Beam node reply is journaled if its reserved ledger cannot be
-verified; do not resubmit the proof while the receipt is awaiting import.
+verified; do not resubmit the proof while the receipt is awaiting import. An unknown
+reply cannot clear the settlement hold using a block from another ledger. Ordinary
+Beam work refused before commit can be retried after a proven rollback; an unknown
+commit outcome is not permission to retry.
 Background probes do not require a miner to reconnect. Probes start ten seconds apart; repeated pauses within ten minutes double the
 interval, up to two minutes. Configure a backup pool on miners before maintenance.
 

@@ -155,7 +155,6 @@ public class WarthogPayoutHandler : PayoutHandlerBase,
             return blocks;
         }
 
-        var coin = poolConfig.Template.As<WarthogCoinTemplate>();
         var pageSize = 100;
         var pageCount = (int) Math.Ceiling(blocks.Length / (double) pageSize);
         var result = new List<Block>();
@@ -196,7 +195,7 @@ public class WarthogPayoutHandler : PayoutHandlerBase,
 
                     RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Info, "WarthogPayoutHandler.ClassifyBlocksAsync");
 
-                    messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                    block.NotifyBlockUnlockedOnUpdate = true;
                 }
                 else
                 {
@@ -206,7 +205,7 @@ public class WarthogPayoutHandler : PayoutHandlerBase,
 
                     result.Add(block);
 
-                    messageBus.NotifyBlockConfirmationProgress(poolConfig.Id, block, coin);
+                    block.NotifyBlockConfirmationProgressOnUpdate = true;
 
                     // matured and spendable?
                     if(block.ConfirmationProgress >= 1)
@@ -241,7 +240,7 @@ public class WarthogPayoutHandler : PayoutHandlerBase,
                             block.Reward = 0;
                         }
                         
-                        messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                        block.NotifyBlockUnlockedOnUpdate = true;
                     }
                 }
             }

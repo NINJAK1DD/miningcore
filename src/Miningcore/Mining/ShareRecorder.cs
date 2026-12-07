@@ -511,7 +511,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial
             ? financial.PinWalletLedgerAsync(con, tx, ct, WalletLedger.Scope.Intake) : Task.CompletedTask;
 
-    public Task<Block> QuarantineDirectBlockSubmissionAsync(long blockId,
+    public Task<Block> QuarantineDirectBlockSubmissionAsync(string poolId, long blockId,
         CancellationToken ct) => cf.RunTx(async (con, tx) =>
     {
         ct.ThrowIfCancellationRequested();
@@ -519,11 +519,22 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         var block = await blockRepo.GetBlockByIdForUpdateAsync(con, tx,
             blockId);
 
-        if(block == null ||
+        if(block == null || block.PoolId != poolId ||
            !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block) ||
            !BitcoinDirectSubmission.RequiresReplay(
                block.DirectSubmissionState))
             return block;
+
+        // Replay validated an earlier snapshot. A repair can commit before this lock.
+        try
+        {
+            BitcoinDirectSubmission.ValidatePersistedBlock(block);
+            return block;
+        }
+        catch(InvalidDataException)
+        {
+            // Only quarantine evidence still malformed while holding the row lock.
+        }
 
         block.Status = BlockStatus.Quarantined;
         block.DirectSubmissionState = BitcoinDirectSubmission.Quarantined;
@@ -1065,10 +1076,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 {
                     if(!accepted.HasValue)
                     {
-                        await cf.RunTx(async(c,t) => {
-                            await blockRepo.SetBeamOutcomePendingAsync(c,t,claim.PoolId,digest,false);
-                            await blockRepo.ReleaseMaterializedBeamReservationAsync(c,t,claim,digest);
-                        },classifyCommitOutcome:true);
+                        await cf.RunTx((c,t) => blockRepo.RecordUnknownBeamOutcomeAsync(c,t,claim,digest),
+                            classifyCommitOutcome:true);
                         return;
                     }
                     changed = await cf.RunTx((c,t) => blockRepo.RecordBeamOutcomeAsync(c,t,claim,digest,accepted.Value),classifyCommitOutcome:true);
@@ -1194,7 +1203,9 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     {
         try { await commit(); }
         catch(Exception ex) when(ex is not (TransactionCommitOutcomeUncertainException or TransactionCommittedCleanupException)
-            && IsRetryablePersistenceException(ex))
+            && !ex.Data.Contains(ConnectionFactoryExtensions.RollbackExceptionDataKey)
+            && !ex.Data.Contains(ConnectionFactoryExtensions.CleanupExceptionDataKey)
+            && (IsRetryablePersistenceException(ex) || ex is LedgerVerificationException))
         {
             throw new Blockchain.Beam.BeamAdmissionRefusedException();
         }

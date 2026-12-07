@@ -18,7 +18,7 @@ public interface IBlockCandidateRecorder
         BitcoinDirectSubmissionOutcome outcome, DateTime attemptedAt);
     Task<Block[]> GetDirectBlockSubmissionsForReplayAsync(string poolId,
         long afterId, int pageSize, CancellationToken ct);
-    Task<Block> QuarantineDirectBlockSubmissionAsync(long blockId,
+    Task<Block> QuarantineDirectBlockSubmissionAsync(string poolId, long blockId,
         CancellationToken ct);
     void BeginShutdown();
 }

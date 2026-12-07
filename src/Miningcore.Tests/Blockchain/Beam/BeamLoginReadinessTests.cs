@@ -573,7 +573,7 @@ public class BeamLoginReadinessTests
             await unknown.WaitAsync(deadline.Token);
             // Reservation committed first; after the socket closed without a
             // reply a second transaction recorded the unknown-outcome release.
-            await blocks.Received(1).SetBeamOutcomePendingAsync(con,tx,Arg.Any<string>(),Arg.Any<string>(),false);
+            await blocks.Received(1).RecordUnknownBeamOutcomeAsync(con,tx,Arg.Any<Miningcore.Persistence.Model.Block>(),Arg.Any<string>());
             tx.Received(2).Commit();
             tx.Received(1).Rollback();
             capacity.SetResult();
@@ -634,6 +634,54 @@ public class BeamLoginReadinessTests
         Assert.Equal(0, saturated.Worker.Stats.ValidShares);
         Assert.Equal(0, saturated.Worker.Stats.InvalidShares);
         Assert.Equal(1, other.Worker.Stats.ValidShares);
+
+        // A proven pre-commit ledger refusal must release the real job's
+        // proof reservation. Retrying the identical request is not a duplicate.
+        using var retry = new Fixture(suffix: samples[1].Value<string>("nonce")[..8]);
+        retry.Seed("ledger-retry", 777777, BeamUtils.PackedDifficulty(1e9));
+        retry.Pool.Validated.SetResult(true);
+        await retry.Login();
+        retry.Read<BeamLoginResponse>();
+        var issued = retry.Read<BeamJobResponse>();
+        typeof(StratumConnection).GetProperty(nameof(StratumConnection.RemoteEndpoint))
+            .SetValue(retry.Connection, new IPEndPoint(IPAddress.Loopback, 12345));
+        using var stream = new System.Reactive.Subjects.Subject<Share>();
+        retry.Bus.Listen<Share>().Returns(stream);
+        retry.Bus.When(b => b.SendMessage(Arg.Any<Share>())).Do(c => stream.OnNext(c.Arg<Share>()));
+        var factory = Substitute.For<IConnectionFactory>();
+        var con = Substitute.For<System.Data.IDbConnection>();
+        var tx = Substitute.For<System.Data.IDbTransaction>();
+        factory.OpenConnectionAsync().Returns(Task.FromResult(con));
+        con.BeginTransaction(Arg.Any<System.Data.IsolationLevel>()).Returns(tx);
+        var blocks = Substitute.For<IBlockRepository>();
+        var shares = Substitute.For<IShareRepository>();
+        var refuse = true;
+        blocks.FenceBeamShareBatchAsync(con,tx,Arg.Any<Miningcore.Persistence.Model.Block>()).Returns(_ =>
+            refuse ? Task.FromException(new Miningcore.Persistence.Postgres.Repositories.LedgerVerificationException("ledger changed")) : Task.CompletedTask);
+        var dir = Directory.CreateTempSubdirectory("beam-admission-retry-");
+        using var recorder = new ShareRecorder(factory, AutoMapperFactory.CreateMapper(), new JsonSerializerSettings(),
+            shares, blocks, new ClusterConfig { Pools = [], ShareRecoveryFile = Path.Combine(dir.FullName,"shares.txt") }, retry.Bus);
+        await recorder.StartAsync(default);
+        try
+        {
+            async Task<short?> SendProof()
+            {
+                await retry.Pool.WireRequest(retry.Connection, new JsonRpcRequest(BeamStratumMethods.Submit, null, issued.Id)
+                {
+                    Extra = new Dictionary<string,object> { ["nonce"] = samples[1].Value<string>("nonce"),
+                        ["output"] = samples[1].Value<string>("solution") }
+                }, default);
+                return retry.Read<BeamSubmitResponse>().Code;
+            }
+            Assert.Equal(BeamConstants.BeamRpcCapacityRejected, await SendProof());
+            tx.Received(1).Rollback();
+            refuse = false;
+            Assert.Equal(BeamConstants.BeamRpcShareAccepted, await SendProof());
+            Assert.Equal(1, retry.Worker.Stats.ValidShares);
+            Assert.Equal(0, retry.Worker.Stats.InvalidShares);
+            Assert.Single(shares.ReceivedCalls().Where(c=>c.GetMethodInfo().Name == nameof(IShareRepository.BatchInsertAsync)));
+        }
+        finally { await recorder.StopAsync(default); dir.Delete(true); }
     }
 
     [Theory]

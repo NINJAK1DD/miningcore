@@ -533,7 +533,7 @@ public class CryptonotePayoutHandler : PayoutHandlerBase,
                 block.ConfirmationProgress = Math.Min(1.0d, (double) blockHeader.Depth / CryptonoteConstants.PayoutMinBlockConfirmations);
                 result.Add(block);
 
-                messageBus.NotifyBlockConfirmationProgress(poolConfig.Id, block, coin);
+                block.NotifyBlockConfirmationProgressOnUpdate = true;
 
                 // orphaned?
                 if(blockHeader.IsOrphaned || blockHeader.Hash != block.TransactionConfirmationData)
@@ -541,7 +541,7 @@ public class CryptonotePayoutHandler : PayoutHandlerBase,
                     block.Status = BlockStatus.Orphaned;
                     block.Reward = 0;
 
-                    messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                    block.NotifyBlockUnlockedOnUpdate = true;
                     continue;
                 }
 
@@ -582,7 +582,7 @@ public class CryptonotePayoutHandler : PayoutHandlerBase,
 
                     logger.Info(() => $"[{LogCategory}] Unlocked block {block.BlockHeight} worth {FormatAmount(block.Reward)}");
 
-                    messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                    block.NotifyBlockUnlockedOnUpdate = true;
                 }
             }
         }

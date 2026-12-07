@@ -7,6 +7,10 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Autofac;
+using Microsoft.AspNetCore.Http;
+using Miningcore.Blockchain.Cryptonote;
+using Miningcore.Tests.Rpc;
+using Newtonsoft.Json.Linq;
 using Dapper;
 using Miningcore.Api.Controllers;
 using Miningcore.Blockchain.Bitcoin;
@@ -19,6 +23,7 @@ using Miningcore.Payments;
 using Miningcore.Payments.PaymentSchemes;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Model;
+using Miningcore.Persistence.Repositories;
 using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Postgres.Repositories;
 using Miningcore.Tests.Blockchain.Pearl;
@@ -125,6 +130,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
         await CheckQueuedLedgerRecoveryAsync(db, factory, manager);
         await CheckRecorderContinuationAsync(db, recorder, manager, mining, blocks, pool, bus);
+        await CheckCommittedClassificationAsync(db, services, blocks, shares, balances, bus);
 
         await using var pearl=await PearlPayoutIntegrationTests.Lab.Create(true);
         var oyster=await pearl.Handler(factory);
@@ -165,19 +171,22 @@ public partial class WalletPayoutControlIntegrationTests
         var created=DateTime.UtcNow.AddMinutes(-2);
         Miningcore.Blockchain.Share Work(string miner)=>new() {PoolId=pool.Id, Miner=miner, Difficulty=1, ActualDifficulty=1,
             NetworkDifficulty=1, ShareDifficulty=1, IpAddress="127.0.0.1", BlockHeight=19, Created=created, PreserveCreated=true};
-        foreach(var lane in new[]{"shares","blocks","pps","malformed","mixed"})
+        foreach(var lane in new[]{"shares","blocks","pps","malformed","mixed","mixed-height","mixed-divisor"})
         {
             await using var intake=new AccountingLab(db,config,recorderFactory:factory);
             await intake.Start();
-            var relation=lane is "pps" or "mixed" ? "balances" : lane;
+            var mixed = lane.StartsWith("mixed", StringComparison.Ordinal);
+            var relation=lane=="pps" || mixed ? "balances" : lane;
             if(lane!="malformed")
                 await db.Admin.ExecuteAsync($@"CREATE TABLE overlay.{relation} (LIKE public.{relation} INCLUDING ALL);
                     GRANT ALL ON overlay.{relation} TO {db.AppRole}");
             var first=PpsShare(pps);
             var second=PpsShare(pps);
-            if(lane is "pps" or "mixed")
+            if(lane=="pps" || mixed)
             {
                 if(lane=="mixed") second.PpsCalculatedAmount /= 2; // below the offline cap, not the live entitlement
+                if(lane=="mixed-height") second.BlockHeight = -1;
+                if(lane=="mixed-divisor") second.NetworkDifficulty = double.Epsilon;
                 // Queue both receipts before checkout can discover the mismatch.
                 await using var gate=await db.Admin.BeginTransactionAsync();
                 await db.Admin.ExecuteAsync("LOCK TABLE payout_manager_ownership IN ACCESS EXCLUSIVE MODE",transaction:gate);
@@ -219,7 +228,7 @@ public partial class WalletPayoutControlIntegrationTests
                 Assert.False(File.Exists(config.ShareRecoveryFile));
                 continue;
             }
-            if(lane=="mixed")
+            if(mixed)
             {
                 var invalid=await File.ReadAllTextAsync(Assert.Single(quarantine));
                 Assert.Contains(second.AccountingId,invalid);
@@ -236,7 +245,7 @@ public partial class WalletPayoutControlIntegrationTests
                 "blocks"=>"SELECT count(*) FROM public.blocks WHERE poolid='window'",
                 _=>"SELECT count(*) FROM pps_share_credits WHERE accountingid=ANY(@ids)"},new {ids=new[]{Guid.Parse(first.AccountingId),Guid.Parse(second.AccountingId)}}));
             await db.Admin.ExecuteAsync($"DROP TABLE overlay.{relation}");
-            if(lane=="mixed")
+            if(mixed)
             {
                 await ImportWithRecoveryCli(db,config,pps);
                 await using var exact=new AccountingLab(db,config,reuseDirectory:true,recorderFactory:factory);
@@ -269,6 +278,61 @@ public partial class WalletPayoutControlIntegrationTests
         await Settle(); await Settle();
         Assert.Equal(new[]{("a",2m),("b",2m)},(await db.Admin.QueryAsync<(string,decimal)>(
             "SELECT address,amount FROM balances WHERE poolid='window' ORDER BY address")).ToArray());
+    }
+
+    private static async Task CheckCommittedClassificationAsync(Database db, ILifetimeScope services, BlockRepository blocks,
+        ShareRepository shares, BalanceRepository balances, IMessageBus bus)
+    {
+        const string id = "xmr-classification";
+        var first = true;
+        await using var server = await RpcDiagnosticTests.Server.Start(async ctx =>
+        {
+            using var reader = new StreamReader(ctx.Request.Body);
+            var request = JObject.Parse(await reader.ReadToEndAsync());
+            var result = new JObject { ["nettype"] = "mainnet" };
+            if((string)request["method"] == "getblockheaderbyheight")
+            {
+                if(first)
+                {
+                    first = false;
+                    await db.Admin.ExecuteAsync("UPDATE blocks SET miner='repaired' WHERE poolid=@id AND status='pending'", new {id});
+                }
+                result = JObject.FromObject(new {block_header=new {hash="proof",depth=1000,reward=1_000_000_000_000L}});
+            }
+            await ctx.Response.WriteAsync(new JObject {["id"]=request["id"],["result"]=result}.ToString());
+        });
+        var wallet = server.Endpoint();
+        wallet.Category = CryptonoteConstants.WalletDaemonCategory;
+        var cfg = new PoolConfig {Id=id,Template=ModuleInitializer.CoinTemplates["monero"],Daemons=[server.Endpoint(),wallet],
+            RewardRecipients=[],PaymentProcessing=new(){PayoutScheme=PayoutScheme.SOLO}};
+        var cluster = new ClusterConfig {Pools=[cfg], PaymentProcessing=new()};
+        // Only one pooled connection is available. The cutoff and both sums must run on the writer.
+        var factory = new PgConnectionFactory(new NpgsqlConnectionStringBuilder(db.ConnectionString) {
+            Pooling=true,MaxPoolSize=1,MinPoolSize=0,Timeout=2,ApplicationName=id }.ConnectionString);
+        var handler = new CryptonotePayoutHandler(services,factory,AutoMapperFactory.CreateMapper(),shares,blocks,balances,
+            services.Resolve<IPaymentRepository>(),new StandardClock(),bus);
+        await handler.ConfigureAsync(cluster,cfg,default);
+        var pool = Substitute.For<IMiningPool>();
+        pool.Config.Returns(cfg);
+        var manager = new PayoutManager(services,factory,blocks,shares,balances,cluster,bus,Substitute.For<IPayoutManagerLease>(),new ProcessStatus());
+        var scheme = Substitute.For<IPayoutScheme>();
+        var unlocks=0;
+        var progress=0;
+        using var a=bus.Listen<BlockUnlockedNotification>().Subscribe(_=>Interlocked.Increment(ref unlocks));
+        using var b=bus.Listen<BlockConfirmationProgressNotification>().Subscribe(_=>Interlocked.Increment(ref progress));
+        await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,miner,reward,transactionconfirmationdata,created)
+            VALUES(@id,1,1,'confirmed','old',1,'old',now()-interval '2 hours'),(@id,2,1,'pending','first',1,'proof',now());
+            INSERT INTO shares(poolid,blockheight,difficulty,networkdifficulty,miner,ipaddress,created) VALUES
+            (@id,1,100,1,'repaired','',now()-interval '3 hours'),(@id,2,6,2,'repaired','',now()-interval '1 hour'),
+            (@id,2,2,2,'peer','',now()-interval '1 hour')",new{id});
+        Task Classify() => manager.UpdatePoolBalancesAsync(pool,cfg,handler,scheme,default);
+        await Classify();
+        Assert.Equal((0,0),(unlocks,progress));
+        Assert.Equal("pending",await db.Admin.ExecuteScalarAsync<string>("SELECT status FROM blocks WHERE poolid=@id AND blockheight=2",new{id}));
+        await Classify();
+        Assert.Equal(("confirmed",4d,3d),await db.Admin.QuerySingleAsync<(string,double,double)>(
+            "SELECT status,effort,minereffort FROM blocks WHERE poolid=@id AND blockheight=2",new{id}));
+        Assert.Equal((1,1),(unlocks,progress));
     }
 
     private sealed class DelayedDashboardCheckout(IConnectionFactory inner) : IConnectionFactory, ICancellableConnectionFactory
@@ -327,11 +391,26 @@ public partial class WalletPayoutControlIntegrationTests
             GRANT ALL ON overlay.blocks TO {db.AppRole}");
         await Assert.ThrowsAsync<LedgerVerificationException>(()=>recorder.GetDirectBlockSubmissionsForReplayAsync(prepared.PoolId,0,10,default));
         await Assert.ThrowsAsync<LedgerVerificationException>(()=>recorder.RecordDirectBlockSubmissionAttemptAsync(candidate,BitcoinDirectSubmissionOutcome.Ambiguous,DateTime.UtcNow));
-        await Assert.ThrowsAsync<LedgerVerificationException>(()=>recorder.QuarantineDirectBlockSubmissionAsync(pending.Id,default));
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>recorder.QuarantineDirectBlockSubmissionAsync(prepared.PoolId,pending.Id,default));
         await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.LoadBlocksForClassificationAsync(mining,default));
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT directsubmissionattempts FROM public.blocks WHERE id=@Id",pending));
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM overlay.blocks"));
         await db.Admin.ExecuteAsync("DROP TABLE overlay.blocks");
+        async Task SetProofHash(string hash)
+        {
+            await using var tx=await db.Admin.BeginTransactionAsync();
+            await db.Admin.ExecuteAsync("SET LOCAL miningcore.direct_settlement_update='on'; UPDATE public.blocks SET hash=@hash WHERE id=@Id",
+                new {pending.Id,hash},tx);
+            await tx.CommitAsync();
+        }
+        await SetProofHash(new string('f',64));
+        var malformed=Assert.Single(await recorder.GetDirectBlockSubmissionsForReplayAsync(prepared.PoolId,0,10,default));
+        Assert.Throws<InvalidDataException>(()=>BitcoinDirectSubmission.ValidatePersistedBlock(malformed));
+        await SetProofHash(data.BlockHash);
+        // A stale quarantine decision must not retire a now-valid prepared payload.
+        Assert.Equal(BitcoinDirectSubmission.Prepared,
+            (await recorder.QuarantineDirectBlockSubmissionAsync(prepared.PoolId,malformed.Id, default)).DirectSubmissionState);
+        Assert.Equal(pending.Id, Assert.Single(await recorder.GetDirectBlockSubmissionsForReplayAsync(prepared.PoolId,0,10,default)).Id);
         Assert.Equal(1,(await recorder.RecordDirectBlockSubmissionAttemptAsync(candidate,BitcoinDirectSubmissionOutcome.Ambiguous,DateTime.UtcNow)).DirectSubmissionAttempts);
 
         var eth=new PoolConfig {Id="eth-classify",Template=ModuleInitializer.CoinTemplates["ethereum"],

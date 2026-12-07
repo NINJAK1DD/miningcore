@@ -148,7 +148,7 @@ public class HandshakePayoutHandler : PayoutHandlerBase,
 
                         RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Info, "HandshakePayoutHandler.ClassifyBlocksAsync");
 
-                        messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                        block.NotifyBlockUnlockedOnUpdate = true;
                     }
 
                     else
@@ -164,7 +164,7 @@ public class HandshakePayoutHandler : PayoutHandlerBase,
 
                     logger.Info(() => $"[{LogCategory}] Block {block.BlockHeight} classified as orphaned due to missing tx details");
 
-                    messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                    block.NotifyBlockUnlockedOnUpdate = true;
                 }
 
                 else
@@ -184,7 +184,7 @@ public class HandshakePayoutHandler : PayoutHandlerBase,
 
                                 logger.Info(() => $"[{LogCategory}] Unlocked block {block.BlockHeight} worth {FormatAmount(block.Reward)}");
 
-                                messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                                block.NotifyBlockUnlockedOnUpdate = true;
                             }
                             else
                             {
@@ -193,7 +193,7 @@ public class HandshakePayoutHandler : PayoutHandlerBase,
                                 block.Reward = transactionInfo.Amount;  // update actual block-reward from coinbase-tx
                                 result.Add(block);
 
-                                messageBus.NotifyBlockConfirmationProgress(poolConfig.Id, block, coin);
+                                block.NotifyBlockConfirmationProgressOnUpdate = true;
                             }
 
                             break;
@@ -204,7 +204,7 @@ public class HandshakePayoutHandler : PayoutHandlerBase,
                             block.Reward = 0;
                             result.Add(block);
 
-                            messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                            block.NotifyBlockUnlockedOnUpdate = true;
                             break;
                     }
                 }

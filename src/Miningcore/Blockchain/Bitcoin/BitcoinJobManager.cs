@@ -322,9 +322,10 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
             if(blocks.Length == 0)
                 break;
 
-            foreach(var block in blocks)
+            foreach(var scanned in blocks)
             {
                 ct.ThrowIfCancellationRequested();
+                var block = scanned;
                 afterId = Math.Max(afterId, block.Id);
                 try
                 {
@@ -333,18 +334,18 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
                 catch(InvalidDataException ex)
                 {
                     var quarantined = await blockCandidateRecorder
-                        .QuarantineDirectBlockSubmissionAsync(block.Id, ct);
-                    if(quarantined != null &&
-                       BitcoinDirectSubmission.RequiresReplay(
-                           quarantined.DirectSubmissionState))
-                        throw new PoolStartupException(
-                            $"Pool '{poolConfig.Id}' could not isolate malformed " +
-                            $"direct-SOLO replay evidence for block " +
-                            $"{block.BlockHeight} [{block.Hash}]",
-                            poolConfig.Id, ex);
+                        .QuarantineDirectBlockSubmissionAsync(poolConfig.Id, block.Id, ct);
+                    if(quarantined == null || quarantined.PoolId != poolConfig.Id ||
+                       !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(quarantined) ||
+                       !BitcoinDirectSubmission.RequiresReplay(quarantined.DirectSubmissionState))
+                    {
+                        RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BitcoinJobManager.ReplayPreparedDirectSubmissionsAsync", failure: ex);
+                        continue;
+                    }
 
-                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BitcoinJobManager.ReplayPreparedDirectSubmissionsAsync", failure: ex);
-                    continue;
+                    // A repair won the row lock. Replay only the newly verified payload.
+                    BitcoinDirectSubmission.ValidatePersistedBlock(quarantined);
+                    block = quarantined;
                 }
 
                 var share = CreateReplayShare(block);

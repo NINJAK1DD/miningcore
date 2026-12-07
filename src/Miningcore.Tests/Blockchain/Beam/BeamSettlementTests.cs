@@ -43,6 +43,7 @@ public class BeamSettlementTests
         var blocks=new BlockRepository(mapper);
         var shares=new ShareRepository(mapper);
         await CheckHistoricalWindowsAsync(db,blocks);
+        await CheckUnknownOutcomeLedgerAsync(db,blocks,shares);
         foreach(var accepted in new[]{true,false})
         foreach(var (successfulWrites, redirected) in new[]{(1,false),(2,false),(2,true)})
         {
@@ -140,6 +141,58 @@ public class BeamSettlementTests
             }
             finally { dir.Delete(true); }
         }
+    }
+
+    private static async Task CheckUnknownOutcomeLedgerAsync(BitcoinBlake2bLedgerProbe db,BlockRepository blocks,ShareRepository shares)
+    {
+        var dir=Directory.CreateTempSubdirectory("beam-unknown-ledger-");
+        try
+        {
+            var pool=new PoolConfig {Id="unknown-ledger",Template=new BeamCoinTemplate()};
+            var cfg=new ClusterConfig {Pools=[pool],PaymentProcessing=new(),ShareRecoveryFile=Path.Combine(dir.FullName,"shares.txt"),
+                ShareRecoveryStateDirectory=Path.Combine(dir.FullName,"state")};
+            var mapper=AutoMapperFactory.CreateMapper();
+            var bus=new MessageBus();
+            var online=Substitute.For<IConnectionFactory>();
+            var share=new Miningcore.Blockchain.Share {PoolId=pool.Id,BlockHeight=250,Miner="finder",IpAddress="",
+                IsBlockCandidate=true,Difficulty=1,NetworkDifficulty=2,Created=DateTime.UtcNow};
+            var nonce=new string('0',BeamConstants.NonceSize);
+            var solution=new string('a',BeamConstants.SolutionSize);
+            var proof=solution+nonce;
+            var opens=0;
+            async Task<IDbConnection> Open()
+            {
+                var call=Interlocked.Increment(ref opens);
+                if(call==2) throw new TimeoutException("before materialization");
+                var con=await db.Factory.OpenConnectionAsync();
+                if(call==3)
+                    await con.ExecuteAsync(@"CREATE TEMP TABLE blocks AS SELECT * FROM blocks WITH NO DATA;
+                        INSERT INTO pg_temp.blocks(poolid,blockheight,miner,created,networkdifficulty,hash,transactionconfirmationdata)
+                        VALUES(@PoolId,@BlockHeight,@Miner,@Created,@NetworkDifficulty,@proof,@marker)",
+                        new {share.PoolId,share.BlockHeight,share.Miner,share.Created,share.NetworkDifficulty,proof,
+                            marker=BeamDeferredCredit.Accepted(proof,share.Difficulty)});
+                return con;
+            }
+            online.OpenConnectionAsync().Returns(_=>Open());
+            using(var origin=new ShareRecorder(online,mapper,new Newtonsoft.Json.JsonSerializerSettings(),shares,blocks,cfg,bus))
+            {
+                await origin.StartAsync(default);
+                await BeamDeferredCredit.PersistCurrentAsync(bus,share,nonce,solution);
+                await share.RecordBeamOutcome(null);
+                Assert.Equal(3,opens);
+                Assert.True(await db.Observer.QuerySingleAsync<bool>("SELECT outcomepending FROM beam_journal_receipts WHERE poolid=@Id",pool));
+                Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id",pool));
+                var next=new Block {PoolId=pool.Id,BlockHeight=251,Miner="other",Created=share.Created.AddMinutes(1)};
+                var hold=await db.Factory.RunTx((c,t)=>blocks.GetBeamSettlementBlockerAsync(c,t,next,false,true,false,null));
+                Assert.NotNull(hold);
+                await origin.StopAsync(default);
+            }
+            using var recovery=new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),shares,blocks,cfg,bus);
+            await recovery.RecoverSharesAsync(cfg.ShareRecoveryFile);
+            Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id",pool));
+            Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id",pool));
+        }
+        finally { dir.Delete(true); }
     }
 
     private static async Task CheckHistoricalWindowsAsync(BitcoinBlake2bLedgerProbe db,BlockRepository blocks)

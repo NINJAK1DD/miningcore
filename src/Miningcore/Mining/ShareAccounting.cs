@@ -238,6 +238,8 @@ internal static class ShareAccounting
            !pools.ContainsKey(share.PoolId))
             throw new InvalidDataException(
                 $"Accounting share targets unknown pool '{share.PoolId}'");
+        if(share.BlockHeight < 0)
+            throw new InvalidDataException("Accounting block height must be non-negative");
         if(string.IsNullOrWhiteSpace(share.Miner) ||
            string.IsNullOrWhiteSpace(share.SessionId) ||
            string.IsNullOrWhiteSpace(share.IpAddress) ||
@@ -407,6 +409,8 @@ internal static class ShareAccounting
             retainedReward = reward * (1m - recipientPercent / 100m);
             var difficulty = (decimal) share.Difficulty;
             var networkDifficulty = (decimal) share.NetworkDifficulty;
+            if(networkDifficulty <= 0)
+                throw new InvalidDataException("Legacy PPS network difficulty must be positive at decimal precision");
             calculated = retainedReward * difficulty / networkDifficulty;
         }
         catch(OverflowException ex)
