@@ -34,12 +34,19 @@ public sealed class WalletPayoutControlState
         return result;
     }
 
-    public static async Task PreflightAsync(IConnectionFactory cf, CancellationToken ct)
+    public static Task PreflightAsync(IConnectionFactory cf, CancellationToken ct) =>
+        PreflightAsync(cf, ct, dedicated: false);
+
+    internal static async Task PreflightAsync(IConnectionFactory cf, CancellationToken ct, bool dedicated)
     {
         try
         {
-            using var connection = cf is ICancellableConnectionFactory cancellable
-                ? await cancellable.OpenConnectionAsync(ct) : await cf.OpenConnectionAsync();
+            // Read-only startup inspection precedes ownership. Balance and debit
+            // connections, unlike this inspection, must already have the lease witness.
+            using var connection = dedicated && cf is Persistence.Postgres.PgConnectionFactory pg
+                ? await pg.OpenDedicatedConnectionAsync(ct)
+                : cf is ICancellableConnectionFactory cancellable
+                    ? await cancellable.OpenConnectionAsync(ct) : await cf.OpenConnectionAsync();
             await ReadAsync(connection, ct); // Intentionally paused is compatible.
             // Inspect the actual SECURITY DEFINER owners, not the runtime login's
             // view of its own backend. USAGE requires inherited privileges; an

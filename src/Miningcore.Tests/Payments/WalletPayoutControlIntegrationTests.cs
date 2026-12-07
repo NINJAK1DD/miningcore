@@ -304,7 +304,8 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             }
             Assert.True(File.Exists(await importing));
             Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM share_recovery_imports WHERE filename='seed' AND recordcount=2"));
-            Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(DISTINCT poolid) FROM shares WHERE poolid=ANY(@ids) AND miner='seed'",new {ids}));
+            foreach(var id in ids)
+                Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id AND miner='seed'",new {id}));
             Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_journal_receipts WHERE poolid=ANY(@ids)",new {ids}));
             Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(DISTINCT poolid) FROM beam_journal_receipts WHERE poolid=ANY(@ids) AND record::jsonb->>'Miner'='new'",new {ids}));
         }

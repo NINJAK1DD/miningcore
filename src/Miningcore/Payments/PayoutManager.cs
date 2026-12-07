@@ -18,6 +18,7 @@ using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
+using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Repositories;
 using NLog;
@@ -49,7 +50,7 @@ public class PayoutManager : ProcessStatusBackgroundService
         Contract.RequiresNonNull(payoutLease);
 
         this.lifetimeScope = lifetimeScope;
-        this.cf = cf;
+        this.cf = PgConnectionFactory.ForPayout(cf);
         this.blockRepo = blockRepo;
         this.shareRepo = shareRepo;
         this.balanceRepo = balanceRepo;

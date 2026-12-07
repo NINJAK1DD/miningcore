@@ -6,6 +6,7 @@ using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.Mining;
 using Miningcore.Persistence;
+using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Util;
@@ -32,7 +33,7 @@ public class PPLNSPaymentScheme : IPayoutScheme
         Contract.RequiresNonNull(blockRepo);
         Contract.RequiresNonNull(balanceRepo);
 
-        this.cf = cf;
+        this.cf = PgConnectionFactory.ForPayout(cf);
         this.shareRepo = shareRepo;
         this.blockRepo = blockRepo;
         this.balanceRepo = balanceRepo;

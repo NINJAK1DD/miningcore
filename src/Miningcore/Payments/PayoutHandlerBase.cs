@@ -9,6 +9,7 @@ using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
+using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Time;
@@ -40,7 +41,7 @@ public abstract class PayoutHandlerBase
         Contract.RequiresNonNull(clock);
         Contract.RequiresNonNull(messageBus);
 
-        this.cf = cf;
+        this.cf = PgConnectionFactory.ForPayout(cf);
         this.mapper = mapper;
         this.clock = clock;
         this.shareRepo = shareRepo;

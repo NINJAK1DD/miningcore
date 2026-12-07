@@ -20,7 +20,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
 {
     public PostgresPayoutManagerLease(IConnectionFactory cf)
     {
-        this.cf = cf;
+        this.cf = PgConnectionFactory.ForPayout(cf);
     }
 
     // "MC" and "PAY" expressed as stable signed 32-bit advisory-lock keys.
@@ -41,7 +41,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
     private Guid? walletBatch;
     private bool? observedPaused;
 
-    public Task ValidateWalletControlAsync(CancellationToken ct) => WalletPayoutControlState.PreflightAsync(cf, ct);
+    public Task ValidateWalletControlAsync(CancellationToken ct) => WalletPayoutControlState.PreflightAsync(cf, ct, dedicated: true);
 
     public async Task<bool> TryBeginWalletPayoutAsync(CancellationToken ct, WalletPayoutBatch batch)
     {
@@ -315,6 +315,8 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 if(generation == 0)
                     return false;
 
+                if(cf is PgConnectionFactory financial)
+                    financial.BindPayoutLease(candidate, ownerId, generation, LockNamespace, LockKey);
                 connection = candidate;
                 acquired = true;
                 retainCandidate = true;
@@ -535,6 +537,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
 
                 await ReleaseAdvisoryLockAsync(connection);
                 connection.Dispose();
+                if(cf is PgConnectionFactory financial) financial.UnbindPayoutLease(ownerId);
                 connection = null;
             }
 

@@ -11,16 +11,27 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
 {
     public PgConnectionFactory(string connectionString) : this(connectionString, false) { }
 
-    internal PgConnectionFactory(string connectionString, bool pinRecoverySocket)
+    internal PgConnectionFactory(string connectionString, bool pinRecoverySocket) : this(connectionString, pinRecoverySocket, false) { }
+
+    private PgConnectionFactory(string connectionString, bool pinRecoverySocket, bool financial)
     {
+        if(financial)
+            payoutEndpoint = new Lazy<SocketEndpoint>(() => ResolveSocket(new NpgsqlConnectionStringBuilder(connectionString)));
+        else
+            payout = new Lazy<PgConnectionFactory>(() => new PgConnectionFactory(connectionString, false, true));
         this.pinRecoverySocket = pinRecoverySocket;
         this.connectionString = connectionString;
-        configuredHost = new Lazy<string>(() => new NpgsqlConnectionStringBuilder(connectionString).Host);
     }
 
     private readonly bool pinRecoverySocket;
     private readonly string connectionString;
-    private readonly Lazy<string> configuredHost;
+    // Lease, balance reader and payout handlers share a physical endpoint; ordinary mining does not.
+    private readonly Lazy<PgConnectionFactory> payout;
+    private readonly Lazy<SocketEndpoint> payoutEndpoint;
+    internal static IConnectionFactory ForPayout(IConnectionFactory factory) =>
+        factory is PgConnectionFactory pg ? pg.payout?.Value ?? pg : factory;
+    private sealed record LeaseWitness(int Pid, Guid Owner, long Generation, int Namespace, int Key);
+    private LeaseWitness witness;
 
     public Task<IDbConnection> OpenConnectionAsync() =>
         OpenConnectionAsync(CancellationToken.None);
@@ -49,18 +60,30 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
     {
         // Ordinary pooled traffic can use a short alias even when its resolved
         // directory is too long for sockaddr_un. Ledger recovery must never fall back.
-        if(!pinRecoverySocket && !dedicated)
-            return new NpgsqlConnection(connectionString);
-        var host = configuredHost.Value;
-        // A multi-host connector still works normally, but cannot supply a pinned
-        // directory for socket recovery. Use an explicit single host for that case.
-        var singleSocket = host != null && !host.Contains(',') && Path.IsPathFullyQualified(host);
-        if(!singleSocket && !dedicated)
+        if(!pinRecoverySocket && !dedicated && payoutEndpoint == null)
             return new NpgsqlConnection(connectionString);
         var settings = new NpgsqlConnectionStringBuilder(connectionString);
+        var socket = payoutEndpoint != null ? payoutEndpoint.Value : ResolveSocket(settings);
         if(dedicated) settings.Pooling = false;
-        if(!singleSocket)
-            return new NpgsqlConnection(settings.ConnectionString);
+        if(socket != null)
+        {
+            settings.Host = socket.Directory;
+            // A previously pinned physical directory must not itself become an alias.
+            if(ResolveSocket(settings) is not { FollowedLink: false })
+                throw new PinnedSocketLinkException();
+        }
+        var result = new NpgsqlConnection(settings.ConnectionString);
+        if(socket != null) Sockets.Add(result, socket);
+        return result;
+    }
+
+    private static SocketEndpoint ResolveSocket(NpgsqlConnectionStringBuilder settings)
+    {
+        var host = settings.Host;
+        if(host == null) return null;
+        if(host.Contains(',') && host.Split(',').Any(part => Path.IsPathFullyQualified(part.Trim())))
+            throw new PinnedSocketLinkException();
+        if(!Path.IsPathFullyQualified(host)) return null;
 
         using var historical = new NpgsqlConnection(settings.ConnectionString);
         var root = Path.GetPathRoot(host);
@@ -82,16 +105,27 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
             }
         }
         // Ask the platform about the full socket filename (including encoded byte length).
-        try { _ = new UnixDomainSocketEndPoint(Path.Combine(directory.FullName, $".s.PGSQL.{settings.Port}")); }
+        var filename = Path.Combine(directory.FullName, $".s.PGSQL.{settings.Port}");
+        try { _ = new UnixDomainSocketEndPoint(filename); }
         catch(ArgumentOutOfRangeException) { throw new PinnedSocketPathTooLongException(); }
-        settings.Host = directory.FullName;
-        var result = new NpgsqlConnection(settings.ConnectionString);
-        Sockets.Add(result, new SocketEndpoint(settings.Host, historical.DataSource, followedLink));
-        return result;
+        if(new FileInfo(filename).LinkTarget != null) throw new PinnedSocketLinkException();
+        return new SocketEndpoint(directory.FullName, historical.DataSource, followedLink);
+    }
+
+    internal void BindPayoutLease(IDbConnection guard, Guid owner, long generation, int ns, int key)
+    {
+        if(guard is NpgsqlConnection pg && SocketDirectory(pg) != null)
+            Volatile.Write(ref witness, new LeaseWitness(pg.ProcessID, owner, generation, ns, key));
+    }
+
+    internal void UnbindPayoutLease(Guid owner)
+    {
+        var bound = Volatile.Read(ref witness);
+        if(bound?.Owner == owner) Interlocked.CompareExchange(ref witness, null, bound);
     }
 
     public Task<IDbConnection> OpenConnectionAsync(CancellationToken ct) =>
-        OpenConnectionAsync(() => CreateConnection(false), ct);
+        OpenConnectionAsync(() => CreateConnection(false), ct, Volatile.Read(ref witness), payoutEndpoint != null);
 
     // The payout guard's backend identity is completion authority. Never return
     // it to a pool where another logical connection could inherit that authority.
@@ -100,13 +134,36 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
 
     // Keep construction, opening and failed-open cleanup inside one sanitization boundary.
     // The internal seam permits deterministic fault injection, including failing disposal.
-    internal static async Task<IDbConnection> OpenConnectionAsync(Func<DbConnection> create, CancellationToken ct)
+    internal static Task<IDbConnection> OpenConnectionAsync(Func<DbConnection> create, CancellationToken ct) =>
+        OpenConnectionAsync(create, ct, null, false);
+
+    private static async Task<IDbConnection> OpenConnectionAsync(Func<DbConnection> create, CancellationToken ct,
+        LeaseWitness bound, bool financial)
     {
         DbConnection con = null;
         try
         {
             con = create();
+            if(financial && bound == null && con is NpgsqlConnection pg && SocketDirectory(pg) != null)
+                throw new PayoutEndpointMismatchException();
             await con.OpenAsync(ct);
+            if(bound != null)
+            {
+                // A physical copy can carry the durable ownership row and catalog OIDs,
+                // but cannot inherit the original backend's live session advisory lock.
+                using var check = ((NpgsqlConnection)con).CreateCommand();
+                check.CommandText = @"SELECT EXISTS (SELECT FROM payout_manager_ownership
+                    WHERE id=1 AND owner_id=@owner AND generation=@generation) AND EXISTS (
+                    SELECT FROM pg_catalog.pg_locks WHERE locktype='advisory' AND granted
+                    AND mode='ExclusiveLock' AND pid=@pid AND database=(SELECT oid FROM pg_catalog.pg_database
+                    WHERE datname=current_database()) AND classid::bigint=@ns AND objid::bigint=@key AND objsubid=2)";
+                check.Parameters.AddWithValue("owner", bound.Owner);
+                check.Parameters.AddWithValue("generation", bound.Generation);
+                check.Parameters.AddWithValue("pid", bound.Pid);
+                check.Parameters.AddWithValue("ns", bound.Namespace);
+                check.Parameters.AddWithValue("key", bound.Key);
+                if(!Equals(await check.ExecuteScalarAsync(ct), true)) throw new PayoutEndpointMismatchException();
+            }
             return con;
         }
         catch(OperationCanceledException)
@@ -139,6 +196,8 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
 }
 
 internal sealed class PinnedSocketPathTooLongException : Exception { }
+internal sealed class PinnedSocketLinkException : Exception { }
+internal sealed class PayoutEndpointMismatchException : Exception { }
 
 internal enum PostgresConnectFailure
 {
@@ -150,6 +209,8 @@ internal enum PostgresConnectFailure
     TlsHandshake,
     LocalFileAccess,
     PinnedSocketPathTooLong,
+    PinnedSocketLink,
+    PayoutEndpointMismatch,
     SecurityMaterial,
     DatabaseNotFound,
     ConnectionLimit,
@@ -162,7 +223,11 @@ internal sealed class PostgresConnectionException(PostgresConnectFailure categor
         ? "If the SSL mode requires TLS, check that the server supports TLS; other connection or authentication failures can also cause this result. "
         : category == PostgresConnectFailure.PinnedSocketPathTooLong
             ? "The resolved PostgreSQL Unix socket path is too long. Use a shorter real socket directory; shortening only the alias does not help. "
-            : string.Empty) +
+            : category == PostgresConnectFailure.PinnedSocketLink
+                ? "Configure one Unix socket directory with a real PostgreSQL socket file, not a redirected endpoint. "
+                : category == PostgresConnectFailure.PayoutEndpointMismatch
+                    ? "The database does not hold this payout lease. Verify the original endpoint before resuming payments. "
+                    : string.Empty) +
     "Check the PostgreSQL connection troubleshooting guide; connection details omitted.")
 {
     public PostgresConnectFailure Category { get; } = category;
@@ -193,6 +258,8 @@ internal sealed class PostgresConnectionException(PostgresConnectFailure categor
                 // An IOException alone can originate from a passfile, TLS material or a
                 // transport stream. Only a structured inner cause establishes provenance.
                 PinnedSocketPathTooLongException => PostgresConnectFailure.PinnedSocketPathTooLong,
+                PinnedSocketLinkException => PostgresConnectFailure.PinnedSocketLink,
+                PayoutEndpointMismatchException => PostgresConnectFailure.PayoutEndpointMismatch,
                 ArgumentException => PostgresConnectFailure.Configuration,
                 _ => PostgresConnectFailure.Other,
             };
@@ -214,7 +281,7 @@ internal sealed class PostgresConnectionException(PostgresConnectFailure categor
 
     private static int Priority(PostgresConnectFailure category) => category switch
     {
-        PostgresConnectFailure.PinnedSocketPathTooLong => 8,
+        PostgresConnectFailure.PinnedSocketPathTooLong or PostgresConnectFailure.PinnedSocketLink or PostgresConnectFailure.PayoutEndpointMismatch => 8,
         PostgresConnectFailure.LocalFileAccess => 7,
         PostgresConnectFailure.TlsHandshake => 6,
         PostgresConnectFailure.Authentication or PostgresConnectFailure.DatabaseNotFound or

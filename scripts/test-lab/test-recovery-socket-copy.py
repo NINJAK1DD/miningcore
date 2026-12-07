@@ -72,6 +72,8 @@ def main(app, pg):
         with server(original, src):
             sql(src, "-c", "CREATE ROLE miningcore LOGIN; GRANT CREATE ON SCHEMA public TO miningcore")
             sql(src, "-1", "-f", root / "src/Miningcore/Persistence/Postgres/Scripts/createdb.sql")
+            sql(src, "-c", "SET miningcore.wallet_control_app_role='miningcore'",
+                "-f", root / "src/Miningcore/Persistence/Postgres/Scripts/add_wallet_payout_control.sql")
         # Clean physical copy, including all OIDs. Do not copy a running cluster.
         shutil.copytree(original, copy)
         with server(original, src), server(copy, dst):
@@ -92,6 +94,22 @@ def main(app, pg):
             if sql(src, "-c", counts) != "0|0":
                 raise RuntimeError("Failed import committed rows")
             sql(src, "-c", "ALTER TABLE shares DROP CONSTRAINT pause_import")
+            # Same short parent and same marker, but the final socket entry names the copy.
+            leaf = src / (".s.PGSQL." + port)
+            parked = src / "saved.sock"
+            leaf.rename(parked)
+            try:
+                leaf.symlink_to(dst / leaf.name)
+                recover(src, False)
+                if sql(dst, "-c", counts) != "0|0" or marker.read_bytes() != saved or journal.read_bytes() != source:
+                    raise RuntimeError("Redirected socket file advanced the interrupted import")
+            finally:
+                leaf.unlink(missing_ok=True)
+                parked.rename(leaf)
+            sql(src, "-c", "SELECT miningcore_payout_control.set_paused(false,1,'fixture')")
+            sql(dst, "-c", """INSERT INTO balances(poolid,address,amount,created,updated)
+                VALUES('socket-payout','copy-only',9,now(),now());
+                INSERT INTO miningcore_beam_control.holds VALUES('public','socket-payout','proof','claim')""")
             alias.unlink()
             alias.symlink_to(dst, target_is_directory=True)
             recover(alias, False)
@@ -103,6 +121,11 @@ def main(app, pg):
                 raise RuntimeError("Missing historical endpoint witness")
             if marker.read_bytes() != saved or journal.read_bytes() != source or sql(dst, "-c", counts) != "0|0":
                 raise RuntimeError("Copy changed the manifest, journal or pending state")
+            payout_counts = """SELECT (SELECT count(*) FROM payments WHERE poolid='socket-payout'),
+                (SELECT count(*) FROM payment_batches WHERE poolid='socket-payout'),
+                (SELECT sum(amount) FROM balances WHERE poolid='socket-payout')::int"""
+            if sql(src, "-c", payout_counts) != "1|1|0" or sql(dst, "-c", payout_counts) != "0|0|9":
+                raise RuntimeError("Wallet payment or debit did not stay on the original ledger")
             # v4 used a null socket address. Even the original cannot identify this
             # old marker safely; never auto-upgrade it from the candidate connection.
             old = sql(src, "-c", """SELECT 'shares:'||encode(sha256(convert_to(jsonb_build_array(
@@ -134,7 +157,8 @@ def main(app, pg):
             recover(src / ".." / src.name, True)
             if marker.exists() or journal.exists() or retired.read_bytes() != source or sql(src, "-c", counts) != "1|1":
                 raise RuntimeError("Historical v3 resume replayed or failed retirement")
-    print("PASS: live and pooled socket identities stayed pinned; physical copy refused; original v5 and legacy v3 retired exactly once")
+    print("PASS: redirected socket file refused; original v5 and legacy v3 retired exactly once")
+    print("PASS: copied balances never reached the wallet; original payment and debit persisted only on the lease ledger")
 
 
 if __name__ == "__main__":

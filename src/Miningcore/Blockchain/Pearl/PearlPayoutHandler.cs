@@ -23,10 +23,10 @@ using IBlockRepository = Miningcore.Persistence.Repositories.IBlockRepository;
 namespace Miningcore.Blockchain.Pearl;
 
 [CoinFamily(CoinFamily.Pearl)]
-public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IShareRepository shares,
+public sealed class PearlPayoutHandler(IConnectionFactory connectionFactory, IMapper mapper, IShareRepository shares,
     IBlockRepository blocks, IBalanceRepository balances, IPaymentRepository payments,
     IMasterClock clock, IMessageBus bus, JsonSerializerSettings settings) :
-    PayoutHandlerBase(cf, mapper, shares, blocks, balances, payments, clock, bus), IPayoutHandler
+    PayoutHandlerBase(connectionFactory, mapper, shares, blocks, balances, payments, clock, bus), IPayoutHandler
 {
     internal sealed class Intent
     {
