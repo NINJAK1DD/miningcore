@@ -3010,7 +3010,8 @@ public class Program : ProcessStatusBackgroundService
                 "Check the service account's trust configuration.");
 
         // register connection factory
-        builder.RegisterInstance(new PgConnectionFactory(connectionString.ToString(), pinRecoverySocket: isShareRecoveryMode))
+        builder.RegisterInstance(new PgConnectionFactory(connectionString.ToString(), pinRecoverySocket: isShareRecoveryMode,
+                localPayout: !isShareRecoveryMode && ShouldRunPaymentProcessor(clusterConfig)))
             .AsImplementedInterfaces();
 
         // register repositories

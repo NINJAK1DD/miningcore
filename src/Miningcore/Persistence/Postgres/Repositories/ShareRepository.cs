@@ -543,10 +543,12 @@ public class ShareRepository : IShareRepository
         }
         var scope=beam ? "beam:" : "shares:";
         var identity=@"(CASE WHEN inet_server_addr() IS NULL THEN CASE WHEN @unixDirectory::text IS NOT NULL
-            THEN '"+scope+"unix:' END ELSE '"+scope+@"' END)||encode(sha256(convert_to(jsonb_build_array(
+            THEN '"+scope+"unix-live:' END ELSE '"+scope+@"' END)||encode(sha256(convert_to((jsonb_build_array(
             coalesce(to_jsonb(inet_server_addr()),to_jsonb(@unixDirectory::text)),
             current_setting('port'),current_database(),(SELECT oid::text FROM pg_database WHERE datname=current_database()),
-            n.oid::text,s.oid::text,m.oid::text"+(beam ? ",to_regclass('beam_proof_claims')::oid::text" : "")+")::text,'UTF8')),'hex')";
+            n.oid::text,s.oid::text,m.oid::text"+(beam ? ",to_regclass('beam_proof_claims')::oid::text" : "")+@")
+            || CASE WHEN inet_server_addr() IS NULL THEN jsonb_build_array(extract(epoch FROM pg_catalog.pg_postmaster_start_time()))
+                    ELSE '[]'::jsonb END)::text,'UTF8')),'hex')";
         return (identity,beam ? RegisteredClaims : "");
     }
 

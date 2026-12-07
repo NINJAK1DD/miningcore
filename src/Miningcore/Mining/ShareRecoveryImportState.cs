@@ -191,6 +191,7 @@ internal sealed class ShareRecoveryImportState
         var content = string.Join('\n',
             marker.Ledger == null ? "miningcore-share-recovery-import-v2" :
                 marker.Ledger.Length==64 ? "miningcore-share-recovery-import-v3" :
+                IsLiveSocketLedger(marker.Ledger) ? "miningcore-share-recovery-import-v6" :
                 IsSocketLedger(marker.Ledger) ? "miningcore-share-recovery-import-v5" : "miningcore-share-recovery-import-v4",
             $"recoveryPathSha256={ShareRecoveryFatalState.ComputeRecoveryPathHash(RecoveryFilename)}",
             $"phase={marker.Phase.ToString().ToLowerInvariant()}",
@@ -242,10 +243,11 @@ internal sealed class ShareRecoveryImportState
         string ledger = null;
         var scoped = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v4";
         var socket = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v5";
-        if(bound || scoped || socket)
+        var liveSocket = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v6";
+        if(bound || scoped || socket || liveSocket)
         {
             if(!lines[9].StartsWith("ledger=", StringComparison.Ordinal) || !ValidLedger(ledger = lines[9][7..]) ||
-               bound != (ledger.Length==64) || socket != IsSocketLedger(ledger))
+               bound != (ledger.Length==64) || socket != IsSocketLedger(ledger) || liveSocket != IsLiveSocketLedger(ledger))
                 throw new InvalidDataException("Malformed recovery ledger identity; preserve source and marker");
             current = true;
         }
@@ -380,12 +382,17 @@ internal sealed class ShareRecoveryImportState
     private static bool IsSocketLedger(string ledger) =>
         ledger.StartsWith("beam:unix:", StringComparison.Ordinal) || ledger.StartsWith("shares:unix:", StringComparison.Ordinal);
 
+    private static bool IsLiveSocketLedger(string ledger) =>
+        ledger.StartsWith("beam:unix-live:", StringComparison.Ordinal) || ledger.StartsWith("shares:unix-live:", StringComparison.Ordinal);
+
     private static bool ValidLedger(string ledger)
     {
         var digest=ledger.StartsWith("beam:",StringComparison.Ordinal) ? ledger[5..] :
             ledger.StartsWith("shares:",StringComparison.Ordinal) ? ledger[7..] : ledger;
         if(IsSocketLedger(ledger))
             digest=digest[5..];
+        else if(IsLiveSocketLedger(ledger))
+            digest=digest["unix-live:".Length..];
         return digest.Length==64 && digest.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
     }
 

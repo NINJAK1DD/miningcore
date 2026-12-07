@@ -5,11 +5,44 @@ import json
 import re
 import os
 from pathlib import Path
+import select
 import shutil
+import socket
+import socketserver
+import threading
 import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager, ExitStack
+
+
+@contextmanager
+def local_tcp_route(alias):
+    """Route each new loopback connection; established test sessions stay attached."""
+    class Route(socketserver.BaseRequestHandler):
+        def handle(self):
+            with socket.socket(socket.AF_UNIX) as backend:
+                backend.connect(str(alias / ".s.PGSQL.5432"))
+                peers = {self.request: backend, backend: self.request}
+                while True:
+                    readable, _, _ = select.select(list(peers), [], [], 60)
+                    if not readable:
+                        return
+                    for src in readable:
+                        data = src.recv(65536)
+                        if not data:
+                            return
+                        peers[src].sendall(data)
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Route) as server:
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def main(app, pg):
@@ -80,7 +113,7 @@ def main(app, pg):
             journal.write_text(json.dumps({"poolId": "test", "miner": "miner", "ipAddress": "127.0.0.1",
                                            "blockHeight": 1, "difficulty": 1, "networkDifficulty": 1,
                                            "created": "2026-01-01T00:00:00Z"}) + "\n")
-            counts = "SELECT (SELECT count(*) FROM shares),(SELECT count(*) FROM share_recovery_imports)"
+            counts = "SELECT (SELECT count(*) FROM shares WHERE poolid='test'),(SELECT count(*) FROM share_recovery_imports)"
             sql(src, "-c", "ALTER TABLE shares ADD CONSTRAINT pause_import CHECK(false)")
             alias = work / "selected"
             alias.symlink_to(src, target_is_directory=True)
@@ -88,7 +121,7 @@ def main(app, pg):
             if "pause_import" not in (original / "test.log").read_text():
                 raise RuntimeError("Import did not reach the simulated transaction failure: " + (original / "test.log").read_text())
             marker, = [p for p in (work / "state").rglob("*") if p.is_file()
-                       and p.read_bytes().startswith(b"miningcore-share-recovery-import-v5")]
+                       and p.read_bytes().startswith(b"miningcore-share-recovery-import-v6")]
             saved = marker.read_bytes()
             source = journal.read_bytes()
             if sql(src, "-c", counts) != "0|0":
@@ -106,6 +139,18 @@ def main(app, pg):
             finally:
                 leaf.unlink(missing_ok=True)
                 parked.rename(leaf)
+            # No symlink: the original directory now contains the other server's real socket.
+            leaf.rename(parked)
+            try:
+                (dst / leaf.name).rename(leaf)
+                try:
+                    recover(src, False)
+                    if sql(src, "-c", counts) != "0|0" or marker.read_bytes() != saved or journal.read_bytes() != source:
+                        raise RuntimeError("Same-path copy advanced the interrupted import")
+                finally:
+                    leaf.rename(dst / leaf.name)
+            finally:
+                parked.rename(leaf)
             sql(src, "-c", "SELECT miningcore_payout_control.set_paused(false,1,'fixture')")
             sql(dst, "-c", """INSERT INTO balances(poolid,address,amount,created,updated)
                 VALUES('socket-payout','copy-only',9,now(),now());
@@ -119,8 +164,25 @@ def main(app, pg):
                                           saved.split(b"ledger=")[1].strip().decode()], text=True, timeout=30).strip()
             if not re.fullmatch(r"[a-f0-9]{64}", v3):
                 raise RuntimeError("Missing historical endpoint witness")
+            with local_tcp_route(alias) as routed_port:
+                for sock, recipient in ((src, "original-only"), (dst, "copy-only")):
+                    sql(sock, "-c", f"""INSERT INTO balances(poolid,address,amount,created,updated)
+                        VALUES('tcp-payout','{recipient}',3,now(),now())""")
+                subprocess.run(["dotnet", host, "tcp-ledger-probe", alias, src, dst, str(routed_port)],
+                               check=True, timeout=60)
+                for sock in (src, dst):
+                    if sql(sock, "-c", """SELECT (SELECT count(*) FROM payments WHERE poolid='tcp-payout'),
+                        (SELECT count(*) FROM payment_batches WHERE poolid='tcp-payout'),
+                        (SELECT amount::int FROM balances WHERE poolid='tcp-payout')""") != "0|0|3":
+                        raise RuntimeError("Misrouted post-send debit committed")
+                if sql(src, "-c", "SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id='tcp-payout' AND completed IS NULL") != "1":
+                    raise RuntimeError("Uncertain original batch was not retained")
             if marker.read_bytes() != saved or journal.read_bytes() != source or sql(dst, "-c", counts) != "0|0":
                 raise RuntimeError("Copy changed the manifest, journal or pending state")
+            if sql(dst, "-c", """SELECT (SELECT count(*) FROM shares WHERE poolid IN ('socket-dispute','socket-payout')),
+                (SELECT count(*) FROM beam_proof_claims WHERE poolid='socket-dispute'),
+                (SELECT count(*) FROM beam_receipt_windows WHERE poolid IN ('socket-dispute','socket-payout'))""") != "0|0|0":
+                raise RuntimeError("Acknowledged Beam work was recorded on the copy")
             payout_counts = """SELECT (SELECT count(*) FROM payments WHERE poolid='socket-payout'),
                 (SELECT count(*) FROM payment_batches WHERE poolid='socket-payout'),
                 (SELECT sum(amount) FROM balances WHERE poolid='socket-payout')::int"""
@@ -133,12 +195,22 @@ def main(app, pg):
                 (SELECT oid::text FROM pg_database WHERE datname=current_database()),
                 'public'::regnamespace::oid::text,'shares'::regclass::oid::text,
                 'share_recovery_imports'::regclass::oid::text)::text,'UTF8')),'hex')""")
-            legacy = saved.split(b"ledger=")[0].replace(b"import-v5", b"import-v4") + b"ledger=" + old.encode() + b"\n"
+            legacy = saved.split(b"ledger=")[0].replace(b"import-v6", b"import-v4") + b"ledger=" + old.encode() + b"\n"
             marker.write_bytes(legacy)
             for sock in (src, dst):
                 recover(sock, False)
                 if marker.read_bytes() != legacy or journal.read_bytes() != source or sql(sock, "-c", counts) != "0|0":
                     raise RuntimeError("Ambiguous v4 marker advanced")
+            v5 = sql(src, "-c", """SELECT 'shares:unix:'||encode(sha256(convert_to(jsonb_build_array(
+                current_setting('unix_socket_directories'),current_setting('port'),current_database(),
+                (SELECT oid::text FROM pg_database WHERE datname=current_database()),
+                'public'::regnamespace::oid::text,'shares'::regclass::oid::text,
+                'share_recovery_imports'::regclass::oid::text)::text,'UTF8')),'hex')""")
+            old_marker = saved.split(b"ledger=")[0].replace(b"import-v6", b"import-v5") + b"ledger=" + v5.encode() + b"\n"
+            marker.write_bytes(old_marker)
+            recover(src, False)
+            if marker.read_bytes() != old_marker or journal.read_bytes() != source or sql(src, "-c", counts) != "0|0":
+                raise RuntimeError("Unwitnessed v5 marker advanced")
             marker.write_bytes(saved)
             recover(src, True)
             archive, = work.glob("input.txt.imported-*")
@@ -146,18 +218,26 @@ def main(app, pg):
                     sql(src, "-c", counts) != "1|1" or sql(dst, "-c", counts) != "0|0"):
                 raise RuntimeError("Original did not retire exactly one committed import")
 
-            # A v3 pending marker written with a parent component must reconcile on its
-            # original endpoint, without replay or broadening a v4/v5 socket marker.
+            # Even a v3 matching manifest is not proof of the original socket server.
             journal.write_bytes(source)
             retired = work / "input.txt.imported-v3"
             v3marker = re.sub(rb"archivePathBase64=[^\n]+", b"archivePathBase64=" +
                               base64.b64encode(os.fsencode(retired)), saved.split(b"ledger=")[0])
             marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_bytes(v3marker.replace(b"import-v5", b"import-v3") + b"ledger=" + v3.encode() + b"\n")
-            recover(src / ".." / src.name, True)
-            if marker.exists() or journal.exists() or retired.read_bytes() != source or sql(src, "-c", counts) != "1|1":
-                raise RuntimeError("Historical v3 resume replayed or failed retirement")
-    print("PASS: redirected socket file refused; original v5 and legacy v3 retired exactly once")
+            legacy = v3marker.replace(b"import-v6", b"import-v3") + b"ledger=" + v3.encode() + b"\n"
+            marker.write_bytes(legacy)
+            recover(src / ".." / src.name, False)
+            if marker.read_bytes() != legacy or journal.read_bytes() != source or retired.exists() or sql(src, "-c", counts) != "1|1":
+                raise RuntimeError("Unwitnessed v3 socket marker advanced")
+            marker.write_bytes(saved)
+        # Reopening the exact same database after a restart is ambiguous too. A
+        # matching committed manifest must not authorize automatic retirement.
+        with server(original, src):
+            recover(src, False)
+            if marker.read_bytes() != saved or journal.read_bytes() != source or sql(src, "-c", counts) != "1|1":
+                raise RuntimeError("Server restart advanced a v6 marker")
+    print("PASS: redirected socket, same-path copy, legacy socket markers and restart refused; original v6 retired once")
+    print("PASS: witnessed Beam intake and API status; rerouted TCP selection and post-send debit refused")
     print("PASS: copied balances never reached the wallet; original payment and debit persisted only on the lease ledger")
 
 

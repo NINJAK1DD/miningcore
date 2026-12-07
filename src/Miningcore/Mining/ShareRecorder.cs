@@ -135,7 +135,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
         ArgumentNullException.ThrowIfNull(failStopCoordinator);
         ArgumentNullException.ThrowIfNull(recoveryPathOwnership);
 
-        this.cf = cf;
+        this.cf = Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf);
         this.mapper = mapper;
         this.jsonSerializerSettings = jsonSerializerSettings;
         this.messageBus = messageBus;

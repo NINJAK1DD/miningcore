@@ -40,6 +40,15 @@ internal static class SocketLedgerProbe
             catch(PostgresConnectionException ex) when(ex.Category==PostgresConnectFailure.PinnedSocketPathTooLong &&
                 ex.Message.Contains("shorter real socket directory") && !ex.Message.Contains(parent) && ex.InnerException==null) { }
         }
+        // A failed first lookup must not poison the cached payout endpoint.
+        var retrying=(PgConnectionFactory)PgConnectionFactory.ForPayout(ordinary);
+        try { using var unexpected=await retrying.OpenDedicatedConnectionAsync(default); return 8; }
+        catch(PostgresConnectionException ex) when(ex.Category==PostgresConnectFailure.PinnedSocketPathTooLong) { }
+        Directory.Delete(shortAlias);
+        Directory.CreateSymbolicLink(shortAlias,original);
+        using(var fixedConnection=await retrying.OpenDedicatedConnectionAsync(default))
+            if(((NpgsqlConnection)fixedConnection).Host!=original) return 9;
+
         var factory=new PgConnectionFactory(Settings(alias), pinRecoverySocket:true);
         var repository=new ShareRepository(null);
         using(var attached=await factory.OpenConnectionAsync())
@@ -63,7 +72,7 @@ internal static class SocketLedgerProbe
         using var reopened=await factory.OpenConnectionAsync();
         if(await repository.GetRecoveryLedgerAsync(reopened,false,default)!=expected) return 4;
 
-        await CheckPayoutAsync(new PgConnectionFactory(Settings(alias)),alias,original,copy);
+        await CheckPayoutAsync(new PgConnectionFactory(Settings(alias),false,localPayout:true),alias,original,copy);
 
         // Compute a real pre-v4 endpoint digest with a raw, historically opened connection.
         using var old=new NpgsqlConnection(Settings(Path.Combine(original,"..",Path.GetFileName(original))));
@@ -84,7 +93,19 @@ internal static class SocketLedgerProbe
         var bus = new MessageBus();
         var config = new PoolConfig { Id="socket-payout", Template=new BeamCoinTemplate {Symbol="BEAM"},
             PaymentProcessing=new PoolPaymentProcessingConfig {MinimumPayment=1} };
-        using var services = new ContainerBuilder().Build();
+        var registrations = new ContainerBuilder();
+        var cluster = new ClusterConfig {Pools=[config],PaymentProcessing=new ClusterPaymentProcessingConfig(),
+            ShareRecoveryFile=Path.Combine(Path.GetDirectoryName(alias)!,"beam-intake")};
+        registrations.RegisterInstance(cluster);
+        registrations.RegisterInstance(mapper).As<AutoMapper.IMapper>();
+        registrations.RegisterInstance(runtime).As<IConnectionFactory>();
+        registrations.RegisterInstance(new Miningcore.Api.Responses.AdminGcStats());
+        registrations.RegisterInstance(new MinerRepository(mapper)).AsImplementedInterfaces();
+        registrations.RegisterInstance(new PaymentRepository(mapper)).AsImplementedInterfaces();
+        registrations.RegisterInstance(balances).AsImplementedInterfaces();
+        registrations.RegisterInstance(new System.Collections.Concurrent.ConcurrentDictionary<string,IMiningPool>());
+        using var services = registrations.Build();
+        var api = new Miningcore.Api.Controllers.AdminApiController(services);
         await using var lease = new PostgresPayoutManagerLease(runtime);
         async Task AssertNoLease()
         {
@@ -109,8 +130,35 @@ internal static class SocketLedgerProbe
             // on the lease's clear database yet: a mixed read/admission would call the wallet.
             using(var mining = await runtime.OpenConnectionAsync())
                 if(await balances.GetBalanceAsync(mining,config.Id,"copy-only") != 9) throw new InvalidOperationException("Fixture did not select the copy");
+            var batch=WalletPayoutBatch.Create("api-probe",[new Balance {Address="fixture",Amount=1}]);
+            if(!await lease.TryBeginWalletPayoutAsync(default,batch)) throw new InvalidOperationException("Missing fixture batch");
+            var state=(await api.GetWalletPayoutControl(default)).Value;
+            if(state is not {Paused:false, Revision:2, OutstandingBatches:1})
+                throw new InvalidOperationException("Wallet status did not describe the active payout ledger");
+            await lease.CompleteWalletPayoutAsync(default);
             await manager.PayoutPoolBalancesAsync(null,config,handler,default);
             if(handler.Calls != 0) throw new InvalidOperationException("Admitted a cross-ledger balance");
+
+            using(var recorder=new ShareRecorder(runtime,mapper,new Newtonsoft.Json.JsonSerializerSettings(),shares,blocks,cluster,bus))
+            {
+                await recorder.StartAsync(default);
+                try
+                {
+                    var share=new Miningcore.Blockchain.Share {PoolId=config.Id,Miner="credited",BlockHeight=41,
+                        Difficulty=1,NetworkDifficulty=2,Created=DateTime.UtcNow,IpAddress="",BeamOriginReceipt=true};
+                    bus.SendMessage(share);
+                    if(!share.HasPersistenceAdmission) throw new InvalidOperationException("No share receipt");
+                    await share.PersistenceAdmission.WaitAsync(TimeSpan.FromSeconds(10));
+                    var candidate=new Miningcore.Blockchain.Share {PoolId="socket-dispute",Miner="finder",BlockHeight=42,
+                        Difficulty=1,NetworkDifficulty=2,Created=DateTime.UtcNow,IpAddress="",IsBlockCandidate=true};
+                    await Miningcore.Blockchain.Beam.BeamDeferredCredit.PersistCurrentAsync(bus,candidate,
+                        new string('0',Miningcore.Blockchain.Beam.BeamConstants.NonceSize),
+                        new string('a',Miningcore.Blockchain.Beam.BeamConstants.SolutionSize));
+                    await candidate.RecordBeamOutcome(true);
+                    await candidate.RecordBeamOutcome(false);
+                }
+                finally { await recorder.StopAsync(default); }
+            }
 
             // Even swapping real (non-symlink) socket entries cannot authenticate a
             // different live server. Force a new connector rather than renting the old one.
@@ -131,6 +179,8 @@ internal static class SocketLedgerProbe
                     }
                     catch(PostgresConnectionException ex) when(ex.Category == PostgresConnectFailure.PayoutEndpointMismatch) { }
                     if(handler.Calls != 0) throw new InvalidOperationException("Invoked wallet after backend substitution");
+                    if((await api.GetWalletPayoutControl(default)).Result is not Microsoft.AspNetCore.Mvc.ObjectResult {StatusCode:503})
+                        throw new InvalidOperationException("Wallet status must be unknown when the lease is unverifiable");
                 }
                 finally { File.Move(leaf,other); NpgsqlConnection.ClearAllPools(); }
             }
@@ -139,6 +189,10 @@ internal static class SocketLedgerProbe
             using var seed = new NpgsqlConnection(new NpgsqlConnectionStringBuilder {
                 Host=original, Database="postgres", Username="miningcore", Port=5432 }.ConnectionString);
             await seed.OpenAsync();
+            if(!await blocks.HasBeamOutcomeConflictAsync(seed,null,"socket-dispute") ||
+                !await seed.ExecuteScalarAsync<bool>(@"SELECT EXISTS(SELECT FROM shares WHERE poolid='socket-payout' AND miner='credited')
+                    AND EXISTS(SELECT FROM beam_receipt_windows WHERE poolid='socket-payout' AND height=41 AND revision>0)"))
+                throw new InvalidOperationException("Acknowledged credit, window or dispute missing on the payout ledger");
             using(var tx = seed.BeginTransaction())
             {
                 await balances.AddAmountAsync(seed,tx,config.Id,"original-only",3,"fixture");
@@ -154,6 +208,54 @@ internal static class SocketLedgerProbe
         }
         await lease.DisposeAsync();
         await AssertNoLease();
+        if((await api.GetWalletPayoutControl(default)).Result is not Microsoft.AspNetCore.Mvc.ObjectResult {StatusCode:503})
+            throw new InvalidOperationException("Stopped payout owner reported a known status");
+    }
+
+    internal static async Task<int> CheckTcpAsync(string alias,string original,string copy,int port)
+    {
+        void Route(string target)
+        {
+            Directory.Delete(alias);
+            Directory.CreateSymbolicLink(alias,target);
+        }
+        var runtime=new PgConnectionFactory(new NpgsqlConnectionStringBuilder {Host="127.0.0.1",Port=port,
+            Database="postgres",Username="miningcore",Pooling=false,SslMode=SslMode.Disable}.ConnectionString,false,localPayout:true);
+        var mapper=AutoMapperFactory.CreateMapper();
+        var blocks=new BlockRepository(mapper);
+        var shares=new ShareRepository(mapper);
+        var balances=new BalanceRepository(mapper);
+        var bus=new MessageBus();
+        var config=new PoolConfig {Id="tcp-payout",Template=new BitcoinTemplate {Symbol="BTC"},
+            PaymentProcessing=new PoolPaymentProcessingConfig {MinimumPayment=1}};
+        using var services=new ContainerBuilder().Build();
+        await using var lease=new PostgresPayoutManagerLease(runtime);
+        if(!await lease.TryAcquireAsync(default)) throw new InvalidOperationException("Missing TCP fixture lease");
+        var manager=new PayoutManager(services,runtime,blocks,shares,balances,
+            new ClusterConfig {PaymentProcessing=new ClusterPaymentProcessingConfig()},bus,lease,new ProcessStatus());
+        var handler=new WalletProbe(runtime,mapper,shares,blocks,balances,bus,config) {AfterSend=()=>Route(copy)};
+        try
+        {
+            Route(copy);
+            try
+            {
+                await manager.PayoutPoolBalancesAsync(null,config,handler,default);
+                throw new InvalidOperationException("Misrouted TCP balance accepted");
+            }
+            catch(PostgresConnectionException ex) when(ex.Category==PostgresConnectFailure.PayoutEndpointMismatch) { }
+            if(handler.Calls!=0) throw new InvalidOperationException("Cross-ledger wallet invocation");
+            Route(original);
+            try
+            {
+                await manager.PayoutPoolBalancesAsync(null,config,handler,default);
+                throw new InvalidOperationException("Misrouted TCP debit accepted");
+            }
+            catch(PayoutOutcomeUncertainException ex) when(ex.InnerException is PostgresConnectionException
+                {Category:PostgresConnectFailure.PayoutEndpointMismatch}) { }
+            if(handler.Calls!=1) throw new InvalidOperationException("Expected one simulated wallet send");
+        }
+        finally { Route(original); }
+        return 0;
     }
 
     // Only the external transfer is simulated. Balance selection, wallet admission,
@@ -168,11 +270,13 @@ internal static class SocketLedgerProbe
             logger = NLog.LogManager.GetCurrentClassLogger();
         }
         internal int Calls { get; private set; }
+        internal Action AfterSend {get; init;}
         protected override string LogCategory => "SocketFixture";
         public async Task PayoutAsync(IMiningPool pool, Balance[] selected, CancellationToken ct)
         {
             Calls++;
             if(selected is not [{Address:"original-only", Amount:3}]) throw new InvalidOperationException("Wrong wallet selection");
+            AfterSend?.Invoke();
             await PersistPaymentsAsync(selected,"socket-fixture-receipt");
         }
         public Task ConfigureAsync(ClusterConfig cc, PoolConfig pc, CancellationToken ct) => throw new NotSupportedException();

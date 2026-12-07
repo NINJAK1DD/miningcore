@@ -11,25 +11,41 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
 {
     public PgConnectionFactory(string connectionString) : this(connectionString, false) { }
 
-    internal PgConnectionFactory(string connectionString, bool pinRecoverySocket) : this(connectionString, pinRecoverySocket, false) { }
+    internal PgConnectionFactory(string connectionString, bool pinRecoverySocket, bool localPayout = false)
+        : this(connectionString, pinRecoverySocket, localPayout, false) { }
 
-    private PgConnectionFactory(string connectionString, bool pinRecoverySocket, bool financial)
+    private PgConnectionFactory(string connectionString, bool pinRecoverySocket, bool localPayout, bool financial)
     {
         if(financial)
-            payoutEndpoint = new Lazy<SocketEndpoint>(() => ResolveSocket(new NpgsqlConnectionStringBuilder(connectionString)));
+            payoutEndpoint = new Lazy<SocketEndpoint>(() => ResolveSocket(new NpgsqlConnectionStringBuilder(connectionString)),
+                LazyThreadSafetyMode.PublicationOnly);
         else
-            payout = new Lazy<PgConnectionFactory>(() => new PgConnectionFactory(connectionString, false, true));
+            payout = new Lazy<PgConnectionFactory>(() => new PgConnectionFactory(connectionString, false, localPayout, true));
+        this.localPayout = localPayout;
         this.pinRecoverySocket = pinRecoverySocket;
         this.connectionString = connectionString;
     }
 
+    private readonly bool localPayout;
     private readonly bool pinRecoverySocket;
+    internal static IConnectionFactory ForLocalAccounting(IConnectionFactory factory) =>
+        factory is PgConnectionFactory {localPayout: true} ? ForPayout(factory) : factory;
     private readonly string connectionString;
     // Lease, balance reader and payout handlers share a physical endpoint; ordinary mining does not.
     private readonly Lazy<PgConnectionFactory> payout;
     private readonly Lazy<SocketEndpoint> payoutEndpoint;
     internal static IConnectionFactory ForPayout(IConnectionFactory factory) =>
         factory is PgConnectionFactory pg ? pg.payout?.Value ?? pg : factory;
+    // A real lease also opts standalone hosts into fail-closed TCP opens before
+    // acquisition and after release. Never relax this when the witness is cleared.
+    internal static IConnectionFactory ForPayoutLease(IConnectionFactory factory)
+    {
+        var selected = ForPayout(factory);
+        if(selected is PgConnectionFactory pg) Volatile.Write(ref pg.leaseRequired, true);
+        return selected;
+    }
+
+    private bool leaseRequired;
     private sealed record LeaseWitness(int Pid, Guid Owner, long Generation, int Namespace, int Key);
     private LeaseWitness witness;
 
@@ -38,7 +54,7 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
 
     // Resolve before selecting a physical connector. An open socket does not follow
     // later symlink changes, and Npgsql pools must be keyed by the resolved endpoint.
-    private sealed record SocketEndpoint(string Directory, string LegacyDataSource, bool FollowedLink);
+    private sealed record SocketEndpoint(string Directory, bool FollowedLink);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<NpgsqlConnection, SocketEndpoint> Sockets = new();
 
     internal static string SocketDirectory(NpgsqlConnection con) =>
@@ -46,14 +62,10 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
 
     internal static string LegacyDataSource(NpgsqlConnection con)
     {
-        if(!Sockets.TryGetValue(con, out var socket))
+        if(!Sockets.TryGetValue(con, out _))
             return con.Host != null && Path.IsPathFullyQualified(con.Host)
                 ? throw new InvalidDataException("Recovery requires a pinned Unix socket endpoint") : con.DataSource;
-        // A v3 digest only recorded the spelling. It cannot prove which target
-        // a symbolic link named at marker creation, even with matching catalog OIDs.
-        if(socket.FollowedLink)
-            throw new InvalidDataException("A legacy recovery marker cannot prove an aliased socket destination; preserve source and marker");
-        return socket.LegacyDataSource;
+        throw new InvalidDataException("A legacy recovery marker cannot prove the original PostgreSQL socket server; preserve source and marker");
     }
 
     private NpgsqlConnection CreateConnection(bool dedicated)
@@ -62,8 +74,11 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
         // directory is too long for sockaddr_un. Ledger recovery must never fall back.
         if(!pinRecoverySocket && !dedicated && payoutEndpoint == null)
             return new NpgsqlConnection(connectionString);
+        var selected = payoutEndpoint?.Value;
+        if(!dedicated && payoutEndpoint != null && selected == null)
+            return new NpgsqlConnection(connectionString); // Preserve the original TCP pool key.
         var settings = new NpgsqlConnectionStringBuilder(connectionString);
-        var socket = payoutEndpoint != null ? payoutEndpoint.Value : ResolveSocket(settings);
+        var socket = payoutEndpoint != null ? selected : ResolveSocket(settings);
         if(dedicated) settings.Pooling = false;
         if(socket != null)
         {
@@ -85,7 +100,7 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
             throw new PinnedSocketLinkException();
         if(!Path.IsPathFullyQualified(host)) return null;
 
-        using var historical = new NpgsqlConnection(settings.ConnectionString);
+        // Resolve directory components before selecting an Npgsql pool.
         var root = Path.GetPathRoot(host);
         var directory = new DirectoryInfo(root);
         var followedLink = false;
@@ -109,12 +124,12 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
         try { _ = new UnixDomainSocketEndPoint(filename); }
         catch(ArgumentOutOfRangeException) { throw new PinnedSocketPathTooLongException(); }
         if(new FileInfo(filename).LinkTarget != null) throw new PinnedSocketLinkException();
-        return new SocketEndpoint(directory.FullName, historical.DataSource, followedLink);
+        return new SocketEndpoint(directory.FullName, followedLink);
     }
 
     internal void BindPayoutLease(IDbConnection guard, Guid owner, long generation, int ns, int key)
     {
-        if(guard is NpgsqlConnection pg && SocketDirectory(pg) != null)
+        if(guard is NpgsqlConnection pg)
             Volatile.Write(ref witness, new LeaseWitness(pg.ProcessID, owner, generation, ns, key));
     }
 
@@ -125,7 +140,8 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
     }
 
     public Task<IDbConnection> OpenConnectionAsync(CancellationToken ct) =>
-        OpenConnectionAsync(() => CreateConnection(false), ct, Volatile.Read(ref witness), payoutEndpoint != null);
+        OpenConnectionAsync(() => CreateConnection(false), ct, Volatile.Read(ref witness), payoutEndpoint != null,
+            localPayout || Volatile.Read(ref leaseRequired));
 
     // The payout guard's backend identity is completion authority. Never return
     // it to a pool where another logical connection could inherit that authority.
@@ -135,16 +151,16 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
     // Keep construction, opening and failed-open cleanup inside one sanitization boundary.
     // The internal seam permits deterministic fault injection, including failing disposal.
     internal static Task<IDbConnection> OpenConnectionAsync(Func<DbConnection> create, CancellationToken ct) =>
-        OpenConnectionAsync(create, ct, null, false);
+        OpenConnectionAsync(create, ct, null, false, false);
 
     private static async Task<IDbConnection> OpenConnectionAsync(Func<DbConnection> create, CancellationToken ct,
-        LeaseWitness bound, bool financial)
+        LeaseWitness bound, bool financial, bool localPayout)
     {
         DbConnection con = null;
         try
         {
             con = create();
-            if(financial && bound == null && con is NpgsqlConnection pg && SocketDirectory(pg) != null)
+            if(financial && bound == null && (localPayout || con is NpgsqlConnection pg && SocketDirectory(pg) != null))
                 throw new PayoutEndpointMismatchException();
             await con.OpenAsync(ct);
             if(bound != null)

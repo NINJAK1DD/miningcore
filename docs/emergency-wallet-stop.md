@@ -436,7 +436,10 @@ the responsible administrator and restore-verification evidence.
 `paused` and `outstandingBatches` from one snapshot, without addresses, incident
 text or identity. Missing/unreadable/unsupported state returns HTTP 503 with
 `state: "unknown"` and `newWalletBatchesAllowed: false`: blocked/unknown is **not
-confirmed paused**. It does not claim local enablement, ownership health, active
+confirmed paused**. On a node configured to run payouts, this read must verify the
+local payout owner's ledger: an unavailable lease or routing mismatch returns 503,
+never the pause state of a database copy. On an API-only or locally paused node
+it remains a read-only observation of the configured database. It does not claim local enablement, ownership health, active
 accounting or deployment coverage.
 
 Monitor this administrative endpoint, including non-200 results, or the tables with

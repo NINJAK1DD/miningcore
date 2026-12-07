@@ -20,7 +20,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
 {
     public PostgresPayoutManagerLease(IConnectionFactory cf)
     {
-        this.cf = PgConnectionFactory.ForPayout(cf);
+        this.cf = PgConnectionFactory.ForPayoutLease(cf);
     }
 
     // "MC" and "PAY" expressed as stable signed 32-bit advisory-lock keys.

@@ -43,7 +43,8 @@ public class AdminApiController : ApiControllerBase
     {
         try
         {
-            return await Miningcore.Payments.WalletPayoutControlState.ReadAsync(cf, ct);
+            return await Miningcore.Payments.WalletPayoutControlState.ReadAsync(
+                Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf), ct);
         }
         catch(Exception) when(!ct.IsCancellationRequested)
         {

@@ -114,7 +114,8 @@ public abstract class PayoutHandlerBase
     protected void BuildFaultHandlingPolicy()
     {
         var retry = Policy
-            .Handle<DbException>()
+            .Handle<DbException>(ex => ex is not PostgresConnectionException
+                {Category: PostgresConnectFailure.PayoutEndpointMismatch or PostgresConnectFailure.PinnedSocketLink or PostgresConnectFailure.PinnedSocketPathTooLong})
             .Or<TimeoutException>()
             .WaitAndRetryAsync(RetryCount, retryAttempt => TimeSpan.FromSeconds(Math.Pow(2, retryAttempt)), OnRetry);
 
