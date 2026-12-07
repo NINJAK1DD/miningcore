@@ -288,6 +288,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
 
         var pruneResult = await cf.RunTx(async (con, tx) =>
         {
+            if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
+                await financial.PinWalletLedgerAsync(con, tx, ct, WalletLedger.Scope.Retention);
             var prunedShares = 0;
             var shareBacklog = false;
             foreach(var pool in ppsPools)
@@ -358,6 +360,9 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             blocksToClassify = blocksToClassify.Concat(revisited).DistinctBy(x => x.Id).ToArray();
         }
 
+        // Classifiers may normalize proof fields or return a different object.
+        // Retain the identity read from storage, not a reconstruction after RPC.
+        var observed = blocksToClassify.ToDictionary(x => x.Id, CustodialBlockIdentity.Capture);
         Block[] updatedBlocks;
         // Database loading may outlive local isolation. Do not begin new daemon
         // observations merely because the outer payout cycle already owns a lease.
@@ -392,6 +397,9 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         {
             foreach(var block in updatedBlocks.OrderBy(x => x.Created))
             {
+                if(!observed.TryGetValue(block.Id, out var identity))
+                    continue;
+                block.CustodialClassificationIdentity = identity;
                 if(ShouldDeferMergedParentShareSettlement(block, DateTime.UtcNow))
                 {
                     logger.Info(() => $"Deferring effort and status processing for merged parent block {block.BlockHeight} until its paired ordinary share has settled");
@@ -450,10 +458,17 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
     {
         ArgumentNullException.ThrowIfNull(pool);
         var poolConfig = pool.Config;
+        Task<T> ReadLedger<T>(Func<IDbConnection,Task<T>> read) =>
+            cf is PgConnectionFactory { RequiresWalletBinding: true } financial
+                ? cf.RunTx(async (con, tx) =>
+                {
+                    await financial.PinWalletLedgerAsync(con, tx, ct, WalletLedger.Scope.Intake);
+                    return await read(con);
+                }, ct: ct) : cf.Run(read);
         // Pending rows remain the ordinary classification source. Confirmed and
         // orphaned direct settlements are additionally revisited in a bounded,
         // persisted rotation so later reorgs and reactivations remain visible.
-        var pendingBlocks = await cf.Run(con =>
+        var pendingBlocks = await ReadLedger(con =>
             blockRepo.GetPendingBlocksForPoolAsync(con, poolConfig.Id));
         if(poolConfig.Template is BitcoinBlake2bTemplate)
         {
@@ -461,7 +476,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             var minHeight = tipHeight <= long.MaxValue && tipHeight > Blake2bOrphanReconciliationDepth
                 ? (long) (tipHeight - Blake2bOrphanReconciliationDepth) : 0L;
             blake2bOrphanCursors.TryGetValue(poolConfig.Id, out var cursor);
-            Task<Block[]> Read(long afterId) => cf.Run(con =>
+            Task<Block[]> Read(long afterId) => ReadLedger(con =>
                 blockRepo.GetBitcoinBlake2bOrphanedBlocksForReconciliationAsync(con,
                     poolConfig.Id, minHeight, afterId, Blake2bOrphanReconciliationBatchSize, ct));
             var orphaned = await Read(cursor);
@@ -500,7 +515,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         // must keep reconciling after an operator disables new direct work.
         if(!directSettlementSchemaReady.HasValue)
         {
-            directSettlementSchemaReady = await cf.Run(con =>
+            directSettlementSchemaReady = await ReadLedger(con =>
                 blockRepo.HasBitcoinDirectSoloSchemaAsync(con, ct));
         }
 
@@ -514,7 +529,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             tip > DirectSettlementReconciliationDepth
             ? (long) (tip - DirectSettlementReconciliationDepth)
             : 0L;
-        var terminalDirectBlocks = await cf.Run(con =>
+        var terminalDirectBlocks = await ReadLedger(con =>
             blockRepo.GetBitcoinDirectBlocksForReconciliationAsync(
                 con, poolConfig.Id, minimumBlockHeight, checkedBefore,
                 DirectSettlementReconciliationBatchSize, ct));
@@ -552,9 +567,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         BeamSettlementBlocker beamHold = null;
         Task<bool> UpdateAsync() => cf.RunTx(async (con, tx) =>
         {
-            if(block.Status == BlockStatus.Confirmed && poolConfig.Template is not BeamCoinTemplate &&
-                !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block) && cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
-                await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None,WalletLedger.Scope.Reward);
+            if(poolConfig.Template is not BeamCoinTemplate && cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
+                await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None,
+                    block.Status == BlockStatus.Confirmed &&
+                    !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block) ? WalletLedger.Scope.Reward : WalletLedger.Scope.Intake);
             // Serialize classification and crediting on the persisted block row. A second
             // process that classified the same pending block must wait, then observes the
             // committed terminal status and performs no balance changes or notifications.
@@ -585,6 +601,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             var persisted = await blockRepo.GetBlockByIdForUpdateAsync(con, tx, block.Id);
 
             if(persisted == null)
+                return false;
+
+            if(block.CustodialClassificationIdentity is {} input &&
+                (input.PoolId != poolConfig.Id || input != CustodialBlockIdentity.Capture(persisted)))
                 return false;
 
             if(poolConfig.Template is BeamCoinTemplate)

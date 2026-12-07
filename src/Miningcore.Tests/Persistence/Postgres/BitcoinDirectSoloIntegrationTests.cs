@@ -661,7 +661,7 @@ public class BitcoinDirectSoloIntegrationTests
         .Select(char.ToLowerInvariant)
         .ToArray());
 
-    private static Block CreateDirectBlock(
+    internal static Block CreateDirectBlock(
         (string BlockHex, string BlockHash, string CoinbaseTxId) submission,
         string poolId, string state, BlockStatus status, int attempts,
         int misses) => new()

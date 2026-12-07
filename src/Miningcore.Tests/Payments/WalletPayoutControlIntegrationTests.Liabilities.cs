@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Concurrent;
+using System.Data;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -20,6 +22,8 @@ using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Postgres.Repositories;
 using Miningcore.Tests.Blockchain.Pearl;
 using Miningcore.Time;
+using Miningcore.Tests.Blockchain.Bitcoin;
+using Miningcore.Tests.Persistence.Postgres;
 using Npgsql;
 using NSubstitute;
 using Xunit;
@@ -106,7 +110,20 @@ public partial class WalletPayoutControlIntegrationTests
             (SELECT count(*) FROM share_accounting_groups),(SELECT count(*) FROM pps_share_credits)"));
         Assert.Equal(4m,(await dashboard.GetMinerInfoAsync(pool.Id,"alice")).PendingBalance);
         await CheckDashboardSnapshotAndCancellationAsync(db, dashboard, pool.Id);
+        using(var checkout = services.BeginLifetimeScope(builder =>
+            builder.RegisterInstance(new DelayedDashboardCheckout(db.Factory)).AsSelf().As<IConnectionFactory>()))
+        {
+            var delayed = checkout.Resolve<DelayedDashboardCheckout>();
+            using var cancel = new CancellationTokenSource();
+            var reader = new PoolApiController(checkout, null) { ControllerContext = new()
+                { HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestAborted = cancel.Token } } };
+            var response = reader.GetMinerInfoAsync(pool.Id, "alice");
+            await delayed.FollowUp.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            cancel.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => response.WaitAsync(TimeSpan.FromSeconds(3)));
+        }
         await CheckQueuedLedgerRecoveryAsync(db, factory, manager);
+        await CheckRecorderContinuationAsync(db, recorder, manager, mining, blocks, pool);
 
         await using var pearl=await PearlPayoutIntegrationTests.Lab.Create(true);
         var oyster=await pearl.Handler(factory);
@@ -147,18 +164,19 @@ public partial class WalletPayoutControlIntegrationTests
         var created=DateTime.UtcNow.AddMinutes(-2);
         Miningcore.Blockchain.Share Work(string miner)=>new() {PoolId=pool.Id, Miner=miner, Difficulty=1, ActualDifficulty=1,
             NetworkDifficulty=1, ShareDifficulty=1, IpAddress="127.0.0.1", BlockHeight=19, Created=created, PreserveCreated=true};
-        foreach(var lane in new[]{"shares","blocks","pps","malformed"})
+        foreach(var lane in new[]{"shares","blocks","pps","malformed","mixed"})
         {
             await using var intake=new AccountingLab(db,config,recorderFactory:factory);
             await intake.Start();
-            var relation=lane=="pps" ? "balances" : lane;
+            var relation=lane is "pps" or "mixed" ? "balances" : lane;
             if(lane!="malformed")
                 await db.Admin.ExecuteAsync($@"CREATE TABLE overlay.{relation} (LIKE public.{relation} INCLUDING ALL);
                     GRANT ALL ON overlay.{relation} TO {db.AppRole}");
             var first=PpsShare(pps);
             var second=PpsShare(pps);
-            if(lane=="pps")
+            if(lane is "pps" or "mixed")
             {
+                if(lane=="mixed") second.PpsCalculatedAmount /= 2; // below the offline cap, not the live entitlement
                 // Queue both receipts before checkout can discover the mismatch.
                 await using var gate=await db.Admin.BeginTransactionAsync();
                 await db.Admin.ExecuteAsync("LOCK TABLE payout_manager_ownership IN ACCESS EXCLUSIVE MODE",transaction:gate);
@@ -200,14 +218,33 @@ public partial class WalletPayoutControlIntegrationTests
                 Assert.False(File.Exists(config.ShareRecoveryFile));
                 continue;
             }
-            Assert.Empty(quarantine);
+            if(lane=="mixed")
+            {
+                var invalid=await File.ReadAllTextAsync(Assert.Single(quarantine));
+                Assert.Contains(second.AccountingId,invalid);
+                Assert.DoesNotContain(first.AccountingId,invalid);
+                var journal=await File.ReadAllTextAsync(config.ShareRecoveryFile);
+                Assert.Contains(first.AccountingId,journal);
+                Assert.DoesNotContain(second.AccountingId,journal);
+            }
+            else Assert.Empty(quarantine);
             Assert.True(File.Exists(config.ShareRecoveryFile));
             Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>($"SELECT count(*) FROM overlay.{relation}"));
             Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>(lane switch {
                 "shares"=>"SELECT count(*) FROM public.shares WHERE poolid='window'",
                 "blocks"=>"SELECT count(*) FROM public.blocks WHERE poolid='window'",
-                _=>"SELECT count(*) FROM pps_share_credits WHERE poolid=@id"},new {id=pps.Id}));
+                _=>"SELECT count(*) FROM pps_share_credits WHERE accountingid=ANY(@ids)"},new {ids=new[]{Guid.Parse(first.AccountingId),Guid.Parse(second.AccountingId)}}));
             await db.Admin.ExecuteAsync($"DROP TABLE overlay.{relation}");
+            if(lane=="mixed")
+            {
+                await ImportWithRecoveryCli(db,config,pps);
+                await using var exact=new AccountingLab(db,config,reuseDirectory:true,recorderFactory:factory);
+                await exact.Recorder.PersistSharesCoreAsync([first]);
+                Assert.Equal(first.PpsCalculatedAmount,await db.Admin.QuerySingleAsync<decimal>(
+                    "SELECT creditedamount FROM pps_share_credits WHERE accountingid=ANY(@ids)",
+                    new { ids=new[]{Guid.Parse(first.AccountingId),Guid.Parse(second.AccountingId)} }));
+                continue;
+            }
             await using var replay=new AccountingLab(db,config,reuseDirectory:true,recorderFactory:factory);
             Assert.True(File.Exists(await replay.Recorder.RecoverSharesAsync(config.ShareRecoveryFile)));
             if(lane=="pps")
@@ -231,6 +268,105 @@ public partial class WalletPayoutControlIntegrationTests
         await Settle(); await Settle();
         Assert.Equal(new[]{("a",2m),("b",2m)},(await db.Admin.QueryAsync<(string,decimal)>(
             "SELECT address,amount FROM balances WHERE poolid='window' ORDER BY address")).ToArray());
+    }
+
+    private sealed class DelayedDashboardCheckout(IConnectionFactory inner) : IConnectionFactory, ICancellableConnectionFactory
+    {
+        private int calls;
+        public readonly TaskCompletionSource FollowUp = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<IDbConnection> OpenConnectionAsync() => throw new InvalidOperationException("Dashboard used uncancellable checkout");
+        public async Task<IDbConnection> OpenConnectionAsync(CancellationToken ct)
+        {
+            if(Interlocked.Increment(ref calls)==1) return await inner.OpenConnectionAsync();
+            FollowUp.TrySetResult();
+            await Task.Delay(Timeout.Infinite,ct);
+            throw new InvalidOperationException();
+        }
+    }
+
+    private static async Task ImportWithRecoveryCli(Database db, ClusterConfig cluster, PoolConfig pool)
+    {
+        var pg = new NpgsqlConnectionStringBuilder(db.ConnectionString);
+        var directory = Path.GetDirectoryName(cluster.ShareRecoveryFile)!;
+        var file = Path.Combine(directory,"import.json");
+        var cfg = new { pools=new[]{new {id=pool.Id,coin=pool.Coin}}, shareRecoveryFile=cluster.ShareRecoveryFile,
+            shareRecoveryStateDirectory=cluster.ShareRecoveryStateDirectory, persistence=new { postgres=new {
+                host=pg.Host,port=pg.Port,database=pg.Database,user=pg.Username,password=pg.Password } } };
+        var json=Newtonsoft.Json.JsonConvert.SerializeObject(cfg);
+        await File.WriteAllTextAsync(file,json);
+        try
+        {
+            var start=new ProcessStartInfo("dotnet") {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
+            foreach(var arg in new[]{"exec","--runtimeconfig",Path.Combine(AppContext.BaseDirectory,"Miningcore.Tests.runtimeconfig.json"),
+                "--depsfile",Path.Combine(AppContext.BaseDirectory,"Miningcore.Tests.deps.json"),
+                Path.Combine(AppContext.BaseDirectory,"Miningcore.dll"),"-c",file,"-rs",cluster.ShareRecoveryFile})
+                start.ArgumentList.Add(arg);
+            using var child=Process.Start(start)!;
+            var stdout=child.StandardOutput.ReadToEndAsync();
+            var stderr=child.StandardError.ReadToEndAsync();
+            try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(1)); }
+            finally { if(!child.HasExited) { child.Kill(true); await child.WaitForExitAsync(); } }
+            Assert.True(child.ExitCode==0, ((await stdout)+(await stderr)).Replace(pg.Password,"[redacted]"));
+        }
+        finally { File.Delete(file); }
+    }
+
+    private static async Task CheckRecorderContinuationAsync(Database db, ShareRecorder recorder, PayoutManager manager,
+        IMiningPool mining, BlockRepository blocks, PoolConfig config)
+    {
+        var data=BitcoinDirectSubmissionTestData.Create();
+        var prepared=BitcoinDirectSoloIntegrationTests.CreateDirectBlock(data,"direct-bind",BitcoinDirectSubmission.Prepared,
+            BlockStatus.Pending,0,0);
+        await blocks.InsertAsync(db.Admin,null,prepared);
+        var pending=Assert.Single(await recorder.GetDirectBlockSubmissionsForReplayAsync(prepared.PoolId,0,10,default));
+        var candidate=new Miningcore.Blockchain.Share {PoolId=prepared.PoolId,BlockHash=data.BlockHash};
+        await db.Admin.ExecuteAsync($@"CREATE TABLE overlay.blocks (LIKE public.blocks INCLUDING ALL);
+            GRANT ALL ON overlay.blocks TO {db.AppRole}");
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>recorder.GetDirectBlockSubmissionsForReplayAsync(prepared.PoolId,0,10,default));
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>recorder.RecordDirectBlockSubmissionAttemptAsync(candidate,BitcoinDirectSubmissionOutcome.Ambiguous,DateTime.UtcNow));
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>recorder.QuarantineDirectBlockSubmissionAsync(pending.Id,default));
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.LoadBlocksForClassificationAsync(mining,default));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT directsubmissionattempts FROM public.blocks WHERE id=@Id",pending));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM overlay.blocks"));
+        await db.Admin.ExecuteAsync("DROP TABLE overlay.blocks");
+        Assert.Equal(1,(await recorder.RecordDirectBlockSubmissionAttemptAsync(candidate,BitcoinDirectSubmissionOutcome.Ambiguous,DateTime.UtcNow)).DirectSubmissionAttempts);
+
+        var eth=new PoolConfig {Id="eth-classify",Template=ModuleInitializer.CoinTemplates["ethereum"],
+            PaymentProcessing=new(){PayoutScheme=PayoutScheme.SOLO}};
+        var live=Substitute.For<IMiningPool>(); live.Config.Returns(eth);
+        var classifier=Substitute.For<IPayoutHandler>();
+        await db.Admin.ExecuteAsync(@"INSERT INTO public.blocks(poolid,blockheight,networkdifficulty,status,miner,reward,transactionconfirmationdata,created)
+            VALUES(@Id,222,1,'pending','first-finder',5,'proof',now())",eth);
+        classifier.ClassifyBlocksAsync(live,Arg.Any<Block[]>(),Arg.Any<CancellationToken>()).Returns(async call=>{
+            var found=Assert.Single(call.Arg<Block[]>());
+            await db.Admin.ExecuteAsync("UPDATE public.blocks SET miner='replacement',blockheight=223 WHERE id=@Id",found);
+            found.Status=BlockStatus.Confirmed;
+            return new[]{found};
+        });
+        await manager.UpdatePoolBalancesAsync(live,eth,classifier,Substitute.For<IPayoutScheme>(),default);
+        Assert.Equal(("pending","replacement",0L),await db.Admin.QuerySingleAsync<(string,string,long)>(
+            "SELECT status,miner,(SELECT count(*) FROM balances WHERE poolid=@Id) FROM blocks WHERE poolid=@Id",eth));
+
+        await db.Admin.ExecuteAsync($@"INSERT INTO shares(poolid,blockheight,difficulty,networkdifficulty,miner,ipaddress,created)
+            VALUES('pps',1,1,1,'old-evidence','',now()-interval '60 days');
+            CREATE TABLE overlay.share_accounting_prune_state AS SELECT * FROM public.share_accounting_prune_state;
+            GRANT ALL ON overlay.share_accounting_prune_state TO {db.AppRole}");
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.MaintainShareAccountingRetentionAsync(default));
+        Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE miner='old-evidence'"));
+        await db.Admin.ExecuteAsync("DROP TABLE overlay.share_accounting_prune_state");
+        await manager.MaintainShareAccountingRetentionAsync(default);
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE miner='old-evidence'"));
+
+        // Sequence advancement survives rollback: only the first attempt changes xmin.
+        await db.Admin.ExecuteAsync($@"CREATE SEQUENCE test_retry_once;
+            CREATE FUNCTION test_retry_grant() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+            BEGIN IF nextval('public.test_retry_once')=1 THEN GRANT USAGE ON SCHEMA public TO {db.AppRole}; END IF; RETURN NEW; END $$;
+            CREATE TRIGGER retry_grant AFTER INSERT ON shares FOR EACH ROW EXECUTE FUNCTION test_retry_grant()");
+        await recorder.PersistSharesCoreAsync([new Miningcore.Blockchain.Share {PoolId=config.Id,Miner="retry",Difficulty=1,
+            NetworkDifficulty=1,Created=DateTime.UtcNow,IpAddress=""}]);
+        Assert.Equal((2L,1L),await db.Admin.QuerySingleAsync<(long,long)>(
+            "SELECT last_value,(SELECT count(*) FROM shares WHERE miner='retry') FROM test_retry_once"));
+        await db.Admin.ExecuteAsync("DROP TRIGGER retry_grant ON shares; DROP FUNCTION test_retry_grant(); DROP SEQUENCE test_retry_once");
     }
 
     private static async Task CheckDashboardSnapshotAndCancellationAsync(Database db, PoolApiController dashboard, string poolId)

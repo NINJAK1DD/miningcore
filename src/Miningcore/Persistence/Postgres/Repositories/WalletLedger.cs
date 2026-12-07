@@ -8,13 +8,13 @@ namespace Miningcore.Persistence.Postgres.Repositories;
 // in the ownership namespace. Missing tables never authorize a wallet send.
 internal static class WalletLedger
 {
-    internal enum Scope { Wallet, Intake, AccountedIntake, Reward, Pps, Pearl }
-    internal sealed record Snapshot(string Wallet, string Intake, string AccountedIntake, string Reward, string Pps, string Pearl)
+    internal enum Scope { Wallet, Intake, AccountedIntake, Reward, Pps, Pearl, Retention }
+    internal sealed record Snapshot(string Wallet, string Intake, string AccountedIntake, string Reward, string Pps, string Pearl, string Retention)
     {
         internal string For(Scope scope) => scope switch
         {
             Scope.Wallet => Wallet, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
-            Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl,
+            Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl, Scope.Retention => Retention,
             _ => throw new ArgumentOutOfRangeException(nameof(scope))
         };
     }
@@ -26,10 +26,11 @@ internal static class WalletLedger
     private static readonly string[] AccountedIntake = [.. Intake, "share_accounting_groups", "pps_share_credits"];
     private static readonly string[] Pps = [.. Reward, "share_accounting_groups", "pps_credit_remainders", "pps_share_credits", "pps_arithmetic_transitions"];
     private static readonly string[] Pearl = [.. Reward, "pearl_payout_intents", "pearl_payout_holds"];
+    private static readonly string[] Retention = ["payout_manager_ownership", "shares", "balance_changes", "pps_share_credits", "share_accounting_groups", "share_accounting_prune_state"];
     private static string[] Names(Scope scope) => scope switch
     {
         Scope.Wallet => Common, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
-        Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl,
+        Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl, Scope.Retention => Retention,
         _ => throw new ArgumentOutOfRangeException(nameof(scope))
     };
     private const string Relations = @" FROM pg_catalog.pg_class o
@@ -48,7 +49,7 @@ internal static class WalletLedger
     {
         // All scopes must derive from the same statement snapshot. An optional
         // scheme's missing migration must not stop unrelated coin families.
-        var names=Pps.Concat(Pearl).Distinct().ToArray();
+        var names=Pps.Concat(Pearl).Concat(Retention).Distinct().ToArray();
         var relations=(await con.QueryAsync<(string Name,string Id)>(new CommandDefinition(@"
             SELECT s.name,c.oid::text FROM pg_catalog.unnest(@names::text[]) s(name)
             JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(s.name)
@@ -58,7 +59,7 @@ internal static class WalletLedger
             new {names},tx,cancellationToken:ct))).ToDictionary(x=>x.Name,x=>x.Id,StringComparer.Ordinal);
         string Id(string[] required) => required.All(relations.ContainsKey)
             ? string.Join("/",required.Select(name=>relations[name])) : null;
-        return new Snapshot(Id(Common),Id(Intake),Id(AccountedIntake),Id(Reward),Id(Pps),Id(Pearl));
+        return new Snapshot(Id(Common),Id(Intake),Id(AccountedIntake),Id(Reward),Id(Pps),Id(Pearl),Id(Retention));
     }
 
     internal static async Task PinAsync(IDbConnection con,IDbTransaction tx,Snapshot snapshot,Scope scope,CancellationToken ct)

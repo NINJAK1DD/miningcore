@@ -115,14 +115,14 @@ public class BlockRepository : IBlockRepository
             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "+
             "ON n.oid=c.relnamespace WHERE c.oid='beam_proof_claims'::regclass AND "+predicate,transaction:tx);
         if(binding.Claims==0)
-            throw new InvalidDataException("Beam storage is not bound to one registered ledger; check the database search path");
+            throw new LedgerVerificationException("Beam storage is not bound to one registered ledger; check the database search path");
         LedgerNamespaceGuard.Remember(tx,binding.Version,binding.Xid);
         await con.ExecuteAsync("LOCK TABLE ONLY beam_proof_claims, ONLY shares, ONLY blocks, ONLY beam_journal_receipts, ONLY beam_receipt_gate, ONLY beam_receipt_windows"+
             (financial ? ", ONLY balances, ONLY miner_settings, ONLY balance_changes, ONLY payments, ONLY payment_batches" : "")+" IN ACCESS SHARE MODE",transaction:tx);
         if(!await con.ExecuteScalarAsync<bool>("SELECT 'beam_proof_claims'::regclass::oid::bigint=@claims AND "+predicate+
             (expectedLedger==null ? "" : " AND "+BalanceRepository.BeamBalanceLedger+"=@expectedLedger"),
             new {claims=binding.Claims,expectedLedger},tx))
-            throw new InvalidDataException("Beam ledger identity changed; retain the batch for reconciliation");
+            throw new LedgerVerificationException("Beam ledger identity changed; retain the batch for reconciliation");
     }
 
     private static async Task LockIntakeAsync(IDbConnection con,IDbTransaction tx,string poolId)

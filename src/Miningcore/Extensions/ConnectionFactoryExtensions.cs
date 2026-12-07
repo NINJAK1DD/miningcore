@@ -381,6 +381,16 @@ public static class ConnectionFactoryExtensions
         return factory.OpenConnectionAsync().WaitAsync(ct);
     }
 
+    public static async Task<T> Run<T>(this IConnectionFactory factory, CancellationToken ct,
+        Func<IDbConnection, Task<T>> action)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var con = factory is ICancellableConnectionFactory cancellable
+            ? await cancellable.OpenConnectionAsync(ct) : await factory.OpenConnectionAsync();
+        ct.ThrowIfCancellationRequested();
+        return await action(con);
+    }
+
     private static async Task<IDbTransaction> BeginTransactionAsync(
         IDbConnection connection, IsolationLevel isolation,
         CancellationToken ct)

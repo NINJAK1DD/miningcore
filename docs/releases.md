@@ -70,6 +70,15 @@ On a combined mining/payout node these probes must succeed on the active payout
 ledger. A reachable database copy cannot reopen Beam intake. Miner threshold
 changes must likewise reach that ledger, and normal shutdown flushes queued
 shares there before releasing payout ownership.
+Direct-SOLO submission attempts, replay and quarantine use that same ledger.
+Block classification checks the original finder and proof again before settlement;
+retention refuses to prune if its evidence tables or cursor resolve elsewhere.
+A rolled-back namespace change is retried once on share intake. If the destination
+still cannot be verified, preserve the journal and correct the ledger before import.
+Invalid PPS liabilities are kept separately from the replayable shares; preserve
+the quarantine for reconciliation rather than importing it with `-rs`.
+A definitive Beam node reply is journaled if its reserved ledger cannot be
+verified; do not resubmit the proof while the receipt is awaiting import.
 Background probes do not require a miner to reconnect. Probes start ten seconds apart; repeated pauses within ten minutes double the
 interval, up to two minutes. Configure a backup pool on miners before maintenance.
 

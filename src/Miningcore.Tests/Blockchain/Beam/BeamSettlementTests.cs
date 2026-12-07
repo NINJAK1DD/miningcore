@@ -44,12 +44,12 @@ public class BeamSettlementTests
         var shares=new ShareRepository(mapper);
         await CheckHistoricalWindowsAsync(db,blocks);
         foreach(var accepted in new[]{true,false})
-        foreach(var successfulWrites in new[]{1,2})
+        foreach(var (successfulWrites, redirected) in new[]{(1,false),(2,false),(2,true)})
         {
             var dir=Directory.CreateTempSubdirectory("beam-outcome-");
             try
             {
-                var pool=new PoolConfig {Id=$"outcome-{accepted}-{successfulWrites}",Template=new BeamCoinTemplate(),
+                var pool=new PoolConfig {Id=$"outcome-{accepted}-{successfulWrites}-{redirected}",Template=new BeamCoinTemplate(),
                     PaymentProcessing=new PoolPaymentProcessingConfig {PayoutScheme=PayoutScheme.SOLO}};
                 var cfg=new ClusterConfig {Pools=[pool],PaymentProcessing=new ClusterPaymentProcessingConfig(),ShareRecoveryFile=Path.Combine(dir.FullName,"shares.txt"),
                     ShareRecoveryStateDirectory=Path.Combine(dir.FullName,"state")};
@@ -58,8 +58,17 @@ public class BeamSettlementTests
                 using var subscription=bus.Listen<BlockFoundNotification>().Subscribe(_=>Interlocked.Increment(ref notifications));
                 var online=Substitute.For<IConnectionFactory>();
                 int opens=0;
-                online.OpenConnectionAsync().Returns(_=>Interlocked.Increment(ref opens)<=successfulWrites ? db.Factory.OpenConnectionAsync() :
-                    Task.FromException<IDbConnection>(new TimeoutException("outage after reservation")));
+                async Task<IDbConnection> Open()
+                {
+                    if(Interlocked.Increment(ref opens)<=successfulWrites)
+                        return await db.Factory.OpenConnectionAsync();
+                    if(!redirected) throw new TimeoutException("outage after reservation");
+                    var con=await db.Factory.OpenConnectionAsync();
+                    await con.ExecuteAsync("CREATE TEMP TABLE shares (LIKE shares); SET search_path TO pg_temp,"+
+                        await db.Observer.ExecuteScalarAsync<string>("SELECT quote_ident(current_schema())"));
+                    return con;
+                }
+                online.OpenConnectionAsync().Returns(_=>Open());
                 using(var origin=new ShareRecorder(online,mapper,new Newtonsoft.Json.JsonSerializerSettings(),shares,blocks,cfg,bus))
                 {
                     await origin.StartAsync(default);

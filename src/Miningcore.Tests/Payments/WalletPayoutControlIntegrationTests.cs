@@ -570,7 +570,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         {
             await db.Admin.ExecuteAsync($"CREATE TABLE overlay.{name} (LIKE public.{name}); GRANT ALL ON overlay.{name} TO {db.AppRole}");
             await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureBeamControlPrivilegesAsync(factory));
-            await Assert.ThrowsAsync<InvalidDataException>(()=>factory.RunTx((c,t)=>blocks.FenceBeamJournalAsync(c,t,id,"overlay","fixture",null)));
+            await Assert.ThrowsAsync<LedgerVerificationException>(()=>factory.RunTx((c,t)=>blocks.FenceBeamJournalAsync(c,t,id,"overlay","fixture",null)));
             Assert.Equal(0,await remote.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_journal_receipts WHERE receipt='overlay'"));
             Assert.Equal("conflicting-node-outcomes",(await blocks.GetBeamSettlementBlockerAsync(remote,null,
                 new Block {PoolId=id+"-clean",BlockHeight=2},true,false,false,null))?.Reason);
@@ -623,7 +623,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         async Task ShadowBalances() => await db.Admin.ExecuteAsync($"CREATE TABLE overlay.balances (LIKE public.balances INCLUDING ALL); GRANT ALL ON overlay.balances TO {db.AppRole}");
         await ShadowBalances();
         var candidate=new Block {PoolId=shared,BlockHeight=2,Status=BlockStatus.Confirmed};
-        await Assert.ThrowsAsync<InvalidDataException>(()=>boundManager.RunBlockUpdateTransactionAsync(config,candidate,
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>boundManager.RunBlockUpdateTransactionAsync(config,candidate,
             (_,_)=>throw new InvalidOperationException("allocation should not start")));
         Assert.Equal("pending",await db.Admin.ExecuteScalarAsync<string>("SELECT status FROM blocks WHERE poolid=@shared",new {shared}));
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM overlay.balances"));

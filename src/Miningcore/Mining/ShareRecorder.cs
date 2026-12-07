@@ -20,6 +20,7 @@ using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Model;
 using WalletLedger = Miningcore.Persistence.Postgres.Repositories.WalletLedger;
+using Miningcore.Persistence.Postgres.Repositories;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Time;
 using Newtonsoft.Json;
@@ -482,11 +483,14 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         DateTime attemptedAt)
     {
         ArgumentNullException.ThrowIfNull(share);
-        var updated = await cf.RunTx((con, tx) =>
-            blockRepo.RecordBitcoinDirectSubmissionAttemptAsync(con, tx,
+        var updated = await cf.RunTx(async (con, tx) =>
+        {
+            await PinIntakeAsync(con, tx, default);
+            return await blockRepo.RecordBitcoinDirectSubmissionAttemptAsync(con, tx,
                 share.PoolId, share.BlockHash, outcome, attemptedAt,
                 BitcoinDirectSubmission.MinimumDefinitiveMisses,
-                attemptedAt - BitcoinDirectSubmission.UncertainLifetime));
+                attemptedAt - BitcoinDirectSubmission.UncertainLifetime);
+        });
 
         if(updated != null && string.Equals(updated.DirectSubmissionState,
                BitcoinDirectSubmission.ObservedActive,
@@ -497,14 +501,21 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     }
 
     public Task<Block[]> GetDirectBlockSubmissionsForReplayAsync(string poolId,
-        long afterId, int pageSize, CancellationToken ct) => cf.Run(con =>
-        blockRepo.GetBitcoinDirectSubmissionsForReplayAsync(con, poolId,
-            afterId, pageSize, ct));
+        long afterId, int pageSize, CancellationToken ct) => cf.RunTx(async (con, tx) =>
+    {
+        await PinIntakeAsync(con, tx, ct);
+        return await blockRepo.GetBitcoinDirectSubmissionsForReplayAsync(con, poolId, afterId, pageSize, ct);
+    }, ct: ct);
+
+    private Task PinIntakeAsync(IDbConnection con, IDbTransaction tx, CancellationToken ct) =>
+        cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial
+            ? financial.PinWalletLedgerAsync(con, tx, ct, WalletLedger.Scope.Intake) : Task.CompletedTask;
 
     public Task<Block> QuarantineDirectBlockSubmissionAsync(long blockId,
         CancellationToken ct) => cf.RunTx(async (con, tx) =>
     {
         ct.ThrowIfCancellationRequested();
+        await PinIntakeAsync(con, tx, ct);
         var block = await blockRepo.GetBlockByIdForUpdateAsync(con, tx,
             blockId);
 
@@ -688,9 +699,19 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     private async Task PersistSharesCoreAsync(IList<Share> shares,
         CancellationToken ct)
     {
-        var persistence = await cf.RunTx((con, tx) =>
+        Task<ShareBatchPersistenceResult> Attempt() => cf.RunTx((con, tx) =>
             PersistSharesBatchAsync(con, tx, shares, ct), ct: ct,
             classifyCommitOutcome: true);
+        ShareBatchPersistenceResult persistence;
+        try { persistence = await Attempt(); }
+        catch(LedgerNamespaceChangedException ex) when(!ct.IsCancellationRequested &&
+            !ex.Data.Contains(ConnectionFactoryExtensions.RollbackExceptionDataKey) &&
+            !ex.Data.Contains(ConnectionFactoryExtensions.CleanupExceptionDataKey))
+        {
+            // Only a pre-commit namespace revision, after a known rollback. The
+            // new transaction verifies the original relation identities again.
+            persistence = await Attempt();
+        }
 
         NotifyPersistedBlocks(persistence.Blocks);
         PublishAccountingTelemetry(persistence.Accounting);
@@ -916,6 +937,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         Exception databaseError)
     {
         ArgumentNullException.ThrowIfNull(shares);
+        foreach(var share in shares)
+            ValidateLiveJournalEvidence(share);
 
         try
         {
@@ -1050,7 +1073,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     }
                     changed = await cf.RunTx((c,t) => blockRepo.RecordBeamOutcomeAsync(c,t,claim,digest,accepted.Value),classifyCommitOutcome:true);
                 }
-                catch(Exception ex) when(IsRetryablePersistenceException(ex) ||
+                catch(Exception ex) when(IsRetryablePersistenceException(ex) || ex is LedgerVerificationException ||
+                    ex is Persistence.Postgres.PayoutEndpointMismatchException ||
                     ex is TransactionCommitOutcomeUncertainException or TransactionCommittedCleanupException)
                 {
                     // An indeterminate reply has no definitive local result. Its
@@ -3246,8 +3270,12 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 // One force-flushed chained frame and terminal-anchor update accounts for the
                 // whole drained set. This preserves the same atomic recovery boundary while
                 // avoiding two fsync operations for every individual overflow share.
-                await WriteRecoveryJournalAsync(batch.Select(x => x.Share)
-                    .ToArray());
+                var invalid = await QuarantineInvalidJournalItemsAsync(batch);
+                var valid = batch.Where(x => !invalid.Contains(x.Id)).Select(x => x.Share).ToArray();
+                if(valid.Length > 0)
+                    await WriteRecoveryJournalAsync(valid);
+                if(invalid.Count > 0)
+                    persistenceQueueWriter?.TryComplete(new InvalidDataException("Invalid share-accounting evidence quarantined during queue overflow"));
 
                 foreach(var item in batch)
                 {
@@ -3429,7 +3457,10 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
 
         try
         {
-            await WriteRecoveryJournalAsync(unresolved);
+            var invalid = await QuarantineInvalidJournalItemsAsync(unresolvedShares.Values.ToArray());
+            var valid = unresolvedShares.Values.Where(x => !invalid.Contains(x.Id)).OrderBy(x => x.Id).Select(x => x.Share).ToArray();
+            if(valid.Length > 0)
+                await WriteRecoveryJournalAsync(valid);
             NotifyAdminOnPolicyFallbackSafely();
 
             foreach(var item in unresolvedShares.ToArray())
@@ -3496,6 +3527,40 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         return new HashSet<long>();
     }
 
+    // Offline -rs deliberately has no live fee configuration. Validate before
+    // recovery admission, including siblings that never got a database attempt.
+    private void ValidateLiveJournalEvidence(Share share)
+    {
+        foreach(var projection in ShareAccounting.ValidateAndFlatten(share, pools))
+            if(!string.IsNullOrEmpty(projection.AccountingId))
+                ShareAccounting.CreatePpsCredit(pools[projection.PoolId], projection, false);
+    }
+
+    private Dictionary<long,InvalidDataException> InvalidJournalItems(IEnumerable<QueuedShare> items)
+    {
+        var errors = new Dictionary<long,InvalidDataException>();
+        foreach(var item in items)
+        {
+            try { ValidateLiveJournalEvidence(item.Share); }
+            catch(InvalidDataException ex) { errors.Add(item.Id, ex); }
+        }
+        return errors;
+    }
+
+    private async Task<HashSet<long>> QuarantineInvalidJournalItemsAsync(IReadOnlyCollection<QueuedShare> items)
+    {
+        var errors = InvalidJournalItems(items);
+        if(errors.Count != 0)
+        {
+            var rejected = items.Where(x => errors.ContainsKey(x.Id)).OrderBy(x => x.Id).ToArray();
+            var path = await WriteAccountingQuarantineAsync(rejected.Select(x => x.Share).ToArray());
+            foreach(var item in rejected)
+                item.JournalCompletion?.TrySetException(errors[item.Id]);
+            logger.Error("Quarantined {0} invalid share-accounting record(s) in {1}", rejected.Length, path);
+        }
+        return errors.Keys.ToHashSet();
+    }
+
     private async Task JournalUnresolvedSharesAfterPipelineFailureAsync(
         Exception pipelineError)
     {
@@ -3510,6 +3575,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         try
         {
             var rejectedIds = GetInvalidQueuedShareIds(pipelineError);
+            var invalid = InvalidJournalItems(unresolvedShares.Values);
+            rejectedIds.UnionWith(invalid.Keys);
             Share[] quarantinedShares = Array.Empty<Share>();
             string quarantineFilename = null;
             if(rejectedIds.Count > 0)
@@ -3533,7 +3600,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     foreach(var item in rejected)
                     {
                         unresolvedShares.TryRemove(item.Id, out _);
-                        item.JournalCompletion?.TrySetResult();
+                        item.JournalCompletion?.TrySetException(invalid.TryGetValue(item.Id, out var error) ? error : pipelineError);
                     }
                 }
             }
