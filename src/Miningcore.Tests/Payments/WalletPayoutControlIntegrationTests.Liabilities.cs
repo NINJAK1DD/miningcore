@@ -14,6 +14,7 @@ using Miningcore.Blockchain.Pearl;
 using Miningcore.Configuration;
 using Miningcore.Messaging;
 using Miningcore.Mining;
+using Miningcore.Notifications.Messages;
 using Miningcore.Payments;
 using Miningcore.Payments.PaymentSchemes;
 using Miningcore.Persistence;
@@ -123,7 +124,7 @@ public partial class WalletPayoutControlIntegrationTests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => response.WaitAsync(TimeSpan.FromSeconds(3)));
         }
         await CheckQueuedLedgerRecoveryAsync(db, factory, manager);
-        await CheckRecorderContinuationAsync(db, recorder, manager, mining, blocks, pool);
+        await CheckRecorderContinuationAsync(db, recorder, manager, mining, blocks, pool, bus);
 
         await using var pearl=await PearlPayoutIntegrationTests.Lab.Create(true);
         var oyster=await pearl.Handler(factory);
@@ -314,7 +315,7 @@ public partial class WalletPayoutControlIntegrationTests
     }
 
     private static async Task CheckRecorderContinuationAsync(Database db, ShareRecorder recorder, PayoutManager manager,
-        IMiningPool mining, BlockRepository blocks, PoolConfig config)
+        IMiningPool mining, BlockRepository blocks, PoolConfig config, IMessageBus bus)
     {
         var data=BitcoinDirectSubmissionTestData.Create();
         var prepared=BitcoinDirectSoloIntegrationTests.CreateDirectBlock(data,"direct-bind",BitcoinDirectSubmission.Prepared,
@@ -339,15 +340,28 @@ public partial class WalletPayoutControlIntegrationTests
         var classifier=Substitute.For<IPayoutHandler>();
         await db.Admin.ExecuteAsync(@"INSERT INTO public.blocks(poolid,blockheight,networkdifficulty,status,miner,reward,transactionconfirmationdata,created)
             VALUES(@Id,222,1,'pending','first-finder',5,'proof',now())",eth);
+        var notices=0;
+        using var unlocked=bus.Listen<BlockUnlockedNotification>().Subscribe(_=>Interlocked.Increment(ref notices));
+        using var progress=bus.Listen<BlockConfirmationProgressNotification>().Subscribe(_=>Interlocked.Increment(ref notices));
+        await db.Admin.ExecuteAsync($@"CREATE TABLE overlay.blocks AS SELECT * FROM public.blocks WHERE poolid=@Id;
+            UPDATE overlay.blocks SET miner='other-finder',blockheight=224;
+            GRANT SELECT ON overlay.blocks TO {db.AppRole}",eth);
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.UpdatePoolBalancesAsync(live,eth,classifier,Substitute.For<IPayoutScheme>(),default));
+        Assert.Empty(classifier.ReceivedCalls());
+        Assert.Equal(("first-finder","other-finder"),await db.Admin.QuerySingleAsync<(string,string)>(@"
+            SELECT a.miner,b.miner FROM public.blocks a JOIN overlay.blocks b USING(id) WHERE a.poolid=@Id",eth));
+        await db.Admin.ExecuteAsync("DROP TABLE overlay.blocks");
         classifier.ClassifyBlocksAsync(live,Arg.Any<Block[]>(),Arg.Any<CancellationToken>()).Returns(async call=>{
             var found=Assert.Single(call.Arg<Block[]>());
             await db.Admin.ExecuteAsync("UPDATE public.blocks SET miner='replacement',blockheight=223 WHERE id=@Id",found);
             found.Status=BlockStatus.Confirmed;
+            found.NotifyBlockUnlockedOnUpdate=found.NotifyBlockConfirmationProgressOnUpdate=true;
             return new[]{found};
         });
         await manager.UpdatePoolBalancesAsync(live,eth,classifier,Substitute.For<IPayoutScheme>(),default);
         Assert.Equal(("pending","replacement",0L),await db.Admin.QuerySingleAsync<(string,string,long)>(
             "SELECT status,miner,(SELECT count(*) FROM balances WHERE poolid=@Id) FROM blocks WHERE poolid=@Id",eth));
+        Assert.Equal(0,notices);
 
         await db.Admin.ExecuteAsync($@"INSERT INTO shares(poolid,blockheight,difficulty,networkdifficulty,miner,ipaddress,created)
             VALUES('pps',1,1,1,'old-evidence','',now()-interval '60 days');

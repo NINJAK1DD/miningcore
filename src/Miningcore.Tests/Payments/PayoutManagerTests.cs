@@ -1228,6 +1228,7 @@ public class PayoutManagerTests
             Id = block.Id,
             PoolId = block.PoolId,
             BlockHeight = block.BlockHeight,
+            Miner = block.Miner,
             Status = persistedStatus,
         };
         if(persistedDirect)
