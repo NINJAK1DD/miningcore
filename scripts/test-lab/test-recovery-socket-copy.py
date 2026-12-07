@@ -67,7 +67,7 @@ def main(app, pg):
                 "-v", f"{sql_dir}:{sql_dir}:ro", "-v", f"{passwd}:/etc/passwd:ro",
                 "--entrypoint", "sleep", image, "infinity"], text=True).strip()
             cleanup.callback(subprocess.run, ["docker", "rm", "-fv", cid], check=True)
-            prefix = ["docker", "exec", cid]
+            prefix = ["docker", "exec", "-i", "-e", f"PGPASSFILE={work / 'admin.pgpass'}", cid]
         original, copy = work / "original", work / "copy"
         src, dst = work / "a", work / "b"
         src.mkdir()
@@ -75,7 +75,17 @@ def main(app, pg):
         port = "5432"  # No TCP listeners. Socket paths are inside a private directory.
         journal = work / "input.txt"
         cfg = work / "config.json"
-        subprocess.run([*prefix, pg / "initdb", "-D", original, "-U", "postgres", "-A", "trust", "--no-locale"],
+        admin_password = secrets.token_hex(32)
+        password = secrets.token_hex(32)
+        def private_file(path, content):
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as out:
+                out.write(content)
+        private_file(work / "bootstrap", admin_password + "\n")
+        private_file(work / "admin.pgpass", f"*:*:postgres:postgres:{admin_password}\n")
+        admin_env = dict(os.environ, PGPASSFILE=str(work / "admin.pgpass"))
+        app_env = dict(os.environ, PGPASSWORD=password)
+        subprocess.run([*prefix, pg / "initdb", "-D", original, "-U", "postgres", "-A", "scram-sha-256",
+                        "--pwfile", work / "bootstrap", "--no-locale"],
                        check=True, stdout=subprocess.DEVNULL)
 
         @contextmanager
@@ -89,25 +99,28 @@ def main(app, pg):
             finally:
                 subprocess.run([*ctl, "-m", "fast", "stop"], check=True, stdout=subprocess.DEVNULL)
 
-        def sql(sock, *args):
+        def sql(sock, *args, input=None):
             return subprocess.check_output([*prefix, pg / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
                                            "-h", sock, "-p", port, "-U", "postgres", "-d", "postgres",
-                                           *args], text=True).strip()
+                                           *args], text=True, env=admin_env, input=input).strip()
 
-        password = secrets.token_hex(24)
-
-        def recover(sock, success):
+        def recover(sock, success, *options):
             cfg.write_text(json.dumps({"pools": [{"id": "test", "coin": "bitcoin"}],
                 "shareRecoveryFile": str(work / "active.txt"), "shareRecoveryStateDirectory": str(work / "state"),
                 "persistence": {"postgres": {"host": str(sock), "port": int(port), "database": "postgres",
                                             "user": "miningcore", "password": password}}}))
-            p = subprocess.run(["dotnet", str(app), "-c", str(cfg), "-rs", str(journal)], cwd=root,
+            p = subprocess.run(["dotnet", str(app), "-c", str(cfg), "-rs", str(journal), *options], cwd=root,
                                capture_output=True, text=True, timeout=60)
             if (p.returncode == 0) != success:
                 raise RuntimeError(p.stdout + p.stderr)
+            return p.stdout
+
+        def inspect(sock):
+            output = recover(sock, True, "--rebind-recovery-ledger", "inspect")
+            return re.search(r"confirmation=([A-F0-9]{64})", output)[1]
 
         with server(original, src):
-            sql(src, "-c", "CREATE ROLE miningcore LOGIN; GRANT CREATE ON SCHEMA public TO miningcore")
+            sql(src, "-f", "-", input=f"CREATE ROLE miningcore LOGIN PASSWORD '{password}'; GRANT CREATE ON SCHEMA public TO miningcore;")
             sql(src, "-1", "-f", root / "src/Miningcore/Persistence/Postgres/Scripts/createdb.sql")
             sql(src, "-c", "SET miningcore.wallet_control_app_role='miningcore'",
                 "-f", root / "src/Miningcore/Persistence/Postgres/Scripts/add_wallet_payout_control.sql")
@@ -165,7 +178,7 @@ def main(app, pg):
             recover(dst, False)
             host = root / "src/Miningcore.Tests.ProcessHost/bin/Debug/net10.0/Miningcore.Tests.ProcessHost.dll"
             v3 = subprocess.check_output(["dotnet", host, "socket-ledger-probe", alias, src, dst,
-                                          saved.split(b"ledger=")[1].strip().decode()], text=True, timeout=30).strip()
+                                          saved.split(b"ledger=")[1].strip().decode()], env=app_env, text=True, timeout=60).strip()
             if not re.fullmatch(r"[a-f0-9]{64}", v3):
                 raise RuntimeError("Missing historical endpoint witness")
             with local_tcp_route(alias) as routed_port:
@@ -173,7 +186,7 @@ def main(app, pg):
                     sql(sock, "-c", f"""INSERT INTO balances(poolid,address,amount,created,updated)
                         VALUES('tcp-payout','{recipient}',3,now(),now())""")
                 subprocess.run(["dotnet", host, "tcp-ledger-probe", alias, src, dst, str(routed_port)],
-                               check=True, timeout=60)
+                               env=app_env, check=True, timeout=60)
                 for sock in (src, dst):
                     if sql(sock, "-c", """SELECT (SELECT count(*) FROM payments WHERE poolid='tcp-payout'),
                         (SELECT count(*) FROM payment_batches WHERE poolid='tcp-payout'),
@@ -244,6 +257,20 @@ def main(app, pg):
             recover(src, False)
             if marker.read_bytes() != saved or journal.read_bytes() != source or sql(src, "-c", counts) != "1|1":
                 raise RuntimeError("Server restart advanced a v6 marker")
+            # Simulate the pending-marker crash window with an already committed
+            # manifest. Both files together are ambiguous until reconciled.
+            recover(src, False, "--rebind-recovery-ledger", "inspect")
+            archive.rename(work / "prior-archive-evidence")
+            token = inspect(src)
+            recover(src, True, "--rebind-recovery-ledger", token)
+            if b"requireCommittedManifest=true" not in marker.read_bytes() or not list(marker.parent.glob(marker.name + ".rebind-*")):
+                raise RuntimeError("Rebind did not retain the manifest requirement and audit")
+            sql(src, "-c", "UPDATE share_recovery_imports SET filename='missing'")
+            recover(src, False)
+            sql(src, "-c", "UPDATE share_recovery_imports SET filename='input.txt'")
+            recover(src, True)
+            if marker.exists() or journal.exists() or sql(src, "-c", counts) != "1|1":
+                raise RuntimeError("Reconciled committed journal was replayed")
 
         # Native lab only: compatibility containers intentionally have no TCP route
         # from the application. Exercise a real PostgreSQL TCP listener, not a TCP
@@ -255,13 +282,11 @@ def main(app, pg):
             journal = work / "tcp-input.txt"
             source = journal_record_tcp()
             journal.write_bytes(source)
-            for data, sock in ((original, src), (copy, dst)):
-                # Do not expose the initdb trust policy to local TCP clients.
+            for data in (original, copy):
+                # Direct loopback is needed only for the restricted application role.
                 hba = data / "pg_hba.conf"
                 hba.write_text("host postgres miningcore 127.0.0.1/32 scram-sha-256\n"
                                "host all all 127.0.0.1/32 reject\n" + hba.read_text())
-                with server(data, sock):
-                    sql(sock, "-c", f"ALTER ROLE miningcore PASSWORD '{password}'")
             with server(original, src, tcp=True):
                 sql(src, "-c", "ALTER TABLE shares ADD CONSTRAINT pause_tcp CHECK(miner <> 'tcp-miner')")
                 recover("127.0.0.1", False)
@@ -274,6 +299,21 @@ def main(app, pg):
                 recover("127.0.0.1", False)
                 if marker.read_bytes() != pending or journal.read_bytes() != source or sql(dst, "-c", counts) != "0|0":
                     raise RuntimeError("Same-address TCP copy advanced the pending import")
+                copy_token = inspect("127.0.0.1")
+            with server(original, src, tcp=True):
+                sql(src, "-c", "ALTER TABLE shares DROP CONSTRAINT pause_tcp")
+                recover("127.0.0.1", False, "--rebind-recovery-ledger", copy_token)
+                sql(src, "-c", """INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+                    VALUES('test','tcp-miner','',2,1,1,'2026-01-02T00:00:00Z')""")
+                recover("127.0.0.1", False, "--rebind-recovery-ledger", "inspect")
+                sql(src, "-c", "DELETE FROM shares WHERE miner='tcp-miner'")
+                token = inspect("127.0.0.1")
+                recover("127.0.0.1", True, "--rebind-recovery-ledger", token)
+                if not journal.exists() or sql(src, "-c", counts) != "1|1":
+                    raise RuntimeError("Rebind alone must never import or retire")
+                recover("127.0.0.1", True)
+                if marker.exists() or journal.exists() or sql(src, "-c", counts) != "2|2":
+                    raise RuntimeError("Reconciled uncommitted journal failed to import exactly once")
             print("PASS: physical copy at the original TCP listener refused; v7 marker and journal preserved")
     print("PASS: redirected socket, same-path copy, legacy socket markers and restart refused; original v6 retired once")
     print("PASS: witnessed Beam intake and API status; rerouted TCP selection and post-send debit refused")

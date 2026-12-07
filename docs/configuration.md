@@ -825,6 +825,32 @@ directory and backups. Independently identify the original ledger and reconcile 
 manifest (journal hash, filename and record count) and share rows before deciding on recovery.
 If the evidence is absent or contradictory, keep the import on hold. Do not delete, edit
 or regenerate the marker to force a replay, even when a copy has a matching manifest.
+
+**Resuming after a verified restart.** An outstanding marker for the active journal
+blocks normal startup and further appends. For a scoped marker, use the following offline
+procedure. Stop **all** writers, recovery processes and wallet processors sharing the
+database, including remote nodes. Keep them stopped until the ordinary import finishes.
+Back up the journal, archive, state directory and database. Independently establish that
+the selected database is the original accounting history (deployment and restore records,
+manifest, share data, credits and wallet evidence); a matching OID, address, copied
+manifest or system identifier alone is not proof. Do not use this to bless a partial
+restore, unresolved wallet outcome or unexplained discrepancy.
+
+```bash
+Miningcore -c config.json -rs /path/to/shares.json --rebind-recovery-ledger inspect
+# After independently reconciling the old and new ledger and the reported manifest:
+Miningcore -c config.json -rs /path/to/shares.json --rebind-recovery-ledger CONFIRMATION_FROM_INSPECTION
+Miningcore -c config.json -rs /path/to/shares.json
+```
+
+Inspection does not change the marker. Confirmation binds the source, phase, old and new
+ledger and manifest evidence; it records a durable `.rebind-*` audit alongside the marker
+before replacing it. Neither command replays shares or clears a hold. A pending import
+without a manifest also checks for existing attributable shares, blocks or accounting
+IDs. An import already recorded as committed requires its matching manifest; if inspection
+finds a matching manifest for a pending import, that manifest must remain present for
+retirement. On contradictory evidence, an unscoped legacy marker, or a token that no
+longer matches, keep the service stopped and reconcile from a consistent backup.
 Ordinary BTC/LTC recovery does not require access to the Beam control schema. On a database
 with a Beam inbox, the importer still needs to read it to check for matching reservations.
 A Beam journal or an exact reservation also requires the registered Beam claims ledger.

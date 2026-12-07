@@ -6,6 +6,12 @@ revision, paused flag and outstanding batch count. Unknown/unreadable state retu
 [wallet control protocol and alerting guide](emergency-wallet-stop.md); this read-only
 endpoint is separate from process-local payment settings and mining accounting.
 
+On a combined mining/payout node, miner balances, payment history (including counts),
+earnings and payment thresholds use the active payout ledger. An unverifiable connection
+returns HTTP 503 rather than a plausible zero. This includes a database ownership and
+live-lock check on checkout: retain API rate limiting and avoid aggressive polling.
+API-only nodes still read their configured database; point them at the same primary.
+
 This guide describes the API implemented by the current repository. The root URL is normally
 `http://HOST:4000`; use HTTPS through a trusted reverse proxy for public access.
 

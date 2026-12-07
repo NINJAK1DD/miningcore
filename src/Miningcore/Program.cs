@@ -181,6 +181,10 @@ public class Program : ProcessStatusBackgroundService
 
             if(reconcileLostBeamRepliesOption.HasValue() && !shareRecoveryOption.HasValue())
                 throw new PoolStartupException("--reconcile-lost-beam-replies requires -rs and an offline, reconciled recovery source.");
+            if(rebindRecoveryLedgerOption.HasValue() && (!shareRecoveryOption.HasValue() ||
+                reconcileLostBeamRepliesOption.HasValue() || acknowledgeShareRecoveryStateOption.HasValue() ||
+                verifyShareRecoveryStateOption.HasValue()))
+                throw new PoolStartupException("--rebind-recovery-ledger requires -rs and cannot be combined with other recovery actions.");
 
             if(recoverPayoutOwnershipOption.HasValue() &&
                (shareRecoveryOption.HasValue() || verifyShareRecoveryStateOption.HasValue() ||
@@ -555,6 +559,7 @@ public class Program : ProcessStatusBackgroundService
     private static CommandOption configFileOption;
     private static CommandOption shareRecoveryOption;
     private static CommandOption reconcileLostBeamRepliesOption;
+    private static CommandOption rebindRecoveryLedgerOption;
     private static CommandOption verifyShareRecoveryStateOption;
     private static CommandOption acknowledgeShareRecoveryStateOption;
     private static CommandOption recoverPayoutOwnershipOption;
@@ -1313,7 +1318,7 @@ public class Program : ProcessStatusBackgroundService
     private Task RecoverSharesAsync(string recoveryFilename)
     {
         var shareRecorder = container.Resolve<ShareRecorder>();
-        return shareRecorder.RecoverSharesAsync(recoveryFilename,reconcileLostBeamRepliesOption.HasValue());
+        return shareRecorder.RecoverSharesAsync(recoveryFilename,reconcileLostBeamRepliesOption.HasValue(),rebindRecoveryLedgerOption.Value());
     }
 
     private static void LogRuntimeInfo()
@@ -1638,6 +1643,7 @@ public class Program : ProcessStatusBackgroundService
         // Handled early in Main; registered here for help text and parse acceptance.
         app.Option("-dc|--dumpconfig", "Dump a safe, lossy diagnostic projection of -c <configfile>; omits credential values, paths and extension data (not a configuration export)", CommandOptionType.NoValue);
         shareRecoveryOption = app.Option("-rs", "Import lost shares using existing recovery file", CommandOptionType.SingleValue);
+        rebindRecoveryLedgerOption = app.Option("--rebind-recovery-ledger <inspect-or-token>", "Offline only: inspect or attest the reconciled recovery destination. Does not replay shares.", CommandOptionType.SingleValue);
         reconcileLostBeamRepliesOption = app.Option("--reconcile-lost-beam-replies", "With -rs only: release matching Beam outcome holds after offline reconciliation of all origin journals", CommandOptionType.NoValue);
         verifyShareRecoveryStateOption = app.Option("--verify-share-recovery-state",
             "Read-only verification of fatal share-recovery incidents and exact-share sidecars",

@@ -46,7 +46,7 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
     }
 
     private bool leaseRequired;
-    private sealed record LeaseWitness(int Pid, Guid Owner, long Generation, int Namespace, int Key);
+    private sealed record LeaseWitness(int Pid, Guid Owner, long Generation, int Namespace, int Key, string WalletLedger);
     private LeaseWitness witness;
 
     public Task<IDbConnection> OpenConnectionAsync() =>
@@ -119,11 +119,15 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
         return new SocketEndpoint(directory.FullName, followedLink);
     }
 
-    internal void BindPayoutLease(IDbConnection guard, Guid owner, long generation, int ns, int key)
+    internal void BindPayoutLease(IDbConnection guard, Guid owner, long generation, int ns, int key, string ledger)
     {
         if(guard is NpgsqlConnection pg)
-            Volatile.Write(ref witness, new LeaseWitness(pg.ProcessID, owner, generation, ns, key));
+            Volatile.Write(ref witness, new LeaseWitness(pg.ProcessID, owner, generation, ns, key, ledger));
     }
+
+    internal bool RequiresWalletBinding => localPayout || Volatile.Read(ref leaseRequired);
+    internal Task PinWalletLedgerAsync(IDbConnection con, IDbTransaction tx, CancellationToken ct) =>
+        Repositories.WalletLedger.PinAsync(con,tx,Volatile.Read(ref witness)?.WalletLedger,ct);
 
     internal void UnbindPayoutLease(Guid owner)
     {

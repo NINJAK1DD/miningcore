@@ -106,9 +106,15 @@ internal static class SocketLedgerProbe
         registrations.RegisterInstance(new MinerRepository(mapper)).AsImplementedInterfaces();
         registrations.RegisterInstance(new PaymentRepository(mapper)).AsImplementedInterfaces();
         registrations.RegisterInstance(balances).AsImplementedInterfaces();
+        registrations.RegisterInstance(new StandardClock()).As<IMasterClock>();
+        registrations.RegisterInstance(new StatsRepository(mapper,new StandardClock())).AsImplementedInterfaces();
+        registrations.RegisterInstance(blocks).AsImplementedInterfaces();
+        registrations.RegisterInstance(shares).AsImplementedInterfaces();
         registrations.RegisterInstance(new System.Collections.Concurrent.ConcurrentDictionary<string,IMiningPool>());
         using var services = registrations.Build();
         var api = new Miningcore.Api.Controllers.AdminApiController(services);
+        var dashboard = new Miningcore.Api.Controllers.PoolApiController(services,null) {
+            ControllerContext=new Microsoft.AspNetCore.Mvc.ControllerContext {HttpContext=new Microsoft.AspNetCore.Http.DefaultHttpContext()}};
         await using var lease = new PostgresPayoutManagerLease(runtime);
         async Task AssertNoLease()
         {
@@ -193,6 +199,10 @@ internal static class SocketLedgerProbe
                     await Unavailable(()=>api.GetMinerBalanceAsync(config.Id,"copy-only"));
                     await Unavailable(()=>api.GetMinerSettingsAsync(config.Id,"copy-only"));
                     await Unavailable(()=>api.SetMinerSettingsAsync(config.Id,"copy-only",new() {PaymentThreshold=20}));
+                    await Unavailable(()=>dashboard.GetMinerInfoAsync(config.Id,"copy-only"));
+                    await Unavailable(()=>dashboard.PageMinerPaymentsV2Async(config.Id,"copy-only",0));
+                    await Unavailable(()=>dashboard.PageMinerBalanceChangesV2Async(config.Id,"copy-only",0));
+                    await Unavailable(()=>dashboard.PageMinerEarningsByDayV2Async(config.Id,"copy-only",0));
                 }
                 finally { File.Move(leaf,other); NpgsqlConnection.ClearAllPools(); }
             }
@@ -216,9 +226,16 @@ internal static class SocketLedgerProbe
                 throw new InvalidOperationException("Admin did not read and update the lease ledger");
             await manager.PayoutPoolBalancesAsync(null,config,handler,default);
             if(handler.Calls!=0) throw new InvalidOperationException("Wallet ignored the acknowledged threshold");
+            if((await dashboard.GetMinerInfoAsync(config.Id,"original-only")).PendingBalance!=3)
+                throw new InvalidOperationException("Dashboard and admin balance disagree");
             await api.SetMinerSettingsAsync(config.Id,"original-only",new() {PaymentThreshold=1});
             await manager.PayoutPoolBalancesAsync(null,config,handler,default);
             if(handler.Calls != 1) throw new InvalidOperationException("Original payment did not complete");
+            var history=await dashboard.PageMinerPaymentsV2Async(config.Id,"original-only",0);
+            var changes=await dashboard.PageMinerBalanceChangesV2Async(config.Id,"original-only",0);
+            if(history.ItemCount!=1 || history.Result.Single().Amount!=3 || changes.ItemCount!=2 || changes.Result.Length!=2 ||
+                (await dashboard.GetMinerInfoAsync(config.Id,"original-only")).TotalPaid!=3)
+                throw new InvalidOperationException("Dashboard history or count came from the copy");
         }
         finally
         {
@@ -262,14 +279,15 @@ internal static class SocketLedgerProbe
         await host.StartAsync(deadline.Token);
         using var check=await PgConnectionFactory.ForLocalAccounting(runtime).OpenConnectionAsync();
         const string count="SELECT count(*) FROM shares WHERE poolid='socket-payout' AND miner='on-stop'";
+        var walletStopped=false;
         using var lastShare=host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.Register(() =>
         {
-            if(((PayoutManager)hosted[0]).ExecuteTask?.IsCompleted!=true)
-                throw new InvalidOperationException("Wallet worker still active during recorder drain");
+            walletStopped=((PayoutManager)hosted[0]).ExecuteTask?.IsCompleted==true;
             bus.SendMessage(new Miningcore.Blockchain.Share {PoolId="socket-payout",Miner="on-stop",IpAddress="",
                 Created=DateTime.UtcNow,BlockHeight=45,Difficulty=1,NetworkDifficulty=2});
         });
         await host.StopAsync(deadline.Token);
+        if(!walletStopped) throw new InvalidOperationException("Direct host stop did not quiesce wallet work before drain");
         if(await check.ExecuteScalarAsync<int>(count)!=1 || File.Exists(cluster.ShareRecoveryFile))
             throw new InvalidOperationException("Shutdown did not flush exactly once to the healthy ledger");
         try { using var unexpected=await PgConnectionFactory.ForLocalAccounting(runtime).OpenConnectionAsync(); }
@@ -294,6 +312,13 @@ internal static class SocketLedgerProbe
         }
         var runtime=new PgConnectionFactory(new NpgsqlConnectionStringBuilder {Host="127.0.0.1",Port=port,
             Database="postgres",Username="miningcore",Pooling=false,SslMode=SslMode.Disable}.ConnectionString,false,localPayout:true);
+        foreach(var user in new[]{"miningcore","postgres"})
+        {
+            using var refused=new NpgsqlConnection(new NpgsqlConnectionStringBuilder {Host="127.0.0.1",Port=port,
+                Database="postgres",Username=user,Password=Guid.NewGuid().ToString("N"),Pooling=false,SslMode=SslMode.Disable}.ConnectionString);
+            try { await refused.OpenAsync(); throw new InvalidOperationException("Relay accepted an invalid credential"); }
+            catch(PostgresException ex) when(ex.SqlState=="28P01") { }
+        }
         var mapper=AutoMapperFactory.CreateMapper();
         var blocks=new BlockRepository(mapper);
         var shares=new ShareRepository(mapper);

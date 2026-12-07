@@ -123,6 +123,22 @@ internal sealed class ShareRecoveryImportState
         return Advance(marker, ImportPhase.Committed);
     }
 
+    internal void Rebind(ImportMarker marker,string destination,string evidence,string confirmation)
+    {
+        EnsureCurrent(marker);
+        // Append-only intent first: even a crash before atomic marker replacement
+        // leaves both identities and the operator's attestation available for audit.
+        var audit=Filename+".rebind-"+Guid.NewGuid().ToString("N");
+        using(var stream=new FileStream(audit,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+        {
+            stream.Write(Encoding.UTF8.GetBytes($"recovery-rebind-v1\nutc={DateTime.UtcNow:O}\nphase={marker.Phase}\nfileHash={marker.FileHash}\nrecords={marker.RecordCount}\nold={marker.Ledger}\nnew={destination}\nevidence={evidence}\nconfirmation={confirmation}\n"));
+            stream.Flush(true);
+        }
+        DirectorySync(Path.GetDirectoryName(Filename)!);
+        EnsureCurrent(marker);
+        Write(marker with {Ledger=destination, RequireManifest=marker.RequireManifest || evidence=="manifest-present"},true);
+    }
+
     public ImportMarker RecordTerminalState(ImportMarker marker,
         long sequence, string digest, bool anchorRequired)
     {
@@ -204,6 +220,8 @@ internal sealed class ShareRecoveryImportState
             $"terminalDigest={marker.TerminalDigest ?? "(none)"}", string.Empty);
         if(marker.Ledger != null)
             content += $"ledger={marker.Ledger}\n";
+        if(marker.RequireManifest)
+            content += "requireCommittedManifest=true\n";
 
         try
         {
@@ -236,6 +254,9 @@ internal sealed class ShareRecoveryImportState
     {
         var lines = RecoveryStateFile.ReadAllLinesStable(stream, Filename,
             EnumerateEntries);
+        var requireManifest=lines.Length==11 && lines[10]=="requireCommittedManifest=true" &&
+            lines[0] is "miningcore-share-recovery-import-v6" or "miningcore-share-recovery-import-v7";
+        if(requireManifest) lines=lines[..10];
         var legacy = lines.Length == 6 &&
             lines[0] == "miningcore-share-recovery-import-v1";
         var current = lines.Length == 9 &&
@@ -347,7 +368,7 @@ internal sealed class ShareRecoveryImportState
         }
 
         return new ImportMarker(phase, fileHash, recordCount, archiveFilename,
-            terminalSequence, terminalDigest, terminalAnchorRequired, ledger);
+            terminalSequence, terminalDigest, terminalAnchorRequired, ledger,requireManifest);
     }
 
     public static void EnsureTerminalStateMatches(ImportMarker marker,
@@ -406,5 +427,5 @@ internal sealed class ShareRecoveryImportState
 
     internal sealed record ImportMarker(ImportPhase Phase, string FileHash,
         int RecordCount, string ArchiveFilename, long? TerminalSequence = null,
-        string TerminalDigest = null, bool TerminalAnchorRequired = false, string Ledger = null);
+        string TerminalDigest = null, bool TerminalAnchorRequired = false, string Ledger = null, bool RequireManifest=false);
 }

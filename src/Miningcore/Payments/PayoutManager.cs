@@ -978,9 +978,19 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             return;
         }
         var beam=config.Template is BeamCoinTemplate;
+        var financial=cf as PgConnectionFactory;
+        if(!beam && payoutLease is PostgresPayoutManagerLease owner &&
+            (!ReferenceEquals(owner.FinancialFactory,cf) ||
+             (handler is PayoutHandlerBase real && !ReferenceEquals(real.FinancialFactory,cf))))
+            throw new InvalidDataException("Wallet selection, admission and debit must use the same payout owner");
+        var bindWallet=!beam && financial?.RequiresWalletBinding==true;
         var (balanceLedger,poolBalancesOverMinimum)=beam
             ? await cf.Run(con=>balanceRepo.GetBeamBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment))
-            : ((string)null,await cf.Run(con=>balanceRepo.GetPoolBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment)));
+            : ((string)null,bindWallet ? await cf.RunTx(async (con,tx) =>
+              {
+                  await financial.PinWalletLedgerAsync(con,tx,ct);
+                  return await balanceRepo.GetPoolBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment);
+              },ct:ct) : await cf.Run(con=>balanceRepo.GetPoolBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment)));
         if(handler is Miningcore.Blockchain.Pearl.PearlPayoutHandler pearl)
             poolBalancesOverMinimum = await pearl.PendingRecipientsAsync(ct) ?? poolBalancesOverMinimum;
 
@@ -994,7 +1004,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 logger.Warn("Beam wallet batch not admitted: balance selection is not bound to the registered ledger");
                 return;
             }
-            var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam, BeamBalanceLedger=balanceLedger };
+            var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam, BeamBalanceLedger=balanceLedger, CheckWalletTables=bindWallet };
             if(!await payoutLease.TryBeginWalletPayoutAsync(ct, batch))
                 return;
 

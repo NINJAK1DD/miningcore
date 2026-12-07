@@ -214,6 +214,9 @@ hosted recorder shutdown, Beam intake resumption, and threshold updates through
 wallet selection against the active ledger.
 Compatibility CI also runs this fixture on PostgreSQL 15–18 using the job's service image
 in a separate network-disabled container; no additional database installation is needed.
+The same-listener **TCP recovery** takeover runs in the native Linux lab, not in those
+network-disabled containers. The loopback relay uses SCRAM even when its backend hop
+is a Unix socket; the fixture administrator uses a separate private credential.
 
 For changes to the fresh installer or Beam decision migration, also run
 `bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-beam-install.py`

@@ -77,6 +77,10 @@ Interrupted TCP journal imports now require the same running PostgreSQL instance
 not just the same address. For an older marker or a restarted server, follow the
 [share recovery storage instructions](configuration.md#share-recovery-storage);
 do not discard the marker or replay the journal on a copy.
+An offline operator can inspect and explicitly rebind a reconciled, scoped journal marker
+after a verified PostgreSQL restart. Non-Beam wallet payments now verify the physical
+accounting tables before selection, admission and debit; a schema change after a wallet
+send leaves the outstanding batch for reconciliation, not another send.
 
 An undisputed valid current-job proof earns one ordinary share even if the
 node rejects the block. Exact replays do not earn another. Competing claims

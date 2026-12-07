@@ -117,6 +117,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
     [WalletControlFact]
     public async Task NonOwnerRuntime_PreflightAdmissionMetadataAndApiContract()
     {
+        await CheckNonBeamWalletLedgerAsync();
         await CheckAllocatedHeightCardinalityAsync();
         await CheckRestrictedJournalResumeAsync();
         await CheckRenamedBeamLedgerAsync();
@@ -349,6 +350,52 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             tx.Rollback();
         }
         finally { await db.Admin.ExecuteAsync("ALTER TABLE beam_journal_receipts DISABLE ROW LEVEL SECURITY"); }
+    }
+
+    private static async Task CheckNonBeamWalletLedgerAsync()
+    {
+        await using var db=await Database.Create();
+        await db.SetPaused(false);
+        var factory=new PgConnectionFactory(new NpgsqlConnectionStringBuilder(db.ConnectionString){SearchPath="overlay,public"}.ConnectionString);
+        await using var lease=new PostgresPayoutManagerLease(factory);
+        Assert.True(await lease.TryAcquireAsync(default));
+        var mapper=AutoMapperFactory.CreateMapper();
+        var shares=new ShareRepository(mapper);
+        var blocks=new BlockRepository(mapper);
+        var balances=new BalanceRepository(mapper);
+        var bus=new MessageBus();
+        var config=new PoolConfig {Id="schema-wallet",Template=new BitcoinTemplate {Symbol="BTC"},
+            PaymentProcessing=new PoolPaymentProcessingConfig {MinimumPayment=1}};
+        using var services=new ContainerBuilder().Build();
+        var manager=new PayoutManager(services,factory,blocks,shares,balances,new ClusterConfig {PaymentProcessing=new()},bus,lease,new ProcessStatus());
+        var debit=new PayoutHandlerBaseTests.TestPayoutHandler(factory,mapper,shares,blocks,balances,new PaymentRepository(mapper),new StandardClock(),bus);
+        debit.Configure(config);
+        const string shadow="ALTER TABLE overlay.dormant RENAME TO balances";
+        await db.Admin.ExecuteAsync($@"CREATE SCHEMA overlay; CREATE TABLE overlay.dormant (LIKE public.balances INCLUDING ALL);
+            GRANT USAGE ON SCHEMA overlay TO {db.AppRole}; GRANT ALL ON overlay.dormant TO {db.AppRole};
+            INSERT INTO public.balances VALUES('schema-wallet','original',3,now(),now());
+            INSERT INTO overlay.dormant VALUES('schema-wallet','alternate',5,now(),now()); "+shadow);
+        var handler=Substitute.For<IPayoutHandler>();
+        await Assert.ThrowsAsync<InvalidDataException>(()=>manager.PayoutPoolBalancesAsync(null,config,handler,default));
+        await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
+        await Assert.ThrowsAsync<InvalidDataException>(()=>lease.TryBeginWalletPayoutAsync(default,
+            new WalletPayoutBatch(config.Id,new string('d',64)){CheckWalletTables=true}));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches"));
+        await db.Admin.ExecuteAsync("ALTER TABLE overlay.balances RENAME TO dormant");
+        var sends=0;
+        handler.PayoutAsync(null,Arg.Any<Balance[]>(),Arg.Any<CancellationToken>()).Returns(async c=>{
+            var selected=c.Arg<Balance[]>();
+            Assert.Equal("original",Assert.Single(selected).Address);
+            sends++;
+            await db.Admin.ExecuteAsync(shadow);
+            await debit.PersistAsync(selected,"simulated-wallet-receipt");
+        });
+        await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(()=>manager.PayoutPoolBalancesAsync(null,config,handler,default));
+        Assert.Equal(1,sends);
+        Assert.Equal((3m,5m,0L,0L,1L),await db.Admin.QuerySingleAsync<(decimal,decimal,long,long,long)>(@"SELECT
+            (SELECT amount FROM public.balances),(SELECT amount FROM overlay.balances),
+            (SELECT count(*) FROM public.payments),(SELECT count(*) FROM public.payment_batches),
+            (SELECT count(*) FROM miningcore_payout_control.batches WHERE completed IS NULL)"));
     }
 
     private static async Task CheckRestrictedJournalResumeAsync()

@@ -56,6 +56,7 @@ public abstract class PayoutHandlerBase
     protected readonly IBalanceRepository balanceRepo;
     protected readonly IBlockRepository blockRepo;
     protected readonly IConnectionFactory cf;
+    internal IConnectionFactory FinancialFactory => cf;
     protected readonly IMapper mapper;
     protected readonly IPaymentRepository paymentRepo;
     protected readonly IShareRepository shareRepo;
@@ -156,7 +157,12 @@ public abstract class PayoutHandlerBase
 
     private async Task BindPaymentLedgerAsync(IDbConnection con, IDbTransaction tx, IEnumerable<Balance> balances)
     {
-        if(poolConfig.Template is not BeamCoinTemplate) return;
+        if(poolConfig.Template is not BeamCoinTemplate)
+        {
+            if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
+                await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None);
+            return;
+        }
         var ledgers=balances.Select(x=>x.BeamLedger).Distinct(StringComparer.Ordinal).ToArray();
         if(ledgers.Length!=1 || ledgers[0]==null)
             throw new InvalidDataException("Beam payment lacks a single admitted balance ledger");

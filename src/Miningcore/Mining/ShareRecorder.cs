@@ -33,7 +33,7 @@ namespace Miningcore.Mining;
 /// <summary>
 /// Asynchronously persist shares produced by all pools for processing by coin-specific payment processor(s)
 /// </summary>
-public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecorder,
+public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecorder,
     ISharePersistenceQueueMetricsProvider
 {
     private const string InvalidQueuedShareIdsKey = "Miningcore.InvalidQueuedShareIds";
@@ -2025,7 +2025,7 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
             ownership.SyncRecoveryDirectory();
     }
 
-    public async Task<string> RecoverSharesAsync(string filename, bool reconcileLostBeamReplies = false)
+    public async Task<string> RecoverSharesAsync(string filename, bool reconcileLostBeamReplies = false, string rebind = null)
     {
         filename = Path.GetFullPath(filename);
         logger.Info(() => $"Recovering shares using {filename} ...");
@@ -2053,6 +2053,8 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                     ShareRecoveryFatalState.ResolveStateDirectory(clusterConfig));
 
             var existingMarker = importState.TryRead();
+            if(rebind != null)
+                return await RebindRecoveryLedgerAsync(filename,configuredSource,operationOwnership,importState,existingMarker,rebind);
             string importLedger = null;
             if(existingMarker != null)
             {
@@ -2089,6 +2091,8 @@ public class ShareRecorder : StartupGatedBackgroundService, IBlockCandidateRecor
                         manifestConnection, existingMarker.FileHash,
                         Path.GetFileName(filename), existingMarker.RecordCount,
                         CancellationToken.None, importLedger);
+                if(existingMarker.RequireManifest && !pendingImportAlreadyCommitted)
+                    throw new InvalidDataException("Reconciled recovery manifest disappeared; refusing replay");
             }
 
             List<(string PoolId, Block Block)> insertedBlocks = new();

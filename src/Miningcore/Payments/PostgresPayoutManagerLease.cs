@@ -29,6 +29,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
 
     private static readonly ILogger logger = LogManager.GetCurrentClassLogger();
     private readonly IConnectionFactory cf;
+    internal IConnectionFactory FinancialFactory => cf;
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly object financialStateGate = new();
     private readonly Guid ownerId = Guid.NewGuid();
@@ -58,8 +59,10 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
             {
                 // The lock, fresh READ COMMITTED snapshot and durable batch admission
                 // share one transaction. Never hold an intake lock across a wallet RPC.
-                using var tx = batch.CheckBeamOutcomes ? connection.BeginTransaction(IsolationLevel.ReadCommitted) : null;
-                if(tx != null && (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
+                using var tx = batch.CheckBeamOutcomes || batch.CheckWalletTables ? connection.BeginTransaction(IsolationLevel.ReadCommitted) : null;
+                if(batch.CheckWalletTables && cf is PgConnectionFactory pg)
+                    await pg.PinWalletLedgerAsync(connection,tx,ct);
+                if(batch.CheckBeamOutcomes && (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
                     "SELECT pg_try_advisory_xact_lock_shared(@ns,hashtext(@PoolId))",new { ns=BlockRepository.BeamWalletFence,batch.PoolId },tx,cancellationToken:ct)) ||
                     await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.BeamConflictSql+
                         " OR CAST(@ledger AS text) IS NULL OR CAST(@ledger AS text) IS DISTINCT FROM "+BalanceRepository.BeamBalanceLedger,
@@ -75,6 +78,8 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 var admitted = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
                     "SELECT miningcore_payout_control.begin_batch(@token, @ownerId, @generation, @PoolId, @Digest)",
                     new { token, ownerId, generation, batch.PoolId, batch.Digest }, tx, commandTimeout: 5, cancellationToken: ct));
+                if(batch.CheckWalletTables)
+                    await LedgerNamespaceGuard.VerifyAsync(connection,tx,ct);
                 tx?.Commit();
                 if(!admitted)
                 {
@@ -248,6 +253,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                     return false;
                 }
 
+                string walletLedger=null;
                 using(var tx = candidate.BeginTransaction())
                 {
                     PayoutManagerOwnership currentOwner = null;
@@ -309,14 +315,18 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                         logger.Warn(() => AcquisitionFailure);
                     }
                     else
+                    {
+                        if(cf is PgConnectionFactory)
+                            walletLedger=await WalletLedger.CaptureAsync(candidate,tx,ct);
                         tx.Commit();
+                    }
                 }
 
                 if(generation == 0)
                     return false;
 
                 if(cf is PgConnectionFactory financial)
-                    financial.BindPayoutLease(candidate, ownerId, generation, LockNamespace, LockKey);
+                    financial.BindPayoutLease(candidate, ownerId, generation, LockNamespace, LockKey,walletLedger);
                 connection = candidate;
                 acquired = true;
                 retainCandidate = true;
