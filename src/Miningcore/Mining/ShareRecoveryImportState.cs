@@ -53,7 +53,8 @@ internal sealed class ShareRecoveryImportState
             $"Recovery source {RecoveryFilename} has an unfinished {marker.Phase.ToString().ToLowerInvariant()} " +
             $"import-retirement operation recorded at {Filename}. Resume recovery with the same " +
             "source and configuration; refusing normal startup or journal append until the " +
-            "committed source is durably retired.");
+            "committed source is durably retired." +
+            (marker.Ledger == null ? " Finish this unscoped import on its original version and database before upgrading; do not delete the marker." : ""));
     }
 
     public void EnsureCurrent(ImportMarker expected)

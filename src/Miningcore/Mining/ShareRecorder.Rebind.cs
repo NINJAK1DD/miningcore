@@ -7,6 +7,11 @@ namespace Miningcore.Mining;
 
 public partial class ShareRecorder
 {
+    private static void CheckDurableArchive(ShareRecoveryImportState.ImportMarker marker,bool archiveExists)
+    {
+        if(marker.Phase >= ShareRecoveryImportState.ImportPhase.ArchiveDurable && !archiveExists)
+            throw new InvalidDataException("Durable recovery archive is missing; preserve the source, marker and anchor");
+    }
     // Explicit offline operation, never called on normal -rs or startup. A
     // physical backup copies the catalog: only the operator can attest lineage.
     private async Task<string> RebindRecoveryLedgerAsync(string filename,bool configured,
@@ -23,6 +28,7 @@ public partial class ShareRecorder
             FileOptions.SequentialScan,"Rebind archive");
         if((source==null)==(archive==null) || (source==null && marker.Phase==ShareRecoveryImportState.ImportPhase.Pending))
             throw new InvalidDataException("Missing or contradictory recovery source/archive evidence");
+        CheckDurableArchive(marker,archive!=null);
         var stream=source ?? archive;
         await ValidateCommittedRecoveryFileAsync(stream,filename,marker,configured,
             marker.Phase<ShareRecoveryImportState.ImportPhase.AnchorRetirementAuthorised);
@@ -41,23 +47,27 @@ public partial class ShareRecorder
                     throw new InvalidDataException("Recovery manifest missing or contradictory; refusing rebind");
                 stream.Position=0;
                 using var reader=new StreamReader(stream,Encoding.UTF8,true,4096,true);
+                int scanned=0;
                 await ProcessRecoveryRecordsAsync(reader,async batch =>
                 {
-                    foreach(var root in batch)
-                    {
-                        foreach(var share in new[]{root,root.PairedShare}.Where(s=>s!=null))
-                        {
-                            // Conservative collision check. Do not infer that existing rows
-                            // are safe duplicates, or try to repair a partial restore here.
-                            if(await con.ExecuteScalarAsync<bool>(@"SELECT EXISTS(SELECT FROM shares
-                                WHERE poolid=@PoolId AND blockheight=@BlockHeight AND miner=@Miner AND created=@Created)
-                                OR (@IsBlockCandidate AND EXISTS(SELECT FROM blocks WHERE poolid=@PoolId AND blockheight=@BlockHeight))",
-                                new {share.PoolId,share.BlockHeight,share.Miner,share.Created,share.IsBlockCandidate},tx) ||
-                               (share.AccountingId!=null && await con.ExecuteScalarAsync<bool>(@"SELECT EXISTS(
-                                SELECT FROM share_accounting_groups WHERE accountingid=CAST(@AccountingId AS uuid))",new {share.AccountingId},tx)))
-                                throw new InvalidDataException("Possible prior share, block or accounting credit; refusing rebind");
-                        }
-                    }
+                    var rows=batch.SelectMany(s=>new[]{s,s.PairedShare}).Where(s=>s!=null).ToArray();
+                    var ids=rows.Where(s=>!string.IsNullOrEmpty(s.AccountingId))
+                        .Select(s=>ShareAccounting.ParseCanonicalId(s.AccountingId)).Distinct().ToArray();
+                    // Legacy ordinary installations may not have accounting tables.
+                    if(await con.ExecuteScalarAsync<bool>(@"WITH input AS (
+                        SELECT * FROM unnest(@pools::text[],@heights::bigint[],@miners::text[],@times::timestamptz[],@candidates::bool[])
+                        AS i(poolid,blockheight,miner,created,candidate))
+                        SELECT EXISTS(SELECT FROM shares JOIN input USING(poolid,blockheight,miner,created))
+                            OR EXISTS(SELECT FROM blocks JOIN input USING(poolid,blockheight) WHERE input.candidate)",
+                        new {pools=rows.Select(s=>s.PoolId).ToArray(),heights=rows.Select(s=>checked((long)s.BlockHeight)).ToArray(),
+                            miners=rows.Select(s=>s.Miner).ToArray(),times=rows.Select(s=>s.Created).ToArray(),
+                            candidates=rows.Select(s=>s.IsBlockCandidate).ToArray()},tx) ||
+                        (ids.Length!=0 && await con.ExecuteScalarAsync<bool>(@"SELECT EXISTS(
+                            SELECT FROM share_accounting_groups WHERE accountingid=ANY(@ids))",new {ids},tx)))
+                        throw new InvalidDataException("Possible prior share, block or accounting credit; refusing rebind");
+                    var prior=scanned;
+                    scanned+=batch.Count;
+                    if(scanned/10000!=prior/10000) Console.WriteLine($"Recovery records checked: {scanned}");
                 },true);
             }
             return (Ledger:ledger,Manifest:matching);

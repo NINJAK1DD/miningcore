@@ -73,6 +73,11 @@ shares there before releasing payout ownership.
 Background probes do not require a miner to reconnect. Probes start ten seconds apart; repeated pauses within ten minutes double the
 interval, up to two minutes. Configure a backup pool on miners before maintenance.
 
+Before upgrading, finish any outstanding `-rs` import on the old version and verify
+its share-recovery-import marker is gone from the configured state directory.
+Released v1/v2 markers have no ledger identity: never delete them or try to
+rebind them to a guessed database after upgrading.
+
 Interrupted TCP journal imports now require the same running PostgreSQL instance,
 not just the same address. For an older marker or a restarted server, follow the
 [share recovery storage instructions](configuration.md#share-recovery-storage);
@@ -80,7 +85,10 @@ do not discard the marker or replay the journal on a copy.
 An offline operator can inspect and explicitly rebind a reconciled, scoped journal marker
 after a verified PostgreSQL restart. Non-Beam wallet payments now verify the physical
 accounting tables before selection, admission and debit; a schema change after a wallet
-send leaves the outstanding batch for reconciliation, not another send.
+send leaves the outstanding batch for reconciliation, not another send. Custodial
+block credits, combined-node PPS credits, and Pearl payout holds and intents
+also verify their accounting tables. Stop writers before schema migrations
+and restart the payout owner after a table is replaced.
 
 An undisputed valid current-job proof earns one ordinary share even if the
 node rejects the block. Exact replays do not earn another. Competing claims

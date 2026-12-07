@@ -61,7 +61,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 // share one transaction. Never hold an intake lock across a wallet RPC.
                 using var tx = batch.CheckBeamOutcomes || batch.CheckWalletTables ? connection.BeginTransaction(IsolationLevel.ReadCommitted) : null;
                 if(batch.CheckWalletTables && cf is PgConnectionFactory pg)
-                    await pg.PinWalletLedgerAsync(connection,tx,ct);
+                    await pg.PinWalletLedgerAsync(connection,tx,ct,batch.WalletScope);
                 if(batch.CheckBeamOutcomes && (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
                     "SELECT pg_try_advisory_xact_lock_shared(@ns,hashtext(@PoolId))",new { ns=BlockRepository.BeamWalletFence,batch.PoolId },tx,cancellationToken:ct)) ||
                     await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.BeamConflictSql+
@@ -75,11 +75,24 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 }
                 ct.ThrowIfCancellationRequested();
                 admissionSent = true;
-                var admitted = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
-                    "SELECT miningcore_payout_control.begin_batch(@token, @ownerId, @generation, @PoolId, @Digest)",
-                    new { token, ownerId, generation, batch.PoolId, batch.Digest }, tx, commandTimeout: 5, cancellationToken: ct));
-                if(batch.CheckWalletTables)
-                    await LedgerNamespaceGuard.VerifyAsync(connection,tx,ct);
+                bool admitted;
+                try
+                {
+                    admitted = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
+                        "SELECT miningcore_payout_control.begin_batch(@token, @ownerId, @generation, @PoolId, @Digest)",
+                        new { token, ownerId, generation, batch.PoolId, batch.Digest }, tx, commandTimeout: 5, cancellationToken: ct));
+                    if(batch.CheckWalletTables)
+                        await LedgerNamespaceGuard.VerifyAsync(connection,tx,ct);
+                }
+                catch when(batch.CheckWalletTables && tx != null)
+                {
+                    // COMMIT has not been attempted. An acknowledged rollback
+                    // proves no durable admission; a failed rollback proves nothing.
+                    try { tx.Rollback(); }
+                    catch(Exception rollback) { throw new IOException("Wallet admission rollback was not confirmed",rollback); }
+                    admissionSent = false;
+                    throw;
+                }
                 tx?.Commit();
                 if(!admitted)
                 {
@@ -110,8 +123,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
             }
             catch(Exception) when(!admissionSent && connection.State == ConnectionState.Open)
             {
-                // Transaction disposal rolled back the read-only preflight on
-                // the existing guard session. No durable admission was sent.
+                // Preflight failed before dispatch, or the guard acknowledged rollback.
                 CompleteFinancialOperation();
                 throw;
             }
@@ -253,7 +265,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                     return false;
                 }
 
-                string walletLedger=null;
+                WalletLedger.Snapshot walletLedger=null;
                 using(var tx = candidate.BeginTransaction())
                 {
                     PayoutManagerOwnership currentOwner = null;
@@ -316,8 +328,12 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                     }
                     else
                     {
-                        if(cf is PgConnectionFactory)
+                        if(cf is PgConnectionFactory factory)
+                        {
                             walletLedger=await WalletLedger.CaptureAsync(candidate,tx,ct);
+                            if(factory.IsLocalPayoutProcessor && walletLedger.Wallet == null)
+                                throw new InvalidDataException("Cannot acquire payout ownership: verify the accounting tables and restart the payout owner after schema changes");
+                        }
                         tx.Commit();
                     }
                 }

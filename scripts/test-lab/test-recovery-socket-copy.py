@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise -rs with two private socket-only physical copies at the same port."""
 import base64
+from datetime import datetime, timezone
 import json
 import re
 import os
@@ -113,7 +114,7 @@ def main(app, pg):
                                capture_output=True, text=True, timeout=60)
             if (p.returncode == 0) != success:
                 raise RuntimeError(p.stdout + p.stderr)
-            return p.stdout
+            return (p.stdout + p.stderr).replace(password, "[redacted]")
 
         def inspect(sock):
             output = recover(sock, True, "--rebind-recovery-ledger", "inspect")
@@ -261,10 +262,24 @@ def main(app, pg):
             # manifest. Both files together are ambiguous until reconciled.
             recover(src, False, "--rebind-recovery-ledger", "inspect")
             archive.rename(work / "prior-archive-evidence")
+            for phase in (b"archivedurable", b"anchorretirementauthorised", b"anchorretired"):
+                contradictory = saved.replace(b"phase=pending", b"phase=" + phase)
+                marker.write_bytes(contradictory)
+                recover(src, False, "--rebind-recovery-ledger", "inspect")
+                if marker.read_bytes() != contradictory or journal.read_bytes() != source:
+                    raise RuntimeError("Rebind changed contradictory durable-archive evidence")
+            marker.write_bytes(saved)
             token = inspect(src)
             recover(src, True, "--rebind-recovery-ledger", token)
             if b"requireCommittedManifest=true" not in marker.read_bytes() or not list(marker.parent.glob(marker.name + ".rebind-*")):
                 raise RuntimeError("Rebind did not retain the manifest requirement and audit")
+            rebound = marker.read_bytes()
+            contradictory = rebound.replace(b"phase=pending", b"phase=archivedurable")
+            marker.write_bytes(contradictory)
+            recover(src, False)
+            if marker.read_bytes() != contradictory or journal.read_bytes() != source or archive.exists():
+                raise RuntimeError("Ordinary resume retired a source-only durable archive")
+            marker.write_bytes(rebound)
             sql(src, "-c", "UPDATE share_recovery_imports SET filename='missing'")
             recover(src, False)
             sql(src, "-c", "UPDATE share_recovery_imports SET filename='input.txt'")
@@ -289,9 +304,12 @@ def main(app, pg):
                                "host all all 127.0.0.1/32 reject\n" + hba.read_text())
             with server(original, src, tcp=True):
                 sql(src, "-c", "ALTER TABLE shares ADD CONSTRAINT pause_tcp CHECK(miner <> 'tcp-miner')")
-                recover("127.0.0.1", False)
-                marker, = [p for p in (work / "state").rglob("*") if p.is_file()
+                diagnostic = recover("127.0.0.1", False)
+                pending_markers = [p for p in (work / "state").rglob("*") if p.is_file()
                            and p.read_bytes().startswith(b"miningcore-share-recovery-import-v7\n")]
+                if len(pending_markers) != 1:
+                    raise RuntimeError("Expected one pending TCP marker: " + diagnostic)
+                marker, = pending_markers
                 pending = marker.read_bytes()
                 if b"ledger=shares:tcp-live:" not in pending or "pause_tcp" not in (original / "test.log").read_text():
                     raise RuntimeError("TCP import did not reach the pending transaction")
@@ -312,7 +330,8 @@ def main(app, pg):
                 if not journal.exists() or sql(src, "-c", counts) != "1|1":
                     raise RuntimeError("Rebind alone must never import or retire")
                 recover("127.0.0.1", True)
-                if marker.exists() or journal.exists() or sql(src, "-c", counts) != "2|2":
+                expected_rows = 1 + len(source.splitlines())
+                if marker.exists() or journal.exists() or sql(src, "-c", counts) != f"{expected_rows}|2":
                     raise RuntimeError("Reconciled uncommitted journal failed to import exactly once")
             print("PASS: physical copy at the original TCP listener refused; v7 marker and journal preserved")
     print("PASS: redirected socket, same-path copy, legacy socket markers and restart refused; original v6 retired once")
@@ -321,9 +340,16 @@ def main(app, pg):
 
 
 def journal_record_tcp():
-    return (json.dumps({"poolId": "test", "miner": "tcp-miner", "ipAddress": "127.0.0.1",
-                        "blockHeight": 2, "difficulty": 1, "networkDifficulty": 1,
-                        "created": "2026-01-02T00:00:00Z"}) + "\n").encode()
+    base = {"poolId": "test", "miner": "tcp-miner", "ipAddress": "127.0.0.1",
+            "blockHeight": 2, "difficulty": 1, "networkDifficulty": 1, "created": "2026-01-02T00:00:00Z"}
+    # Multiple scan batches and a collision only in the tail. Exercise all
+    # supported representations of absent identity as well as a real receipt.
+    rows = [dict(base, miner=f"bulk-{n}") for n in range(1000)]
+    rows.extend([dict(base, miner="null-id", accountingId=None), dict(base, miner="empty-id", accountingId=""),
+                 dict(base, miner="identified", accountingId=secrets.token_hex(16), accountingRole=1,
+                      sessionId="session", shareDifficulty=1, actualDifficulty=1, rewardBasisSatoshis=100000000,
+                      created=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")), base])
+    return "".join(json.dumps(row) + "\n" for row in rows).encode()
 
 
 if __name__ == "__main__":

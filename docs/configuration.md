@@ -846,8 +846,11 @@ Miningcore -c config.json -rs /path/to/shares.json
 Inspection does not change the marker. Confirmation binds the source, phase, old and new
 ledger and manifest evidence; it records a durable `.rebind-*` audit alongside the marker
 before replacing it. Neither command replays shares or clears a hold. A pending import
-without a manifest also checks for existing attributable shares, blocks or accounting
-IDs. An import already recorded as committed requires its matching manifest; if inspection
+without a manifest checks in batches for existing attributable shares, blocks or accounting
+IDs. A block at the candidate's height is enough to require manual reconciliation;
+do not remove a row to clear this check. Once the marker records a durable archive,
+the archive itself is required: a source-only restore cannot authorise retirement.
+An import already recorded as committed requires its matching manifest; if inspection
 finds a matching manifest for a pending import, that manifest must remain present for
 retirement. On contradictory evidence, an unscoped legacy marker, or a token that no
 longer matches, keep the service stopped and reconcile from a consistent backup.

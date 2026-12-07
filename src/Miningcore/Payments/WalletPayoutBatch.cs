@@ -9,6 +9,7 @@ namespace Miningcore.Payments;
 public sealed record WalletPayoutBatch(string PoolId, string Digest)
 {
     internal bool CheckWalletTables { get; init; }
+    internal Persistence.Postgres.Repositories.WalletLedger.Scope WalletScope { get; init; }
     internal bool CheckBeamOutcomes { get; init; }
     internal string BeamBalanceLedger { get; init; }
     public static WalletPayoutBatch Create(string poolId, Balance[] balances)

@@ -217,6 +217,10 @@ in a separate network-disabled container; no additional database installation is
 The same-listener **TCP recovery** takeover runs in the native Linux lab, not in those
 network-disabled containers. The loopback relay uses SCRAM even when its backend hop
 is a Unix socket; the fixture administrator uses a separate private credential.
+Restart coverage includes a multi-batch manifest-absent journal and rejection of
+source-only restores after archive durability. The wallet-control integration
+suite separately exercises same-database schema changes during settlement,
+PPS accounting, Pearl holds/intents and API threshold updates.
 
 For changes to the fresh installer or Beam decision migration, also run
 `bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-beam-install.py`

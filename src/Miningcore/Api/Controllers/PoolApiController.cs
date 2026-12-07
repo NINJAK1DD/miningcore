@@ -53,7 +53,13 @@ public class PoolApiController : ApiControllerBase
     #region Actions
 
     private Task<T> FinancialRead<T>(Func<IDbConnection,Task<T>> read) =>
-        WithAccountingLedgerAsync(db => db.Run(read));
+        WithAccountingLedgerAsync((con,tx) => read(con));
+
+    private async Task<decimal?> SummaryTotalPaidAsync(string poolId,CancellationToken ct)
+    {
+        try { return await FinancialRead(con => statsRepo.GetTotalPoolPaymentsAsync(con,poolId,ct)); }
+        catch(ApiException ex) when(ex.ResponseStatusCode == (int)HttpStatusCode.ServiceUnavailable) { return null; }
+    }
 
     [HttpGet]
     public async Task<GetPoolsResponse> Get(CancellationToken ct, [FromQuery] uint topMinersRange = 24)
@@ -72,7 +78,7 @@ public class PoolApiController : ApiControllerBase
                 var result = config.ToPoolInfo(mapper, stats, pool);
 
                 // enrich
-                result.TotalPaid = await FinancialRead(con => statsRepo.GetTotalPoolPaymentsAsync(con, config.Id, ct));
+                result.TotalPaid = await SummaryTotalPaidAsync(config.Id,ct);
                 result.TotalBlocks = await cf.Run(con => blocksRepo.GetPoolBlockCountAsync(con, config.Id, ct));
                 result.TotalConfirmedBlocks = await cf.Run(con => blocksRepo.GetTotalConfirmedBlocksAsync(con, config.Id, ct));
                 result.TotalPendingBlocks = await cf.Run(con => blocksRepo.GetTotalPendingBlocksAsync(con, config.Id, ct));
@@ -158,7 +164,7 @@ public class PoolApiController : ApiControllerBase
         };
 
         // enrich
-        response.Pool.TotalPaid = await FinancialRead(con => statsRepo.GetTotalPoolPaymentsAsync(con, pool.Id, ct));
+        response.Pool.TotalPaid = await SummaryTotalPaidAsync(pool.Id,ct);
         response.Pool.TotalBlocks = await cf.Run(con => blocksRepo.GetPoolBlockCountAsync(con, pool.Id, ct));
         response.Pool.TotalConfirmedBlocks = await cf.Run(con => blocksRepo.GetTotalConfirmedBlocksAsync(con, pool.Id, ct));
         response.Pool.TotalPendingBlocks = await cf.Run(con => blocksRepo.GetTotalPendingBlocksAsync(con, pool.Id, ct));
@@ -433,8 +439,8 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var statsResult = await WithAccountingLedgerAsync(db => db.RunTx((con, tx) =>
-            statsRepo.GetMinerStatsAsync(con, tx, pool.Id, address, ct), true, IsolationLevel.Serializable,ct));
+        var statsResult = await WithAccountingLedgerAsync((con, tx) =>
+            statsRepo.GetMinerStatsAsync(con, tx, pool.Id, address, ct), IsolationLevel.Serializable,ct);
 
         Responses.MinerStats stats = null;
 
@@ -768,7 +774,7 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var result = await WithAccountingLedgerAsync(db => db.Run(con => minerRepo.GetSettingsAsync(con, null, pool.Id, address)));
+        var result = await WithAccountingLedgerAsync((con,tx) => minerRepo.GetSettingsAsync(con, tx, pool.Id, address));
 
         if(result == null)
             throw new ApiException("No settings found", HttpStatusCode.NotFound);

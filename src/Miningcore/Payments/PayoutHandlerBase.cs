@@ -160,7 +160,8 @@ public abstract class PayoutHandlerBase
         if(poolConfig.Template is not BeamCoinTemplate)
         {
             if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
-                await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None);
+                await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None,
+                    this is Blockchain.Pearl.PearlPayoutHandler ? Persistence.Postgres.Repositories.WalletLedger.Scope.Pearl : Persistence.Postgres.Repositories.WalletLedger.Scope.Wallet);
             return;
         }
         var ledgers=balances.Select(x=>x.BeamLedger).Distinct(StringComparer.Ordinal).ToArray();

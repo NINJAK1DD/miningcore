@@ -189,7 +189,7 @@ public class AdminApiController : ApiControllerBase
             throw new ApiException("Invalid or missing miner address", HttpStatusCode.NotFound);
 
         address = NormalizeMinerAddress(pool, address);
-        return await WithAccountingLedgerAsync(db => db.Run(con => balanceRepo.GetBalanceAsync(con, pool.Id, address)));
+        return await WithAccountingLedgerAsync((con,tx) => balanceRepo.GetBalanceAsync(con, pool.Id, address));
     }
 
     [HttpGet("pools/{poolId}/miners/{address}/settings")]
@@ -202,7 +202,7 @@ public class AdminApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var result = await WithAccountingLedgerAsync(db => db.Run(con => minerRepo.GetSettingsAsync(con, null, pool.Id, address)));
+        var result = await WithAccountingLedgerAsync((con,tx) => minerRepo.GetSettingsAsync(con, tx, pool.Id, address));
 
         if(result == null)
             throw new ApiException("No settings found", HttpStatusCode.NotFound);
@@ -234,12 +234,12 @@ public class AdminApiController : ApiControllerBase
         mapped.PoolId = pool.Id;
         mapped.Address = address;
 
-        var result = await WithAccountingLedgerAsync(db => db.RunTx(async (con, tx) =>
+        var result = await WithAccountingLedgerAsync(async (con, tx) =>
         {
             await minerRepo.UpdateSettingsAsync(con, tx, mapped);
 
             return await minerRepo.GetSettingsAsync(con, tx, mapped.PoolId, mapped.Address);
-        }));
+        },System.Data.IsolationLevel.ReadCommitted);
 
         logger.Info(()=> $"Updated settings for pool {pool.Id}, miner {address}");
 

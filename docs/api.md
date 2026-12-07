@@ -8,8 +8,11 @@ endpoint is separate from process-local payment settings and mining accounting.
 
 On a combined mining/payout node, miner balances, payment history (including counts),
 earnings and payment thresholds use the active payout ledger. An unverifiable connection
-returns HTTP 503 rather than a plausible zero. This includes a database ownership and
-live-lock check on checkout: retain API rate limiting and avoid aggressive polling.
+or mismatched physical accounting table returns HTTP 503 rather than a plausible
+zero, including when changing a miner's payout threshold. In pool summaries only,
+an unavailable `totalPaid` is unknown (null or omitted), so mining statistics can
+still be returned. Each pool's total requires an ownership and live-lock check
+and a short table-verification transaction: retain API rate limiting and avoid aggressive polling.
 API-only nodes still read their configured database; point them at the same primary.
 
 This guide describes the API implemented by the current repository. The root URL is normally

@@ -5266,6 +5266,13 @@ public class ShareRecorderTests
             var error = Assert.Throws<InvalidDataException>(() =>
                 import.EnsureCurrent(original));
             Assert.Contains("changed during source retirement", error.Message);
+
+            File.WriteAllText(import.Filename,content);
+            import.Rebind(original,"shares:tcp-live:"+new string('b',64),"manifest-present","fixture");
+            Assert.True(import.TryRead().RequireManifest);
+            File.WriteAllText(import.Filename,File.ReadAllText(import.Filename)
+                .Replace("requireCommittedManifest=true","requireCommittedManifest=false",StringComparison.Ordinal));
+            Assert.Throws<InvalidDataException>(()=>import.TryRead());
         }
         finally
         {

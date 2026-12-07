@@ -118,6 +118,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
     public async Task NonOwnerRuntime_PreflightAdmissionMetadataAndApiContract()
     {
         await CheckNonBeamWalletLedgerAsync();
+        await CheckLiabilityLedgerAsync();
         await CheckAllocatedHeightCardinalityAsync();
         await CheckRestrictedJournalResumeAsync();
         await CheckRenamedBeamLedgerAsync();

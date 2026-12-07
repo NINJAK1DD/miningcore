@@ -8,30 +8,68 @@ namespace Miningcore.Persistence.Postgres.Repositories;
 // in the ownership namespace. Missing tables never authorize a wallet send.
 internal static class WalletLedger
 {
+    internal enum Scope { Wallet, Reward, Pps, Pearl }
+    internal sealed record Snapshot(string Wallet, string Reward, string Pps, string Pearl)
+    {
+        internal string For(Scope scope) => scope switch
+        {
+            Scope.Wallet => Wallet, Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl,
+            _ => throw new ArgumentOutOfRangeException(nameof(scope))
+        };
+    }
+
+    private static readonly string[] Common = ["payout_manager_ownership", "balances", "miner_settings", "balance_changes", "payments", "payment_batches"];
+    private static readonly string[] Reward = [.. Common, "blocks", "shares"];
+    private static readonly string[] Pps = [.. Reward, "share_accounting_groups", "pps_credit_remainders", "pps_share_credits", "pps_arithmetic_transitions"];
+    private static readonly string[] Pearl = [.. Reward, "pearl_payout_intents", "pearl_payout_holds"];
+    private static string[] Names(Scope scope) => scope switch
+    {
+        Scope.Wallet => Common, Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl,
+        _ => throw new ArgumentOutOfRangeException(nameof(scope))
+    };
     private const string Relations = @" FROM pg_catalog.pg_class o
         JOIN pg_catalog.pg_namespace n ON n.oid=o.relnamespace
         CROSS JOIN LATERAL (SELECT string_agg(c.oid::text, '/' ORDER BY names.pos) AS ids
-          FROM unnest(ARRAY['payout_manager_ownership','balances','miner_settings','balance_changes','payments','payment_batches'])
+          FROM pg_catalog.unnest(@names::text[])
             WITH ORDINALITY AS names(name,pos)
           JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(names.name)
           WHERE c.relnamespace=n.oid AND c.relkind IN ('r','p') AND NOT pg_catalog.row_security_active(c.oid)
-          HAVING count(*)=6) ids
+          HAVING count(*)=pg_catalog.cardinality(@names::text[])) ids
         WHERE o.oid=pg_catalog.to_regclass('payout_manager_ownership')";
-    internal static Task<string> CaptureAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct) =>
-        con.QuerySingleOrDefaultAsync<string>(new CommandDefinition("SELECT ids.ids"+Relations,transaction:tx,cancellationToken:ct));
+    private static Task<string> CaptureAsync(IDbConnection con,IDbTransaction tx,string[] names,CancellationToken ct) =>
+        con.QuerySingleOrDefaultAsync<string>(new CommandDefinition("SELECT ids.ids"+Relations,new { names },tx,cancellationToken:ct));
 
-    internal static async Task PinAsync(IDbConnection con,IDbTransaction tx,string expected,CancellationToken ct)
+    internal static async Task<Snapshot> CaptureAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct)
     {
+        // All scopes must derive from the same statement snapshot. An optional
+        // scheme's missing migration must not stop unrelated coin families.
+        var names=Pps.Concat(Pearl).Distinct().ToArray();
+        var relations=(await con.QueryAsync<(string Name,string Id)>(new CommandDefinition(@"
+            SELECT s.name,c.oid::text FROM pg_catalog.unnest(@names::text[]) s(name)
+            JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(s.name)
+            JOIN pg_catalog.pg_class owner_table ON owner_table.oid=pg_catalog.to_regclass('payout_manager_ownership')
+                AND owner_table.relnamespace=c.relnamespace
+            WHERE c.relkind IN ('r','p') AND NOT pg_catalog.row_security_active(c.oid)",
+            new {names},tx,cancellationToken:ct))).ToDictionary(x=>x.Name,x=>x.Id,StringComparer.Ordinal);
+        string Id(string[] required) => required.All(relations.ContainsKey)
+            ? string.Join("/",required.Select(name=>relations[name])) : null;
+        return new Snapshot(Id(Common),Id(Reward),Id(Pps),Id(Pearl));
+    }
+
+    internal static async Task PinAsync(IDbConnection con,IDbTransaction tx,Snapshot snapshot,Scope scope,CancellationToken ct)
+    {
+        var names=Names(scope);
+        var expected=snapshot?.For(scope);
         var binding=await con.QuerySingleOrDefaultAsync<(string Version,long Xid,string Path)>(new CommandDefinition(
             "SELECT "+LedgerNamespaceGuard.VersionSql+@",pg_catalog.pg_current_xact_id()::text::bigint,
             pg_catalog.set_config('search_path',pg_catalog.format('pg_catalog,%I,pg_temp',n.nspname),true)"+
-            Relations+" AND ids.ids=@expected",new {expected},tx,cancellationToken:ct));
-        if(binding.Version==null) throw new InvalidDataException("Wallet accounting tables do not match the payout owner's ledger");
+            Relations+" AND ids.ids=@expected",new {expected,names},tx,cancellationToken:ct));
+        if(binding.Version==null) throw new InvalidDataException("Wallet accounting tables do not match the payout owner's ledger; verify the schema and restart the payout owner after schema changes");
         LedgerNamespaceGuard.Remember(tx,binding.Version,binding.Xid);
-        await con.ExecuteAsync(new CommandDefinition(@"LOCK TABLE ONLY payout_manager_ownership, ONLY balances,
-            ONLY miner_settings, ONLY balance_changes, ONLY payments, ONLY payment_batches IN ACCESS SHARE MODE",
+        // All identifiers come exclusively from the closed lists above.
+        await con.ExecuteAsync(new CommandDefinition("LOCK TABLE ONLY "+string.Join(", ONLY ",names)+" IN ACCESS SHARE MODE",
             transaction:tx,cancellationToken:ct));
-        if(await CaptureAsync(con,tx,ct)!=expected)
+        if(await CaptureAsync(con,tx,names,ct)!=expected)
             throw new InvalidDataException("Wallet accounting tables changed while binding the payout ledger");
     }
 }

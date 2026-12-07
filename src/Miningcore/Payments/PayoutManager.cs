@@ -21,6 +21,7 @@ using Miningcore.Persistence;
 using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Repositories;
+using WalletLedger = Miningcore.Persistence.Postgres.Repositories.WalletLedger;
 using NLog;
 using Contract = Miningcore.Contracts.Contract;
 
@@ -551,6 +552,9 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         BeamSettlementBlocker beamHold = null;
         Task<bool> UpdateAsync() => cf.RunTx(async (con, tx) =>
         {
+            if(block.Status == BlockStatus.Confirmed && poolConfig.Template is not BeamCoinTemplate &&
+                !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block) && cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
+                await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None,WalletLedger.Scope.Reward);
             // Serialize classification and crediting on the persisted block row. A second
             // process that classified the same pending block must wait, then observes the
             // committed terminal status and performs no balance changes or notifications.
@@ -984,11 +988,12 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
              (handler is PayoutHandlerBase real && !ReferenceEquals(real.FinancialFactory,cf))))
             throw new InvalidDataException("Wallet selection, admission and debit must use the same payout owner");
         var bindWallet=!beam && financial?.RequiresWalletBinding==true;
+        var scope=handler is Miningcore.Blockchain.Pearl.PearlPayoutHandler ? WalletLedger.Scope.Pearl : WalletLedger.Scope.Wallet;
         var (balanceLedger,poolBalancesOverMinimum)=beam
             ? await cf.Run(con=>balanceRepo.GetBeamBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment))
             : ((string)null,bindWallet ? await cf.RunTx(async (con,tx) =>
               {
-                  await financial.PinWalletLedgerAsync(con,tx,ct);
+                  await financial.PinWalletLedgerAsync(con,tx,ct,scope);
                   return await balanceRepo.GetPoolBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment);
               },ct:ct) : await cf.Run(con=>balanceRepo.GetPoolBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment)));
         if(handler is Miningcore.Blockchain.Pearl.PearlPayoutHandler pearl)
@@ -1004,7 +1009,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 logger.Warn("Beam wallet batch not admitted: balance selection is not bound to the registered ledger");
                 return;
             }
-            var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam, BeamBalanceLedger=balanceLedger, CheckWalletTables=bindWallet };
+            var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam, BeamBalanceLedger=balanceLedger, CheckWalletTables=bindWallet, WalletScope=scope };
             if(!await payoutLease.TryBeginWalletPayoutAsync(ct, batch))
                 return;
 

@@ -766,6 +766,10 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             });
         }
 
+        if(accounted.Any(batch => batch.PpsCredits.Length > 0) &&
+            cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial)
+            await financial.PinWalletLedgerAsync(con,tx,ct,Persistence.Postgres.Repositories.WalletLedger.Scope.Pps);
+
         if(ordinary.Count > 0)
             await shareRepo.BatchInsertAsync(con, tx, ordinary, ct);
 
@@ -2585,6 +2589,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             "Committed recovery archive");
         var sourceExists = source != null;
         var archiveExists = archive != null;
+        CheckDurableArchive(marker,archiveExists);
 
         if(sourceExists == archiveExists)
             throw new IOException(sourceExists
