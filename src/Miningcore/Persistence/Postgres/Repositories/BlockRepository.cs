@@ -280,13 +280,39 @@ public class BlockRepository : IBlockRepository
     }
 
     // If the inbox is still the sole recovery owner, retain it and its node result.
-    public Task ReleaseMaterializedBeamReservationAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt) =>
-        con.ExecuteAsync($@"DELETE FROM beam_journal_receipts WHERE poolid=@PoolId AND receipt=@receipt
+    // A block alone is not proof of ordinary share credit after a partial restore.
+    // Never recreate absent weight here: it might already have been consumed.
+    public Task<bool> CanClearBeamCreditAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt)
+    {
+        if(!BeamDeferredCredit.IsAccepted(claim.TransactionConfirmationData)) return Task.FromResult(true);
+        var args=new DynamicParameters(ReceiptParameters(claim));
+        args.Add("receipt",receipt);
+        args.Add("weight",claim.BeamReceiptWeight);
+        return con.ExecuteScalarAsync<bool>(@"SELECT NOT EXISTS(SELECT FROM beam_journal_receipts WHERE poolid=@PoolId AND receipt=@receipt)
+            OR EXISTS(SELECT FROM beam_proof_claims c JOIN blocks b ON b.id=c.blockid " + DecisionJoin + @"
+              WHERE c.poolid=@PoolId AND c.proofkey=@proof AND c.claimkey=@claim AND b.poolid=c.poolid AND b.blockheight=@Height
+              AND b.transactionconfirmationdata=@TransactionConfirmationData AND (lower(b.hash)=lower(@Hash) OR b.status='confirmed')
+              AND (d.resolution IS NOT NULL OR (c.ordinaryposted=false AND c.withheldweight=@weight)
+                OR (c.ordinaryposted AND (SELECT count(*)=1 AND bool_and(s.miner=@Miner AND s.created=@Created
+                    AND s.source IS NOT DISTINCT FROM @Source AND s.networkdifficulty=@NetworkDifficulty
+                    AND s.blockheight=@Height AND s.difficulty=@weight) FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey))))",args,tx);
+    }
+
+    public async Task ReleaseMaterializedBeamReservationAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt)
+    {
+        if(!await CanClearBeamCreditAsync(con,tx,claim,receipt))
+        {
+            await con.ExecuteAsync("UPDATE beam_journal_receipts SET observed=NULL,materializedminer=NULL WHERE poolid=@PoolId AND receipt=@receipt",
+                new {claim.PoolId,receipt},tx);
+            return;
+        }
+        await con.ExecuteAsync($@"DELETE FROM beam_journal_receipts WHERE poolid=@PoolId AND receipt=@receipt
             AND EXISTS(SELECT FROM blocks WHERE {SameBeamAttribution} AND lower(hash)=lower(@Hash)
                 AND (transactionconfirmationdata=@TransactionConfirmationData OR transactionconfirmationdata=@ready))",
             new {claim.PoolId,Height=checked((long)claim.BlockHeight),claim.Miner,claim.Source,claim.Created,
                 claim.NetworkDifficulty,claim.Hash,claim.TransactionConfirmationData,receipt,
                 ready=BeamDeferredCredit.IsPending(claim.TransactionConfirmationData) ? BeamDeferredCredit.Ready(claim.TransactionConfirmationData) : null},tx);
+    }
 
     public async Task<bool> RecordBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt, bool accepted)
     {

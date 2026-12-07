@@ -191,6 +191,24 @@ public class BeamSettlementTests
             await recovery.RecoverSharesAsync(cfg.ShareRecoveryFile);
             Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id",pool));
             Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id",pool));
+            using var live=new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),shares,blocks,cfg,bus);
+            await live.StartAsync(default);
+            var later=share.SnapshotForBeamReceipt();
+            later.BlockHeight++;
+            later.Created=DateTime.UtcNow;
+            await BeamDeferredCredit.PersistCurrentAsync(bus,later,nonce,solution);
+            await db.Observer.ExecuteAsync(@"CREATE TEMP TABLE saved_credit AS SELECT * FROM shares WHERE poolid=@PoolId AND blockheight=@BlockHeight;
+                DELETE FROM shares WHERE poolid=@PoolId AND blockheight=@BlockHeight",later);
+            await later.RecordBeamOutcome(null);
+            var laterRound=new Block {PoolId=pool.Id,BlockHeight=252,Miner="other",Created=later.Created.AddMinutes(1)};
+            Assert.NotNull(await db.Factory.RunTx((c,t)=>blocks.GetBeamSettlementBlockerAsync(c,t,laterRound,false,true,false,null)));
+            Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>(
+                "SELECT count(*) FROM beam_journal_receipts WHERE poolid=@PoolId AND height=@BlockHeight AND observed IS NULL",later));
+            await db.Observer.ExecuteAsync("INSERT INTO shares SELECT * FROM saved_credit");
+            await later.RecordBeamOutcome(null);
+            Assert.Equal(0,await db.Observer.ExecuteScalarAsync<int>(
+                "SELECT count(*) FROM beam_journal_receipts WHERE poolid=@PoolId AND height=@BlockHeight",later));
+            await live.StopAsync(default);
         }
         finally { dir.Delete(true); }
     }

@@ -63,6 +63,7 @@ public class Block
     internal CustodialBlockIdentity CustodialClassificationIdentity { get; set; }
     internal ulong? BeamObservedTip { get; set; }
     internal string BeamWinningProof { get; set; }
+    internal double? BeamReceiptWeight { get; set; }
 }
 
 internal sealed record CustodialBlockIdentity(long Id, string PoolId, ulong Height,

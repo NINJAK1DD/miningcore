@@ -344,7 +344,12 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
                     }
 
                     // A repair won the row lock. Replay only the newly verified payload.
-                    BitcoinDirectSubmission.ValidatePersistedBlock(quarantined);
+                    try { BitcoinDirectSubmission.ValidatePersistedBlock(quarantined); }
+                    catch(InvalidDataException invalidRepair)
+                    {
+                        RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BitcoinJobManager.ReplayPreparedDirectSubmissionsAsync", failure: invalidRepair);
+                        continue;
+                    }
                     block = quarantined;
                 }
 

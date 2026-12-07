@@ -167,6 +167,10 @@ internal static class BitcoinDirectSubmission
             // consensus factory are identical; Network.Main selects that
             // factory here and does not perform address or chain validation.
             var block = NBitcoin.Block.Parse(blockHex, Network.Main);
+            if(!block.CheckMerkleRoot())
+                throw new InvalidDataException("Direct submission transactions differ from the committed Merkle root");
+            if(block.GetSerializedSize() != blockHex.Length / 2)
+                throw new InvalidDataException("Direct submission payload has trailing or noncanonical bytes");
             if(!string.Equals(block.GetHash().ToString(), expectedHash,
                    StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException(
@@ -176,6 +180,7 @@ internal static class BitcoinDirectSubmission
                    expectedCoinbaseTxId, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException(
                     "Direct submission payload coinbase differs from its settlement identity");
+            ValidateWitnessCommitment(block);
         }
         catch(InvalidDataException)
         {
@@ -186,6 +191,29 @@ internal static class BitcoinDirectSubmission
             throw new InvalidDataException(
                 "Direct submission payload is not a complete Bitcoin block", ex);
         }
+    }
+
+    private static void ValidateWitnessCommitment(NBitcoin.Block block)
+    {
+        var coinbase = block.Transactions[0];
+        byte[] prefix = [0x6a,0x24,0xaa,0x21,0xa9,0xed];
+        var commitment = coinbase.Outputs.Select(x=>x.ScriptPubKey.ToBytes())
+            .LastOrDefault(script=>script.Length>=38 && script.AsSpan().StartsWith(prefix));
+        if(commitment == null)
+        {
+            if(block.Transactions.Any(t=>t.HasWitness))
+                throw new InvalidDataException("Direct submission has witness bytes without a commitment");
+            return;
+        }
+        // Miningcore serializes the stripped coinbase for submitblock; the daemon
+        // supplies the default zero reserved value. An explicit witness must match.
+        var reserved = coinbase.Inputs.Single().WitScript.Pushes.ToArray();
+        if(reserved.Length>1 || (reserved.Length==1 && reserved[0].Length!=32))
+            throw new InvalidDataException("Invalid direct submission witness reserved value");
+        var root = MerkleNode.GetRoot(block.Transactions.Select((t,i)=>i==0 ? uint256.Zero : t.GetWitHash()).ToArray()).Hash;
+        var digest = NBitcoin.Crypto.Hashes.DoubleSHA256([..root.ToBytes(),..(reserved.FirstOrDefault() ?? new byte[32])]);
+        if(!commitment.AsSpan(6,32).SequenceEqual(digest.ToBytes()))
+            throw new InvalidDataException("Direct submission witness data differs from the coinbase commitment");
     }
 
     private static void ValidatePayloadEnvelope(string blockHex)

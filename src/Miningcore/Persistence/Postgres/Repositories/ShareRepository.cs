@@ -546,6 +546,17 @@ public class ShareRepository : IShareRepository
             throw new InvalidDataException("Cannot prove the recovery ledger identity; preserve source and marker");
     }
 
+    internal static async Task<string> CaptureJournalOriginAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct)
+    {
+        // A legacy installation might not have a recovery manifest yet. Never
+        // substitute a later, possibly redirected checkout for the lease holder.
+        if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT to_regclass('share_recovery_imports') IS NOT NULL AND to_regclass('shares') IS NOT NULL",transaction:tx,cancellationToken:ct)))
+            return null;
+        var (identity,filter)=RecoveryContract(false,false);
+        return await con.QuerySingleOrDefaultAsync<string>(new CommandDefinition("SELECT "+identity+ManifestLedger+filter,
+            new {unixDirectory=UnixDirectory(con)},tx,cancellationToken:ct));
+    }
+
     public async Task PinRecoveryLedgerAsync(IDbConnection con, IDbTransaction tx, CancellationToken ct, string ledger)
     {
         var (identity,filter)=RecoveryContract(ledger.StartsWith("beam:",StringComparison.Ordinal),ledger.Length==64);
@@ -698,9 +709,13 @@ public class ShareRepository : IShareRepository
         foreach(var batch in batches)
             ValidateAccountingBatch(batch);
 
-        if(batches.Select(x => x.AccountingId).Distinct().Count() != batches.Count)
-            throw new InvalidDataException(
-                "One persistence batch contains duplicate share-accounting ids");
+        var groups = batches.GroupBy(x => x.AccountingId).ToArray();
+        if(groups.Any(g => g.Skip(1).Any(x => x.PayloadHash != g.First().PayloadHash ||
+            !x.Shares.SequenceEqual(g.First().Shares) || !x.PpsCredits.SequenceEqual(g.First().PpsCredits))))
+            throw new InvalidDataException("Conflicting payloads for one share-accounting id");
+        // Keep the original result order and manifest count. Register each unique
+        // liability once, just as when identical receipts fall in different chunks.
+        var unique = groups.Select(g => g.First()).ToArray();
 
         const string register = @"INSERT INTO share_accounting_groups(
                 accountingid, projectioncount, payloadhash, created)
@@ -716,19 +731,19 @@ public class ShareRepository : IShareRepository
         var insertedIds = (await con.QueryAsync<Guid>(new CommandDefinition(
             register, new
             {
-                AccountingIds = batches.Select(x => x.AccountingId).ToArray(),
-                ProjectionCounts = batches.Select(x =>
+                AccountingIds = unique.Select(x => x.AccountingId).ToArray(),
+                ProjectionCounts = unique.Select(x =>
                     checked((short) x.Shares.Length)).ToArray(),
-                PayloadHashes = batches.Select(x => x.PayloadHash).ToArray(),
-                CreatedValues = batches.Select(x => x.Created).ToArray(),
-                ReceiptCutoffs = batches.Select(x =>
+                PayloadHashes = unique.Select(x => x.PayloadHash).ToArray(),
+                CreatedValues = unique.Select(x => x.Created).ToArray(),
+                ReceiptCutoffs = unique.Select(x =>
                     x.NewReceiptNotBefore).ToArray(),
             }, tx, cancellationToken: ct))).ToHashSet();
 
         await VerifyCommittedAccountingBatchesAsync(con, tx,
-            batches.Where(x => !insertedIds.Contains(x.AccountingId)).ToArray(), ct);
+            unique.Where(x => !insertedIds.Contains(x.AccountingId)).ToArray(), ct);
 
-        var insertedBatches = batches.Where(x => insertedIds.Contains(
+        var insertedBatches = unique.Where(x => insertedIds.Contains(
                 x.AccountingId)).ToArray();
         if(insertedBatches.Length > 0)
         {
@@ -736,7 +751,7 @@ public class ShareRepository : IShareRepository
             await InsertPpsCreditsAsync(con, tx, insertedBatches, ct);
         }
 
-        return batches.Select(x => insertedIds.Contains(x.AccountingId)
+        return batches.Select(x => insertedIds.Remove(x.AccountingId)
             ? ShareAccountingInsertResult.Inserted
             : ShareAccountingInsertResult.AlreadyCommitted).ToArray();
     }
@@ -1335,6 +1350,17 @@ public class ShareRepository : IShareRepository
         public int RemainderCount { get; init; }
         public int BalanceCount { get; init; }
     }
+
+    public async Task<Dictionary<string,double>> GetDiscardedDifficultyAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct) =>
+        (await con.QueryAsync<(string Miner,double Difficulty)>(new CommandDefinition(
+            "SELECT miner,sum(difficulty) FROM shares WHERE poolid=@poolId AND created<@before GROUP BY miner",
+            new {poolId,before},tx,cancellationToken:ct))).ToDictionary(x=>x.Miner,x=>x.Difficulty);
+
+    public Task<(double? Pool,double? Finder)> GetRoundEffortAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner, DateTime start, DateTime end, CancellationToken ct) =>
+        con.QuerySingleAsync<(double?,double?)>(new CommandDefinition(
+            @"SELECT sum(difficulty/networkdifficulty), sum(difficulty/networkdifficulty) FILTER (WHERE miner=@miner)
+              FROM shares WHERE poolid=@poolId AND created>@start AND created<=@end",
+            new {poolId,miner,start,end},tx,cancellationToken:ct));
 
     public Task<double?> GetAccumulatedShareDifficultyBetweenAsync(IDbConnection con, string poolId, DateTime start, DateTime end, CancellationToken ct)
     {

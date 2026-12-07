@@ -656,6 +656,7 @@ public class BeamLoginReadinessTests
         var blocks = Substitute.For<IBlockRepository>();
         var shares = Substitute.For<IShareRepository>();
         var refuse = true;
+        tx.When(t => t.Rollback()).Do(_ => throw new InvalidOperationException("connection already closed"));
         blocks.FenceBeamShareBatchAsync(con,tx,Arg.Any<Miningcore.Persistence.Model.Block>()).Returns(_ =>
             refuse ? Task.FromException(new Miningcore.Persistence.Postgres.Repositories.LedgerVerificationException("ledger changed")) : Task.CompletedTask);
         var dir = Directory.CreateTempSubdirectory("beam-admission-retry-");

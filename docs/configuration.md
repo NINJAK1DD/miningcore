@@ -468,7 +468,9 @@ its keys are consumed by payout-scheme implementations rather than bound to CLR 
 `-rs` share recovery opens neither API nor Stratum sockets and does not initialize mining, hashing
 or native solver runtimes. Miningcore prints a recovery-mode diagnostic and rebuilds the cluster
 configuration from an explicit allowlist: `logging`, `persistence`, `pools`, `shareRecoveryFile`,
-`shareRecoveryStateDirectory` and optional `coinTemplates`. Other top-level live settings are
+`shareRecoveryStateDirectory`, optional `coinTemplates`, and the cluster's
+`paymentProcessing.shareAccountingRetentionDays` (default 30). Recovery uses only this
+payment setting; it does not enable payouts. Other top-level live settings are
 discarded while the JSON is streamed, so malformed or duplicate API, statistics, relay, banning,
 notification, NiceHash, memory, mining-concurrency and cluster-identity settings cannot block an
 emergency import or recovery-state command. Recovery rebuilds `logging` from only the console

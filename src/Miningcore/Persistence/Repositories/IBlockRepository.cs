@@ -34,6 +34,7 @@ public interface IBlockRepository
     Task<bool> HasBeamOutcomeConflictAsync(IDbConnection con, IDbTransaction tx, string poolId);
     Task RecordUnknownBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt);
     Task ReleaseMaterializedBeamReservationAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt);
+    Task<bool> CanClearBeamCreditAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt);
     Task<bool> RecordBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, Block claim, string receipt, bool accepted);
     Task<bool?> ReadBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt);
     Task<bool> IsBeamProofDisputedAsync(IDbConnection con, IDbTransaction tx, Block candidate);

@@ -8725,6 +8725,7 @@ public class ShareRecorderTests
             f.BlockRepository.FindBeamReservationsAsync(f.Connection,Arg.Any<IDbTransaction>(),Arg.Any<string[]>(),Arg.Any<string[]>())
                 .Returns(new HashSet<string>{digest});
             f.BlockRepository.ReadBeamOutcomeAsync(f.Connection,f.Transaction,"beam",digest).Returns(accepted);
+            f.BlockRepository.CanClearBeamCreditAsync(f.Connection,f.Transaction,Arg.Any<Block>(),digest).Returns(true);
 
             if(missingAttribution || inboxDisappeared)
             {

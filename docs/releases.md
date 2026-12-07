@@ -79,11 +79,19 @@ A rolled-back namespace change is retried once on share intake. If the destinati
 still cannot be verified, preserve the journal and correct the ledger before import.
 Invalid PPS liabilities are kept separately from the replayable shares; preserve
 the quarantine for reconciliation rather than importing it with `-rs`. This includes negative
-accounting heights and legacy PPS divisors that round to zero at decimal precision.
+accounting heights, expired receipts and legacy PPS divisors that round to zero at decimal precision.
+Recovery uses the configured accounting horizon, not a hard-coded 30 days. Identical PPS
+receipts are credited once regardless of import chunk boundaries; contradictory payloads
+do not commit. A combined payout owner's ordinary/PPS journal carries the verified ledger
+identity from its lease. A redirected first import must not credit the copy: retain the
+journal and return to the original database. If the original database has restarted, use
+the documented offline ledger-rebind procedure after independently checking its lineage.
 A definitive Beam node reply is journaled if its reserved ledger cannot be
 verified; do not resubmit the proof while the receipt is awaiting import. An unknown
-reply cannot clear the settlement hold using a block from another ledger. Ordinary
-Beam work refused before commit can be retried after a proven rollback; an unknown
+reply cannot clear the settlement hold using a block from another ledger, or using a
+current-job block alone if its ordinary share credit cannot be verified. Do not manually
+recreate the missing weight: it may already have been consumed. Ordinary
+Beam work refused before commit can be retried even when the broken connection cannot roll back; an unknown
 commit outcome is not permission to retry.
 Background probes do not require a miner to reconnect. Probes start ten seconds apart; repeated pauses within ten minutes double the
 interval, up to two minutes. Configure a backup pool on miners before maintenance.

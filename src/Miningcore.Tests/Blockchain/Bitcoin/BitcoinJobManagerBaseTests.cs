@@ -830,9 +830,27 @@ public class BitcoinJobManagerBaseTests
     }
 
     [Fact]
+    public void DirectReplay_VerifiesWitnessBytesWithoutChangingCandidateIdentity()
+    {
+        var fixture=BitcoinDirectSubmissionTestData.Create(multitransaction:true);
+        var block=NBitcoin.Block.Parse(fixture.BlockHex,Network.RegTest);
+        var spending=block.Transactions[1];
+        spending.Inputs[0].WitScript=new WitScript(new[]{new byte[]{7}});
+        var witnessRoot=NBitcoin.Crypto.Hashes.DoubleSHA256([..new byte[32],..spending.GetWitHash().ToBytes()]);
+        var commitment=NBitcoin.Crypto.Hashes.DoubleSHA256([..witnessRoot.ToBytes(),..new byte[32]]);
+        var coinbase=block.Transactions[0];
+        coinbase.Outputs.Add(Money.Zero,new Script((byte[])[0x6a,0x24,0xaa,0x21,0xa9,0xed,..commitment.ToBytes()]));
+        block.UpdateMerkleRoot();
+        void Check()=>BitcoinDirectSubmission.ValidatePayload(Convert.ToHexStringLower(block.ToBytes()),block.GetHash().ToString(),coinbase.GetHash().ToString());
+        Check();
+        spending.Inputs[0].WitScript=new WitScript(new[]{new byte[]{8}});
+        Assert.Throws<InvalidDataException>(Check);
+    }
+
+    [Fact]
     public async Task DirectReplay_MalformedRowIsQuarantinedWithoutStoppingValidPeer()
     {
-        var submission = BitcoinDirectSubmissionTestData.Create();
+        var submission = BitcoinDirectSubmissionTestData.Create(multitransaction:true);
         Miningcore.Persistence.Model.Block Create(long id, string hash) =>
             new()
             {
@@ -855,7 +873,9 @@ public class BitcoinJobManagerBaseTests
                 DirectSubmissionDefinitiveMisses = 0,
                 Created = DateTime.UtcNow,
             };
-        var malformed = Create(41, new string('f', 64));
+        var malformed = Create(41, submission.BlockHash);
+        // Change the second transaction's lock time, not the header or coinbase.
+        malformed.DirectSubmissionBlock = submission.BlockHex[..^8]+"01000000";
         var valid = Create(42, submission.BlockHash);
         var recorder = Substitute.For<IBlockCandidateRecorder>();
         recorder.GetDirectBlockSubmissionsForReplayAsync(

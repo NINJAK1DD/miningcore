@@ -1021,7 +1021,11 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     private Block BeamOutcomeClaim(Share s)
     {
         var claim=mapper.Map<Block>(s);
-        if(!s.BlockOnly) claim.TransactionConfirmationData=Blockchain.Beam.BeamDeferredCredit.Accepted(s.BlockHash,s.Difficulty);
+        if(!s.BlockOnly)
+        {
+            claim.TransactionConfirmationData=Blockchain.Beam.BeamDeferredCredit.Accepted(s.BlockHash,s.Difficulty);
+            claim.BeamReceiptWeight=s.Difficulty;
+        }
         return claim;
     }
 
@@ -1203,8 +1207,6 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     {
         try { await commit(); }
         catch(Exception ex) when(ex is not (TransactionCommitOutcomeUncertainException or TransactionCommittedCleanupException)
-            && !ex.Data.Contains(ConnectionFactoryExtensions.RollbackExceptionDataKey)
-            && !ex.Data.Contains(ConnectionFactoryExtensions.CleanupExceptionDataKey)
             && (IsRetryablePersistenceException(ex) || ex is LedgerVerificationException))
         {
             throw new Blockchain.Beam.BeamAdmissionRefusedException();
@@ -1769,6 +1771,11 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         var shareRecords = shares
             .Select(share =>
             {
+                if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial && !IsBeamEnvelope(share))
+                {
+                    share = share.SnapshotForBeamReceipt();
+                    share.RecoveryOriginLedger = financial.JournalOrigin ?? "unverified";
+                }
                 var record = JsonConvert.SerializeObject(share,
                     jsonSerializerSettings);
                 ValidateRecoveryRecordLength(share, record,
@@ -2179,11 +2186,19 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 var recoveryFences = new HashSet<string>(StringComparer.Ordinal);
                 var journalPools = new HashSet<string>(StringComparer.Ordinal);
                 var matchedReservation = false;
+                string journalOrigin = null;
                 validatedCount = await ProcessRecoveryRecordsAsync(reader, shares =>
                 {
                     validationHash.Append(shares);
                     foreach(var s in shares)
+                    {
                         journalPools.Add(s.PoolId);
+                        if(s.RecoveryOriginLedger is not {} origin) continue;
+                        if(!(origin.StartsWith("shares:unix-live:",StringComparison.Ordinal) || origin.StartsWith("shares:tcp-live:",StringComparison.Ordinal)) ||
+                           !Stratum.ProofHex.IsExact(origin[(origin.LastIndexOf(':')+1)..],64) || (journalOrigin != null && journalOrigin != origin))
+                            throw new InvalidDataException("Unverified or conflicting journal origin ledgers; retain the source for manual reconciliation");
+                        journalOrigin = origin;
+                    }
                     foreach(var s in shares.Where(s => IsBeamEnvelope(s) || s.BeamJournalOutcome.HasValue ||
                         s.BlockType == Blockchain.Beam.BeamConstants.UncertainBlockType))
                         recoveryFences.Add(s.PoolId);
@@ -2267,6 +2282,17 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                         CancellationToken.None,importLedger?.Length==64));
                     if(existingMarker != null && destination != importLedger)
                         throw new InvalidDataException("Recovery destination changed; preserve source and marker");
+                    if(existingMarker == null && journalOrigin != null)
+                    {
+                        var currentOrigin = needsBeam ? await cf.Run(con => shareRepo.GetRecoveryLedgerAsync(con,false,default)) : destination;
+                        if(currentOrigin != journalOrigin)
+                        {
+                            if(!needsBeam)
+                                importState.Begin(fileHash,validatedCount,reservedArchiveFilename,configuredTail?.Sequence,
+                                    configuredTail?.FrameDigest,configuredSource && configuredTail?.IsChainedFormat==true,journalOrigin);
+                            throw new InvalidDataException("Recovery destination differs from the recorder's payout ledger; retain the source, restore the original destination or explicitly reconcile before import");
+                        }
+                    }
                     importLedger = destination;
                     // Publish an independent pending marker before the database transaction.
                     // A crash after commit can then be identified through its manifest without
@@ -2292,6 +2318,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                         if(pendingImportAlreadyCommitted)
                         {
                             await shareRepo.PinRecoveryLedgerAsync(con,tx,CancellationToken.None,marker.Ledger);
+                            if(existingMarker == null && journalOrigin != null)
+                                await shareRepo.PinRecoveryLedgerAsync(con,tx,CancellationToken.None,journalOrigin);
                             if(!await shareRepo.HasMatchingRecoveryImportAsync(con,fileHash,Path.GetFileName(filename),
                                 validatedCount,CancellationToken.None,marker.Ledger))
                                 throw new InvalidDataException("Previously committed recovery manifest disappeared; keep the journal and reconcile");
@@ -2383,6 +2411,9 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                                             var claim=BeamOutcomeClaim(s);
                                             await blockRepo.ReleaseMaterializedBeamReservationAsync(con,tx,claim,s.ImportedRecordDigest);
                                         }
+                                        if(s.IsBlockCandidate && !s.BlockOnly && IsBeamEnvelope(s) &&
+                                            !await blockRepo.CanClearBeamCreditAsync(con,tx,BeamOutcomeClaim(s),s.ImportedRecordDigest))
+                                            throw new InvalidDataException("Cannot prove ordinary Beam credit for this reservation; retain the journal and reconcile the block, share and claim");
                                         await blockRepo.ClearBeamJournalAsync(con,tx,s.PoolId,s.ImportedRecordDigest);
                                     }
                                 }
@@ -3542,6 +3573,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     // recovery admission, including siblings that never got a database attempt.
     private void ValidateLiveJournalEvidence(Share share)
     {
+        ShareAccounting.ValidateReplayHorizon(share, clock.Now, clusterConfig.PaymentProcessing?.ShareAccountingRetentionDays ?? 30);
         foreach(var projection in ShareAccounting.ValidateAndFlatten(share, pools))
             if(!string.IsNullOrEmpty(projection.AccountingId))
                 ShareAccounting.CreatePpsCredit(pools[projection.PoolId], projection, false);

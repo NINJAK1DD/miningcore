@@ -1175,16 +1175,9 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             [BlockStatus.Confirmed, BlockStatus.Orphaned, BlockStatus.Pending, BlockStatus.Quarantined],
             block.Created, tx, ct);
         var from = previous?.Created ?? DateTime.MinValue;
-        if(!block.Effort.HasValue)
-        {
-            var sum = await shareRepo.GetEffectiveAccumulatedShareDifficultyBetweenAsync(writer, config.Id, from, block.Created, ct, tx);
-            if(sum.HasValue) block.Effort = handler.AdjustBlockEffort(sum.Value);
-        }
-        if(!block.MinerEffort.HasValue)
-        {
-            var sum = await shareRepo.GetMinerShareDifficultyBetweenAsync(writer, config.Id, block.Miner, from, block.Created, ct, tx);
-            if(sum.HasValue) block.MinerEffort = handler.AdjustBlockEffort(sum.Value);
-        }
+        var effort = await shareRepo.GetRoundEffortAsync(writer, tx, config.Id, block.Miner, from, block.Created, ct);
+        if(!block.Effort.HasValue && effort.Pool.HasValue) block.Effort = handler.AdjustBlockEffort(effort.Pool.Value);
+        if(!block.MinerEffort.HasValue && effort.Finder.HasValue) block.MinerEffort = handler.AdjustBlockEffort(effort.Finder.Value);
     }
 
     protected override async Task ExecuteCoreAsync(CancellationToken ct)

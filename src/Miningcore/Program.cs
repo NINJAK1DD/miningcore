@@ -1954,6 +1954,26 @@ public class Program : ProcessStatusBackgroundService
 
             if(!RecoveryConfigurationProperties.Contains(propertyName))
             {
+                if(propertyName.Equals("paymentProcessing", StringComparison.OrdinalIgnoreCase) &&
+                    reader.TokenType == JsonToken.StartObject)
+                {
+                    // Import needs the deduplication horizon, never live payment settings.
+                    while(ReadNextContentToken(reader) && reader.TokenType != JsonToken.EndObject)
+                    {
+                        if(reader.TokenType != JsonToken.PropertyName)
+                            throw new JsonSerializationException("Invalid recovery payment configuration");
+                        var horizon = string.Equals((string)reader.Value, "shareAccountingRetentionDays",
+                            StringComparison.OrdinalIgnoreCase);
+                        if(!ReadNextContentToken(reader))
+                            throw new JsonSerializationException("Incomplete recovery payment configuration");
+                        if(!horizon) { reader.Skip(); continue; }
+                        if(document["paymentProcessing"] != null)
+                            throw new JsonSerializationException("Duplicate shareAccountingRetentionDays in recovery configuration");
+                        document["paymentProcessing"] = new JObject {
+                            ["shareAccountingRetentionDays"] = JToken.Load(reader, strictSettings) };
+                    }
+                    continue;
+                }
                 reader.Skip();
                 continue;
             }

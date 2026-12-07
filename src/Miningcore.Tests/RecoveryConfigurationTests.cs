@@ -94,6 +94,27 @@ public class RecoveryConfigurationTests
         }
     }
 
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(60, true)]
+    public void RecoveryUsesLiveHorizonWithoutEnablingPayments(int days, bool eligible)
+    {
+        var doc = CreateRecoveryDocument();
+        doc["paymentProcessing"] = new JObject { ["enabled"] = true, ["shareAccountingRetentionDays"] = days };
+        var file = WriteTemporaryConfig(doc);
+        try
+        {
+            var cfg = Program.ReadAndValidateConfig(file,true);
+            Assert.False(cfg.PaymentProcessing.Enabled);
+            Assert.Equal(days,cfg.PaymentProcessing.ShareAccountingRetentionDays);
+            var now = DateTime.UtcNow;
+            var share = new Miningcore.Blockchain.Share { AccountingId=Guid.NewGuid().ToString("N"), Created=now.AddDays(-35) };
+            var ex=Record.Exception(()=>Miningcore.Mining.ShareAccounting.ValidateReplayHorizon(share,now,cfg.PaymentProcessing.ShareAccountingRetentionDays));
+            if(eligible) Assert.Null(ex); else Assert.IsType<InvalidDataException>(ex);
+        }
+        finally { File.Delete(file); }
+    }
+
     [Fact]
     public void RecoveryMode_DiscardsExactDuplicateUnusedClusterSettings()
     {

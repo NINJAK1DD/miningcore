@@ -29,6 +29,8 @@ public class Share
     // applied to a previous reservation only; it is never new share weight.
     [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
     internal bool? BeamJournalOutcome { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    internal string RecoveryOriginLedger { get; set; }
     internal Share SnapshotForBeamReceipt() => (Share) MemberwiseClone();
 
     internal Share CreateRelaySnapshot(string source)

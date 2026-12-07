@@ -11,6 +11,7 @@ internal static class WalletLedger
     internal enum Scope { Wallet, Intake, AccountedIntake, Reward, Pps, Pearl, Retention }
     internal sealed record Snapshot(string Wallet, string Intake, string AccountedIntake, string Reward, string Pps, string Pearl, string Retention)
     {
+        internal string JournalOrigin { get; init; }
         internal string For(Scope scope) => scope switch
         {
             Scope.Wallet => Wallet, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
@@ -59,7 +60,8 @@ internal static class WalletLedger
             new {names},tx,cancellationToken:ct))).ToDictionary(x=>x.Name,x=>x.Id,StringComparer.Ordinal);
         string Id(string[] required) => required.All(relations.ContainsKey)
             ? string.Join("/",required.Select(name=>relations[name])) : null;
-        return new Snapshot(Id(Common),Id(Intake),Id(AccountedIntake),Id(Reward),Id(Pps),Id(Pearl),Id(Retention));
+        return new Snapshot(Id(Common),Id(Intake),Id(AccountedIntake),Id(Reward),Id(Pps),Id(Pearl),Id(Retention))
+            { JournalOrigin = await ShareRepository.CaptureJournalOriginAsync(con,tx,ct) };
     }
 
     internal static async Task PinAsync(IDbConnection con,IDbTransaction tx,Snapshot snapshot,Scope scope,CancellationToken ct)

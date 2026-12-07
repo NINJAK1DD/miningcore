@@ -16,6 +16,7 @@ using Miningcore.Api.Controllers;
 using Miningcore.Blockchain.Bitcoin;
 using Miningcore.Blockchain.Pearl;
 using Miningcore.Configuration;
+using Miningcore.Extensions;
 using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Notifications.Messages;
@@ -171,7 +172,7 @@ public partial class WalletPayoutControlIntegrationTests
         var created=DateTime.UtcNow.AddMinutes(-2);
         Miningcore.Blockchain.Share Work(string miner)=>new() {PoolId=pool.Id, Miner=miner, Difficulty=1, ActualDifficulty=1,
             NetworkDifficulty=1, ShareDifficulty=1, IpAddress="127.0.0.1", BlockHeight=19, Created=created, PreserveCreated=true};
-        foreach(var lane in new[]{"shares","blocks","pps","malformed","mixed","mixed-height","mixed-divisor"})
+        foreach(var lane in new[]{"shares","blocks","pps","malformed","mixed","mixed-height","mixed-divisor","mixed-expired"})
         {
             await using var intake=new AccountingLab(db,config,recorderFactory:factory);
             await intake.Start();
@@ -187,6 +188,7 @@ public partial class WalletPayoutControlIntegrationTests
                 if(lane=="mixed") second.PpsCalculatedAmount /= 2; // below the offline cap, not the live entitlement
                 if(lane=="mixed-height") second.BlockHeight = -1;
                 if(lane=="mixed-divisor") second.NetworkDifficulty = double.Epsilon;
+                if(lane=="mixed-expired") second.Created=first.Created.AddDays(-31);
                 // Queue both receipts before checkout can discover the mismatch.
                 await using var gate=await db.Admin.BeginTransactionAsync();
                 await db.Admin.ExecuteAsync("LOCK TABLE payout_manager_ownership IN ACCESS EXCLUSIVE MODE",transaction:gate);
@@ -236,6 +238,7 @@ public partial class WalletPayoutControlIntegrationTests
                 var journal=await File.ReadAllTextAsync(config.ShareRecoveryFile);
                 Assert.Contains(first.AccountingId,journal);
                 Assert.DoesNotContain(second.AccountingId,journal);
+                Assert.Contains(((PgConnectionFactory)PgConnectionFactory.ForPayout(factory)).JournalOrigin,journal);
             }
             else Assert.Empty(quarantine);
             Assert.True(File.Exists(config.ShareRecoveryFile));
@@ -265,6 +268,7 @@ public partial class WalletPayoutControlIntegrationTests
                         WHERE poolid=@id AND address=@miner) FROM pps_share_credits WHERE poolid=@id",new {id=pps.Id,miner=first.Miner}));
             }
         }
+        await CheckRepeatedPpsRecordsAsync(db,config,pps);
         var mapper=AutoMapperFactory.CreateMapper();
         var block=await db.Admin.QuerySingleAsync<Block>("SELECT * FROM blocks WHERE poolid='window'");
         Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid='window'"));
@@ -278,6 +282,70 @@ public partial class WalletPayoutControlIntegrationTests
         await Settle(); await Settle();
         Assert.Equal(new[]{("a",2m),("b",2m)},(await db.Admin.QueryAsync<(string,decimal)>(
             "SELECT address,amount FROM balances WHERE poolid='window' ORDER BY address")).ToArray());
+        var one=new PgConnectionFactory(new NpgsqlConnectionStringBuilder(db.ConnectionString)
+            {Pooling=true,MaxPoolSize=1,Timeout=2,ApplicationName="pplns-prune"}.ConnectionString);
+        using var services=new ContainerBuilder().Build();
+        var shares=new ShareRepository(mapper);
+        var blocks=new BlockRepository(mapper);
+        var balances=new BalanceRepository(mapper);
+        var writer=new PayoutManager(services,one,blocks,shares,balances,config,new MessageBus(),Substitute.For<IPayoutManagerLease>(),new ProcessStatus());
+        foreach(var mode in new[]{PayoutScheme.PPLNS,PayoutScheme.PPLNSBF})
+        {
+            var id="prune-"+mode;
+            var cfg=new PoolConfig {Id=id,Template=pool.Template,PaymentProcessing=new(){Enabled=true,PayoutScheme=mode}};
+            var live=Substitute.For<IMiningPool>(); live.Config.Returns(cfg);
+            handler.UpdateBlockRewardBalancesAsync(default,default,default,default,default).ReturnsForAnyArgs(4m);
+            await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+                SELECT @id,'a','',8,1,1,now()-i*interval '1 minute' FROM generate_series(1,3) i;
+                INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,miner,reward,transactionconfirmationdata,created)
+                VALUES(@id,8,1,'pending','a',4,'8',now())",new{id});
+            var winner=await db.Admin.QuerySingleAsync<Block>("SELECT * FROM blocks WHERE poolid=@id",new{id});
+            winner.Status=BlockStatus.Confirmed;
+            IPayoutScheme payout=mode==PayoutScheme.PPLNS ? new PPLNSPaymentScheme(one,shares,blocks,balances) :
+                new PPLNSBFPaymentScheme(one,shares,blocks,balances);
+            for(var pass=0;pass<2;pass++)
+                await writer.RunBlockUpdateTransactionAsync(cfg,winner,(c,t)=>writer.ApplyConfirmedBlockAsync(c,t,live,winner,handler,payout,default));
+            Assert.Equal((4m,2L,"confirmed"),await db.Admin.QuerySingleAsync<(decimal,long,string)>(@"SELECT
+                (SELECT amount FROM balances WHERE poolid=@id),(SELECT count(*) FROM shares WHERE poolid=@id),
+                (SELECT status FROM blocks WHERE poolid=@id)",new{id}));
+        }
+        await using(var buffered=await db.Admin.BeginTransactionAsync())
+        {
+            const string id="prune-PPLNS";
+            var cutoff=DateTime.UtcNow;
+            await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+                VALUES(@id,'a','',8,3,1,@cutoff)",new{id,cutoff},buffered);
+            await one.RunTx(async (c,t)=>{
+                var before=await shares.GetRoundEffortAsync(c,t,id,"a",DateTime.UnixEpoch,cutoff,default);
+                Assert.Equal((2d,2d), (before.Pool.Value,before.Finder.Value));
+                await buffered.CommitAsync();
+                var after=await shares.GetRoundEffortAsync(c,t,id,"a",DateTime.UnixEpoch,cutoff,default);
+                Assert.Equal((5d,5d), (after.Pool.Value,after.Finder.Value));
+            });
+        }
+    }
+
+    private static async Task CheckRepeatedPpsRecordsAsync(Database db, ClusterConfig config, PoolConfig pool)
+    {
+        foreach(var gap in new[]{0,99})
+        {
+            await using var lab=new AccountingLab(db,config);
+            var records=Enumerable.Range(0,gap+2).Select(_=>PpsShare(pool)).ToList();
+            records.Insert(gap+1,records[0]);
+            var file=Path.Combine(Path.GetDirectoryName(config.ShareRecoveryFile)!,"duplicates.txt");
+            await File.WriteAllLinesAsync(file,records.Select(x=>Newtonsoft.Json.JsonConvert.SerializeObject(x)));
+            await lab.Recorder.RecoverSharesAsync(file);
+            var ids=records.Select(x=>Guid.Parse(x.AccountingId)).Distinct().ToArray();
+            Assert.Equal(ids.Length,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM pps_share_credits WHERE accountingid=ANY(@ids)",new{ids}));
+            var conflict=records[0].SnapshotForBeamReceipt();
+            conflict.Worker="different-worker";
+            var fresh=PpsShare(pool);
+            var contradictory=Path.Combine(Path.GetDirectoryName(file)!,"conflict.txt");
+            await File.WriteAllLinesAsync(contradictory,new[]{fresh,records[0],conflict}.Select(x=>Newtonsoft.Json.JsonConvert.SerializeObject(x)));
+            await Assert.ThrowsAsync<InvalidDataException>(()=>lab.Recorder.RecoverSharesAsync(contradictory));
+            Assert.True(File.Exists(contradictory));
+            Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM pps_share_credits WHERE accountingid=@id",new{id=Guid.Parse(fresh.AccountingId)}));
+        }
     }
 
     private static async Task CheckCommittedClassificationAsync(Database db, ILifetimeScope services, BlockRepository blocks,

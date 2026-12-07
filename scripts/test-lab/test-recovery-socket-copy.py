@@ -334,6 +334,28 @@ def main(app, pg):
                 if marker.exists() or journal.exists() or sql(src, "-c", counts) != f"{expected_rows}|2":
                     raise RuntimeError("Reconciled uncommitted journal failed to import exactly once")
             print("PASS: physical copy at the original TCP listener refused; v7 marker and journal preserved")
+        # A first import has no pending marker yet. Use a witness from the live
+        # original socket server; the offline copy has the same relation OIDs.
+        journal = work / "lease-origin.txt"
+        with server(original, src), server(copy, dst):
+            origin = sql(src, "-v", f"directory={src}", "-f", "-", input="""SELECT 'shares:unix-live:'||encode(sha256(convert_to((jsonb_build_array(
+                :'directory'::text,current_setting('port'),current_database(),
+                (SELECT oid::text FROM pg_database WHERE datname=current_database()),
+                'public'::regnamespace::oid::text,'shares'::regclass::oid::text,'share_recovery_imports'::regclass::oid::text)
+                || jsonb_build_array(extract(epoch FROM pg_postmaster_start_time())))::text,'UTF8')),'hex');""")
+            evidence = json.dumps(dict(poolId="test", miner="lease-first", ipAddress="", blockHeight=7,
+                                       difficulty=1, networkDifficulty=1, created="2026-01-02T00:00:00Z",
+                                       recoveryOriginLedger=origin)).encode() + b"\n"
+            journal.write_bytes(evidence)
+            before = sql(dst, "-c", counts)
+            recover(dst, False)
+            if journal.read_bytes() != evidence or sql(dst, "-c", counts) != before:
+                raise RuntimeError("First import changed the copy or retired the source")
+            recover(src, True)
+            journal.write_bytes(evidence)
+            recover(src, True)
+            if sql(src, "-c", "SELECT count(*) FROM shares WHERE miner='lease-first'") != "1":
+                raise RuntimeError("First import was not exactly once on the verified original")
     print("PASS: redirected socket, same-path copy, legacy socket markers and restart refused; original v6 retired once")
     print("PASS: witnessed Beam intake and API status; rerouted TCP selection and post-send debit refused")
     print("PASS: copied balances never reached the wallet; original payment and debit persisted only on the lease ledger")

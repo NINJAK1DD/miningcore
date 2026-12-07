@@ -1,17 +1,11 @@
-using Miningcore.Rpc;
 using System.Data;
-using System.Data.Common;
-using System.Net.Sockets;
 using Miningcore.Configuration;
-using Miningcore.Extensions;
 using Miningcore.Mining;
 using Miningcore.Persistence;
-using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Util;
 using NLog;
-using Polly;
 using Contract = Miningcore.Contracts.Contract;
 
 namespace Miningcore.Payments.PaymentSchemes;
@@ -33,22 +27,14 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
         Contract.RequiresNonNull(blockRepo);
         Contract.RequiresNonNull(balanceRepo);
 
-        this.cf = PgConnectionFactory.ForPayout(cf);
         this.shareRepo = shareRepo;
-        this.blockRepo = blockRepo;
         this.balanceRepo = balanceRepo;
-
-        BuildFaultHandlingPolicy();
     }
 
     private readonly IBalanceRepository balanceRepo;
-    private readonly IBlockRepository blockRepo;
-    private readonly IConnectionFactory cf;
     private readonly IShareRepository shareRepo;
     private static readonly ILogger logger = LogManager.GetLogger("PPLNSBF Payment");
 
-    private const int RetryCount = 4;
-    private IAsyncPolicy shareReadFaultPolicy;
 
     private class Config
     {
@@ -94,7 +80,7 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
 
             if(cutOffCount > 0)
             {
-                await LogDiscardedSharesAsync(ct, poolConfig, block, shareCutOffDate.Value);
+                await LogDiscardedSharesAsync(con, tx, ct, poolConfig, block, shareCutOffDate.Value);
 
                 logger.Info(() => $"Deleting {cutOffCount} discarded shares before {shareCutOffDate.Value:O}");
                 await shareRepo.DeleteSharesBeforeAsync(con, tx, poolConfig.Id, shareCutOffDate.Value, ct);
@@ -109,39 +95,9 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
             logger.Info(() => $"{FormatUtil.FormatQuantity((double) totalShareCount)} ({Math.Round(totalShareCount, 2)}) shares contributed to a total payout of {payoutHandler.FormatAmount(totalRewards)} ({totalRewards / blockReward * 100:0.00}% of block reward) to {rewards.Keys.Count} addresses");
     }
 
-    private async Task LogDiscardedSharesAsync(CancellationToken ct, PoolConfig poolConfig, Block block, DateTime value)
+    private async Task LogDiscardedSharesAsync(IDbConnection con, IDbTransaction tx, CancellationToken ct, PoolConfig poolConfig, Block block, DateTime value)
     {
-        var before = value;
-        var pageSize = 50000;
-        var currentPage = 0;
-        var shares = new Dictionary<string, double>();
-
-        while(true)
-        {
-            logger.Info(() => $"Fetching page {currentPage} of discarded shares for pool {poolConfig.Id}, block {block.BlockHeight}");
-
-            var page = await shareReadFaultPolicy.ExecuteAsync(() =>
-                cf.Run(con => shareRepo.ReadSharesBeforeAsync(con, poolConfig.Id, before, false, pageSize, ct)));
-
-            currentPage++;
-
-            for(var i = 0; i < page.Length; i++)
-            {
-                var share = page[i];
-                var address = share.Miner;
-
-                // record attributed shares for diagnostic purposes
-                if(!shares.ContainsKey(address))
-                    shares[address] = share.Difficulty;
-                else
-                    shares[address] += share.Difficulty;
-            }
-
-            if(page.Length < pageSize)
-                break;
-
-            before = page[^1].Created;
-        }
+        var shares = await shareRepo.GetDiscardedDifficultyAsync(con, tx, poolConfig.Id, value, ct);
 
         if(shares.Keys.Count > 0)
         {
@@ -243,19 +199,4 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
         return shareCutOffDate;
     }
 
-    private void BuildFaultHandlingPolicy()
-    {
-        var retry = Policy
-            .Handle<DbException>()
-            .Or<SocketException>()
-            .Or<TimeoutException>()
-            .RetryAsync(RetryCount, OnPolicyRetry);
-
-        shareReadFaultPolicy = retry;
-    }
-
-    private static void OnPolicyRetry(Exception ex, int retry, object context)
-    {
-        RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn, "PPLNSBFPaymentScheme.OnPolicyRetry", failure: ex);
-    }
 }
