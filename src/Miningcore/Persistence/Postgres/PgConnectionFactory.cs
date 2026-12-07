@@ -60,14 +60,6 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
     internal static string SocketDirectory(NpgsqlConnection con) =>
         Sockets.TryGetValue(con, out var socket) ? socket.Directory : null;
 
-    internal static string LegacyDataSource(NpgsqlConnection con)
-    {
-        if(!Sockets.TryGetValue(con, out _))
-            return con.Host != null && Path.IsPathFullyQualified(con.Host)
-                ? throw new InvalidDataException("Recovery requires a pinned Unix socket endpoint") : con.DataSource;
-        throw new InvalidDataException("A legacy recovery marker cannot prove the original PostgreSQL socket server; preserve source and marker");
-    }
-
     private NpgsqlConnection CreateConnection(bool dedicated)
     {
         // Ordinary pooled traffic can use a short alias even when its resolved

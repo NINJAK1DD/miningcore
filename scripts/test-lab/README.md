@@ -204,10 +204,14 @@ managed/native build, audits warnings and runs the complete .NET suite with real
 coin-daemon and PostgreSQL fixtures enabled. PostgreSQL TLS fixtures cannot run as
 root. Results are in `build/test-lab/build.log` and `build/test-lab/ubuntu-test-lab.trx`.
 Pass ordinary `dotnet test` options after the script path when focused checks are needed.
-The runner also invokes `test-recovery-socket-copy.py`: two private socket-only
+The runner also invokes `test-recovery-socket-copy.py`: two private
 PostgreSQL instances at the same port exercise interrupted journal recovery with a
 physical database copy, an alias redirected with a live connector, a pooled reopen and a
 legacy v3 parent-directory endpoint. Only the original ledger may complete the import.
+The native lab additionally tests a pending v7 TCP import with a physical copy
+taking over the identical SCRAM-protected loopback listener. The fixture checks
+hosted recorder shutdown, Beam intake resumption, and threshold updates through
+wallet selection against the active ledger.
 Compatibility CI also runs this fixture on PostgreSQL 15–18 using the job's service image
 in a separate network-disabled container; no additional database installation is needed.
 
@@ -467,6 +471,12 @@ TRX, PostgreSQL `pidstat` samples and `iostat` device samples. Device measuremen
 describe the WSL virtual disk and may include other host activity; they are not a
 production storage SLA. Repeat on the intended deployment hardware before sizing
 it beyond the measured workload.
+
+To isolate the checkout cost on a combined payout node, run the local PPS capacity
+case twice on an otherwise idle lab, with `MININGCORE_TEST_PPS_LOCAL_LEDGER=pooled`
+and then `witnessed`. Both use connection pooling; only the second acquires the
+live payout lease and verifies its ownership on recorder checkout. Retain the
+sustained rate, p95 acknowledgement latency and queue high-water mark from both runs.
 
 `PpsRelayOverload_BoundsMemoryAndPreservesAcknowledgedLiabilities` independently
 holds transport processing, saturates an eight-message test queue with no receiver,

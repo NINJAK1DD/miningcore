@@ -526,14 +526,13 @@ public class Program : ProcessStatusBackgroundService
         services.AddHostedService<NotificationService>();
         services.AddHostedService<BtStreamReceiver>();
 
-        ConfigureShareProcessingHostedServices(services, clusterConfig);
+        ConfigureAccountingHostedServices(services, clusterConfig);
 
         // API
         if(clusterConfig.Api == null || clusterConfig.Api.Enabled)
             services.AddHostedService<MetricsPublisher>();
 
         // Payment processing
-        ConfigurePaymentProcessingHostedService(services, clusterConfig);
         services.AddHostedService<PayoutPauseMonitor>();
         if(IsPaymentProcessorPaused(clusterConfig))
             logger.Warn("Payment processing is paused: wallet payouts, block reconciliation and payout retention are suspended; mining-side accounting remains enabled");
@@ -806,6 +805,14 @@ public class Program : ProcessStatusBackgroundService
         services.AddHostedService(sp => sp.GetRequiredService<ShareRecorder>());
         services.TryAddSingleton<ISharePersistenceQueueMetricsProvider>(sp =>
             sp.GetRequiredService<ShareRecorder>());
+    }
+
+    internal static void ConfigureAccountingHostedServices(IServiceCollection services, ClusterConfig config)
+    {
+        // The host stops in reverse order: close relay intake and flush the recorder
+        // before releasing the lease used to verify their accounting connections.
+        ConfigurePaymentProcessingHostedService(services, config);
+        ConfigureShareProcessingHostedServices(services, config);
     }
 
     internal static void ConfigureShareProcessingHostedServices(

@@ -22,6 +22,18 @@ public abstract class ApiControllerBase : ControllerBase
     protected readonly IConnectionFactory cf;
     protected readonly IMapper mapper;
 
+    protected async Task<T> WithAccountingLedgerAsync<T>(Func<IConnectionFactory, Task<T>> action)
+    {
+        try
+        {
+            return await action(Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf));
+        }
+        catch(Persistence.Postgres.PostgresConnectionException)
+        {
+            throw new ApiException("The accounting database is unavailable", HttpStatusCode.ServiceUnavailable);
+        }
+    }
+
     protected PoolConfig GetPoolNoThrow(string poolId)
     {
         if(string.IsNullOrEmpty(poolId))

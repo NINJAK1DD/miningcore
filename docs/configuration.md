@@ -789,7 +789,8 @@ enable it for production pools.
 ## Share recovery storage
 
 Recovery pins each import to its original PostgreSQL destination before inserting any shares.
-For TCP, resume on the same PostgreSQL server address, port and physical ledger. A hostname
+For TCP, v7 markers bind the PostgreSQL server address, port, physical ledger and postmaster
+start time. A physical copy taking over the same listener cannot resume the import. A hostname
 alias works only if it reaches the same server address: IPv4 and IPv6 loopback are distinct.
 For Unix sockets, configure one absolute socket directory and port. The connection opens
 against the resolved directory. A v6 socket marker binds that directory, the database
@@ -803,7 +804,12 @@ Redirecting the configured alias does not move a live payout processor. Payout c
 also verify the original live ownership lock before accessing the ledger. The same lock
 check applies on TCP, including when a proxy or failover configuration reroutes new
 connections. A combined mining/payout process uses the verified ledger for share
-recording (including Beam reservations and outcomes) and wallet-control status.
+recording (including Beam reservations, outcomes and intake-resume probes), miner payment
+thresholds, admin balance reads and wallet-control status. During normal shutdown the
+recorder drains before the payout owner releases its lease. Each verified connection
+checkout, even from a pool, adds a database round trip to check ownership and the live lock.
+During soak, compare sustained accepted shares per second, recorder queue depth and p95
+durable acknowledgement latency at comparable load, especially for Beam and PPS.
 Mining-only and API-only processes do not need a local payout lease.
 Both payouts and `-rs` recovery require a single real socket file (not a symlink) in a
 trusted directory. Do not replace or move the physical socket directory while either is
@@ -811,12 +817,14 @@ running. The resolved socket filename must fit the operating system limit. If it
 PostgreSQL to listen in a shorter **real** directory; a shorter alias alone cannot fix it.
 For an outstanding recovery marker, preserve the original evidence and reconcile the
 destination before moving a socket or changing the recovery configuration.
-After PostgreSQL restarts, even at its original path, a v6 socket marker cannot
-prove continuity. Socket markers from v3–v5 lack a server-start witness altogether.
+After PostgreSQL restarts, even at its original endpoint, neither a v6 socket marker nor a
+v7 TCP marker can prove continuity. Older TCP markers and v3–v5 socket markers lack a
+server-start witness altogether.
 In either case automatic resume stops: preserve the source, archive (if any), state
 directory and backups. Independently identify the original ledger and reconcile its
-manifest and share rows before deciding on recovery. Do not delete, edit or regenerate
-the marker to force a replay. TCP marker formats are unchanged.
+manifest (journal hash, filename and record count) and share rows before deciding on recovery.
+If the evidence is absent or contradictory, keep the import on hold. Do not delete, edit
+or regenerate the marker to force a replay, even when a copy has a matching manifest.
 Ordinary BTC/LTC recovery does not require access to the Beam control schema. On a database
 with a Beam inbox, the importer still needs to read it to check for matching reservations.
 A Beam journal or an exact reservation also requires the registered Beam claims ledger.

@@ -66,8 +66,17 @@ commit; candidates have separate admission capacity. After sustained intake
 refusals for 30 seconds the affected pool alerts the administrator and
 disconnects miners for failover. Work resumes after three consecutive successful
 admission probes, including a rolled-back insert through the pool's share partition.
+On a combined mining/payout node these probes must succeed on the active payout
+ledger. A reachable database copy cannot reopen Beam intake. Miner threshold
+changes must likewise reach that ledger, and normal shutdown flushes queued
+shares there before releasing payout ownership.
 Background probes do not require a miner to reconnect. Probes start ten seconds apart; repeated pauses within ten minutes double the
 interval, up to two minutes. Configure a backup pool on miners before maintenance.
+
+Interrupted TCP journal imports now require the same running PostgreSQL instance,
+not just the same address. For an older marker or a restarted server, follow the
+[share recovery storage instructions](configuration.md#share-recovery-storage);
+do not discard the marker or replay the journal on a copy.
 
 An undisputed valid current-job proof earns one ordinary share even if the
 node rejects the block. Exact replays do not earn another. Competing claims

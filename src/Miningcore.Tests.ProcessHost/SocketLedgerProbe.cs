@@ -1,5 +1,8 @@
 using Autofac;
 using Dapper;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Miningcore;
 using Miningcore.Configuration;
 using Miningcore.Messaging;
@@ -91,7 +94,7 @@ internal static class SocketLedgerProbe
         var shares = new ShareRepository(mapper);
         var balances = new BalanceRepository(mapper);
         var bus = new MessageBus();
-        var config = new PoolConfig { Id="socket-payout", Template=new BeamCoinTemplate {Symbol="BEAM"},
+        var config = new PoolConfig { Id="socket-payout", Enabled=true, Template=new BeamCoinTemplate {Symbol="BEAM"},
             PaymentProcessing=new PoolPaymentProcessingConfig {MinimumPayment=1} };
         var registrations = new ContainerBuilder();
         var cluster = new ClusterConfig {Pools=[config],PaymentProcessing=new ClusterPaymentProcessingConfig(),
@@ -181,6 +184,15 @@ internal static class SocketLedgerProbe
                     if(handler.Calls != 0) throw new InvalidOperationException("Invoked wallet after backend substitution");
                     if((await api.GetWalletPayoutControl(default)).Result is not Microsoft.AspNetCore.Mvc.ObjectResult {StatusCode:503})
                         throw new InvalidOperationException("Wallet status must be unknown when the lease is unverifiable");
+                    async Task Unavailable(Func<Task> action)
+                    {
+                        try { await action(); }
+                        catch(Miningcore.Api.ApiException ex) when(ex.ResponseStatusCode==503) { return; }
+                        throw new InvalidOperationException("Miner endpoint did not refuse an unverifiable ledger");
+                    }
+                    await Unavailable(()=>api.GetMinerBalanceAsync(config.Id,"copy-only"));
+                    await Unavailable(()=>api.GetMinerSettingsAsync(config.Id,"copy-only"));
+                    await Unavailable(()=>api.SetMinerSettingsAsync(config.Id,"copy-only",new() {PaymentThreshold=20}));
                 }
                 finally { File.Move(leaf,other); NpgsqlConnection.ClearAllPools(); }
             }
@@ -198,6 +210,13 @@ internal static class SocketLedgerProbe
                 await balances.AddAmountAsync(seed,tx,config.Id,"original-only",3,"fixture");
                 tx.Commit();
             }
+            if(await api.GetMinerBalanceAsync(config.Id,"original-only")!=3 ||
+                (await api.SetMinerSettingsAsync(config.Id,"original-only",new() {PaymentThreshold=4})).PaymentThreshold!=4 ||
+                (await api.GetMinerSettingsAsync(config.Id,"original-only")).PaymentThreshold!=4)
+                throw new InvalidOperationException("Admin did not read and update the lease ledger");
+            await manager.PayoutPoolBalancesAsync(null,config,handler,default);
+            if(handler.Calls!=0) throw new InvalidOperationException("Wallet ignored the acknowledged threshold");
+            await api.SetMinerSettingsAsync(config.Id,"original-only",new() {PaymentThreshold=1});
             await manager.PayoutPoolBalancesAsync(null,config,handler,default);
             if(handler.Calls != 1) throw new InvalidOperationException("Original payment did not complete");
         }
@@ -210,6 +229,60 @@ internal static class SocketLedgerProbe
         await AssertNoLease();
         if((await api.GetWalletPayoutControl(default)).Result is not Microsoft.AspNetCore.Mvc.ObjectResult {StatusCode:503})
             throw new InvalidOperationException("Stopped payout owner reported a known status");
+        await CheckHostedDrainAsync(runtime,services,mapper,shares,blocks,balances,bus,cluster);
+    }
+
+    private static async Task CheckHostedDrainAsync(PgConnectionFactory runtime, ILifetimeScope scope,
+        AutoMapper.IMapper mapper, ShareRepository shares, BlockRepository blocks, BalanceRepository balances,
+        MessageBus bus, ClusterConfig cluster)
+    {
+        cluster.PaymentProcessing.Enabled=true;
+        cluster.Pools[0].PaymentProcessing.Enabled=true;
+        var builder=Host.CreateApplicationBuilder();
+        builder.Logging.ClearProviders();
+        var registrations=builder.Services;
+        registrations.AddSingleton(scope);
+        registrations.AddSingleton<IConnectionFactory>(runtime);
+        registrations.AddSingleton<Miningcore.Persistence.Repositories.IShareRepository>(shares);
+        registrations.AddSingleton<Miningcore.Persistence.Repositories.IBlockRepository>(blocks);
+        registrations.AddSingleton<Miningcore.Persistence.Repositories.IBalanceRepository>(balances);
+        registrations.AddSingleton<IMessageBus>(bus);
+        registrations.AddSingleton<IMasterClock>(new StandardClock());
+        registrations.AddSingleton(cluster);
+        registrations.AddSingleton<IProcessStatus>(new ProcessStatus());
+        await using var lease=new PostgresPayoutManagerLease(runtime);
+        registrations.AddSingleton<IPayoutManagerLease>(lease);
+        registrations.AddSingleton(_=>new ShareRecorder(runtime,mapper,new Newtonsoft.Json.JsonSerializerSettings(),shares,blocks,cluster,bus));
+        Miningcore.Program.ConfigureAccountingHostedServices(registrations,cluster);
+        using var host=builder.Build();
+        var hosted=host.Services.GetServices<IHostedService>().ToArray();
+        if(hosted is not [PayoutManager, ShareRecorder, ShareReceiver])
+            throw new InvalidOperationException("Recorder shutdown must precede payout lease release");
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await host.StartAsync(deadline.Token);
+        using var check=await PgConnectionFactory.ForLocalAccounting(runtime).OpenConnectionAsync();
+        const string count="SELECT count(*) FROM shares WHERE poolid='socket-payout' AND miner='on-stop'";
+        using var lastShare=host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping.Register(() =>
+        {
+            if(((PayoutManager)hosted[0]).ExecuteTask?.IsCompleted!=true)
+                throw new InvalidOperationException("Wallet worker still active during recorder drain");
+            bus.SendMessage(new Miningcore.Blockchain.Share {PoolId="socket-payout",Miner="on-stop",IpAddress="",
+                Created=DateTime.UtcNow,BlockHeight=45,Difficulty=1,NetworkDifficulty=2});
+        });
+        await host.StopAsync(deadline.Token);
+        if(await check.ExecuteScalarAsync<int>(count)!=1 || File.Exists(cluster.ShareRecoveryFile))
+            throw new InvalidOperationException("Shutdown did not flush exactly once to the healthy ledger");
+        try { using var unexpected=await PgConnectionFactory.ForLocalAccounting(runtime).OpenConnectionAsync(); }
+        catch(PostgresConnectionException ex) when(ex.Category==PostgresConnectFailure.PayoutEndpointMismatch) { return; }
+        throw new InvalidOperationException("Shutdown retained the payout lease");
+    }
+
+    private sealed class ProbeClock : TimeProvider
+    {
+        private long ticks;
+        public override long TimestampFrequency=>TimeSpan.TicksPerSecond;
+        public override long GetTimestamp()=>ticks;
+        internal void Advance(int seconds)=>ticks+=TimeSpan.FromSeconds(seconds).Ticks;
     }
 
     internal static async Task<int> CheckTcpAsync(string alias,string original,string copy,int port)
@@ -236,6 +309,31 @@ internal static class SocketLedgerProbe
         var handler=new WalletProbe(runtime,mapper,shares,blocks,balances,bus,config) {AfterSend=()=>Route(copy)};
         try
         {
+            Route(copy);
+            var dependencies=new ContainerBuilder();
+            dependencies.RegisterInstance(shares).AsImplementedInterfaces();
+            dependencies.RegisterInstance(blocks).AsImplementedInterfaces();
+            using var scope=dependencies.Build();
+            using var http=new ServiceCollection().AddHttpClient().AddMemoryCache().BuildServiceProvider();
+            var time=new ProbeClock();
+            var clock=new StandardClock();
+            var beam=new Miningcore.Blockchain.Beam.BeamPool(scope,new(),runtime,new StatsRepository(mapper,clock),
+                mapper,clock,bus,new(),new Miningcore.Nicehash.NicehashService(http.GetRequiredService<IHttpClientFactory>(),
+                    http.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>())) {VarDiffTimeProvider=time};
+            beam.Configure(new PoolConfig {Id="tcp-resume",Template=new BeamCoinTemplate()},new ClusterConfig());
+            beam.ObserveIntake(false);
+            time.Advance(31);
+            if(!beam.ObserveIntake(false)) throw new InvalidOperationException("Beam outage did not pause work");
+            foreach(var target in new[]{copy,original})
+            {
+                Route(target);
+                for(var i=1;i<=3;i++)
+                {
+                    time.Advance(11);
+                    if(await beam.IntakeAvailableAsync(default)!=(target==original && i==3))
+                        throw new InvalidOperationException("Beam intake resumed against the wrong ledger or probe count");
+                }
+            }
             Route(copy);
             try
             {

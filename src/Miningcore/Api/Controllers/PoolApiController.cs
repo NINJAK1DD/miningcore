@@ -765,7 +765,7 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var result = await cf.Run(con => minerRepo.GetSettingsAsync(con, null, pool.Id, address));
+        var result = await WithAccountingLedgerAsync(db => db.Run(con => minerRepo.GetSettingsAsync(con, null, pool.Id, address)));
 
         if(result == null)
             throw new ApiException("No settings found", HttpStatusCode.NotFound);

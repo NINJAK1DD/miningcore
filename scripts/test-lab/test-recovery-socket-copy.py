@@ -6,6 +6,7 @@ import re
 import os
 from pathlib import Path
 import select
+import secrets
 import shutil
 import socket
 import socketserver
@@ -78,9 +79,10 @@ def main(app, pg):
                        check=True, stdout=subprocess.DEVNULL)
 
         @contextmanager
-        def server(data, sock):
+        def server(data, sock, tcp=False):
             ctl = [*prefix, pg / "pg_ctl", "-D", data, "-w"]
-            subprocess.run([*ctl, "-l", data / "test.log", "-o", f"-c listen_addresses='' -p {port} -k {sock}",
+            address = "127.0.0.1" if tcp else "''"
+            subprocess.run([*ctl, "-l", data / "test.log", "-o", f"-c listen_addresses={address} -p {port} -k {sock}",
                             "start"], check=True, stdout=subprocess.DEVNULL)
             try:
                 yield
@@ -92,11 +94,13 @@ def main(app, pg):
                                            "-h", sock, "-p", port, "-U", "postgres", "-d", "postgres",
                                            *args], text=True).strip()
 
+        password = secrets.token_hex(24)
+
         def recover(sock, success):
             cfg.write_text(json.dumps({"pools": [{"id": "test", "coin": "bitcoin"}],
                 "shareRecoveryFile": str(work / "active.txt"), "shareRecoveryStateDirectory": str(work / "state"),
                 "persistence": {"postgres": {"host": str(sock), "port": int(port), "database": "postgres",
-                                            "user": "miningcore", "password": "disposable"}}}))
+                                            "user": "miningcore", "password": password}}}))
             p = subprocess.run(["dotnet", str(app), "-c", str(cfg), "-rs", str(journal)], cwd=root,
                                capture_output=True, text=True, timeout=60)
             if (p.returncode == 0) != success:
@@ -183,6 +187,10 @@ def main(app, pg):
                 (SELECT count(*) FROM beam_proof_claims WHERE poolid='socket-dispute'),
                 (SELECT count(*) FROM beam_receipt_windows WHERE poolid IN ('socket-dispute','socket-payout'))""") != "0|0|0":
                 raise RuntimeError("Acknowledged Beam work was recorded on the copy")
+            if sql(dst, "-c", "SELECT count(*) FROM miner_settings WHERE poolid='socket-payout'") != "0":
+                raise RuntimeError("Admin changed payment thresholds on the copy")
+            if sql(dst, "-c", "SELECT count(*) FROM beam_receipt_gate WHERE poolid='tcp-resume'") != "0":
+                raise RuntimeError("Beam resume probe wrote to the copy")
             payout_counts = """SELECT (SELECT count(*) FROM payments WHERE poolid='socket-payout'),
                 (SELECT count(*) FROM payment_batches WHERE poolid='socket-payout'),
                 (SELECT sum(amount) FROM balances WHERE poolid='socket-payout')::int"""
@@ -236,9 +244,46 @@ def main(app, pg):
             recover(src, False)
             if marker.read_bytes() != saved or journal.read_bytes() != source or sql(src, "-c", counts) != "1|1":
                 raise RuntimeError("Server restart advanced a v6 marker")
+
+        # Native lab only: compatibility containers intentionally have no TCP route
+        # from the application. Exercise a real PostgreSQL TCP listener, not a TCP
+        # relay terminating on Unix (where inet_server_addr() would return NULL).
+        if not image:
+            with socket.socket() as available:
+                available.bind(("127.0.0.1", 0))
+                port = str(available.getsockname()[1])
+            journal = work / "tcp-input.txt"
+            source = journal_record_tcp()
+            journal.write_bytes(source)
+            for data, sock in ((original, src), (copy, dst)):
+                # Do not expose the initdb trust policy to local TCP clients.
+                hba = data / "pg_hba.conf"
+                hba.write_text("host postgres miningcore 127.0.0.1/32 scram-sha-256\n"
+                               "host all all 127.0.0.1/32 reject\n" + hba.read_text())
+                with server(data, sock):
+                    sql(sock, "-c", f"ALTER ROLE miningcore PASSWORD '{password}'")
+            with server(original, src, tcp=True):
+                sql(src, "-c", "ALTER TABLE shares ADD CONSTRAINT pause_tcp CHECK(miner <> 'tcp-miner')")
+                recover("127.0.0.1", False)
+                marker, = [p for p in (work / "state").rglob("*") if p.is_file()
+                           and p.read_bytes().startswith(b"miningcore-share-recovery-import-v7\n")]
+                pending = marker.read_bytes()
+                if b"ledger=shares:tcp-live:" not in pending or "pause_tcp" not in (original / "test.log").read_text():
+                    raise RuntimeError("TCP import did not reach the pending transaction")
+            with server(copy, dst, tcp=True):
+                recover("127.0.0.1", False)
+                if marker.read_bytes() != pending or journal.read_bytes() != source or sql(dst, "-c", counts) != "0|0":
+                    raise RuntimeError("Same-address TCP copy advanced the pending import")
+            print("PASS: physical copy at the original TCP listener refused; v7 marker and journal preserved")
     print("PASS: redirected socket, same-path copy, legacy socket markers and restart refused; original v6 retired once")
     print("PASS: witnessed Beam intake and API status; rerouted TCP selection and post-send debit refused")
     print("PASS: copied balances never reached the wallet; original payment and debit persisted only on the lease ledger")
+
+
+def journal_record_tcp():
+    return (json.dumps({"poolId": "test", "miner": "tcp-miner", "ipAddress": "127.0.0.1",
+                        "blockHeight": 2, "difficulty": 1, "networkDifficulty": 1,
+                        "created": "2026-01-02T00:00:00Z"}) + "\n").encode()
 
 
 if __name__ == "__main__":

@@ -517,12 +517,6 @@ public class ShareRepository : IShareRepository
         AND m.relkind='r' AND s.relkind IN ('r','p')
         AND NOT row_security_active(m.oid) AND NOT row_security_active(s.oid)";
 
-    // A logical copy preserves manifest content, but not the physical relations.
-    // Hash only non-secret identity fields; never persist a connection string.
-    private const string LegacyRecoveryIdentity = @"encode(sha256(convert_to(jsonb_build_array(
-        @endpoint::text,current_database(),(SELECT oid::text FROM pg_database WHERE datname=current_database()),
-        n.oid::text,s.oid::text,m.oid::text,to_regclass('beam_proof_claims')::oid::text)::text,'UTF8')),'hex')";
-
     private const string RegisteredClaims = @" AND EXISTS(SELECT FROM miningcore_beam_control.ledgers l
         JOIN pg_catalog.pg_class c ON c.oid=l.claims WHERE c.oid=to_regclass('beam_proof_claims')
         AND c.relnamespace=s.relnamespace AND c.relkind='r' AND NOT row_security_active(c.oid))";
@@ -530,45 +524,36 @@ public class ShareRepository : IShareRepository
     private static string UnixDirectory(IDbConnection con) =>
         PgConnectionFactory.SocketDirectory((NpgsqlConnection) con);
 
-    // Keep the historical TCP representation exactly. An old v4 socket marker
-    // cannot identify its directory; it must not compare equal even on its original server.
-    private static async Task<(string Identity,string Filter)> RecoveryContractAsync(IDbConnection con,
-        IDbTransaction tx,bool beam,bool legacy,CancellationToken ct)
+    private static (string Identity,string Filter) RecoveryContract(bool beam,bool legacy)
     {
         if(legacy)
-        {
-            var claims=await con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT to_regclass('beam_proof_claims') IS NOT NULL",
-                transaction:tx,cancellationToken:ct));
-            return (LegacyRecoveryIdentity, claims || beam ? RegisteredClaims : " AND to_regclass('beam_proof_claims') IS NULL");
-        }
+            throw new InvalidDataException("Recovery marker lacks a server-instance witness; preserve the journal and marker for reconciliation");
         var scope=beam ? "beam:" : "shares:";
         var identity=@"(CASE WHEN inet_server_addr() IS NULL THEN CASE WHEN @unixDirectory::text IS NOT NULL
-            THEN '"+scope+"unix-live:' END ELSE '"+scope+@"' END)||encode(sha256(convert_to((jsonb_build_array(
+            THEN '"+scope+"unix-live:' END ELSE '"+scope+@"tcp-live:' END)||encode(sha256(convert_to((jsonb_build_array(
             coalesce(to_jsonb(inet_server_addr()),to_jsonb(@unixDirectory::text)),
             current_setting('port'),current_database(),(SELECT oid::text FROM pg_database WHERE datname=current_database()),
             n.oid::text,s.oid::text,m.oid::text"+(beam ? ",to_regclass('beam_proof_claims')::oid::text" : "")+@")
-            || CASE WHEN inet_server_addr() IS NULL THEN jsonb_build_array(extract(epoch FROM pg_catalog.pg_postmaster_start_time()))
-                    ELSE '[]'::jsonb END)::text,'UTF8')),'hex')";
+            || jsonb_build_array(extract(epoch FROM pg_catalog.pg_postmaster_start_time())))::text,'UTF8')),'hex')";
         return (identity,beam ? RegisteredClaims : "");
     }
 
     public async Task<string> GetRecoveryLedgerAsync(IDbConnection con,bool requireBeam,CancellationToken ct,bool legacy=false)
     {
-        var (identity,filter)=await RecoveryContractAsync(con,null,requireBeam,legacy,ct);
+        var (identity,filter)=RecoveryContract(requireBeam,legacy);
         return await con.QuerySingleOrDefaultAsync<string>(new CommandDefinition("SELECT "+identity+ManifestLedger+filter,
-            new {endpoint=legacy ? PgConnectionFactory.LegacyDataSource((NpgsqlConnection)con) : null,unixDirectory=legacy ? null : UnixDirectory(con)},cancellationToken:ct)) ??
+            new {unixDirectory=UnixDirectory(con)},cancellationToken:ct)) ??
             throw new InvalidDataException("Cannot prove the recovery ledger identity; preserve source and marker");
     }
 
     public async Task PinRecoveryLedgerAsync(IDbConnection con, IDbTransaction tx, CancellationToken ct, string ledger)
     {
-        var endpoint=ledger.Length==64 ? PgConnectionFactory.LegacyDataSource((NpgsqlConnection)con) : null;
-        var unixDirectory=ledger.Length==64 ? null : UnixDirectory(con);
-        var (identity,filter)=await RecoveryContractAsync(con,tx,ledger.StartsWith("beam:",StringComparison.Ordinal),ledger.Length==64,ct);
+        var (identity,filter)=RecoveryContract(ledger.StartsWith("beam:",StringComparison.Ordinal),ledger.Length==64);
+        var unixDirectory=UnixDirectory(con);
         var witness=await con.QuerySingleOrDefaultAsync<(string Version,long Manifest,long Xid,string Path)>(new CommandDefinition(
             "SELECT "+LedgerNamespaceGuard.VersionSql+@",m.oid::bigint,pg_catalog.pg_current_xact_id()::text::bigint,
             set_config('search_path',format('%I,pg_temp',n.nspname),true)"+ManifestLedger+filter+
-            " AND "+identity+"=@ledger", new {endpoint,ledger,unixDirectory},tx,cancellationToken:ct));
+            " AND "+identity+"=@ledger", new {ledger,unixDirectory},tx,cancellationToken:ct));
         if(witness.Manifest==0)
             throw new InvalidDataException("Recovery manifest and shares belong to different ledgers; preserve the source");
         LedgerNamespaceGuard.Remember(tx,witness.Version,witness.Xid);
@@ -576,7 +561,7 @@ public class ShareRepository : IShareRepository
             transaction:tx,cancellationToken:ct));
         if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT EXISTS(SELECT 1"+ManifestLedger+filter+
             " AND m.oid::bigint=@manifest AND "+identity+"=@ledger)",
-            new {manifest=witness.Manifest,ledger,endpoint,unixDirectory},tx,cancellationToken:ct)))
+            new {manifest=witness.Manifest,ledger,unixDirectory},tx,cancellationToken:ct)))
             throw new InvalidDataException("Recovery manifest identity changed; preserve the source");
     }
 
@@ -602,7 +587,7 @@ public class ShareRepository : IShareRepository
         string fileHash, string filename, int recordCount,
         CancellationToken ct, string ledger)
     {
-        var (identity,filter)=await RecoveryContractAsync(con,null,ledger.StartsWith("beam:",StringComparison.Ordinal),ledger.Length==64,ct);
+        var (identity,filter)=RecoveryContract(ledger.StartsWith("beam:",StringComparison.Ordinal),ledger.Length==64);
         var query = @"SELECT EXISTS (
             SELECT 1
             FROM share_recovery_imports
@@ -613,8 +598,7 @@ public class ShareRepository : IShareRepository
 
         return await con.QuerySingleAsync<bool>(new CommandDefinition(query, new
         {
-            ledger,endpoint=ledger.Length==64 ? PgConnectionFactory.LegacyDataSource((NpgsqlConnection)con) : null,
-            unixDirectory=ledger.Length==64 ? null : UnixDirectory(con),fileHash,
+            ledger,unixDirectory=UnixDirectory(con),fileHash,
             filename,
             recordCount,
         }, cancellationToken: ct));

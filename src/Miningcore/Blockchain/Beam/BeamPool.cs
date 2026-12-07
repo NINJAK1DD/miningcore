@@ -87,7 +87,7 @@ public class BeamPool : PoolBase
         {
             // Exercise the runtime role, routing and insert/update paths, not just
             // an already-existing gate row. No observer can see the probe share.
-            await cf.RunTx((c,t) => c.ExecuteAsync(new CommandDefinition(
+            await Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf).RunTx((c,t) => c.ExecuteAsync(new CommandDefinition(
                 @"INSERT INTO beam_receipt_gate(poolid) VALUES(@Id) ON CONFLICT(poolid) DO NOTHING;
                   SAVEPOINT beam_probe;
                   UPDATE beam_receipt_gate SET revision=revision+1 WHERE poolid=@Id;

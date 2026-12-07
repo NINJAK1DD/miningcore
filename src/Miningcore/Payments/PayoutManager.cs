@@ -29,7 +29,7 @@ namespace Miningcore.Payments;
 /// <summary>
 /// Coin agnostic payment processor
 /// </summary>
-public class PayoutManager : ProcessStatusBackgroundService
+public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleService
 {
     public PayoutManager(ILifetimeScope lifetimeScope,
         IConnectionFactory cf,
@@ -169,6 +169,13 @@ public class PayoutManager : ProcessStatusBackgroundService
             throw;
         }
     }
+
+    // Quiesce wallet work at the start of host shutdown. Keep the witness alive
+    // for the receiver and recorder until reverse-order StopAsync reaches us.
+    Task IHostedLifecycleService.StoppingAsync(CancellationToken ct) => base.StopAsync(ct);
+    Task IHostedLifecycleService.StartingAsync(CancellationToken ct) => Task.CompletedTask;
+    Task IHostedLifecycleService.StartedAsync(CancellationToken ct) => Task.CompletedTask;
+    Task IHostedLifecycleService.StoppedAsync(CancellationToken ct) => Task.CompletedTask;
 
     public override async Task StopAsync(CancellationToken ct)
     {

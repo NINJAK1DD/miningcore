@@ -318,7 +318,8 @@ public partial class WalletPayoutControlIntegrationTests
         private readonly bool ownsDirectory;
         private bool started;
         public int Acknowledgements;
-        public AccountingLab(Database db, ClusterConfig config, bool reuseDirectory = false)
+        public AccountingLab(Database db, ClusterConfig config, bool reuseDirectory = false,
+            Miningcore.Persistence.IConnectionFactory recorderFactory = null)
         {
             ownsDirectory = !reuseDirectory;
             directory = reuseDirectory ? Path.GetDirectoryName(config.ShareRecoveryFile) :
@@ -332,7 +333,7 @@ public partial class WalletPayoutControlIntegrationTests
             var failure = new ShareRecoveryFailureHandler(Coordinator,
                 new Lazy<ICriticalNotificationSender>(() => Substitute.For<ICriticalNotificationSender>()), Fatal);
             var mapper = AutoMapperFactory.CreateMapper();
-            Recorder = new ShareRecorder(db.Factory, mapper, new JsonSerializerSettings(),
+            Recorder = new ShareRecorder(recorderFactory ?? db.Factory, mapper, new JsonSerializerSettings(),
                 new ShareRepository(mapper), new BlockRepository(mapper), config, Bus, failure, Coordinator)
             { PersistenceQueueCapacity = 512, EmergencyJournalQueueCapacity = 128 };
             var builder = new ContainerBuilder();
