@@ -17,10 +17,13 @@ using Npgsql;
 
 internal static class SocketLedgerProbe
 {
+    private static int BackendPort => int.Parse(Environment.GetEnvironmentVariable("MININGCORE_SOCKET_TEST_PORT")
+        ?? throw new InvalidOperationException("Missing physical-copy fixture port"),System.Globalization.CultureInfo.InvariantCulture);
+    private static string SocketFile => $".s.PGSQL.{BackendPort}";
     internal static async Task<int> RunAsync(string alias, string original, string copy, string expected)
     {
         static string Settings(string host) => new NpgsqlConnectionStringBuilder {
-            Host=host, Database="postgres", Username="miningcore", Port=5432 }.ConnectionString;
+            Host=host, Database="postgres", Username="miningcore", Port=BackendPort }.ConnectionString;
         // A short socket pathname is usable even if its physical directory name
         // exceeds the kernel's byte (not character) limit. Ordinary traffic must
         // still connect; a pinned operation must explain the failure without paths.
@@ -28,7 +31,7 @@ internal static class SocketLedgerProbe
         var longDir=Directory.CreateDirectory(Path.Combine(parent,new string('é',52))).FullName;
         var shortAlias=Path.Combine(parent,"short");
         Directory.CreateSymbolicLink(shortAlias,longDir);
-        File.CreateSymbolicLink(Path.Combine(longDir,".s.PGSQL.5432"),Path.Combine(original,".s.PGSQL.5432"));
+        File.CreateSymbolicLink(Path.Combine(longDir,SocketFile),Path.Combine(original,SocketFile));
         var ordinary=new PgConnectionFactory(Settings(shortAlias));
         using(var con=await ordinary.OpenConnectionAsync())
             if(await con.ExecuteScalarAsync<int>("SELECT 1")!=1) return 6;
@@ -171,8 +174,8 @@ internal static class SocketLedgerProbe
 
             // Even swapping real (non-symlink) socket entries cannot authenticate a
             // different live server. Force a new connector rather than renting the old one.
-            var leaf = Path.Combine(original,".s.PGSQL.5432");
-            var other = Path.Combine(copy,".s.PGSQL.5432");
+            var leaf = Path.Combine(original,SocketFile);
+            var other = Path.Combine(copy,SocketFile);
             var saved = Path.Combine(original,"saved.sock");
             File.Move(leaf,saved);
             try
@@ -209,7 +212,7 @@ internal static class SocketLedgerProbe
             finally { File.Move(saved,leaf); }
 
             using var seed = new NpgsqlConnection(new NpgsqlConnectionStringBuilder {
-                Host=original, Database="postgres", Username="miningcore", Port=5432 }.ConnectionString);
+                Host=original, Database="postgres", Username="miningcore", Port=BackendPort }.ConnectionString);
             await seed.OpenAsync();
             if(!await blocks.HasBeamOutcomeConflictAsync(seed,null,"socket-dispute") ||
                 !await seed.ExecuteScalarAsync<bool>(@"SELECT EXISTS(SELECT FROM shares WHERE poolid='socket-payout' AND miner='credited')

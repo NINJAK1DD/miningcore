@@ -19,16 +19,16 @@ from contextlib import contextmanager, ExitStack
 
 
 @contextmanager
-def local_tcp_route(alias, addresses=None, container=None):
+def local_tcp_route(alias, port, addresses=None, container=None):
     """Route each new loopback connection; established test sessions stay attached."""
     class Route(socketserver.BaseRequestHandler):
         def handle(self):
             with ExitStack() as stack:
                 if not addresses:
                     backend = stack.enter_context(socket.socket(socket.AF_UNIX))
-                    backend.connect(str(alias / ".s.PGSQL.5432"))
+                    backend.connect(str(alias / f".s.PGSQL.{port}"))
                 elif not container:
-                    backend = stack.enter_context(socket.create_connection((addresses[alias.resolve()], 5432)))
+                    backend = stack.enter_context(socket.create_connection((addresses[alias.resolve()], int(port))))
                 else:
                     # The compatibility container has no external network. Bridge its
                     # private loopback stream over docker exec, without publishing a port.
@@ -36,8 +36,8 @@ def local_tcp_route(alias, addresses=None, container=None):
                     stack.enter_context(backend)
                     with child:
                         proc = subprocess.Popen(["docker", "exec", "-i", container, "bash", "-c",
-                            'exec 3<>"/dev/tcp/$1/5432" 4<&0 || exit 1; cat <&3 & r=$!; cat <&4 >&3 & w=$!; wait -n; kill "$r" "$w" 2>/dev/null || :; wait', "sh",
-                            addresses[alias.resolve()]], stdin=child, stdout=child)
+                            'exec 3<>"/dev/tcp/$1/$2" 4<&0 || exit 1; cat <&3 & r=$!; cat <&4 >&3 & w=$!; wait -n; kill "$r" "$w" 2>/dev/null || :; wait', "sh",
+                            addresses[alias.resolve()], port], stdin=child, stdout=child)
                     def finish():
                         backend.shutdown(socket.SHUT_RDWR)
                         try:
@@ -94,7 +94,11 @@ def main(app, pg):
         src, dst = work / "a", work / "b"
         src.mkdir()
         dst.mkdir()
-        port = "5432"  # No TCP listeners. Socket paths are inside a private directory.
+        # A runner may already have PostgreSQL on *:5432. Probe a free port;
+        # the two servers bind only private loopback addresses, never '*'.
+        with socket.socket() as available:
+            available.bind(("", 0))
+            port = str(available.getsockname()[1])
         journal = work / "input.txt"
         cfg = work / "config.json"
         admin_password = secrets.token_hex(32)
@@ -105,7 +109,7 @@ def main(app, pg):
         private_file(work / "bootstrap", admin_password + "\n")
         private_file(work / "admin.pgpass", f"*:*:postgres:postgres:{admin_password}\n")
         admin_env = dict(os.environ, PGPASSFILE=str(work / "admin.pgpass"))
-        app_env = dict(os.environ, PGPASSWORD=password)
+        app_env = dict(os.environ, PGPASSWORD=password, MININGCORE_SOCKET_TEST_PORT=port)
         subprocess.run([*prefix, pg / "initdb", "-D", original, "-U", "postgres", "-A", "scram-sha-256",
                         "--pwfile", work / "bootstrap", "--no-locale"],
                        check=True, stdout=subprocess.DEVNULL)
@@ -207,13 +211,13 @@ def main(app, pg):
                                           saved.split(b"ledger=")[1].strip().decode()], env=app_env, text=True, timeout=60).strip()
             if not re.fullmatch(r"[a-f0-9]{64}", v3):
                 raise RuntimeError("Missing historical endpoint witness")
-            with local_tcp_route(alias) as routed_port:
+            with local_tcp_route(alias, port) as routed_port:
                 # TCP terminating on a Unix socket cannot supply a TCP journal witness.
                 refused = subprocess.run(["dotnet", host, "tcp-ledger-probe", alias, src, dst, str(routed_port)],
                                          env=app_env, capture_output=True, text=True, timeout=60)
                 if refused.returncode == 0 or "Cannot acquire payout ownership" not in refused.stderr:
                     raise RuntimeError("Unwitnessed TCP relay did not refuse payout ownership")
-            with local_tcp_route(alias, addresses, cid if image else None) as routed_port:
+            with local_tcp_route(alias, port, addresses, cid if image else None) as routed_port:
                 for sock, recipient in ((src, "original-only"), (dst, "copy-only")):
                     sql(sock, "-c", f"""INSERT INTO balances(poolid,address,amount,created,updated)
                         VALUES('tcp-payout','{recipient}',3,now(),now())""")
