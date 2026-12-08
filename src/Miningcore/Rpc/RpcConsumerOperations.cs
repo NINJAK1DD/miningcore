@@ -178,8 +178,6 @@ internal static class RpcConsumerOperations
         "NexaPool.SetupJobManager",
         "NotificationService.LogGuarded",
         "ObservableExtensions.SafeDo",
-        "PPLNSBFPaymentScheme.OnPolicyRetry",
-        "PPLNSPaymentScheme.OnPolicyRetry",
         "PayoutHandlerBase.FlushPayoutNotifications",
         "PayoutHandlerBase.OnRetry",
         "PayoutHandlerBase.PersistPaymentsAsync",

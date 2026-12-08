@@ -291,8 +291,11 @@ public class BlockRepository : IBlockRepository
         return con.ExecuteScalarAsync<bool>(@"SELECT NOT EXISTS(SELECT FROM beam_journal_receipts WHERE poolid=@PoolId AND receipt=@receipt)
             OR EXISTS(SELECT FROM beam_proof_claims c JOIN blocks b ON b.id=c.blockid " + DecisionJoin + @"
               WHERE c.poolid=@PoolId AND c.proofkey=@proof AND c.claimkey=@claim AND b.poolid=c.poolid AND b.blockheight=@Height
+              AND b.miner IS NOT DISTINCT FROM @Miner AND b.source IS NOT DISTINCT FROM @Source
+              AND b.created=@Created AND b.networkdifficulty=@NetworkDifficulty
               AND b.transactionconfirmationdata=@TransactionConfirmationData AND (lower(b.hash)=lower(@Hash) OR b.status='confirmed')
-              AND (d.resolution IS NOT NULL OR (c.ordinaryposted=false AND c.withheldweight=@weight)
+              AND (d.resolution IS NOT NULL OR (c.ordinaryposted=false AND c.withheldweight=@weight
+                    AND NOT EXISTS(SELECT FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey))
                 OR (c.ordinaryposted AND (SELECT count(*)=1 AND bool_and(s.miner=@Miner AND s.created=@Created
                     AND s.source IS NOT DISTINCT FROM @Source AND s.networkdifficulty=@NetworkDifficulty
                     AND s.blockheight=@Height AND s.difficulty=@weight) FROM shares s WHERE s.poolid=c.poolid AND s.beamproof=c.proofkey))))",args,tx);
