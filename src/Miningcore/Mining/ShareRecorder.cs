@@ -138,6 +138,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         ArgumentNullException.ThrowIfNull(recoveryPathOwnership);
 
         this.cf = Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf);
+        beamDatabase=Persistence.Postgres.PgConnectionFactory.ForBeamReservation(this.cf);
         this.mapper = mapper;
         this.jsonSerializerSettings = jsonSerializerSettings;
         this.messageBus = messageBus;
@@ -170,6 +171,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     private readonly IShareRepository shareRepo;
     private readonly IBlockRepository blockRepo;
     private readonly IConnectionFactory cf;
+    private readonly IConnectionFactory beamDatabase;
     private readonly JsonSerializerSettings jsonSerializerSettings;
     private readonly IMessageBus messageBus;
     private readonly ICandidatePersistenceFailureHandler candidateFailureHandler;
@@ -984,7 +986,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         {
             try
             {
-                await cf.RunTx(async (con,tx) =>
+                await beamDatabase.RunTx(async (con,tx) =>
                 {
                     // Reserve the entire key set before the first receipt, in the same
                     // PostgreSQL advisory-key order used by concurrent recovery.
@@ -995,6 +997,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     }
                     foreach(var s in financial)
                     {
+                        if(s.RecoveryOriginLedger==null && !s.BeamJournalOutcome.HasValue && con is Npgsql.NpgsqlConnection)
+                            s.RecoveryOriginLedger=await CaptureBeamOriginAsync(con,tx);
                         var record = JsonConvert.SerializeObject(s,jsonSerializerSettings);
                         ValidateRecoveryRecordLength(s,record,"Beam recovery inbox");
                         await FenceRecordAsync(con,tx,s,record,RecordDigest(record));
@@ -1080,11 +1084,17 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 {
                     if(!accepted.HasValue)
                     {
-                        await cf.RunTx((c,t) => blockRepo.RecordUnknownBeamOutcomeAsync(c,t,claim,digest),
+                        await beamDatabase.RunTx(async (c,t) => {
+                            await VerifyBeamOriginAsync(c,t,share);
+                            await blockRepo.RecordUnknownBeamOutcomeAsync(c,t,claim,digest);
+                        },
                             classifyCommitOutcome:true);
                         return;
                     }
-                    changed = await cf.RunTx((c,t) => blockRepo.RecordBeamOutcomeAsync(c,t,claim,digest,accepted.Value),classifyCommitOutcome:true);
+                    changed = await beamDatabase.RunTx(async (c,t) => {
+                        await VerifyBeamOriginAsync(c,t,share);
+                        return await blockRepo.RecordBeamOutcomeAsync(c,t,claim,digest,accepted.Value);
+                    },classifyCommitOutcome:true);
                 }
                 catch(Exception ex) when(IsRetryablePersistenceException(ex) || ex is LedgerVerificationException ||
                     ex is Persistence.Postgres.PayoutEndpointMismatchException ||
@@ -1152,23 +1162,48 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         }
     }
 
+    private async Task<string> CaptureBeamOriginAsync(IDbConnection con,IDbTransaction tx)
+    {
+        await PinIntakeAsync(con,tx,default);
+        var root=await shareRepo.GetRecoveryLedgerAsync(con,true,default);
+        await shareRepo.PinRecoveryLedgerAsync(con,tx,default,root);
+        return RecoveryJournalOrigins.Stamp(root,'b',await WalletLedger.JournalRelationsAsync(con,tx,WalletLedger.Scope.Intake,offline:false));
+    }
+
+    private async Task VerifyBeamOriginAsync(IDbConnection con,IDbTransaction tx,Share share)
+    {
+        if(share.RecoveryOriginLedger!=null)
+        {
+            try
+            {
+                if(await CaptureBeamOriginAsync(con,tx)==share.RecoveryOriginLedger) return;
+            }
+            catch(InvalidDataException) { /* A missing manifest is not authority to redirect a receipt. */ }
+            throw new LedgerVerificationException("Beam reservation belongs to a different recovery ledger");
+        }
+    }
+
     private async Task PersistBeamOriginAsync(Share share,TaskCompletionSource completion)
     {
         try
         {
-            var record=JsonConvert.SerializeObject(share,jsonSerializerSettings);
-            ValidateRecoveryRecordLength(share,record,"Beam submission inbox");
-            var receipt=RecordDigest(record);
+            string receipt=null;
             // Until this independent commit, no sender or recovery journal
             // may acknowledge admission of a new source-side candidate.
-            await RunBeamAdmissionAsync(() => cf.RunTx(async(c,t) => {
+            await RunBeamAdmissionAsync(() => beamDatabase.RunTx(async(c,t) => {
+                if(c is Npgsql.NpgsqlConnection)
+                    share.RecoveryOriginLedger=await CaptureBeamOriginAsync(c,t);
+                var record=JsonConvert.SerializeObject(share,jsonSerializerSettings);
+                ValidateRecoveryRecordLength(share,record,"Beam submission inbox");
+                receipt=RecordDigest(record);
                 await FenceRecordAsync(c,t,share,record,receipt);
                 await blockRepo.SetBeamOutcomePendingAsync(c,t,share.PoolId,receipt,true);
             },classifyCommitOutcome:true));
             try
             {
-                var result=await cf.RunTx(async (c,t) =>
+                var result=await beamDatabase.RunTx(async (c,t) =>
                 {
+                    await VerifyBeamOriginAsync(c,t,share);
                     var persisted=await PersistSharesBatchAsync(c,t,new[]{share});
                     if(!share.BlockOnly)
                         await blockRepo.MarkBeamCreditMaterializedAsync(c,t,BeamOutcomeClaim(share),receipt);
@@ -1176,7 +1211,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 },classifyCommitOutcome:true);
                 NotifyPersistedBlocks(result.Blocks);
             }
-            catch(Exception ex) when(IsRetryablePersistenceException(ex))
+            catch(Exception ex) when(IsRetryablePersistenceException(ex) || ex is LedgerVerificationException)
             {
                 // The payout writer already sees the reservation even if the
                 // database has since gone offline. Wait for fsync before send.
@@ -1774,8 +1809,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial && !IsBeamEnvelope(share))
                 {
                     share = share.SnapshotForBeamReceipt();
-                    share.RecoveryOriginLedger = financial.JournalStamp(ShareAccounting.HasPpsLiability(share) ? 'p' :
-                        !share.BlockOnly && !string.IsNullOrEmpty(share.AccountingId) ? 'a' : 'i');
+                    share.RecoveryOriginLedger = financial.JournalStamp(RecoveryJournalOrigins.FinancialScope(share));
                 }
                 var record = JsonConvert.SerializeObject(share,
                     jsonSerializerSettings);
@@ -2290,7 +2324,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                         if(existingMarker == null)
                             importState.Begin(fileHash,validatedCount,reservedArchiveFilename,configuredTail?.Sequence,
                                 configuredTail?.FrameDigest,configuredSource && configuredTail?.IsChainedFormat==true,
-                                !needsBeam && journalOrigins.FirstLedger != null ? journalOrigins.FirstLedger : destination,requiredOrigins);
+                                (needsBeam ? journalOrigins.FirstBeamLedger : journalOrigins.FirstLedger) ?? destination,requiredOrigins);
                         const string mismatch = "Recovery destination differs from the recorder's payout ledger; retain the journal and marker, restore the original destination or explicitly reconcile before import";
                         logger.Warn(mismatch);
                         throw new InvalidDataException(mismatch);
@@ -2646,17 +2680,24 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
 
         operationOwnership.EnsureJournalPathIsExclusive();
 
-        using(var manifestConnection = await cf.OpenConnectionAsync())
+        using var manifestConnection = await cf.OpenConnectionAsync();
+        // Keep the approved physical relations pinned until the last filesystem
+        // transition, not just while querying the manifest.
+        using var retirementTx = marker.Origins == null ? null : manifestConnection.BeginTransaction();
+        if(retirementTx != null)
         {
-            var manifestExists = await shareRepo.HasMatchingRecoveryImportAsync(
-                manifestConnection, marker.FileHash, Path.GetFileName(filename),
-                marker.RecordCount, CancellationToken.None, marker.Ledger);
-            if(!manifestExists)
-                throw new InvalidDataException(
-                    $"PostgreSQL cannot prove the committed recovery import for {filename} " +
-                    $"[{marker.FileHash}] with {marker.RecordCount} records. Preserve the source " +
-                    $"and marker {importState.Filename}; refusing destructive retirement.");
+            if(marker.Origins != await RecoveryJournalOrigins.DestinationAsync(shareRepo,manifestConnection,retirementTx,marker.Origins))
+                throw new InvalidDataException("Financial tables changed before journal retirement; preserve the source and marker");
+            await shareRepo.PinRecoveryLedgerAsync(manifestConnection,retirementTx,default,marker.Ledger);
         }
+        var manifestExists = await shareRepo.HasMatchingRecoveryImportAsync(
+            manifestConnection, marker.FileHash, Path.GetFileName(filename),
+            marker.RecordCount, CancellationToken.None, marker.Ledger);
+        if(!manifestExists)
+            throw new InvalidDataException(
+                $"PostgreSQL cannot prove the committed recovery import for {filename} " +
+                $"[{marker.FileHash}] with {marker.RecordCount} records. Preserve the source " +
+                $"and marker {importState.Filename}; refusing destructive retirement.");
 
         using var source = operationOwnership.TryOpenRecoveryEntry(filename,
             FileAccess.Read, FileShare.Read | FileShare.Delete,

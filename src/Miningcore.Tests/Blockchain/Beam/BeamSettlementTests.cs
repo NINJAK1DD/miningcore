@@ -160,6 +160,29 @@ public class BeamSettlementTests
                     Newtonsoft.Json.Linq.JObject.Parse(line).Properties().Any(p=>p.Name.Equals("BeamJournalOutcome",StringComparison.OrdinalIgnoreCase)));
                 await File.WriteAllTextAsync(outcomeOnly,note+Environment.NewLine);
                 using var recovery=new ShareRecorder(db.Factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),shares,blocks,cfg,bus);
+                if(successfulWrites==2 && !redirected)
+                {
+                    // This file spans two origins. The outcome refers to the already
+                    // posted share; the other record has never been imported.
+                    var mixed=Path.Combine(dir.FullName,"mixed-rebind.txt");
+                    var extra=new Miningcore.Blockchain.Share {PoolId=pool.Id,BlockHeight=1,Miner="extra",IpAddress="",
+                        Created=DateTime.UtcNow,Difficulty=1,NetworkDifficulty=1,RecoveryOriginLedger="unverified"};
+                    await File.WriteAllLinesAsync(mixed,[note,Newtonsoft.Json.JsonConvert.SerializeObject(extra)]);
+                    await Assert.ThrowsAsync<InvalidDataException>(()=>recovery.RecoverSharesAsync(mixed));
+                    var pending=new ShareRecoveryImportState(mixed,cfg.ShareRecoveryStateDirectory).TryRead();
+                    await db.Observer.ExecuteAsync(@"INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,ipaddress,created)
+                        SELECT poolid,blockheight,miner,difficulty,networkdifficulty,'',created FROM shares WHERE poolid=@Id",pool);
+                    await Assert.ThrowsAsync<InvalidDataException>(()=>recovery.RecoverSharesAsync(mixed,rebind:"inspect"));
+                    await db.Observer.ExecuteAsync("DELETE FROM shares WHERE poolid=@Id AND beamproof IS NULL",pool);
+                    await recovery.RecoverSharesAsync(mixed,rebind:"inspect");
+                    var dest=await RecoveryJournalOrigins.DestinationAsync(shares,db.Observer,null,pending.Origins,['i']);
+                    var token=RecoveryJournalOrigins.Hash(string.Join("\n",ShareRecoveryFatalState.ComputeRecoveryPathHash(mixed),
+                        pending.FileHash,pending.RecordCount,pending.Phase,pending.Ledger,pending.Ledger,"manifest-absent",pending.Origins,dest));
+                    await recovery.RecoverSharesAsync(mixed,rebind:token);
+                    await recovery.RecoverSharesAsync(mixed);
+                    Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id AND miner='extra'",pool));
+                    await db.Observer.ExecuteAsync("DELETE FROM shares WHERE poolid=@Id AND miner='extra'",pool);
+                }
                 await recovery.RecoverSharesAsync(cfg.ShareRecoveryFile);
                 Assert.Equal(accepted ? "pending" : "orphaned",await db.Observer.QuerySingleAsync<string>(
                     "SELECT status FROM blocks WHERE poolid=@Id",pool));

@@ -437,6 +437,13 @@ wallet matrix and filter `FullyQualifiedName~LiveZcashFragmentedFunds`.
 
 ## PPS capacity and relay saturation
 
+For stable qualification, compare the release candidate with the deployed baseline
+on the same lab hardware, database layout and offered share rate. Record accepted
+shares/second, recorder queue depth and p95 time to durable acknowledgement, first
+without a payout scan and then during one. Compare a mixed BTC/LTC/DOGE run
+separately from Beam: its proof reservations have a different write cost. A
+passing correctness suite is not a throughput or production-soak result.
+
 ### Pearl precommitted PPS relay regression
 
 After building the same source in the Linux checkout, export `MININGCORE_TEST_PEARL_WORKER`

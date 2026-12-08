@@ -288,6 +288,7 @@ public partial class WalletPayoutControlIntegrationTests
             }
         }
         await CheckRepeatedPpsRecordsAsync(db,config,pps);
+        await CheckLegacyPpsRebindAndRetirementAsync(db,config,pps);
         var mapper=AutoMapperFactory.CreateMapper();
         var block=await db.Admin.QuerySingleAsync<Block>("SELECT * FROM blocks WHERE poolid='window'");
         Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid='window'"));
@@ -342,6 +343,43 @@ public partial class WalletPayoutControlIntegrationTests
                 Assert.Equal((5d,5d), (after.Pool.Value,after.Finder.Value));
             });
         }
+    }
+
+    private static async Task CheckLegacyPpsRebindAndRetirementAsync(Database db,ClusterConfig config,PoolConfig pool)
+    {
+        await using var lab=new AccountingLab(db,config);
+        var s=PpsShare(pool);
+        s.RecoveryOriginLedger="unverified";
+        var file=config.ShareRecoveryFile;
+        var line=Newtonsoft.Json.JsonConvert.SerializeObject(s);
+        await File.WriteAllLinesAsync(file,[line]);
+        var state=new ShareRecoveryImportState(file,config.ShareRecoveryStateDirectory);
+        await Assert.ThrowsAsync<InvalidDataException>(()=>lab.Recorder.RecoverSharesAsync(file));
+        var pending=state.TryRead();
+        await lab.Recorder.RecoverSharesAsync(file,rebind:"inspect");
+        var repo=new ShareRepository(AutoMapperFactory.CreateMapper());
+        var approved=await RecoveryJournalOrigins.DestinationAsync(repo,db.Admin,null,pending.Origins,['p']);
+        var token=RecoveryJournalOrigins.Hash(string.Join("\n",ShareRecoveryFatalState.ComputeRecoveryPathHash(file),
+            pending.FileHash,pending.RecordCount,pending.Phase,pending.Ledger,pending.Ledger,"manifest-absent",pending.Origins,approved));
+        await lab.Recorder.RecoverSharesAsync(file,rebind:token);
+        Assert.Equal(approved,state.TryRead().Origins);
+        var replace=$@"ALTER TABLE balances RENAME TO approved_balances; CREATE TABLE balances (LIKE approved_balances INCLUDING ALL);
+            GRANT ALL ON balances TO {db.AppRole}";
+        const string restore="DROP TABLE balances; ALTER TABLE approved_balances RENAME TO balances";
+        await db.Admin.ExecuteAsync(replace);
+        await Assert.ThrowsAsync<InvalidDataException>(()=>lab.Recorder.RecoverSharesAsync(file));
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM share_recovery_imports WHERE filehash=@FileHash",pending));
+        await db.Admin.ExecuteAsync(restore);
+        lab.Recorder.RecoveryImportStateWriteCheckpoint=phase=>{
+            if(phase==ShareRecoveryImportState.ImportPhase.Committed) db.Admin.Execute(replace);
+        };
+        await Assert.ThrowsAsync<InvalidDataException>(()=>lab.Recorder.RecoverSharesAsync(file));
+        Assert.Equal(ShareRecoveryImportState.ImportPhase.Committed,state.TryRead().Phase);
+        Assert.Equal(new[]{line},await File.ReadAllLinesAsync(file));
+        Assert.False(File.Exists(pending.ArchiveFilename));
+        await db.Admin.ExecuteAsync(restore);
+        Assert.True(File.Exists(await lab.Recorder.RecoverSharesAsync(file)));
+        Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM pps_share_credits WHERE accountingid=@id",new{id=Guid.Parse(s.AccountingId)}));
     }
 
     private static async Task CheckRepeatedPpsRecordsAsync(Database db, ClusterConfig config, PoolConfig pool)
@@ -575,6 +613,8 @@ public partial class WalletPayoutControlIntegrationTests
             new {role=db.AppRole,kind}), 10);
 
         // Pause inside the aggregate's statement snapshot, not before the HTTP request.
+        Assert.Equal(0u,(await dashboard.PagePoolPaymentsV2Async(poolId,0)).PageCount);
+        Assert.Empty((await dashboard.PageMinerEarningsByDayV2Async(poolId,"alice",0)).Result);
         // The separate payment transaction commits before the dashboard can read on.
         await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,created,ipaddress)
             VALUES(@poolId,123,'alice',1,1,now(),'');
@@ -601,6 +641,33 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(0m,after.PendingBalance);
         Assert.Equal(4m,after.TotalPaid);
         Assert.NotNull(after.LastPayment);
+
+        for(var count=1;count<=16;count++)
+        {
+            if(count>1) await db.Admin.ExecuteAsync(@"INSERT INTO payments(poolid,coin,address,amount,transactionconfirmationdata,created)
+                VALUES(@poolId,'BTC','alice',1,'page-fixture',now()-@days*interval '1 day')",new {poolId,days=count});
+            if(count is not (1 or 15 or 16)) continue;
+            foreach(var page in new[]{0,1,2})
+            {
+                var payments=await dashboard.PagePoolPaymentsV2Async(poolId,page);
+                var days=await dashboard.PageMinerEarningsByDayV2Async(poolId,"alice",page);
+                Assert.Equal(((uint)count,(uint)((count+14)/15),Math.Clamp(count-page*15,0,15)),
+                    (payments.ItemCount,payments.PageCount,payments.Result.Length));
+                Assert.Equal((payments.ItemCount,payments.PageCount,payments.Result.Length),
+                    (days.ItemCount,days.PageCount,days.Result.Length));
+            }
+        }
+        await using(var pending=await db.Admin.BeginTransactionAsync())
+        {
+            await db.Admin.ExecuteAsync(@"INSERT INTO payments(poolid,coin,address,amount,transactionconfirmationdata,created)
+                VALUES(@poolId,'BTC','alice',1,'concurrent-page',now()-interval '30 days')",new {poolId},pending);
+            var payments=dashboard.PagePoolPaymentsV2Async(poolId,0,32);
+            var days=dashboard.PageMinerEarningsByDayV2Async(poolId,"alice",0,32);
+            await pending.CommitAsync();
+            var p=await payments; var d=await days;
+            Assert.InRange(p.ItemCount,16u,17u); Assert.Equal(p.ItemCount,(uint)p.Result.Length);
+            Assert.InRange(d.ItemCount,16u,17u); Assert.Equal(d.ItemCount,(uint)d.Result.Length);
+        }
 
         using var cancel=new CancellationTokenSource();
         dashboard.HttpContext.RequestAborted=cancel.Token;

@@ -20,6 +20,45 @@ internal static class SocketLedgerProbe
     private static int BackendPort => int.Parse(Environment.GetEnvironmentVariable("MININGCORE_SOCKET_TEST_PORT")
         ?? throw new InvalidOperationException("Missing physical-copy fixture port"),System.Globalization.CultureInfo.InvariantCulture);
     private static string SocketFile => $".s.PGSQL.{BackendPort}";
+    internal static async Task<int> BeamJournalCopyAsync(string original,string copy,string path)
+    {
+        static PgConnectionFactory Factory(string host)=>new(new NpgsqlConnectionStringBuilder {
+            Host=host,Database="postgres",Username="miningcore",Port=BackendPort}.ConnectionString,pinRecoverySocket:true);
+        var db=Factory(original);
+        var second=Factory(copy);
+        var mapper=AutoMapperFactory.CreateMapper();
+        var bus=new MessageBus();
+        var pool=new PoolConfig {Id="pure-journal",Template=new BeamCoinTemplate()};
+        var cfg=new ClusterConfig {Pools=[pool],PaymentProcessing=new(),ShareRecoveryFile=path+".active",ShareRecoveryStateDirectory=path+".state"};
+        ShareRecorder Recorder(IConnectionFactory f)=>new(f,mapper,new(),new ShareRepository(mapper),new BlockRepository(mapper),cfg,bus);
+        using var origin=Recorder(db);
+        await origin.StartAsync(default);
+        var share=new Miningcore.Blockchain.Share {PoolId=pool.Id,BlockHeight=7,Miner="finder",Difficulty=1,NetworkDifficulty=2,
+            IsBlockCandidate=true,Created=DateTime.UtcNow,IpAddress=""};
+        await Miningcore.Blockchain.Beam.BeamDeferredCredit.PersistCurrentAsync(bus,share,new string('0',Miningcore.Blockchain.Beam.BeamConstants.NonceSize),
+            new string('a',Miningcore.Blockchain.Beam.BeamConstants.SolutionSize));
+        await origin.StopAsync(default);
+        using var a=await db.OpenConnectionAsync();
+        using var b=await second.OpenConnectionAsync();
+        var row=await a.QuerySingleAsync<(string Record,string Json)>("SELECT record,to_jsonb(r)::text FROM beam_journal_receipts r WHERE poolid=@Id",pool);
+        await b.ExecuteAsync("INSERT INTO beam_journal_receipts SELECT (jsonb_populate_record(NULL::beam_journal_receipts,@Json::jsonb)).*",new {row.Json});
+        var note=Newtonsoft.Json.JsonConvert.DeserializeObject<Miningcore.Blockchain.Share>(row.Record);
+        note.BeamJournalOutcome=true;
+        var bytes=Newtonsoft.Json.JsonConvert.SerializeObject(note);
+        await File.WriteAllTextAsync(path,bytes);
+        using var redirected=Recorder(second);
+        try { await redirected.RecoverSharesAsync(path); return 1; }
+        catch(InvalidDataException ex) when(ex.Message.Contains("recorder's payout ledger")) {}
+        if(await File.ReadAllTextAsync(path)!=bytes || !await b.ExecuteScalarAsync<bool>(@"SELECT
+            NOT EXISTS(SELECT FROM share_recovery_imports WHERE filename=@name) AND
+            EXISTS(SELECT FROM beam_journal_receipts WHERE poolid=@Id AND accepted IS NULL AND outcomepending)",new {pool.Id,name=Path.GetFileName(path)})) return 2;
+        using var recovery=Recorder(db);
+        await recovery.RecoverSharesAsync(path);
+        return await a.ExecuteScalarAsync<bool>(@"SELECT EXISTS(SELECT FROM share_recovery_imports WHERE filename=@name)
+            AND NOT EXISTS(SELECT FROM beam_journal_receipts WHERE poolid=@Id)
+            AND (SELECT count(*) FROM shares WHERE poolid=@Id)=1",new {pool.Id,name=Path.GetFileName(path)}) ? 0 : 3;
+    }
+
     internal static async Task<int> RunAsync(string alias, string original, string copy, string expected)
     {
         static string Settings(string host) => new NpgsqlConnectionStringBuilder {

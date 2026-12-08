@@ -10,7 +10,10 @@ namespace Miningcore.Persistence.Postgres.Repositories;
 // xmin also detects a rename followed by a rename back between statements.
 internal static class LedgerNamespaceGuard
 {
-    private sealed record Witness(string Version,long TransactionId);
+    private sealed record Witness(string Version,long TransactionId)
+    {
+        internal string ShareRoutes { get; set; }
+    }
     private static readonly ConditionalWeakTable<IDbTransaction,Witness> witnesses = new();
     internal const string VersionSql = "n.oid::text||':'||n.xmin::text";
 
@@ -29,6 +32,8 @@ internal static class LedgerNamespaceGuard
     }
 
     internal static void Forget(IDbTransaction tx) => witnesses.Remove(tx);
+    internal static void RememberShareRoutes(IDbTransaction tx,string routes) => witnesses.GetValue(tx,
+        _=>throw new LedgerVerificationException("Missing payout transaction witness")).ShareRoutes=routes;
 
     internal static async Task VerifyAsync(IDbConnection con, IDbTransaction tx, CancellationToken ct)
     {
@@ -36,6 +41,9 @@ internal static class LedgerNamespaceGuard
             "SELECT EXISTS(SELECT FROM pg_catalog.pg_namespace n WHERE n.oid=split_part(@version,':',1)::oid AND "+
             VersionSql+"=@version)",new {version=witness.Version},tx,cancellationToken:ct)))
             throw new LedgerNamespaceChangedException();
+        if(witness?.ShareRoutes is {} expected && !await con.ExecuteScalarAsync<bool>(new CommandDefinition(
+            "SELECT "+WalletLedger.RouteVersion+"=@expected",new {expected},tx,cancellationToken:ct)))
+            throw new LedgerVerificationException("Share partition routing changed before financial commit");
     }
 }
 

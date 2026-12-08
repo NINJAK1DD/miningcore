@@ -2,6 +2,11 @@
 
 ## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
 
+Before upgrading a local payout owner, verify its PostgreSQL connection path.
+A TCP proxy with a Unix-socket backend cannot identify the server for recovery.
+Connect directly to PostgreSQL's Unix socket or configure a TCP backend for
+the proxy; otherwise the payout owner refuses to start.
+
 Beam now advertises the node's login-specific nonce prefix as part of each
 worker's nonce range. It sends a candidate's full verified nonce and solution
 back on the connection that issued the job. A valid proof received before the

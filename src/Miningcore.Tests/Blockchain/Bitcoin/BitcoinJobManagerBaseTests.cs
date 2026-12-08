@@ -847,8 +847,10 @@ public class BitcoinJobManagerBaseTests
         Assert.Throws<InvalidDataException>(Check);
     }
 
-    [Fact]
-    public async Task DirectReplay_MalformedRowIsQuarantinedWithoutStoppingValidPeer()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DirectReplay_MalformedRowIsQuarantinedWithoutStoppingValidPeer(bool duplicateTransaction)
     {
         var submission = BitcoinDirectSubmissionTestData.Create(multitransaction:true);
         Miningcore.Persistence.Model.Block Create(long id, string hash) =>
@@ -876,6 +878,14 @@ public class BitcoinJobManagerBaseTests
         var malformed = Create(41, submission.BlockHash);
         // Change the second transaction's lock time, not the header or coinbase.
         malformed.DirectSubmissionBlock = submission.BlockHex[..^8]+"01000000";
+        if(duplicateTransaction)
+        {
+            var block=NBitcoin.Block.Parse(submission.BlockHex,Network.RegTest);
+            block.Transactions.Add(block.Transactions[^1]);
+            block.UpdateMerkleRoot();
+            malformed.Hash=block.GetHash().ToString();
+            malformed.DirectSubmissionBlock=Convert.ToHexStringLower(block.ToBytes());
+        }
         var valid = Create(42, submission.BlockHash);
         var recorder = Substitute.For<IBlockCandidateRecorder>();
         recorder.GetDirectBlockSubmissionsForReplayAsync(

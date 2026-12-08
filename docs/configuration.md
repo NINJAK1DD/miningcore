@@ -869,7 +869,9 @@ Inspection does not change the marker. Confirmation binds the source, phase, old
 ledger and manifest evidence; it records a durable `.rebind-*` audit alongside the marker
 before replacing it. Neither command replays shares or clears a hold. A pending import
 without a manifest checks in batches for existing attributable shares, blocks or accounting
-IDs. A block at the candidate's height is enough to require manual reconciliation;
+IDs. For a Beam outcome note, an already materialized block and share are expected
+only when the exact original inbox record, proof, attribution and credit agree.
+Other existing credits or blocks at the candidate's height require manual reconciliation;
 do not remove a row to clear this check. Once the marker records a durable archive,
 the archive itself is required: a source-only restore cannot authorise retirement.
 An import already recorded as committed requires its matching manifest; if inspection
@@ -879,6 +881,13 @@ longer matches, keep the service stopped and reconcile from a consistent backup.
 Ordinary BTC/LTC recovery does not require access to the Beam control schema. On a database
 with a Beam inbox, the importer still needs to read it to check for matching reservations.
 A Beam journal or an exact reservation also requires the registered Beam claims ledger.
+New Beam reservations record their server and intake-table identity before submission.
+Explicit reconciliation of older PPS journals pins the approved credit and balance
+tables. These bindings are checked again before the committed journal is retired.
+On partitioned installations the binding includes the physical share partition tree:
+schedule partition attachment, detachment or replacement with writers stopped and
+reconcile outstanding journals before changing the layout. Routine maintenance
+that leaves the partition identities and bounds unchanged does not change the stamp.
 If the recorded scope no longer covers the live obligations, preserve the source and marker
 and reconcile the reservation before retrying; do not broaden database grants to bypass a hold.
 All Miningcore tables and helper functions used by recovery (including non-Beam pools) must

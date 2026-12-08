@@ -226,6 +226,28 @@ public class BlockRepository : IBlockRepository
     public Task<bool?> ReadBeamOutcomeAsync(IDbConnection con, IDbTransaction tx, string poolId, string receipt) =>
         con.QuerySingleOrDefaultAsync<bool?>("SELECT accepted FROM beam_journal_receipts WHERE poolid=@poolId AND receipt=@receipt FOR UPDATE",new {poolId,receipt},tx);
 
+    internal static async Task<bool> MatchesRebindReservationAsync(IDbConnection con,IDbTransaction tx,Block block,
+        string record,string digest,bool outcome)
+    {
+        await LockIntakeAsync(con,tx,block.PoolId);
+        var args=new DynamicParameters(ReceiptParameters(block));
+        args.Add("record",record); args.Add("digest",digest); args.Add("outcome",outcome);
+        return await con.ExecuteScalarAsync<bool>(@"SELECT EXISTS(SELECT FROM beam_journal_receipts WHERE
+            poolid=@PoolId AND receipt=@digest AND record=@record AND proofkey=@proof AND claimkey=@claim
+            AND observed IS NOT NULL AND (accepted IS NULL OR accepted=@outcome))
+            AND NOT EXISTS(SELECT FROM beam_proof_claims WHERE poolid=@PoolId AND proofkey=@proof
+                AND (claimkey<>@claim OR outcomes NOT IN (0,CASE WHEN @outcome THEN 1 ELSE 2 END)))
+            AND NOT EXISTS(SELECT FROM blocks b WHERE b.poolid=@PoolId AND b.blockheight=@Height AND NOT EXISTS(
+                SELECT FROM beam_proof_claims c WHERE c.poolid=@PoolId AND c.proofkey=@proof AND c.claimkey=@claim
+                AND c.blockid=b.id AND b.hash IS NOT NULL AND lower(b.hash)=lower(@Hash)
+                AND b.created=@Created AND b.miner=@Miner AND b.source IS NOT DISTINCT FROM @Source
+                AND b.networkdifficulty=@NetworkDifficulty AND b.transactionconfirmationdata=@TransactionConfirmationData))
+            AND NOT EXISTS(SELECT FROM shares WHERE poolid=@PoolId AND miner=@Miner AND blockheight=@Height AND created=@Created
+                AND (beamproof IS DISTINCT FROM @proof OR NOT @accepted))
+            AND (EXISTS(SELECT FROM blocks WHERE poolid=@PoolId AND blockheight=@Height) OR NOT EXISTS(
+                SELECT FROM shares WHERE poolid=@PoolId AND beamproof=@proof))",args,tx);
+    }
+
     public Task MarkBeamCreditMaterializedAsync(IDbConnection con, IDbTransaction tx, Block claim,string receipt) =>
         con.ExecuteAsync(@"UPDATE beam_journal_receipts SET materializedminer=@Miner WHERE poolid=@PoolId AND receipt=@receipt
             AND observed IS NOT NULL AND claimkey=@key AND EXISTS(SELECT FROM shares WHERE poolid=@PoolId AND beamproof=@proof)",

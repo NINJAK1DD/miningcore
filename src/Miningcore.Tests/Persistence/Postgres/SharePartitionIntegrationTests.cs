@@ -129,11 +129,17 @@ public class SharePartitionIntegrationTests
                     new PoolConfig {Id="remote-only",Enabled=true,Template=new BitcoinTemplate()}]};
             var factory=new PgConnectionFactory(new NpgsqlConnectionStringBuilder(connectionString) {SearchPath=schema+",public"}.ConnectionString);
             await connection.ExecuteAsync("CREATE TABLE shares_maintenance PARTITION OF shares FOR VALUES IN ('maintenance')");
+            await connection.ExecuteAsync("CREATE TABLE payout_manager_ownership(id int); CREATE TABLE share_recovery_imports(filehash text)");
+            var snapshot=await WalletLedger.CaptureAsync(connection,null,default);
+            Assert.NotNull(snapshot.Intake);
+            var stamp=new RecoveryJournalOrigins();
+            stamp.Add(RecoveryJournalOrigins.Stamp(snapshot.JournalOrigin,'i',snapshot.Intake));
             await using(var maintenance=await connection.BeginTransactionAsync())
             {
                 await connection.ExecuteAsync("LOCK TABLE ONLY shares_maintenance IN ACCESS EXCLUSIVE MODE",transaction:maintenance);
                 await factory.RunTx(async(c,t)=>{
                     await c.ExecuteAsync("SET LOCAL lock_timeout='2s'",transaction:t);
+                    await WalletLedger.PinAsync(c,t,snapshot,WalletLedger.Scope.Intake,default);
                     await BlockRepository.RequireBeamStorageAsync(c,t);
                     await c.ExecuteAsync(@"INSERT INTO shares(poolid,blockheight,difficulty,networkdifficulty,miner,ipaddress,created)
                         VALUES ('beam',2,1,1,'active','',now())",transaction:t);
@@ -145,6 +151,10 @@ public class SharePartitionIntegrationTests
             var missing=await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureSharePartitionsAsync(false,mixed,factory,repository,default));
             Assert.Contains("\"beam\"",missing.Message);
             Assert.DoesNotContain("remote-only",missing.Message);
+            await connection.ExecuteAsync("CREATE TABLE replacement_beam PARTITION OF shares FOR VALUES IN ('beam')");
+            await Assert.ThrowsAsync<LedgerVerificationException>(()=>factory.RunTx((c,t)=>
+                WalletLedger.PinAsync(c,t,snapshot,WalletLedger.Scope.Intake,default)));
+            Assert.NotEqual(stamp.Binding,await RecoveryJournalOrigins.DestinationAsync(repository,connection,null,stamp.Binding));
         }
         finally
         {

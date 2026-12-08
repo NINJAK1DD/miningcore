@@ -169,6 +169,11 @@ internal static class BitcoinDirectSubmission
             var block = NBitcoin.Block.Parse(blockHex, Network.Main);
             if(!block.CheckMerkleRoot())
                 throw new InvalidDataException("Direct submission transactions differ from the committed Merkle root");
+            // Equal non-padding subtrees imply repeated leaf txids. A valid
+            // Bitcoin block cannot contain the same transaction twice.
+            var seen = new HashSet<uint256>();
+            if(block.Transactions.Any(tx => !seen.Add(tx.GetHash())))
+                throw new InvalidDataException("Direct submission contains duplicate transaction identities");
             if(block.GetSerializedSize() != blockHex.Length / 2)
                 throw new InvalidDataException("Direct submission payload has trailing or noncanonical bytes");
             if(!string.Equals(block.GetHash().ToString(), expectedHash,

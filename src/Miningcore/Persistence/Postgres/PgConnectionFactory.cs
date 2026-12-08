@@ -30,6 +30,9 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
     private readonly bool pinRecoverySocket;
     internal static IConnectionFactory ForLocalAccounting(IConnectionFactory factory) =>
         factory is PgConnectionFactory {localPayout: true} ? ForPayout(factory) : factory;
+    internal static IConnectionFactory ForBeamReservation(IConnectionFactory factory) =>
+        factory is PgConnectionFactory pg && !pg.RequiresWalletBinding && pg.payoutEndpoint==null && !pg.pinRecoverySocket
+            ? new PgConnectionFactory(pg.connectionString,true) : factory;
     private readonly string connectionString;
     // Lease, balance reader and payout handlers share a physical endpoint; ordinary mining does not.
     private readonly Lazy<PgConnectionFactory> payout;

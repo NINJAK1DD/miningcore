@@ -215,7 +215,7 @@ def main(app, pg):
                 # TCP terminating on a Unix socket cannot supply a TCP journal witness.
                 refused = subprocess.run(["dotnet", host, "tcp-ledger-probe", alias, src, dst, str(routed_port)],
                                          env=app_env, capture_output=True, text=True, timeout=60)
-                if refused.returncode == 0 or "Cannot acquire payout ownership" not in refused.stderr:
+                if refused.returncode == 0 or "TCP proxy with a Unix-socket backend" not in refused.stderr:
                     raise RuntimeError("Unwitnessed TCP relay did not refuse payout ownership")
             with local_tcp_route(alias, port, addresses, cid if image else None) as routed_port:
                 for sock, recipient in ((src, "original-only"), (dst, "copy-only")):
@@ -380,6 +380,8 @@ def main(app, pg):
                 || jsonb_build_array(extract(epoch FROM pg_postmaster_start_time())))::text,'UTF8')),'hex');""")
         with server(original, src), server(copy, dst):
             origin = origin_on_original()
+            subprocess.run(["dotnet", host, "beam-journal-copy", src, dst, work / "pure-beam.txt"],
+                           env=app_env, check=True, timeout=60)
             evidence = json.dumps(dict(poolId="test", miner="lease-first", ipAddress="", blockHeight=7,
                                        difficulty=1, networkDifficulty=1, created="2026-01-02T00:00:00Z",
                                        recoveryOriginLedger=origin)).encode() + b"\n"

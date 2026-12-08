@@ -33,10 +33,18 @@ public partial class ShareRecorder
         await ValidateCommittedRecoveryFileAsync(stream,filename,marker,configured,
             marker.Phase<ShareRecoveryImportState.ImportPhase.AnchorRetirementAuthorised);
         var sourceOrigins=new RecoveryJournalOrigins();
+        var legacyScopes=new HashSet<char>();
+        var beamPools=new HashSet<string>(StringComparer.Ordinal);
         stream.Position=0;
         using(var reader=new StreamReader(stream,Encoding.UTF8,true,4096,true))
             await ProcessRecoveryRecordsAsync(reader,batch=>{
-                foreach(var share in batch) sourceOrigins.Add(share.RecoveryOriginLedger);
+                foreach(var share in batch)
+                {
+                    sourceOrigins.Add(share.RecoveryOriginLedger);
+                    if(share.BeamJournalOutcome.HasValue) beamPools.Add(share.PoolId);
+                    if(ShareAccounting.HasPpsLiability(share) || share.RecoveryOriginLedger is {} old && !old.Contains('|'))
+                        legacyScopes.Add(RecoveryJournalOrigins.FinancialScope(share));
+                }
                 return Task.CompletedTask;
             },false);
         var priorOrigins=marker.Origins ?? sourceOrigins.Binding;
@@ -45,7 +53,7 @@ public partial class ShareRecorder
         {
             var ledger=await shareRepo.GetRecoveryLedgerAsync(con,beam,default);
             await shareRepo.PinRecoveryLedgerAsync(con,tx,default,ledger);
-            var origins=await RecoveryJournalOrigins.DestinationAsync(shareRepo,con,tx,priorOrigins);
+            var origins=await RecoveryJournalOrigins.DestinationAsync(shareRepo,con,tx,priorOrigins,legacyScopes);
             if(ledger==marker.Ledger && origins==priorOrigins) throw new InvalidDataException("Already bound to this live ledger; use ordinary -rs");
             var matching=await shareRepo.HasMatchingRecoveryImportAsync(con,marker.FileHash,Path.GetFileName(filename),
                 marker.RecordCount,default,ledger);
@@ -55,11 +63,33 @@ public partial class ShareRecorder
                     await con.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM share_recovery_imports WHERE filehash=@FileHash)",marker,tx))
                     throw new InvalidDataException("Recovery manifest missing or contradictory; refusing rebind");
                 stream.Position=0;
+                if(beamPools.Count!=0)
+                    await blockRepo.LockRecoveryIntakeAsync(con,tx,beamPools.ToArray(),true);
                 using var reader=new StreamReader(stream,Encoding.UTF8,true,4096,true);
                 int scanned=0;
                 await ProcessRecoveryRecordsAsync(reader,async batch =>
                 {
-                    var rows=batch.SelectMany(s=>new[]{s,s.PairedShare}).Where(s=>s!=null).ToArray();
+                    var ordinary=new List<Blockchain.Share>();
+                    foreach(var s in batch)
+                    {
+                        if(!s.BeamJournalOutcome.HasValue)
+                        {
+                            ordinary.Add(s);
+                            continue;
+                        }
+                        var original=s.SnapshotForBeamReceipt();
+                        original.BeamJournalOutcome=null;
+                        var record=Newtonsoft.Json.JsonConvert.SerializeObject(original,jsonSerializerSettings);
+                        var digest=RecordDigest(record);
+                        var claim=BeamOutcomeClaim(original);
+                        if(!await Persistence.Postgres.Repositories.BlockRepository.MatchesRebindReservationAsync(
+                            con,tx,claim,record,digest,s.BeamJournalOutcome.Value) ||
+                            !await blockRepo.CanClearBeamCreditAsync(con,tx,claim,digest) &&
+                            await con.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM blocks WHERE poolid=@PoolId AND blockheight=@height)",
+                                new {claim.PoolId,height=checked((long)claim.BlockHeight)},tx))
+                            throw new InvalidDataException("Beam outcome lacks an exact, consistent reservation; refusing rebind");
+                    }
+                    var rows=ordinary.SelectMany(s=>new[]{s,s.PairedShare}).Where(s=>s!=null).ToArray();
                     var ids=rows.Where(s=>!string.IsNullOrEmpty(s.AccountingId))
                         .Select(s=>ShareAccounting.ParseCanonicalId(s.AccountingId)).Distinct().ToArray();
                     // Legacy ordinary installations may not have accounting tables.

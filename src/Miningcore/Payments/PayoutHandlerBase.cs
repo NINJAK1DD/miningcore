@@ -157,13 +157,11 @@ public abstract class PayoutHandlerBase
 
     private async Task BindPaymentLedgerAsync(IDbConnection con, IDbTransaction tx, IEnumerable<Balance> balances)
     {
+        if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
+            await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None,
+                this is Blockchain.Pearl.PearlPayoutHandler ? Persistence.Postgres.Repositories.WalletLedger.Scope.Pearl : Persistence.Postgres.Repositories.WalletLedger.Scope.Wallet);
         if(poolConfig.Template is not BeamCoinTemplate)
-        {
-            if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
-                await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None,
-                    this is Blockchain.Pearl.PearlPayoutHandler ? Persistence.Postgres.Repositories.WalletLedger.Scope.Pearl : Persistence.Postgres.Repositories.WalletLedger.Scope.Wallet);
             return;
-        }
         var ledgers=balances.Select(x=>x.BeamLedger).Distinct(StringComparer.Ordinal).ToArray();
         if(ledgers.Length!=1 || ledgers[0]==null)
             throw new InvalidDataException("Beam payment lacks a single admitted balance ledger");

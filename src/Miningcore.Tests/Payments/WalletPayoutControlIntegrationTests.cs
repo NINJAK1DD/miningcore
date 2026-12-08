@@ -106,10 +106,11 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
                 new {role=test.AppRole,fragment=afterDispatch?"begin_batch":"miningcore_beam_control.holds"}))
                 await Task.Delay(10,deadline.Token);
             cancel.Cancel();
-            if(afterDispatch) await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(()=>attempt);
-            else await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>attempt);
+            // Both are inside a pinned transaction. COMMIT was never attempted
+            // and PostgreSQL acknowledged rollback, even in begin_batch.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>attempt);
             await blocker.RollbackAsync();
-            Assert.Equal(!afterDispatch,guard.CanReleaseOwnership);
+            Assert.True(guard.CanReleaseOwnership);
             Assert.Equal(0,(await test.State()).OutstandingBatches);
         }
     }
@@ -533,10 +534,11 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
                 ShareRecoveryFile=Path.Combine(journalDir.FullName,"shares.txt"),
                 ShareRecoveryStateDirectory=Path.Combine(journalDir.FullName,"state")};
             using var recorder=new ShareRecorder(factory,mapper,new Newtonsoft.Json.JsonSerializerSettings(),recovery,blocks,cfg,new MessageBus());
+            // Reserve on the genuine ledger before redirecting the import connection.
+            await db.Admin.ExecuteAsync("ALTER TABLE overlay.share_recovery_imports RENAME TO copied_manifest");
             await recorder.WriteRecoveryJournalAsync(cfg.Pools.Select(p=>new Miningcore.Blockchain.Share {
                 PoolId=p.Id,BlockHeight=1,Miner="fixture",IpAddress="",Created=DateTime.UtcNow,Difficulty=1,NetworkDifficulty=1}).ToArray());
-            await db.Admin.ExecuteAsync($@"ALTER TABLE overlay.share_recovery_imports RENAME TO copied_manifest;
-                REVOKE INSERT ON public.share_recovery_imports FROM {db.AppRole}");
+            await db.Admin.ExecuteAsync($"REVOKE INSERT ON public.share_recovery_imports FROM {db.AppRole}");
             await Assert.ThrowsAsync<PostgresException>(()=>recorder.RecoverSharesAsync(cfg.ShareRecoveryFile));
             await db.Admin.ExecuteAsync($@"GRANT INSERT ON public.share_recovery_imports TO {db.AppRole};
                 ALTER TABLE overlay.copied_manifest RENAME TO share_recovery_imports");
@@ -600,7 +602,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         var config=new PoolConfig {Id=shared,Template=new BeamCoinTemplate {Symbol="BEAM"},PaymentProcessing=new PoolPaymentProcessingConfig {MinimumPayment=1}};
         var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(config);
         var handler=Substitute.For<IPayoutHandler>();
-        await manager.PayoutPoolBalancesAsync(pool,config,handler,default);
+        await Assert.ThrowsAsync<InvalidDataException>(()=>manager.PayoutPoolBalancesAsync(pool,config,handler,default));
         await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@shared",new {shared}));
         // Change resolution after the recorder has pinned storage but before it writes.
@@ -617,6 +619,14 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
 
         var boundManager=new PayoutManager(services,factory,blocks,new ShareRepository(mapper),balances,
             new ClusterConfig {PaymentProcessing=new ClusterPaymentProcessingConfig()},new MessageBus(),lease,new ProcessStatus());
+        await db.Admin.ExecuteAsync($@"ALTER TABLE public.balances RENAME TO original_balances;
+            CREATE TABLE public.balances (LIKE public.original_balances INCLUDING ALL);
+            GRANT SELECT ON public.balances TO {db.AppRole};
+            INSERT INTO public.balances(poolid,address,amount,created,updated) VALUES(@shared,'stale-recipient',100,now(),now())",new {shared});
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>boundManager.PayoutPoolBalancesAsync(pool,config,handler,default));
+        await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@shared",new {shared}));
+        await db.Admin.ExecuteAsync("DROP TABLE public.balances; ALTER TABLE public.original_balances RENAME TO balances");
         await db.Admin.ExecuteAsync(@"INSERT INTO public.balances(poolid,address,amount,created,updated) VALUES(@shared,'worker',3,now(),now());
             INSERT INTO public.blocks(poolid,blockheight,networkdifficulty,status,transactionconfirmationdata,created)
             VALUES(@shared,2,1,'pending','2',now())",new {shared});

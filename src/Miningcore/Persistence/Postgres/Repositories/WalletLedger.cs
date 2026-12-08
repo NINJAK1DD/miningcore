@@ -34,9 +34,19 @@ internal static class WalletLedger
         Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl, Scope.Retention => Retention,
         _ => throw new ArgumentOutOfRangeException(nameof(scope))
     };
+    // Capture physical routes, not just the stable partitioned parent OID.
+    // Catalog reads do not lock unrelated leaves during ordinary intake.
+    internal const string RouteVersion = @"(WITH RECURSIVE tree(parent,child,pending) AS (
+        SELECT inhparent,inhrelid,inhdetachpending FROM pg_catalog.pg_inherits WHERE inhparent=pg_catalog.to_regclass('shares')
+        UNION ALL SELECT i.inhparent,i.inhrelid,i.inhdetachpending FROM pg_catalog.pg_inherits i JOIN tree t ON t.child=i.inhparent)
+        SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(coalesce(pg_catalog.jsonb_agg(pg_catalog.jsonb_build_array(
+            parent::text,child::text,pending,c.relpartbound::text) ORDER BY parent,child)::text,'[]'),'UTF8')),'hex')
+        FROM tree JOIN pg_catalog.pg_class c ON c.oid=tree.child)";
+    private const string RelationId = @"c.oid::text || CASE WHEN c.relkind='p' AND c.oid=pg_catalog.to_regclass('shares')
+        THEN '@'||"+RouteVersion+" ELSE '' END";
     private const string Relations = @" FROM pg_catalog.pg_class o
         JOIN pg_catalog.pg_namespace n ON n.oid=o.relnamespace
-        CROSS JOIN LATERAL (SELECT string_agg(c.oid::text, '/' ORDER BY names.pos) AS ids
+        CROSS JOIN LATERAL (SELECT string_agg("+RelationId+@", '/' ORDER BY names.pos) AS ids
           FROM pg_catalog.unnest(@names::text[])
             WITH ORDINALITY AS names(name,pos)
           JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(names.name)
@@ -46,11 +56,17 @@ internal static class WalletLedger
     private static Task<string> CaptureAsync(IDbConnection con,IDbTransaction tx,string[] names,CancellationToken ct) =>
         con.QuerySingleOrDefaultAsync<string>(new CommandDefinition("SELECT ids.ids"+Relations,new { names },tx,cancellationToken:ct));
 
-    internal static async Task<string> JournalRelationsAsync(IDbConnection con,IDbTransaction tx,Scope scope)
+    internal static async Task<string> JournalRelationsAsync(IDbConnection con,IDbTransaction tx,Scope scope,bool offline=true)
     {
         var names=Names(scope);
         if(tx != null)
+        {
             await con.ExecuteAsync("LOCK TABLE ONLY "+string.Join(", ONLY ",names)+" IN ACCESS SHARE MODE",transaction:tx);
+            // Offline import/rebind/retirement: pin the leaves as well. Unlike
+            // live intake, these operations must protect a whole mixed file.
+            if(offline && names.Contains("shares"))
+                await con.ExecuteAsync("LOCK TABLE shares IN ACCESS SHARE MODE",transaction:tx);
+        }
         return await CaptureAsync(con,tx,names,default);
     }
 
@@ -60,7 +76,7 @@ internal static class WalletLedger
         // scheme's missing migration must not stop unrelated coin families.
         var names=Pps.Concat(Pearl).Concat(Retention).Distinct().ToArray();
         var relations=(await con.QueryAsync<(string Name,string Id)>(new CommandDefinition(@"
-            SELECT s.name,c.oid::text FROM pg_catalog.unnest(@names::text[]) s(name)
+            SELECT s.name,"+RelationId+@" FROM pg_catalog.unnest(@names::text[]) s(name)
             JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(s.name)
             JOIN pg_catalog.pg_class owner_table ON owner_table.oid=pg_catalog.to_regclass('payout_manager_ownership')
                 AND owner_table.relnamespace=c.relnamespace
@@ -87,5 +103,7 @@ internal static class WalletLedger
             transaction:tx,cancellationToken:ct));
         if(await CaptureAsync(con,tx,names,ct)!=expected)
             throw new LedgerVerificationException("Wallet accounting tables changed while binding the payout ledger");
+        var route=expected.Split('/').FirstOrDefault(id=>id.Contains('@'));
+        if(route!=null) LedgerNamespaceGuard.RememberShareRoutes(tx,route.Split('@')[1]);
     }
 }

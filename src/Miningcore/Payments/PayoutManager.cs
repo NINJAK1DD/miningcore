@@ -559,7 +559,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         BeamSettlementBlocker beamHold = null;
         Task<bool> UpdateAsync() => cf.RunTx(async (con, tx) =>
         {
-            if(poolConfig.Template is not BeamCoinTemplate && cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
+            if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
                 await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None,
                     block.Status == BlockStatus.Confirmed &&
                     !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block) ? WalletLedger.Scope.Reward : WalletLedger.Scope.Intake);
@@ -1000,14 +1000,18 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         }
         var beam=config.Template is BeamCoinTemplate;
         var financial=cf as PgConnectionFactory;
-        if(!beam && payoutLease is PostgresPayoutManagerLease owner &&
+        if(payoutLease is PostgresPayoutManagerLease owner &&
             (!ReferenceEquals(owner.FinancialFactory,cf) ||
              (handler is PayoutHandlerBase real && !ReferenceEquals(real.FinancialFactory,cf))))
             throw new InvalidDataException("Wallet selection, admission and debit must use the same payout owner");
-        var bindWallet=!beam && financial?.RequiresWalletBinding==true;
+        var bindWallet=financial?.RequiresWalletBinding==true;
         var scope=handler is Miningcore.Blockchain.Pearl.PearlPayoutHandler ? WalletLedger.Scope.Pearl : WalletLedger.Scope.Wallet;
         var (balanceLedger,poolBalancesOverMinimum)=beam
-            ? await cf.Run(con=>balanceRepo.GetBeamBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment))
+            ? (bindWallet ? await cf.RunTx(async (con,tx) =>
+                {
+                    await financial.PinWalletLedgerAsync(con,tx,ct,scope);
+                    return await balanceRepo.GetBeamBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment);
+                },ct:ct) : await cf.Run(con=>balanceRepo.GetBeamBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment)))
             : ((string)null,bindWallet ? await cf.RunTx(async (con,tx) =>
               {
                   await financial.PinWalletLedgerAsync(con,tx,ct,scope);
@@ -1168,9 +1172,6 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
     private async Task CalculateMissingEffortAsync(PoolConfig config, Block block, IPayoutHandler handler,
         IDbConnection writer, IDbTransaction tx, CancellationToken ct)
     {
-        if(block.Effort.HasValue && block.MinerEffort.HasValue)
-            return;
-
         var previous = await blockRepo.GetBlockBeforeAsync(writer, config.Id,
             [BlockStatus.Confirmed, BlockStatus.Orphaned, BlockStatus.Pending, BlockStatus.Quarantined],
             block.Created, tx, ct);
@@ -1178,8 +1179,9 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         var effort = await shareRepo.GetRoundEffortAsync(writer, tx, config.Id, block.Miner, from, block.Created, ct);
         if(effort.Pool.HasValue)
         {
-            block.Effort = handler.AdjustBlockEffort(effort.Pool.Value);
-            block.MinerEffort = effort.Finder.HasValue ? handler.AdjustBlockEffort(effort.Finder.Value) : null;
+            block.Effort = Math.Max(block.Effort ?? 0, handler.AdjustBlockEffort(effort.Pool.Value));
+            if(effort.Finder.HasValue)
+                block.MinerEffort = Math.Max(block.MinerEffort ?? 0, handler.AdjustBlockEffort(effort.Finder.Value));
         }
     }
 

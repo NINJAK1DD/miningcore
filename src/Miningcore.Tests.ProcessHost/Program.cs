@@ -54,6 +54,9 @@ if(args.Length == 5 && args[0] == "tcp-ledger-probe")
 if(args.Length == 5 && args[0] == "socket-ledger-probe")
     return await SocketLedgerProbe.RunAsync(args[1],args[2],args[3],args[4]);
 
+if(args.Length == 4 && args[0] == "beam-journal-copy")
+    return await SocketLedgerProbe.BeamJournalCopyAsync(args[1],args[2],args[3]);
+
 if(args.Length == 1 && args[0] == "postgres-gss-probe")
     return await PostgresGssProbe.RunAsync();
 

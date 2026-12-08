@@ -99,6 +99,40 @@ public class PaymentRepository : IPaymentRepository
             .ToArray();
     }
 
+    // The total row survives a missing page. Count and page see one PostgreSQL
+    // statement snapshot, including on a READ COMMITTED payout connection.
+    public Task<(uint Total,Payment[] Rows)> PaymentsPageAsync(IDbConnection con,string poolId,string address,int page,int pageSize,CancellationToken ct)
+    {
+        var source="SELECT id,poolid,coin,address,amount,transactionconfirmationdata,created FROM payments WHERE poolid=@poolId"+
+            (address==null ? "" : " AND address=@address");
+        return ReadFinancialPageAsync<Entities.Payment,Payment>(con,source,"id","created DESC,id DESC",mapper.Map<Payment>,
+            poolId,address,page,pageSize,ct);
+    }
+
+    public Task<(uint Total,BalanceChange[] Rows)> BalanceChangesPageAsync(IDbConnection con,string poolId,string address,int page,int pageSize,CancellationToken ct) =>
+        ReadFinancialPageAsync<Entities.BalanceChange,BalanceChange>(con,
+            "SELECT id,poolid,address,amount,usage,tags,created FROM balance_changes WHERE poolid=@poolId AND address=@address",
+            "id","created DESC,id DESC",mapper.Map<BalanceChange>,poolId,address,page,pageSize,ct);
+
+    public Task<(uint Total,AmountByDate[] Rows)> DailyEarningsPageAsync(IDbConnection con,string poolId,string address,int page,int pageSize,CancellationToken ct) =>
+        ReadFinancialPageAsync<AmountByDate,AmountByDate>(con,
+            "SELECT date_trunc('day',created) AS date,sum(amount) AS amount FROM payments WHERE poolid=@poolId AND address=@address GROUP BY 1",
+            "date","date DESC",p=>p,poolId,address,page,pageSize,ct);
+
+    private static async Task<(uint Total,T[] Rows)> ReadFinancialPageAsync<TRow,T>(IDbConnection con,string source,string split,string order,
+        Func<TRow,T> map,string poolId,string address,int page,int pageSize,CancellationToken ct) where TRow:class where T:class
+    {
+        // Only private SQL constants are interpolated. No route or query parameter is SQL.
+        var sql=$@"WITH src AS NOT MATERIALIZED ({source})
+            SELECT n.total,p.* FROM (SELECT count(*) AS total FROM src) n
+            LEFT JOIN (SELECT * FROM src ORDER BY {order} LIMIT @pageSize OFFSET @offset) p ON true ORDER BY {order}";
+        uint total=0;
+        var rows=await con.QueryAsync<long,TRow,T>(new CommandDefinition(sql,
+            new {poolId,address,pageSize,offset=(long)page*pageSize},cancellationToken:ct),
+            (count,p)=>{ total=checked((uint)count); return p==null ? null : map(p); },splitOn:split);
+        return (total,rows.Where(p=>p!=null).ToArray());
+    }
+
     public async Task<AmountByDate[]> PageMinerPaymentsByDayAsync(IDbConnection con, string poolId, string address, int page, int pageSize, CancellationToken ct)
     {
        const string query = @"SELECT SUM(amount) AS amount, date_trunc('day', created) AS date FROM payments WHERE poolid = @poolid

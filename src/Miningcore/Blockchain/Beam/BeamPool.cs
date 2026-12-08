@@ -87,7 +87,13 @@ public class BeamPool : PoolBase
         {
             // Exercise the runtime role, routing and insert/update paths, not just
             // an already-existing gate row. No observer can see the probe share.
-            await Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf).RunTx((c,t) => c.ExecuteAsync(new CommandDefinition(
+            var intake=Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf);
+            await intake.RunTx(async (c,t) =>
+            {
+                if(intake is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial)
+                    await financial.PinWalletLedgerAsync(c,t,ct,Persistence.Postgres.Repositories.WalletLedger.Scope.Intake);
+                await Persistence.Postgres.Repositories.BlockRepository.RequireBeamStorageAsync(c,t);
+                await c.ExecuteAsync(new CommandDefinition(
                 @"INSERT INTO beam_receipt_gate(poolid) VALUES(@Id) ON CONFLICT(poolid) DO NOTHING;
                   SAVEPOINT beam_probe;
                   UPDATE beam_receipt_gate SET revision=revision+1 WHERE poolid=@Id;
@@ -102,7 +108,8 @@ public class BeamPool : PoolBase
                   INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,ipaddress,created,beamproof)
                     VALUES(@Id,0,'intake-probe',1,1,'',now(),NULL);
                   ROLLBACK TO SAVEPOINT beam_probe; RELEASE SAVEPOINT beam_probe",
-                new {poolConfig.Id},t,commandTimeout:5,cancellationToken:ct)),ct:ct);
+                new {poolConfig.Id},t,commandTimeout:5,cancellationToken:ct));
+            },ct:ct);
             lock(intakeGate)
             {
                 if(++consecutiveProbes<3) return false;
