@@ -76,7 +76,14 @@ internal static class WalletLedger
         // Also exclude INHERIT on an initially childless plain table.
         try
         {
-            await con.ExecuteAsync("LOCK TABLE shares IN SHARE UPDATE EXCLUSIVE MODE NOWAIT",transaction:tx);
+            // Queue behind short maintenance (including ordinary autovacuum), but
+            // respect a tighter operator timeout. Do not change later lock waits.
+            var previous = await con.ExecuteScalarAsync<string>("SHOW lock_timeout",transaction:tx);
+            await con.ExecuteAsync(@"SELECT set_config('lock_timeout',
+                least(nullif(setting::int,0),5000)::text || 'ms',true)
+                FROM pg_catalog.pg_settings WHERE name='lock_timeout';
+                LOCK TABLE shares IN SHARE UPDATE EXCLUSIVE MODE",transaction:tx);
+            await con.ExecuteAsync("SELECT set_config('lock_timeout',@previous,true)",new {previous},tx);
         }
         catch(Npgsql.PostgresException ex) when(ex.SqlState=="55P03")
         {

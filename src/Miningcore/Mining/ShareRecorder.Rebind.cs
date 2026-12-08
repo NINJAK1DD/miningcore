@@ -33,6 +33,7 @@ public partial class ShareRecorder
         await ValidateCommittedRecoveryFileAsync(stream,filename,marker,configured,
             marker.Phase<ShareRecoveryImportState.ImportPhase.AnchorRetirementAuthorised);
         var sourceOrigins=new RecoveryJournalOrigins();
+        var obligations=new RecoveryJournalOrigins.Obligations();
         var legacyScopes=new HashSet<char>();
         var beamPools=new HashSet<string>(StringComparer.Ordinal);
         stream.Position=0;
@@ -41,6 +42,7 @@ public partial class ShareRecorder
                 foreach(var share in batch)
                 {
                     sourceOrigins.Add(share.RecoveryOriginLedger);
+                    obligations.Observe(share);
                     if(share.BeamJournalOutcome.HasValue) beamPools.Add(share.PoolId);
                     if(ShareAccounting.HasPpsLiability(share) || share.RecoveryOriginLedger is {} old && !old.Contains('|'))
                         legacyScopes.Add(RecoveryJournalOrigins.FinancialScope(share));
@@ -48,6 +50,8 @@ public partial class ShareRecorder
                 return Task.CompletedTask;
             },false);
         var priorOrigins=marker.Origins ?? sourceOrigins.Binding;
+        if(!obligations.Covered((priorOrigins?.Split(':')[0] ?? "").Concat(legacyScopes)))
+            legacyScopes.Add(obligations.Required);
         var beam=marker.Ledger.StartsWith("beam:",StringComparison.Ordinal);
         var result=await cf.RunTx(async (con,tx) =>
         {

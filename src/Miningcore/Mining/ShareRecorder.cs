@@ -2251,7 +2251,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 var journalPools = new HashSet<string>(StringComparer.Ordinal);
                 var matchedReservation = false;
                 var journalOrigins = new RecoveryJournalOrigins();
-                var hasPpsLiability = false;
+                var obligations = new RecoveryJournalOrigins.Obligations();
                 validatedCount = await ProcessRecoveryRecordsAsync(reader, shares =>
                 {
                     validationHash.Append(shares);
@@ -2259,7 +2259,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     {
                         journalPools.Add(s.PoolId);
                         journalOrigins.Add(s.RecoveryOriginLedger);
-                        hasPpsLiability |= ShareAccounting.HasPpsLiability(s);
+                        obligations.Observe(s);
                     }
                     foreach(var s in shares.Where(s => IsBeamEnvelope(s) || s.BeamJournalOutcome.HasValue ||
                         s.BlockType == Blockchain.Beam.BeamConstants.UncertainBlockType))
@@ -2342,7 +2342,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
 
                     var (destination,observedOrigins) = await cf.Run(async con => {
                         if(existingMarker==null)
-                            requiredOrigins=await journalOrigins.BindForImportAsync(shareRepo,con,hasPpsLiability);
+                            requiredOrigins=await journalOrigins.BindForImportAsync(shareRepo,con,obligations);
                         return (
                         await shareRepo.GetRecoveryLedgerAsync(con,needsBeam || importLedger?.StartsWith("beam:",StringComparison.Ordinal)==true,
                             CancellationToken.None,importLedger?.Length==64),
@@ -2384,7 +2384,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     {
                         var registered = false;
                         await shareRepo.LockRetirementRoutesAsync(con,tx);
-                        await RecoveryJournalOrigins.RequireCoverageAsync(shareRepo,con,tx,requiredOrigins,hasPpsLiability);
+                        await RecoveryJournalOrigins.RequireCoverageAsync(shareRepo,con,tx,requiredOrigins,obligations);
                         // Bind the ordinary liabilities on the very connection that takes the
                         // Beam fence and registers the manifest. Relation locks survive to commit.
                         if(requiredOrigins != await RecoveryJournalOrigins.DestinationAsync(shareRepo,con,tx,requiredOrigins))
@@ -2756,11 +2756,11 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         var validatedIdentity = RecoveryJournalFileIdentity.ReadStable(retained);
         var anchorMustRemain = marker.Phase <
             ShareRecoveryImportState.ImportPhase.AnchorRetirementAuthorised;
-        var hasPpsLiability=false;
+        var obligations=new RecoveryJournalOrigins.Obligations();
         var validatedTail = await ValidateCommittedRecoveryFileAsync(retained,
             retainedFilename, marker, configuredSource, anchorMustRemain,
-            share=>hasPpsLiability |= ShareAccounting.HasPpsLiability(share));
-        await RecoveryJournalOrigins.RequireCoverageAsync(shareRepo,manifestConnection,retirementTx,marker.Origins,hasPpsLiability);
+            obligations.Observe);
+        await RecoveryJournalOrigins.RequireCoverageAsync(shareRepo,manifestConnection,retirementTx,marker.Origins,obligations);
 
         if(!marker.TerminalSequence.HasValue)
             marker = importState.RecordTerminalState(marker,

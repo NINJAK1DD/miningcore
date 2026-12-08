@@ -37,6 +37,34 @@ namespace Miningcore.Tests;
 public class ConfigurationContractTests
 {
     [Theory]
+    [InlineData("factor", false)]
+    [InlineData("factor", true)]
+    [InlineData("blockFinderPercentage", false)]
+    [InlineData("blockFinderPercentage", true)]
+    public void WindowSettingAliasesCannotSelectDifferentFinancialPolicies(string key, bool reverse)
+    {
+        var doc = JObject.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "config.example.json")));
+        var payment = doc["pools"][0]["paymentProcessing"];
+        payment["payoutScheme"] = "PPLNSBF";
+        var upper = key.ToUpperInvariant();
+        var options = new JObject { [reverse ? upper : key] = 5, [reverse ? key : upper] = 1 };
+        payment["payoutSchemeConfig"] = options;
+        var path = WriteTemporaryConfig(doc);
+        try
+        {
+            var cfg = Program.ReadConfig(path);
+            Assert.Contains(new PoolConfigValidator().Validate(cfg.Pools[0]).Errors,
+                error => error.ErrorMessage.Contains($"{key} must be specified only once"));
+            Assert.Throws<PoolStartupException>(() => Program.ReadAndValidateConfig(path, false));
+            options.Remove(key);
+            File.WriteAllText(path, doc.ToString());
+            var effective = PplnsSettings.Resolve(Program.ReadConfig(path).Pools[0].PaymentProcessing);
+            Assert.Equal(reverse ? 5m : 1m, key == "factor" ? effective.Factor : effective.BlockFinderPercentage);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Theory]
     [InlineData(200, true)]
     [InlineData(201, false)]
     public void PoolIdFitsAuditedWalletBatchMetadata(int length, bool valid)

@@ -7,6 +7,10 @@ keep paying no finder bonus, set `blockFinderPercentage: 0` explicitly. Omitting
 allocates 5% to the finder. Both PPLNS schemes default to factor 2 (also for `{}`) and
 require a positive factor. PPLNSBF accepts 0–100% inclusive; 100 pays the finder alone.
 These settings affect future allocations, not posted balances.
+Specify each setting only once, regardless of capitalisation. Both window schemes
+allocate earned rewards in whole ledger units (12 decimal places), including for
+very small positive windows. Fractional units go to the largest remainders, with
+ordinal address order breaking ties; unearned work in a partial window is not paid.
 
 Before upgrading a local payout owner or a Beam mining-only node, verify its PostgreSQL connection path.
 A TCP proxy with a Unix-socket backend cannot identify the server for recovery.

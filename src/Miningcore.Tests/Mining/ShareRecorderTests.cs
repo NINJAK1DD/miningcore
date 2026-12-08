@@ -8712,12 +8712,14 @@ public class ShareRecorderTests
             var lines = records.Select(s=>JsonConvert.SerializeObject(s)).ToArray();
             await File.WriteAllLinesAsync(file,lines);
             var digest=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(lines[^1])));
-            var ledger="beam:"+new string('b',64);
+            var ledger="beam:tcp-live:"+new string('b',64);
             var hash=new ShareRecorder.RecoveryContentHasher(new JsonSerializerSettings());
             hash.Append(records);
             var state=new ShareRecoveryImportState(file,cfg.ShareRecoveryStateDirectory);
-            state.Begin(hash.GetHash(),records.Length,file+".imported-fixture",ledger:ledger);
-            f.ShareRepository.GetRecoveryLedgerAsync(f.Connection,true,default).ReturnsForAnyArgs(ledger);
+            f.ShareRepository.GetRecoveryLedgerAsync(f.Connection,true,default).Returns(ledger);
+            f.ShareRepository.GetRecoveryFinancialRelationsAsync(f.Connection,Arg.Any<IDbTransaction>(),'i').Returns("fixture-intake");
+            var origins=await RecoveryJournalOrigins.DestinationAsync(f.ShareRepository,f.Connection,null,null,['i']);
+            state.Begin(hash.GetHash(),records.Length,file+".imported-fixture",ledger:ledger,origins:origins);
             f.ShareRepository.HasMatchingRecoveryImportAsync(f.Connection,hash.GetHash(),"mixed.txt",3,default,ledger).Returns(true);
             f.BlockRepository.HasBeamJournalAsync(f.Connection,null).Returns(true);
             f.BlockRepository.HasBeamJournalAsync(f.Connection,f.Transaction).Returns(!inboxDisappeared);

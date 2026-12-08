@@ -81,6 +81,14 @@ public partial class WalletPayoutControlIntegrationTests
             Program.EnsureShareRecoverySchemaAsync(true,recoveryConfig,plain,recoveryRepo,default))).Message);
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM share_recovery_imports"));
         await db.Admin.ExecuteAsync($"GRANT UPDATE,DELETE ON shares TO {db.AppRole}");
+        using(var shortMaintenance=db.Admin.BeginTransaction())
+        {
+            db.Admin.Execute("LOCK TABLE shares IN SHARE UPDATE EXCLUSIVE MODE",transaction:shortMaintenance);
+            var preflight=Program.EnsureShareRecoverySchemaAsync(true,recoveryConfig,plain,recoveryRepo,default);
+            await Task.Delay(250);
+            shortMaintenance.Rollback();
+            await preflight.WaitAsync(TimeSpan.FromSeconds(10));
+        }
         using(var maintenance=db.Admin.BeginTransaction())
         {
             db.Admin.Execute("LOCK TABLE shares IN SHARE UPDATE EXCLUSIVE MODE",transaction:maintenance);
@@ -333,6 +341,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
         await CheckRepeatedPpsRecordsAsync(db,config,pps);
         await CheckLegacyPpsRebindAndRetirementAsync(db,config,pps);
+        await CheckLegacyNonPpsRetirementAsync(db,pool.Template);
         var mapper=AutoMapperFactory.CreateMapper();
         var block=await db.Admin.QuerySingleAsync<Block>("SELECT * FROM blocks WHERE poolid='window'");
         Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid='window'"));
@@ -353,6 +362,35 @@ public partial class WalletPayoutControlIntegrationTests
         var blocks=new BlockRepository(mapper);
         var balances=new BalanceRepository(mapper);
         var writer=new PayoutManager(services,one,blocks,shares,balances,config,new MessageBus(),Substitute.For<IPayoutManagerLease>(),new ProcessStatus());
+        foreach(var (mode,n,network,factor,bonus,amount) in new[]{
+            (PayoutScheme.PPLNSBF,60,20,3m,5,50m), (PayoutScheme.PPLNSBF,3,1,3m,0,50m),
+            (PayoutScheme.PPLNS,1,1,1e-28m,0,0.1m), (PayoutScheme.PPLNSBF,1,1,1e-28m,0,0.1m)})
+        {
+            var id=$"precision-{mode}-{n}";
+            var cfg=new PoolConfig {Id=id,Template=pool.Template,PaymentProcessing=new(){Enabled=true,PayoutScheme=mode,
+                PayoutSchemeConfig=JObject.FromObject(new {factor,blockFinderPercentage=bonus})}};
+            var live=Substitute.For<IMiningPool>(); live.Config.Returns(cfg);
+            handler.UpdateBlockRewardBalancesAsync(default,default,default,default,default).ReturnsForAnyArgs(amount);
+            await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+                SELECT @id,'miner-'||lpad(i::text,2,'0'),'',8,1,@network,now()-i*interval '1 second' FROM generate_series(1,@n) i;
+                INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,miner,reward,transactionconfirmationdata,created)
+                VALUES(@id,8,1,'pending','finder',@amount,'8',now())",new{id,n,network,amount});
+            var winner=await db.Admin.QuerySingleAsync<Block>("SELECT * FROM blocks WHERE poolid=@id",new{id});
+            winner.Status=BlockStatus.Confirmed;
+            IPayoutScheme payout=mode==PayoutScheme.PPLNS ? new PPLNSPaymentScheme(one,shares,blocks,balances) :
+                new PPLNSBFPaymentScheme(one,shares,blocks,balances);
+            for(var pass=0;pass<2;pass++)
+                await writer.RunBlockUpdateTransactionAsync(cfg,winner,(c,t)=>writer.ApplyConfirmedBlockAsync(c,t,live,winner,handler,payout,default));
+            var booked=(await db.Admin.QueryAsync<(string Address,decimal Amount)>(
+                "SELECT address,amount FROM balances WHERE poolid=@id ORDER BY address",new{id})).ToArray();
+            Assert.Equal(n+(bonus>0?1:0),booked.Length);
+            Assert.Equal(amount,booked.Sum(x=>x.Amount));
+            Assert.Equal(booked,(await db.Admin.QueryAsync<(string,decimal)>(
+                "SELECT address,amount FROM balance_changes WHERE poolid=@id ORDER BY address",new{id})).ToArray());
+            Assert.Equal("confirmed",await db.Admin.ExecuteScalarAsync<string>("SELECT status FROM blocks WHERE poolid=@id",new{id}));
+            if(n==3) Assert.Equal(new[]{16.666666666667m,16.666666666667m,16.666666666666m},booked.Select(x=>x.Amount));
+            if(bonus>0) Assert.Contains(("finder",2.5m),booked);
+        }
         foreach(var mode in new[]{PayoutScheme.PPLNS,PayoutScheme.PPLNSBF})
         {
             var id="prune-"+mode;
@@ -417,6 +455,45 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(17u,(await repo.PagePublicBlockHistoryAsync(db.Admin,tx,pool,null,[BlockStatus.Confirmed],0,15,default)).Total);
         Assert.Equal(16u,(await repo.PagePublicBlockHistoryAsync(db.Admin,tx,pool,"a",[BlockStatus.Confirmed],0,15,default)).Total);
         tx.Rollback();
+    }
+
+    private static async Task CheckLegacyNonPpsRetirementAsync(Database db,CoinTemplate template)
+    {
+        var config=CapacityConfig();
+        var pool=new PoolConfig {Id="legacy-candidate",Enabled=true,Template=template,
+            PaymentProcessing=new(){Enabled=true,PayoutScheme=PayoutScheme.PPLNS}};
+        config.Pools=[pool];
+        foreach(var accounted in new[]{false,true})
+        {
+            await using var lab=new AccountingLab(db,config);
+            var share=PpsShare(pool);
+            share.IsBlockCandidate=!accounted;
+            if(!accounted)
+            {
+                share.AccountingId=null; share.AccountingRole=0; share.RewardBasisSatoshis=0;
+                share.BlockHash=new string('a',64); share.TransactionConfirmationData="100"; share.BlockReward=1;
+            }
+            var table=accounted?"share_accounting_groups":"blocks";
+            var file=config.ShareRecoveryFile;
+            var line=Newtonsoft.Json.JsonConvert.SerializeObject(share);
+            await File.WriteAllLinesAsync(file,[line]);
+            lab.Recorder.RecoveryArchiveMoveCheckpoint=()=>throw new IOException("interrupted");
+            await Assert.ThrowsAsync<IOException>(()=>lab.Recorder.RecoverSharesAsync(file));
+            var state=new ShareRecoveryImportState(file,config.ShareRecoveryStateDirectory);
+            var marker=state.TryRead();
+            Assert.StartsWith(accounted?"a:":"i:",marker.Origins);
+            await db.Admin.ExecuteAsync($@"ALTER TABLE {table} RENAME TO original_dest;
+                CREATE TABLE {table} (LIKE original_dest INCLUDING ALL); GRANT ALL ON {table} TO {db.AppRole}");
+            lab.Recorder.RecoveryArchiveMoveCheckpoint=()=>{};
+            await Assert.ThrowsAsync<InvalidDataException>(()=>lab.Recorder.RecoverSharesAsync(file));
+            Assert.Equal(marker,state.TryRead()); Assert.False(File.Exists(marker.ArchiveFilename));
+            Assert.Equal(new[]{line},await File.ReadAllLinesAsync(file));
+            await db.Admin.ExecuteAsync($"DROP TABLE {table}; ALTER TABLE original_dest RENAME TO {table}");
+            Assert.True(File.Exists(await lab.Recorder.RecoverSharesAsync(file)));
+            Assert.Null(state.TryRead());
+            Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id",pool));
+            Assert.Equal(accounted?2:1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@Id",pool));
+        }
     }
 
     private static async Task CheckLegacyPpsRebindAndRetirementAsync(Database db,ClusterConfig config,PoolConfig pool)

@@ -63,21 +63,41 @@ internal sealed class RecoveryJournalOrigins
 
     // Keep the original stamps: deriving a destination obligation must never
     // replace a source assertion with whatever the current connection sees.
-    internal async Task<string> BindForImportAsync(IShareRepository shares, IDbConnection con, bool pps)
+    internal sealed class Obligations
+    {
+        internal char Required { get; private set; }
+
+        internal void Observe(Blockchain.Share record)
+        {
+            if(ShareAccounting.HasPpsLiability(record)) Required = 'p';
+            else if(Required != 'p' && !record.BlockOnly && !string.IsNullOrEmpty(record.AccountingId)) Required = 'a';
+            else if(Required == default && record.IsBlockCandidate && !record.BlockRecordEmitted) Required = 'i';
+        }
+
+        internal bool Covered(IEnumerable<char> scopes) => Required switch
+        {
+            'p' => scopes.Contains('p'),
+            'a' => scopes.Any(c => c is 'p' or 'a'),
+            'i' => scopes.Any(c => c is 'p' or 'a' or 'i' or 'b'),
+            _ => true
+        };
+    }
+
+    internal async Task<string> BindForImportAsync(IShareRepository shares, IDbConnection con, Obligations needed)
     {
         var values = new SortedSet<string>(stamps, StringComparer.Ordinal);
-        if(pps && !values.Any(s => Scope(s)=='p'))
-            values.Add(Stamp(await shares.GetRecoveryLedgerAsync(con,false,default),'p',
-                await shares.GetRecoveryPpsRelationsAsync(con,null)));
+        if(!needed.Covered(values.Select(Scope)))
+            values.Add(Stamp(await shares.GetRecoveryLedgerAsync(con,false,default),needed.Required,
+                await shares.GetRecoveryFinancialRelationsAsync(con,null,needed.Required)));
         if(values.All(s => Scope(s)=='l') && await shares.GetRecoveryPartitionRouteAsync(con,null) is {Length:>0} route)
             values.Add(Stamp(await shares.GetRecoveryLedgerAsync(con,false,default),'r',route));
         return values.Count==0 ? null : Bind(values);
     }
 
-    internal static async Task RequireCoverageAsync(IShareRepository shares, IDbConnection con, IDbTransaction tx, string binding, bool pps)
+    internal static async Task RequireCoverageAsync(IShareRepository shares, IDbConnection con, IDbTransaction tx, string binding, Obligations needed)
     {
         var scopes=binding?.Split(':')[0] ?? "";
-        if(pps && !scopes.Contains('p') || scopes.All(c=>c=='l') &&
+        if(!needed.Covered(scopes) || scopes.All(c=>c=='l') &&
             await shares.GetRecoveryPartitionRouteAsync(con,tx) is {Length:>0})
             throw new InvalidDataException("Older recovery marker lacks the required destination binding; preserve the evidence and explicitly reconcile before resuming");
     }
@@ -106,9 +126,8 @@ internal sealed class RecoveryJournalOrigins
             else if(scope=='l') values.Add(root);
             else
             {
-                var ids=scope=='p' ? await shares.GetRecoveryPpsRelationsAsync(con,tx) :
-                    scope=='b' ? await WalletLedger.BeamReservationRelationsAsync(con,tx,true) :
-                    await WalletLedger.JournalRelationsAsync(con,tx,WalletScope(scope));
+                var ids=scope=='b' ? await WalletLedger.BeamReservationRelationsAsync(con,tx,true) :
+                    await shares.GetRecoveryFinancialRelationsAsync(con,tx,scope);
                 // Preflight can retain the original binding in a pending marker even
                 // when this destination lacks a table. Never approve such a rebind.
                 if(ids==null && tx==null) return null;

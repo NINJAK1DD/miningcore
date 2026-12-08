@@ -729,10 +729,12 @@ or `TRUNCATE` qualifies, as does `MAINTAIN` on PostgreSQL 17+. `SELECT` and `INS
 do not. Use a dedicated offline role; do not broaden miner-facing or wallet permissions.
 Complete recovery before partition maintenance. If the partition tree changed after commit,
 keep the source and marker and verify the original leaves and rows before resuming.
-If the shares tree is busy (for example during vacuum), recovery refuses the lock without
-waiting. Leave the journal and marker in place and retry after maintenance. Root-only
+Recovery queues behind short maintenance for up to five seconds per lock (less if the
+session has a shorter lock timeout). On timeout, leave the journal and marker in place
+and retry after maintenance. Root-only
 legacy journals also bind the destination partition layout; PPS liabilities bind the
-financial tables even on a plain shares ledger. An older under-bound marker requires
+financial tables even on a plain shares ledger. Candidates also bind the blocks table;
+identified non-PPS shares bind their accounting receipts. An older under-bound marker requires
 explicit reconciliation, not deletion or blind replay.
 
 The direct-SOLO migration is required before running a canonical Bitcoin `SOLO` pool under

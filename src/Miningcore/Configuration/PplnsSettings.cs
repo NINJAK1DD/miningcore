@@ -13,7 +13,10 @@ internal sealed record PplnsSettings(decimal Factor, decimal BlockFinderPercenta
         var obj = token as JObject;
         decimal Read(string field, decimal fallback)
         {
-            if(obj == null || !obj.TryGetValue(field, StringComparison.OrdinalIgnoreCase, out var value)) return fallback;
+            var matches = obj?.Properties().Where(p => string.Equals(p.Name, field, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if(matches == null || matches.Length == 0) return fallback;
+            if(matches.Length != 1) throw new InvalidDataException($"payoutSchemeConfig.{field} must be specified only once (case-insensitive)");
+            var value = matches[0].Value;
             if(value.Type is JTokenType.Integer or JTokenType.Float or JTokenType.String &&
                 decimal.TryParse(Convert.ToString(((JValue)value).Value, CultureInfo.InvariantCulture),
                     NumberStyles.Float, CultureInfo.InvariantCulture, out var number)) return number;
