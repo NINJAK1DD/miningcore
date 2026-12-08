@@ -348,20 +348,30 @@ def main(app, pg):
                 sql(src, "-c", "ALTER TABLE shares ADD CONSTRAINT pause_tcp CHECK(miner <> 'tcp-miner')")
                 diagnostic = recover("127.0.0.1", False)
                 pending_markers = [p for p in (work / "state").rglob("*") if p.is_file()
-                           and p.read_bytes().startswith(b"miningcore-share-recovery-import-v7\n")]
+                           and p.read_bytes().startswith(b"miningcore-share-recovery-import-v8\n")]
                 if len(pending_markers) != 1:
                     raise RuntimeError("Expected one pending TCP marker: " + diagnostic)
                 marker, = pending_markers
                 pending = marker.read_bytes()
-                if b"ledger=shares:tcp-live:" not in pending or "pause_tcp" not in (original / "test.log").read_text():
+                if (b"ledger=shares:tcp-live:" not in pending or not re.search(rb"(?m)^origins=a:[0-9A-F]{64}$", pending)
+                        or "pause_tcp" not in (original / "test.log").read_text()):
                     raise RuntimeError("TCP import did not reach the pending transaction")
+                # The identified non-PPS record now needs an accounting-table
+                # witness. Even on the original instance an old root-only v7
+                # marker cannot authorize this import without reconciliation.
+                legacy = re.sub(rb"(?m)^origins=[^\n]+\n", b"", pending.replace(b"import-v8\n", b"import-v7\n", 1))
+                marker.write_bytes(legacy)
+                sql(src, "-c", "ALTER TABLE shares DROP CONSTRAINT pause_tcp")
+                recover("127.0.0.1", False)
+                if marker.read_bytes() != legacy or journal.read_bytes() != source or sql(src, "-c", counts) != "1|1":
+                    raise RuntimeError("Under-bound v7 marker advanced an identified non-PPS import")
+                marker.write_bytes(pending)
             with server(copy, dst, tcp=True):
                 recover("127.0.0.1", False)
                 if marker.read_bytes() != pending or journal.read_bytes() != source or sql(dst, "-c", counts) != "0|0":
                     raise RuntimeError("Same-address TCP copy advanced the pending import")
                 copy_token = inspect("127.0.0.1")
             with server(original, src, tcp=True):
-                sql(src, "-c", "ALTER TABLE shares DROP CONSTRAINT pause_tcp")
                 recover("127.0.0.1", False, "--rebind-recovery-ledger", copy_token)
                 sql(src, "-c", """INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
                     VALUES('test','tcp-miner','',2,1,1,'2026-01-02T00:00:00Z')""")
@@ -375,7 +385,7 @@ def main(app, pg):
                 expected_rows = 1 + len(source.splitlines())
                 if marker.exists() or journal.exists() or sql(src, "-c", counts) != f"{expected_rows}|2":
                     raise RuntimeError("Reconciled uncommitted journal failed to import exactly once")
-            print("PASS: physical copy at the original TCP listener refused; v7 marker and journal preserved")
+            print("PASS: physical copy at the original TCP listener and under-bound v7 marker refused; scoped v8 import reconciled")
         # A first import has no pending marker yet. Use a witness from the live
         # original socket server; the offline copy has the same relation OIDs.
         journal = work / "lease-origin.txt"
