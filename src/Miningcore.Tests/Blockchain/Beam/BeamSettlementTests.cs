@@ -79,6 +79,21 @@ public class BeamSettlementTests
             Assert.Equal(pending.Phase,new ShareRecoveryImportState(path,cfg.ShareRecoveryStateDirectory).TryRead().Phase);
             Assert.False(File.Exists(pending.ArchiveFilename));
             await db.Observer.ExecuteAsync("DROP TABLE inherited_import");
+            restored.RecoveryArchiveMoveCheckpoint=()=>throw new IOException("interrupted after Beam import");
+            await Assert.ThrowsAsync<IOException>(()=>restored.RecoverSharesAsync(path));
+            var stateAfterImport=new ShareRecoveryImportState(path,cfg.ShareRecoveryStateDirectory);
+            var committed=stateAfterImport.TryRead();
+            Assert.Equal(ShareRecoveryImportState.ImportPhase.Committed,committed.Phase);
+            Assert.StartsWith("bi:",committed.Origins); // Both the original ordinary stamp and the derived Beam obligation.
+            foreach(var table in new[]{"beam_journal_receipts","beam_receipt_gate","beam_receipt_windows"})
+            {
+                await db.Observer.ExecuteAsync($"ALTER TABLE {table} RENAME TO pre_restore; CREATE TABLE {table} (LIKE pre_restore INCLUDING ALL)");
+                await Assert.ThrowsAsync<InvalidDataException>(()=>restored.RecoverSharesAsync(path));
+                Assert.Equal(committed,stateAfterImport.TryRead());
+                Assert.Equal(lines,await File.ReadAllLinesAsync(path));
+                Assert.False(File.Exists(committed.ArchiveFilename));
+                await db.Observer.ExecuteAsync($"DROP TABLE {table}; ALTER TABLE pre_restore RENAME TO {table}");
+            }
             var attachBlocked=false;
             restored.RecoveryArchiveMoveCheckpoint=()=>{
                 using var ddl=db.Observer.BeginTransaction();

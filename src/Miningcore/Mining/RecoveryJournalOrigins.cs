@@ -66,6 +66,7 @@ internal sealed class RecoveryJournalOrigins
     internal sealed class Obligations
     {
         internal char Required { get; private set; }
+        internal bool Beam { get; set; }
 
         internal void Observe(Blockchain.Share record)
         {
@@ -74,19 +75,23 @@ internal sealed class RecoveryJournalOrigins
             else if(Required == default && record.IsBlockCandidate && !record.BlockRecordEmitted) Required = 'i';
         }
 
-        internal bool Covered(IEnumerable<char> scopes) => Required switch
+        internal bool FinancialCovered(IEnumerable<char> scopes) => Required switch
         {
             'p' => scopes.Contains('p'),
             'a' => scopes.Any(c => c is 'p' or 'a'),
             'i' => scopes.Any(c => c is 'p' or 'a' or 'i' or 'b'),
             _ => true
         };
+        internal bool Covered(string scopes) => (!Beam || scopes.Contains('b')) && FinancialCovered(scopes);
     }
 
     internal async Task<string> BindForImportAsync(IShareRepository shares, IDbConnection con, Obligations needed)
     {
         var values = new SortedSet<string>(stamps, StringComparer.Ordinal);
-        if(!needed.Covered(values.Select(Scope)))
+        if(needed.Beam && !values.Any(s => Scope(s)=='b'))
+            values.Add(Stamp(await shares.GetRecoveryLedgerAsync(con,true,default),'b',
+                await shares.GetRecoveryFinancialRelationsAsync(con,null,'b')));
+        if(!needed.FinancialCovered(values.Select(Scope)))
             values.Add(Stamp(await shares.GetRecoveryLedgerAsync(con,false,default),needed.Required,
                 await shares.GetRecoveryFinancialRelationsAsync(con,null,needed.Required)));
         if(values.All(s => Scope(s)=='l') && await shares.GetRecoveryPartitionRouteAsync(con,null) is {Length:>0} route)
@@ -126,8 +131,7 @@ internal sealed class RecoveryJournalOrigins
             else if(scope=='l') values.Add(root);
             else
             {
-                var ids=scope=='b' ? await WalletLedger.BeamReservationRelationsAsync(con,tx,true) :
-                    await shares.GetRecoveryFinancialRelationsAsync(con,tx,scope);
+                var ids=await shares.GetRecoveryFinancialRelationsAsync(con,tx,scope);
                 // Preflight can retain the original binding in a pending marker even
                 // when this destination lacks a table. Never approve such a rebind.
                 if(ids==null && tx==null) return null;

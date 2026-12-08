@@ -11,6 +11,11 @@ Specify each setting only once, regardless of capitalisation. Both window scheme
 allocate earned rewards in whole ledger units (12 decimal places), including for
 very small positive windows. Fractional units go to the largest remainders, with
 ordinal address order breaking ties; unearned work in a partial window is not paid.
+Window boundaries use the exact ratio of the stored binary difficulties, including
+fractional shares smaller than the configured window. PROP also splits whole ledger
+units by largest remainder. External reward-recipient fees are rounded down to
+12 decimal places before deduction; residual fee fractions remain in the miners'
+budget. Custodial SOLO cleanup retains newer work and work needed by unresolved rounds.
 
 Before upgrading a local payout owner or a Beam mining-only node, verify its PostgreSQL connection path.
 A TCP proxy with a Unix-socket backend cannot identify the server for recovery.

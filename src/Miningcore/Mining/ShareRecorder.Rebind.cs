@@ -50,9 +50,10 @@ public partial class ShareRecorder
                 return Task.CompletedTask;
             },false);
         var priorOrigins=marker.Origins ?? sourceOrigins.Binding;
-        if(!obligations.Covered((priorOrigins?.Split(':')[0] ?? "").Concat(legacyScopes)))
-            legacyScopes.Add(obligations.Required);
         var beam=marker.Ledger.StartsWith("beam:",StringComparison.Ordinal);
+        if(beam) legacyScopes.Add('b');
+        if(!obligations.FinancialCovered((priorOrigins?.Split(':')[0] ?? "").Concat(legacyScopes)))
+            legacyScopes.Add(obligations.Required);
         var result=await cf.RunTx(async (con,tx) =>
         {
             var ledger=await shareRepo.GetRecoveryLedgerAsync(con,beam,default);

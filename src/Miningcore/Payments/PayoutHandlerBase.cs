@@ -139,7 +139,9 @@ public abstract class PayoutHandlerBase
         // Distribute funds to configured reward recipients
         foreach(var recipient in RewardRecipients.Where(x => x.Percentage > 0))
         {
-            var amount = block.Reward * (recipient.Percentage / 100.0m);
+            // Reserve exactly the whole ledger units that will be booked.
+            var amount = PaymentSchemes.WindowAllocation.Fee(block.Reward, recipient.Percentage);
+            if(amount == 0) continue;
             var address = recipient.Address;
 
             blockRewardRemaining -= amount;

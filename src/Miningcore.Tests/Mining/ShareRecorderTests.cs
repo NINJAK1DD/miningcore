@@ -8718,7 +8718,8 @@ public class ShareRecorderTests
             var state=new ShareRecoveryImportState(file,cfg.ShareRecoveryStateDirectory);
             f.ShareRepository.GetRecoveryLedgerAsync(f.Connection,true,default).Returns(ledger);
             f.ShareRepository.GetRecoveryFinancialRelationsAsync(f.Connection,Arg.Any<IDbTransaction>(),'i').Returns("fixture-intake");
-            var origins=await RecoveryJournalOrigins.DestinationAsync(f.ShareRepository,f.Connection,null,null,['i']);
+            f.ShareRepository.GetRecoveryFinancialRelationsAsync(f.Connection,Arg.Any<IDbTransaction>(),'b').Returns("fixture-beam");
+            var origins=await RecoveryJournalOrigins.DestinationAsync(f.ShareRepository,f.Connection,null,null,['i','b']);
             state.Begin(hash.GetHash(),records.Length,file+".imported-fixture",ledger:ledger,origins:origins);
             f.ShareRepository.HasMatchingRecoveryImportAsync(f.Connection,hash.GetHash(),"mixed.txt",3,default,ledger).Returns(true);
             f.BlockRepository.HasBeamJournalAsync(f.Connection,null).Returns(true);

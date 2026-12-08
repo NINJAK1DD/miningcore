@@ -74,7 +74,6 @@ public class PROPPaymentScheme : IPayoutScheme
         var cursor = Guid.NewGuid();
         var pageSize = 100000;
         var currentPage = 0;
-        var blockRewardRemaining = blockReward;
         DateTime? shareCutOffDate = null;
         var scores = new ProportionalRewardWeights();
 
@@ -116,22 +115,7 @@ public class PROPPaymentScheme : IPayoutScheme
             done = page.Length <= 0;
         }
 
-        if(scores.Total > 0)
-        {
-            // build rewards for all addresses that contributed to the round
-            foreach(var fraction in scores.Fractions)
-            {
-                // Decimal fraction rounding must not allocate beyond the round.
-                var reward = Math.Min(fraction.Value * blockReward, blockRewardRemaining);
-                if(reward > 0)
-                    rewards[fraction.Key] = reward;
-                blockRewardRemaining -= reward;
-            }
-        }
-
-        // this should never happen
-        if(blockRewardRemaining <= 0 && !done)
-            throw new OverflowException("blockRewardRemaining < 0");
+        scores.Allocate(blockReward, rewards);
 
         logger.Info(() => $"Balance-calculation for pool {poolConfig.Id}, block {block.BlockHeight} completed with normalized work {scores.Total:0.####}");
 

@@ -606,7 +606,8 @@ public class ShareRepository : IShareRepository
             " END FROM pg_catalog.pg_class WHERE oid='shares'::regclass",transaction:tx);
 
     public Task<string> GetRecoveryFinancialRelationsAsync(IDbConnection con,IDbTransaction tx,char scope) =>
-        WalletLedger.JournalRelationsAsync(con,tx,Mining.RecoveryJournalOrigins.WalletScope(scope));
+        scope=='b' ? WalletLedger.BeamReservationRelationsAsync(con,tx,true) :
+            WalletLedger.JournalRelationsAsync(con,tx,Mining.RecoveryJournalOrigins.WalletScope(scope));
 
     public async Task LockRecoveryManifestAsync(IDbConnection con, IDbTransaction tx, string fileHash, string filename, int recordCount)
     {
@@ -1184,12 +1185,12 @@ public class ShareRepository : IShareRepository
         return con.QuerySingleAsync<double?>(new CommandDefinition(query, new { poolId, miner, start, end }, cancellationToken: ct));
     }
 
-    public async Task DeleteSharesByMinerAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner, CancellationToken ct)
-    {
-        const string query = "DELETE FROM shares WHERE poolid = @poolId AND miner = @miner";
-
-        await con.ExecuteAsync(new CommandDefinition(query, new { poolId, miner}, tx, cancellationToken: ct));
-    }
+    public Task DeleteSettledSoloSharesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
+        DateTime through, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition(@"
+            DELETE FROM shares s WHERE s.poolid=@poolId AND s.miner=@miner AND s.created<=@through
+              AND NOT EXISTS (SELECT FROM blocks b WHERE b.poolid=@poolId AND b.created<=@through
+                  AND b.created>=s.created AND b.status IN ('pending','quarantined'))",
+            new {poolId,miner,through},tx,cancellationToken:ct));
 
     public Task<int> DeleteSettledBeamSoloSharesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
         long height, DateTime through, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition($@"

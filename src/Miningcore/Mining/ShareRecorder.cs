@@ -2295,6 +2295,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     }
                 }
                 var needsBeam = recoveryFences.Count!=0 || matchedReservation;
+                obligations.Beam = needsBeam || importLedger?.StartsWith("beam:",StringComparison.Ordinal)==true;
                 var requiredOrigins = existingMarker?.Origins ?? journalOrigins.Binding;
                 if(needsBeam && importLedger?.StartsWith("shares:",StringComparison.Ordinal)==true)
                     throw new InvalidDataException("Beam obligations differ from the pending recovery scope; preserve the journal and reconcile the reservation");
@@ -2756,7 +2757,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         var validatedIdentity = RecoveryJournalFileIdentity.ReadStable(retained);
         var anchorMustRemain = marker.Phase <
             ShareRecoveryImportState.ImportPhase.AnchorRetirementAuthorised;
-        var obligations=new RecoveryJournalOrigins.Obligations();
+        var obligations=new RecoveryJournalOrigins.Obligations {Beam=marker.Ledger.StartsWith("beam:",StringComparison.Ordinal)};
         var validatedTail = await ValidateCommittedRecoveryFileAsync(retained,
             retainedFilename, marker, configuredSource, anchorMustRemain,
             obligations.Observe);

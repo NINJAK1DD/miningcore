@@ -39,14 +39,6 @@ internal static class ShareRewardMath
             throw new InvalidDataException("Settlement requires finite positive share and network difficulty");
     }
 
-    internal static decimal WindowScore(double difficulty, double network, decimal remaining)
-    {
-        Validate(difficulty, network);
-        // A finite input pair may overflow the quotient. Bound it before the
-        // decimal conversion; a window never needs more than its remainder.
-        var ratio = difficulty / network;
-        return ratio >= (double) remaining ? remaining : (decimal) ratio;
-    }
 }
 
 // PROP has no finite work window. Capping individual ratios would change reward
@@ -89,7 +81,10 @@ internal sealed class ProportionalRewardWeights
         Total += weight;
     }
 
-    internal IEnumerable<KeyValuePair<string, decimal>> Fractions => Total > 0
-        ? weights.Select(x => new KeyValuePair<string, decimal>(x.Key, x.Value / Total))
-        : Enumerable.Empty<KeyValuePair<string, decimal>>();
+    internal void Allocate(decimal reward, Dictionary<string,decimal> credits)
+    {
+        var units = weights.ToDictionary(x => x.Key, x => WindowAllocation.Scaled(x.Value), StringComparer.Ordinal);
+        var total = units.Values.Aggregate(System.Numerics.BigInteger.Zero, (sum, n) => sum + n);
+        if(total > 0) WindowAllocation.Apportion(reward, units, total, true, credits);
+    }
 }

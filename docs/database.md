@@ -731,7 +731,12 @@ Complete recovery before partition maintenance. If the partition tree changed af
 keep the source and marker and verify the original leaves and rows before resuming.
 Recovery queues behind short maintenance for up to five seconds per lock (less if the
 session has a shorter lock timeout). On timeout, leave the journal and marker in place
-and retry after maintenance. Root-only
+and check maintenance before retrying. If `deadlock_timeout` is at least as long as
+the lock wait, do not rely on ordinary autovacuum yielding before the timeout.
+Legacy Beam imports, including files matched to an existing reservation, bind the
+receipt inbox, gate and revision windows as well as the ordinary financial scope.
+If any bound table was replaced, retain the evidence, restore the original tables
+or follow the explicit reconciliation procedure. Root-only
 legacy journals also bind the destination partition layout; PPS liabilities bind the
 financial tables even on a plain shares ledger. Candidates also bind the blocks table;
 identified non-PPS shares bind their accounting receipts. An older under-bound marker requires
