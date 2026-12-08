@@ -45,6 +45,8 @@ public interface IBlockRepository
         Block block, bool shared, bool solo, bool finderBonus, string winningProof);
 
     Task<Block[]> PageBlocksAsync(IDbConnection con, string poolId, BlockStatus[] status, int page, int pageSize, CancellationToken ct);
+    Task<(Block[] Rows,uint Total)> PagePublicBlockHistoryAsync(IDbConnection con, IDbTransaction tx, string poolId,
+        string miner, BlockStatus[] status, int page,int pageSize,CancellationToken ct);
     Task<Block[]> PageBlocksAsync(IDbConnection con, BlockStatus[] status, int page, int pageSize, CancellationToken ct);
     Task<Block[]> PageMinerBlocksAsync(IDbConnection con, string poolId, string address, BlockStatus[] status, int page, int pageSize, CancellationToken ct);
     Task<Block[]> GetPendingBlocksForPoolAsync(IDbConnection con, string poolId);

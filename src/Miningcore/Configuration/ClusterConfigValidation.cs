@@ -321,6 +321,12 @@ public class PoolConfigValidator : AbstractValidator<PoolConfig>
         // Live pool, payout and administrative paths treat this object as a
         // required per-pool contract. Keep recovery deliberately narrower: it
         // neither starts those services nor consumes payout configuration.
+        RuleFor(j => j.PaymentProcessing).Custom((payment, context) =>
+        {
+            if(payment?.PayoutScheme is not (PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)) return;
+            try { PplnsSettings.Resolve(payment); }
+            catch(InvalidDataException ex) { context.AddFailure(ex.Message); }
+        }).When(_ => !recoveryMode);
         RuleFor(j => j.PaymentProcessing)
             .NotNull()
             .When(_ => !recoveryMode)

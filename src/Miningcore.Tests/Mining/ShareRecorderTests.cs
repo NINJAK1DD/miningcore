@@ -42,7 +42,7 @@ namespace Miningcore.Tests.Mining;
 [Collection(ShareRecoveryLoggingCollection.Name)]
 public class ShareRecorderTests
 {
-    private const string FixtureLedger = "shares:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    private const string FixtureLedger = "shares:tcp-live:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

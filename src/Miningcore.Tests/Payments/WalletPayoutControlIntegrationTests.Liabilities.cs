@@ -43,6 +43,7 @@ public partial class WalletPayoutControlIntegrationTests
     {
         await using var db=await Database.Create();
         await db.SetPaused(false);
+        await CheckPublicBlockPagesAsync(db);
         var factory=new PgConnectionFactory(new NpgsqlConnectionStringBuilder(db.ConnectionString){SearchPath="overlay,public"}.ConnectionString,false,true);
         await using var lease=new PostgresPayoutManagerLease(factory);
         await db.Admin.ExecuteAsync("ALTER TABLE public.balances ENABLE ROW LEVEL SECURITY");
@@ -80,6 +81,13 @@ public partial class WalletPayoutControlIntegrationTests
             Program.EnsureShareRecoverySchemaAsync(true,recoveryConfig,plain,recoveryRepo,default))).Message);
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM share_recovery_imports"));
         await db.Admin.ExecuteAsync($"GRANT UPDATE,DELETE ON shares TO {db.AppRole}");
+        using(var maintenance=db.Admin.BeginTransaction())
+        {
+            db.Admin.Execute("LOCK TABLE shares IN SHARE UPDATE EXCLUSIVE MODE",transaction:maintenance);
+            Assert.Contains("shares tree is busy",(await Assert.ThrowsAsync<PoolStartupException>(()=>
+                Program.EnsureShareRecoverySchemaAsync(true,recoveryConfig,plain,recoveryRepo,default))).Message);
+            maintenance.Rollback();
+        }
         await Program.EnsureShareRecoverySchemaAsync(true,recoveryConfig,plain,recoveryRepo,default);
         await db.Admin.ExecuteAsync($"REVOKE UPDATE ON beam_journal_receipts FROM {db.AppRole}; GRANT UPDATE(accepted,observed) ON beam_journal_receipts TO {db.AppRole}");
         await Miningcore.Tests.Blockchain.Beam.BeamLoginReadinessTests.CheckMissingPendingPrivilegeAsync(plain,
@@ -381,6 +389,36 @@ public partial class WalletPayoutControlIntegrationTests
         }
     }
 
+    private static async Task CheckPublicBlockPagesAsync(Database db)
+    {
+        using var tx=db.Admin.BeginTransaction(System.Data.IsolationLevel.RepeatableRead);
+        var repo=new BlockRepository(AutoMapperFactory.CreateMapper());
+        const string pool="block-page-fixture";
+        Task Add(string status,string miner,string type,int height)=>db.Admin.ExecuteAsync(@"INSERT INTO blocks
+            (poolid,blockheight,networkdifficulty,status,transactionconfirmationdata,miner,type,created)
+            VALUES(@pool,@height,1,@status,'fixture',@miner,@type,now())",new{pool,height,status,miner,type},tx);
+        await Add("pending","a",null,100);
+        await Add("confirmed","a","beam-submission-uncertain",101);
+        for(var count=0;count<=16;count++)
+        {
+            if(count>0) await Add("confirmed","a",null,count);
+            if(count is not (0 or 1 or 15 or 16)) continue;
+            foreach(var miner in new[]{null,"a"})
+                foreach(var page in new[]{0,1})
+                {
+                    var result=await repo.PagePublicBlockHistoryAsync(db.Admin,tx,pool,miner,[BlockStatus.Confirmed],page,15,default);
+                    Assert.Equal((uint)count,result.Total);
+                    Assert.Equal(count==0?0u:count<=15?1u:2u,PoolApiController.BlockHistoryPageCount(result.Total,15));
+                    Assert.Equal(Math.Clamp(count-page*15,0,15),result.Rows.Length);
+                    Assert.All(result.Rows,row=>Assert.Equal(BlockStatus.Confirmed,row.Status));
+                }
+        }
+        await Add("confirmed","b",null,99);
+        Assert.Equal(17u,(await repo.PagePublicBlockHistoryAsync(db.Admin,tx,pool,null,[BlockStatus.Confirmed],0,15,default)).Total);
+        Assert.Equal(16u,(await repo.PagePublicBlockHistoryAsync(db.Admin,tx,pool,"a",[BlockStatus.Confirmed],0,15,default)).Total);
+        tx.Rollback();
+    }
+
     private static async Task CheckLegacyPpsRebindAndRetirementAsync(Database db,ClusterConfig config,PoolConfig pool)
     {
         await using var lab=new AccountingLab(db,config);
@@ -440,7 +478,7 @@ public partial class WalletPayoutControlIntegrationTests
             var retirementObserved=false;
             lab.Recorder.RecoveryArchiveMoveCheckpoint=()=>{
                 var marker=new ShareRecoveryImportState(file,config.ShareRecoveryStateDirectory).TryRead();
-                Assert.Null(marker.Origins); // Legacy unstamped journal takes the same row lock.
+                Assert.StartsWith("p:",marker.Origins);
                 using var other=db.Admin.BeginTransaction();
                 db.Admin.Execute("SET LOCAL lock_timeout='150ms'",transaction:other);
                 Assert.Equal("55P03",Assert.Throws<PostgresException>(()=>db.Admin.Execute(
@@ -454,6 +492,17 @@ public partial class WalletPayoutControlIntegrationTests
                 inherit.Rollback();
                 retirementObserved=true;
             };
+            var assertLocks=lab.Recorder.RecoveryArchiveMoveCheckpoint;
+            lab.Recorder.RecoveryArchiveMoveCheckpoint=()=>throw new IOException("interrupted before archive");
+            await Assert.ThrowsAsync<IOException>(()=>lab.Recorder.RecoverSharesAsync(file));
+            await db.Admin.ExecuteAsync($@"ALTER TABLE balances RENAME TO original_pps_balances;
+                CREATE TABLE balances (LIKE original_pps_balances INCLUDING ALL); GRANT ALL ON balances TO {db.AppRole}");
+            var pending=new ShareRecoveryImportState(file,config.ShareRecoveryStateDirectory).TryRead();
+            await Assert.ThrowsAsync<InvalidDataException>(()=>lab.Recorder.RecoverSharesAsync(file));
+            Assert.True(File.Exists(file));
+            Assert.False(File.Exists(pending.ArchiveFilename));
+            await db.Admin.ExecuteAsync("DROP TABLE balances; ALTER TABLE original_pps_balances RENAME TO balances");
+            lab.Recorder.RecoveryArchiveMoveCheckpoint=assertLocks;
             await lab.Recorder.RecoverSharesAsync(file);
             Assert.True(retirementObserved);
             var ids=records.Select(x=>Guid.Parse(x.AccountingId)).Distinct().ToArray();

@@ -210,10 +210,11 @@ public class PoolApiController : ApiControllerBase
         if(poolInfo.PaymentProcessing == null)
             return;
 
-        if(payoutConfig.PayoutScheme == PayoutScheme.PPLNSBF)
+        if(payoutConfig.PayoutScheme is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
         {
-            var effective = Miningcore.Payments.PaymentSchemes.PPLNSBFPaymentScheme.Config.Resolve(payoutConfig.PayoutSchemeConfig);
-            poolInfo.PaymentProcessing.PayoutSchemeConfig = new() { Factor = effective.Factor, BlockFinderPercentage = effective.BlockFinderPercentage };
+            var effective = PplnsSettings.Resolve(payoutConfig);
+            poolInfo.PaymentProcessing.PayoutSchemeConfig = new() { Factor = effective.Factor,
+                BlockFinderPercentage = payoutConfig.PayoutScheme == PayoutScheme.PPLNSBF ? effective.BlockFinderPercentage : null };
             return;
         }
 
@@ -223,8 +224,7 @@ public class PoolApiController : ApiControllerBase
             new ApiPoolPayoutSchemeConfig();
 
         // display block finder percentage only if PPLNSBF is activated
-        if(payoutConfig.PayoutScheme != PayoutScheme.PPLNSBF)
-            poolInfo.PaymentProcessing.PayoutSchemeConfig.BlockFinderPercentage = null;
+        poolInfo.PaymentProcessing.PayoutSchemeConfig.BlockFinderPercentage = null;
     }
 
     internal static bool ShouldCalculatePoolEffort(DateTime? lastBlockTime, IMiningPool pool)
@@ -339,10 +339,10 @@ public class PoolApiController : ApiControllerBase
             state :
             new[] { BlockStatus.Confirmed, BlockStatus.Pending, BlockStatus.Orphaned, BlockStatus.Quarantined };
             
-        uint itemCount = await cf.Run(ct, con => blocksRepo.GetPoolBlockCountAsync(con, poolId, ct));
-        uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var blocks = (await cf.Run(ct, con => blocksRepo.PageBlocksAsync(con, pool.Id, blockStates, page, pageSize, ct)))
+        var (rows,itemCount) = await cf.RunTx((con,tx)=>blocksRepo.PagePublicBlockHistoryAsync(
+            con,tx,pool.Id,null,blockStates,page,pageSize,ct),isolation:IsolationLevel.RepeatableRead,ct:ct);
+        var pageCount = BlockHistoryPageCount(itemCount,pageSize);
+        var blocks = rows
             .Select(mapper.Map<Responses.Block>)
             .ToArray();
 
@@ -569,10 +569,10 @@ public class PoolApiController : ApiControllerBase
             state :
             new[] { BlockStatus.Confirmed, BlockStatus.Pending, BlockStatus.Orphaned, BlockStatus.Quarantined };
         
-        uint itemCount = await cf.Run(ct, con => blocksRepo.GetMinerBlockCountAsync(con, poolId, address, ct));
-        uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var blocks = (await cf.Run(ct, con => blocksRepo.PageMinerBlocksAsync(con, pool.Id, address, blockStates, page, pageSize, ct)))
+        var (rows,itemCount) = await cf.RunTx((con,tx)=>blocksRepo.PagePublicBlockHistoryAsync(
+            con,tx,pool.Id,address,blockStates,page,pageSize,ct),isolation:IsolationLevel.RepeatableRead,ct:ct);
+        var pageCount = BlockHistoryPageCount(itemCount,pageSize);
+        var blocks = rows
             .Select(mapper.Map<Responses.Block>)
             .ToArray();
 
@@ -599,6 +599,8 @@ public class PoolApiController : ApiControllerBase
         var response = new PagedResultResponse<Responses.Block[]>(blocks, itemCount, pageCount);
         return response;
     }
+
+    internal static uint BlockHistoryPageCount(uint total,int pageSize) => (uint)(((long)total+pageSize-1)/pageSize);
 
     [HttpGet("{poolId}/miners/{address}/payments")]
     public async Task<Responses.Payment[]> PageMinerPaymentsAsync(

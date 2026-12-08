@@ -745,6 +745,14 @@ Pool Fee:               {(poolConfig.RewardRecipients?.Any() == true ? poolConfi
         Contract.RequiresNonNull(poolConfig);
 
         logger.Info(() => "Starting Pool ...");
+        if(poolConfig.PaymentProcessing is {PayoutScheme:PayoutScheme.PPLNSBF} payment &&
+            (payment.PayoutSchemeConfig is not Newtonsoft.Json.Linq.JObject options ||
+             options.GetValue("factor",StringComparison.OrdinalIgnoreCase)==null ||
+             options.GetValue("blockFinderPercentage",StringComparison.OrdinalIgnoreCase)==null))
+        {
+            var effective=PplnsSettings.Resolve(payment);
+            logger.Info($"PPLNSBF uses defaulted settings: effective factor {effective.Factor}, finder bonus {effective.BlockFinderPercentage}%");
+        }
         StratumListenerReservation[] listeners = null;
 
         try

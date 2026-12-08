@@ -61,6 +61,27 @@ internal sealed class RecoveryJournalOrigins
         ShareAccounting.HasPpsLiability(share) ? 'p' :
         !share.BlockOnly && !string.IsNullOrEmpty(share.AccountingId) ? 'a' : 'i';
 
+    // Keep the original stamps: deriving a destination obligation must never
+    // replace a source assertion with whatever the current connection sees.
+    internal async Task<string> BindForImportAsync(IShareRepository shares, IDbConnection con, bool pps)
+    {
+        var values = new SortedSet<string>(stamps, StringComparer.Ordinal);
+        if(pps && !values.Any(s => Scope(s)=='p'))
+            values.Add(Stamp(await shares.GetRecoveryLedgerAsync(con,false,default),'p',
+                await shares.GetRecoveryPpsRelationsAsync(con,null)));
+        if(values.All(s => Scope(s)=='l') && await shares.GetRecoveryPartitionRouteAsync(con,null) is {Length:>0} route)
+            values.Add(Stamp(await shares.GetRecoveryLedgerAsync(con,false,default),'r',route));
+        return values.Count==0 ? null : Bind(values);
+    }
+
+    internal static async Task RequireCoverageAsync(IShareRepository shares, IDbConnection con, IDbTransaction tx, string binding, bool pps)
+    {
+        var scopes=binding?.Split(':')[0] ?? "";
+        if(pps && !scopes.Contains('p') || scopes.All(c=>c=='l') &&
+            await shares.GetRecoveryPartitionRouteAsync(con,tx) is {Length:>0})
+            throw new InvalidDataException("Older recovery marker lacks the required destination binding; preserve the evidence and explicitly reconcile before resuming");
+    }
+
     internal static async Task<string> DestinationAsync(IShareRepository shares, IDbConnection con, IDbTransaction tx, string binding,
         IEnumerable<char> additionalScopes = null)
     {
@@ -85,7 +106,8 @@ internal sealed class RecoveryJournalOrigins
             else if(scope=='l') values.Add(root);
             else
             {
-                var ids=scope=='b' ? await WalletLedger.BeamReservationRelationsAsync(con,tx,true) :
+                var ids=scope=='p' ? await shares.GetRecoveryPpsRelationsAsync(con,tx) :
+                    scope=='b' ? await WalletLedger.BeamReservationRelationsAsync(con,tx,true) :
                     await WalletLedger.JournalRelationsAsync(con,tx,WalletScope(scope));
                 // Preflight can retain the original binding in a pending marker even
                 // when this destination lacks a table. Never approve such a rebind.

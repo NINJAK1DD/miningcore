@@ -74,7 +74,14 @@ internal static class WalletLedger
     internal static async Task LockRetirementRoutesAsync(IDbConnection con,IDbTransaction tx)
     {
         // Also exclude INHERIT on an initially childless plain table.
-        await con.ExecuteAsync("LOCK TABLE shares IN SHARE UPDATE EXCLUSIVE MODE",transaction:tx);
+        try
+        {
+            await con.ExecuteAsync("LOCK TABLE shares IN SHARE UPDATE EXCLUSIVE MODE NOWAIT",transaction:tx);
+        }
+        catch(Npgsql.PostgresException ex) when(ex.SqlState=="55P03")
+        {
+            throw new Mining.PoolStartupException("The shares tree is busy (vacuum or maintenance). Keep the journal and marker; retry offline recovery after maintenance.");
+        }
     }
 
     private static async Task<string> JournalRelationsAsync(IDbConnection con,IDbTransaction tx,string[] names,bool offline)

@@ -788,6 +788,21 @@ public class BlockRepository : IBlockRepository
             .ToArray();
     }
 
+    public async Task<(Block[] Rows,uint Total)> PagePublicBlockHistoryAsync(IDbConnection con,IDbTransaction tx,
+        string poolId,string miner,BlockStatus[] status,int page,int pageSize,CancellationToken ct)
+    {
+        ValidatePublicPage(page,pageSize);
+        var predicate = " FROM blocks WHERE poolid=@poolId AND status=ANY(@states) AND "+PublicBlockTypesFilter+
+            (miner==null ? "" : " AND miner=@miner");
+        var query="SELECT count(*)"+predicate+"; SELECT "+BlockMetadataColumns+predicate+
+            " ORDER BY created DESC,id DESC OFFSET @offset LIMIT @pageSize";
+        using var grid=await con.QueryMultipleAsync(new CommandDefinition(query,new {
+            poolId,miner,states=status.Select(s=>s.ToString().ToLowerInvariant()).ToArray(),offset=(long)page*pageSize,pageSize
+        },tx,cancellationToken:ct));
+        var total=await grid.ReadSingleAsync<uint>();
+        return ((await grid.ReadAsync<Entities.Block>()).Select(mapper.Map<Block>).ToArray(),total);
+    }
+
     public async Task<Block[]> PageBlocksAsync(IDbConnection con, BlockStatus[] status, int page, int pageSize, CancellationToken ct)
     {
         ValidatePublicPage(page, pageSize);

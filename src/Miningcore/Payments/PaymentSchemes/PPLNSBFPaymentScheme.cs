@@ -36,12 +36,6 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
     private static readonly ILogger logger = LogManager.GetLogger("PPLNSBF Payment");
 
 
-    internal sealed class Config
-    {
-        public decimal Factor { get; set; } = 2m;
-        public decimal BlockFinderPercentage { get; set; } = 5m;
-        internal static Config Resolve(Newtonsoft.Json.Linq.JToken token) => token?.ToObject<Config>() ?? new();
-    }
 
     #region IPayoutScheme
 
@@ -49,10 +43,9 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
         Block block, decimal blockReward, CancellationToken ct)
     {
         var poolConfig = pool.Config;
-        var payoutConfig = poolConfig.PaymentProcessing.PayoutSchemeConfig;
 
         // PPLNS window (see https://bitcointalk.org/index.php?topic=39832)
-        var config = Config.Resolve(payoutConfig);
+        var config = PplnsSettings.Resolve(poolConfig.PaymentProcessing);
 
         // calculate rewards
         var shares = new Dictionary<string, double>();
@@ -60,6 +53,8 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
         var shareCutOffDate = await CalculateRewardsAsync(con, tx, pool, payoutHandler, config, block, blockReward, shares, rewards, ct);
 
         // update balances
+        if(rewards.Values.Any(amount => amount < 0) || rewards.Values.Sum() > blockReward)
+            throw new InvalidDataException("PPLNSBF allocation exceeds the distributable reward");
         foreach(var address in rewards.Keys)
         {
             var amount = rewards[address];
@@ -114,7 +109,7 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
 
     #endregion // IPayoutScheme
 
-    private async Task<DateTime?> CalculateRewardsAsync(IDbConnection con, IDbTransaction tx, IMiningPool pool, IPayoutHandler payoutHandler, Config config, Block block, decimal blockReward,
+    private async Task<DateTime?> CalculateRewardsAsync(IDbConnection con, IDbTransaction tx, IMiningPool pool, IPayoutHandler payoutHandler, PplnsSettings config, Block block, decimal blockReward,
         Dictionary<string, double> shares, Dictionary<string, decimal> rewards, CancellationToken ct)
     {
         var poolConfig = pool.Config;
@@ -172,13 +167,9 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
                 }
 
                 // calculate reward
-                var reward = score * (blockReward - blockFinderReward) / window;
+                var reward = Math.Min(blockRewardRemaining, score * (blockReward - blockFinderReward) / window);
                 accumulatedScore += score;
                 blockRewardRemaining -= reward;
-
-                // this should never happen
-                if(blockRewardRemaining <= 0 && !done)
-                    throw new OverflowException("blockRewardRemaining < 0");
 
                 if(reward > 0)
                 {

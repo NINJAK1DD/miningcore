@@ -95,8 +95,10 @@ public class BeamSettlementTests
             await restored.RecoverSharesAsync(path);
             Assert.Equal((2L,1L),await db.Observer.QuerySingleAsync<(long,long)>("SELECT (SELECT count(*) FROM shares),(SELECT count(*) FROM share_recovery_imports)"));
             await db.Observer.ExecuteAsync("ALTER TABLE shares ATTACH PARTITION next_leaf FOR VALUES IN ('next')");
-            ordinary.RecoveryOriginLedger=null;
-            var legacy=Path.Combine(dir.FullName,"unstamped.txt");
+            foreach(var root in new[]{null,lease.JournalOrigin})
+            {
+            ordinary.RecoveryOriginLedger=root;
+            var legacy=Path.Combine(dir.FullName,root==null?"unstamped.txt":"root-only.txt");
             var content=Newtonsoft.Json.JsonConvert.SerializeObject(ordinary);
             await File.WriteAllLinesAsync(legacy,[content]);
             restored.RecoveryArchiveMoveCheckpoint=()=>throw new IOException("simulated stop before archive rename");
@@ -105,7 +107,7 @@ public class BeamSettlementTests
             var state=new ShareRecoveryImportState(legacy,cfg.ShareRecoveryStateDirectory);
             var marker=state.TryRead();
             Assert.Equal(ShareRecoveryImportState.ImportPhase.Committed,marker.Phase);
-            Assert.StartsWith("r:",marker.Origins);
+            Assert.StartsWith(root==null?"r:":"lr:",marker.Origins);
             await db.Observer.ExecuteAsync("ALTER TABLE shares DETACH PARTITION imported_leaf");
             await Assert.ThrowsAsync<InvalidDataException>(()=>restored.RecoverSharesAsync(legacy));
             Assert.Equal(new[]{content},await File.ReadAllLinesAsync(legacy));
@@ -113,7 +115,8 @@ public class BeamSettlementTests
             Assert.False(File.Exists(marker.ArchiveFilename));
             await db.Observer.ExecuteAsync("ALTER TABLE shares ATTACH PARTITION imported_leaf FOR VALUES IN ('ordinary','beam')");
             Assert.True(File.Exists(await restored.RecoverSharesAsync(legacy)));
-            Assert.Equal(3,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares"));
+            Assert.Equal(root==null?3:4,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares"));
+            }
         }
         finally {dir.Delete(true);}
     }

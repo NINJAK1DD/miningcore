@@ -605,6 +605,9 @@ public class ShareRepository : IShareRepository
         con.QuerySingleAsync<string>("SELECT CASE WHEN relkind='p' THEN "+WalletLedger.RouteVersion+
             " END FROM pg_catalog.pg_class WHERE oid='shares'::regclass",transaction:tx);
 
+    public Task<string> GetRecoveryPpsRelationsAsync(IDbConnection con,IDbTransaction tx) =>
+        WalletLedger.JournalRelationsAsync(con,tx,WalletLedger.Scope.Pps);
+
     public async Task LockRecoveryManifestAsync(IDbConnection con, IDbTransaction tx, string fileHash, string filename, int recordCount)
     {
         ArgumentNullException.ThrowIfNull(tx);

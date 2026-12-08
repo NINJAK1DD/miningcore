@@ -1,5 +1,7 @@
 using System;
 using System.Data;
+using System.Linq;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Miningcore.Configuration;
@@ -174,6 +176,54 @@ public class MergedMiningPooledSchemeTests
         await shareRepository.DidNotReceiveWithAnyArgs()
             .DeleteSharesBeforeInclusiveAsync(default, default, default,
                 default, default);
+    }
+
+    [Theory]
+    [InlineData(PayoutScheme.PPLNSBF, "{'blockFinderPercentage':-10}", -1, 0)]
+    [InlineData(PayoutScheme.PPLNSBF, "{'blockFinderPercentage':101}", -1, 0)]
+    [InlineData(PayoutScheme.PPLNSBF, "{'factor':-1}", -1, 0)]
+    [InlineData(PayoutScheme.PPLNSBF, "{'blockFinderPercentage':100}", 2, 100)]
+    [InlineData(PayoutScheme.PPLNSBF, "{'blockFinderPercentage':0}", 2, 0)]
+    [InlineData(PayoutScheme.PPLNSBF, "{'factor':2}", 2, 5)]
+    [InlineData(PayoutScheme.PPLNS, null, 2, 0)]
+    [InlineData(PayoutScheme.PPLNS, "{}", 2, 0)]
+    [InlineData(PayoutScheme.PPLNS, "{'factor':4}", 4, 0)]
+    [InlineData(PayoutScheme.PPLNS, "{'factor':0}", -1, 0)]
+    public async Task WindowSettings_AgreeAtStartupInApiAndInBookedBalances(PayoutScheme kind,string json,int factor,int percentage)
+    {
+        var f=CreateFixture();
+        var pool=CreatePool("window-settings",kind);
+        var payment=pool.Config.PaymentProcessing;
+        payment.PayoutSchemeConfig=json==null ? null : JObject.Parse(json);
+        var block=CreateBlock(pool.Config.Id,10);
+        block.Miner="finder";
+        f.ShareRepository.ReadRewardPageAsync(f.WriteConnection,f.Transaction,Arg.Any<Guid>(),pool.Config.Id,block.Created,
+            Arg.Any<bool>(),Arg.Any<int>(),Arg.Any<CancellationToken>()).Returns(new[]{
+                CreateShare(pool.Config.Id,"first",1,1,block.Created),CreateShare(pool.Config.Id,"second",1,1,block.Created.AddSeconds(-1))});
+        IPayoutScheme scheme=kind==PayoutScheme.PPLNS ? new PPLNSPaymentScheme(f.ConnectionFactory,f.ShareRepository,f.BlockRepository,f.BalanceRepository)
+            : new PPLNSBFPaymentScheme(f.ConnectionFactory,f.ShareRepository,f.BlockRepository,f.BalanceRepository);
+        Task Settle()=>scheme.UpdateBalancesAsync(f.WriteConnection,f.Transaction,pool,f.PayoutHandler,block,50m,default);
+        var errors=new PoolConfigValidator().Validate(pool.Config).Errors.Where(e=>e.ErrorMessage.Contains("payoutSchemeConfig")).ToArray();
+        if(factor<0)
+        {
+            Assert.NotEmpty(errors);
+            await Assert.ThrowsAsync<System.IO.InvalidDataException>(Settle);
+            await f.BalanceRepository.DidNotReceiveWithAnyArgs().AddAmountAsync(default,default,default,default,default,default);
+            return;
+        }
+        Assert.Empty(errors);
+        var info=new Miningcore.Api.Responses.PoolInfo {PaymentProcessing=new()};
+        Miningcore.Api.Controllers.PoolApiController.ConfigurePayoutSchemeConfig(info,payment);
+        Assert.Equal((decimal?)factor,info.PaymentProcessing.PayoutSchemeConfig.Factor);
+        Assert.Equal(kind==PayoutScheme.PPLNSBF?(decimal?)percentage:null,info.PaymentProcessing.PayoutSchemeConfig.BlockFinderPercentage);
+        await Settle();
+        var credits=f.BalanceRepository.ReceivedCalls().Where(c=>c.GetMethodInfo().Name=="AddAmountAsync")
+            .ToDictionary(c=>(string)c.GetArguments()[3],c=>(decimal)c.GetArguments()[4]);
+        var bonus=percentage/2m;
+        Assert.Equal(bonus,credits.GetValueOrDefault("finder"));
+        foreach(var miner in new[]{"first","second"}) Assert.Equal((50m-bonus)/factor,credits.GetValueOrDefault(miner));
+        Assert.All(credits.Values,x=>Assert.True(x>0));
+        Assert.True(credits.Values.Sum()<=50m);
     }
 
     [Theory]

@@ -2,6 +2,12 @@
 
 ## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
 
+**Before upgrading a PPLNSBF pool:** if your config specifies only a factor and you want to
+keep paying no finder bonus, set `blockFinderPercentage: 0` explicitly. Omitting it now
+allocates 5% to the finder. Both PPLNS schemes default to factor 2 (also for `{}`) and
+require a positive factor. PPLNSBF accepts 0–100% inclusive; 100 pays the finder alone.
+These settings affect future allocations, not posted balances.
+
 Before upgrading a local payout owner or a Beam mining-only node, verify its PostgreSQL connection path.
 A TCP proxy with a Unix-socket backend cannot identify the server for recovery.
 Connect directly to PostgreSQL's Unix socket or configure a TCP backend for
@@ -27,9 +33,11 @@ The offline role must also be able to lock the entire shares tree before import:
 table-level `UPDATE`, `DELETE`, or `TRUNCATE` suffices (`MAINTAIN` also qualifies on PG 17+).
 Do not grant these rights to wallet operators.
 
-PPLNSBF now applies the advertised defaults independently: an omitted factor uses 2 and
-an omitted finder percentage uses 5%, even if the other field is present. An explicit
-zero finder percentage still pays no bonus. This affects future allocations, not posted balances.
+PPS statistical-share pruning no longer deletes current rows on a different physical leaf
+of a subpartitioned pool. Booked PPS credits are unaffected.
+
+The v2 pool and miner block-history totals and page counts now use the page's status
+and visibility filters, including for empty or partial pages.
 
 The paginated financial API now rounds `pageCount` up for a partial last page. Negative page
 numbers and page sizes outside 1–100 return HTTP 400 on payment, balance-change and daily
