@@ -218,6 +218,9 @@ def main(app, pg):
                 if refused.returncode == 0 or "TCP proxy with a Unix-socket backend" not in refused.stderr:
                     raise RuntimeError("Unwitnessed TCP relay did not refuse payout ownership")
             with local_tcp_route(alias, port, addresses, cid if image else None) as routed_port:
+                # Only the original refuses this miner's startup reservation. The
+                # unchanged physical copy is writable but cannot establish its identity.
+                sql(src, "-c", "ALTER TABLE beam_receipt_gate ADD CHECK(poolid <> 'cold-split-beam')")
                 for sock, recipient in ((src, "original-only"), (dst, "copy-only")):
                     sql(sock, "-c", f"""INSERT INTO balances(poolid,address,amount,created,updated)
                         VALUES('tcp-payout','{recipient}',3,now(),now())""")
@@ -230,7 +233,7 @@ def main(app, pg):
                         raise RuntimeError("Misrouted post-send debit committed")
                 if sql(dst, "-c", """SELECT (SELECT count(*) FROM shares WHERE poolid='split-beam'),
                     (SELECT count(*) FROM beam_journal_receipts WHERE poolid='split-beam'),
-                    (SELECT count(*) FROM beam_receipt_gate WHERE poolid='split-beam')""") != "0|0|0":
+                    (SELECT count(*) FROM beam_receipt_gate WHERE poolid IN ('split-beam','cold-split-beam'))""") != "0|0|0":
                     raise RuntimeError("Split Beam intake credited the writable copy")
                 if sql(src, "-c", "SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id='tcp-payout' AND completed IS NULL") != "1":
                     raise RuntimeError("Uncertain original batch was not retained")

@@ -412,9 +412,9 @@ internal static class SocketLedgerProbe
                 mapper,clock,bus,new(),new Miningcore.Nicehash.NicehashService(http.GetRequiredService<IHttpClientFactory>(),
                     http.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>())) {VarDiffTimeProvider=time};
             var cold=NewSplit();
-            cold.Configure(splitConfig,new ClusterConfig());
-            Route(Path.Combine(original,"unavailable"));
+            cold.Configure(new PoolConfig {Id="cold-split-beam",Template=new BeamCoinTemplate()},new ClusterConfig());
             await cold.CheckStartupIntakeAsync(default);
+            if(cold.ApprovedIntakeOrigin!=null) throw new InvalidOperationException("Original ledger did not refuse cold startup");
             Route(copy);
             for(var i=0;i<4;i++)
             {
