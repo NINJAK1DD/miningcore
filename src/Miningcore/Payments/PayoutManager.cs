@@ -22,6 +22,7 @@ using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Repositories;
 using WalletLedger = Miningcore.Persistence.Postgres.Repositories.WalletLedger;
+using BlockRepository = Miningcore.Persistence.Postgres.Repositories.BlockRepository;
 using NLog;
 using Contract = Miningcore.Contracts.Contract;
 
@@ -560,9 +561,13 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         Task<bool> UpdateAsync() => cf.RunTx(async (con, tx) =>
         {
             if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
+            {
+                if(poolConfig.Template is BeamCoinTemplate)
+                    await BlockRepository.CheckVisibleBeamStorageAsync(con,tx,block.Status==BlockStatus.Confirmed);
                 await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None,
                     block.Status == BlockStatus.Confirmed &&
                     !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block) ? WalletLedger.Scope.Reward : WalletLedger.Scope.Intake);
+            }
             // Serialize classification and crediting on the persisted block row. A second
             // process that classified the same pending block must wait, then observes the
             // committed terminal status and performs no balance changes or notifications.
@@ -1009,6 +1014,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         var (balanceLedger,poolBalancesOverMinimum)=beam
             ? (bindWallet ? await cf.RunTx(async (con,tx) =>
                 {
+                    await BlockRepository.CheckVisibleBeamStorageAsync(con,tx,true);
                     await financial.PinWalletLedgerAsync(con,tx,ct,scope);
                     return await balanceRepo.GetBeamBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment);
                 },ct:ct) : await cf.Run(con=>balanceRepo.GetBeamBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment)))

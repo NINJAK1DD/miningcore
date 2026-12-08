@@ -91,7 +91,10 @@ public class BeamPool : PoolBase
             await intake.RunTx(async (c,t) =>
             {
                 if(intake is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial)
+                {
+                    await Persistence.Postgres.Repositories.BlockRepository.CheckVisibleBeamStorageAsync(c,t);
                     await financial.PinWalletLedgerAsync(c,t,ct,Persistence.Postgres.Repositories.WalletLedger.Scope.Intake);
+                }
                 await Persistence.Postgres.Repositories.BlockRepository.RequireBeamStorageAsync(c,t);
                 await c.ExecuteAsync(new CommandDefinition(
                 @"INSERT INTO beam_receipt_gate(poolid) VALUES(@Id) ON CONFLICT(poolid) DO NOTHING;

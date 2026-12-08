@@ -60,6 +60,26 @@ public class BeamLoginReadinessTests
         Assert.True(await b.Pool.IntakeAvailableAsync(default));
     }
 
+    internal static async Task CheckPinnedRecoveryProbeAsync(IConnectionFactory database,Func<Task> restore)
+    {
+        var time=new ManualTimeProvider();
+        using var f=new Fixture(time:time,database:database);
+        Assert.False(f.Pool.ObserveIntake(false));
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(31));
+        Assert.True(f.Pool.ObserveIntake(false));
+        for(var i=0;i<3;i++)
+        {
+            time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
+            Assert.False(await f.Pool.IntakeAvailableAsync(default));
+        }
+        await restore();
+        for(var i=0;i<3;i++)
+        {
+            time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
+            Assert.Equal(i==2,await f.Pool.IntakeAvailableAsync(default));
+        }
+    }
+
     internal static async Task CheckRecoveryProbeAsync(IConnectionFactory database)
     {
         var time=new ManualTimeProvider();

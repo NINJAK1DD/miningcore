@@ -1164,10 +1164,11 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
 
     private async Task<string> CaptureBeamOriginAsync(IDbConnection con,IDbTransaction tx)
     {
-        await PinIntakeAsync(con,tx,default);
+        await BlockRepository.CheckVisibleBeamStorageAsync(con,tx);
         var root=await shareRepo.GetRecoveryLedgerAsync(con,true,default);
+        await PinIntakeAsync(con,tx,default);
         await shareRepo.PinRecoveryLedgerAsync(con,tx,default,root);
-        return RecoveryJournalOrigins.Stamp(root,'b',await WalletLedger.JournalRelationsAsync(con,tx,WalletLedger.Scope.Intake,offline:false));
+        return RecoveryJournalOrigins.Stamp(root,'b',await WalletLedger.BeamReservationRelationsAsync(con,tx,offline:false));
     }
 
     private async Task VerifyBeamOriginAsync(IDbConnection con,IDbTransaction tx,Share share)
@@ -2733,6 +2734,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         if(sourceExists)
         {
             RecoveryArchiveMoveCheckpoint();
+            if(retirementTx!=null) await LedgerNamespaceGuard.VerifyAsync(manifestConnection,retirementTx,default);
             importState.EnsureCurrent(marker);
             operationOwnership.EnsureJournalPathIsExclusive();
             MoveRecoveryEntry(operationOwnership, filename,
@@ -2795,6 +2797,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         // the completed retirement durable and prevents a stale marker from being resurrected.
         if(marker.Phase == ShareRecoveryImportState.ImportPhase.AnchorRetired)
         {
+            if(retirementTx!=null) await LedgerNamespaceGuard.VerifyAsync(manifestConnection,retirementTx,default);
             importState.EnsureCurrent(marker);
             importState.RemoveAfterRetirement();
         }

@@ -627,6 +627,10 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@shared",new {shared}));
         await db.Admin.ExecuteAsync("DROP TABLE public.balances; ALTER TABLE public.original_balances RENAME TO balances");
+        await db.Admin.ExecuteAsync($@"ALTER TABLE public.shares RENAME TO original_probe_shares;
+            CREATE TABLE public.shares (LIKE public.original_probe_shares INCLUDING ALL); GRANT ALL ON public.shares TO {db.AppRole}");
+        await Miningcore.Tests.Blockchain.Beam.BeamLoginReadinessTests.CheckPinnedRecoveryProbeAsync(PgConnectionFactory.ForPayout(factory),
+            ()=>db.Admin.ExecuteAsync("DROP TABLE public.shares; ALTER TABLE public.original_probe_shares RENAME TO shares"));
         await db.Admin.ExecuteAsync(@"INSERT INTO public.balances(poolid,address,amount,created,updated) VALUES(@shared,'worker',3,now(),now());
             INSERT INTO public.blocks(poolid,blockheight,networkdifficulty,status,transactionconfirmationdata,created)
             VALUES(@shared,2,1,'pending','2',now())",new {shared});

@@ -104,6 +104,15 @@ public class BlockRepository : IBlockRepository
             throw new InvalidDataException("Legacy Beam candidate overlaps an existing record without a weight receipt; reconcile the journal against the block and share ledger before importing");
     }
 
+    // Both the wallet and the Beam guard narrow search_path. Check the original
+    // route before either can conceal a shadowed relation from the other.
+    internal static async Task CheckVisibleBeamStorageAsync(IDbConnection con,IDbTransaction tx,bool financial=false)
+    {
+        if(!await con.ExecuteScalarAsync<bool>("SELECT "+BeamStorageIdentity+
+            (financial ? " AND "+BalanceRepository.BeamBalanceLedger+" IS NOT NULL" : ""),transaction:tx))
+            throw new LedgerVerificationException("Beam storage is not bound to one registered ledger; check the database search path");
+    }
+
     internal static async Task RequireBeamStorageAsync(IDbConnection con, IDbTransaction tx, bool financial=false, string expectedLedger=null)
     {
         ArgumentNullException.ThrowIfNull(tx);

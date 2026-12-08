@@ -84,6 +84,7 @@ public partial class ShareRecorder
                         var claim=BeamOutcomeClaim(original);
                         if(!await Persistence.Postgres.Repositories.BlockRepository.MatchesRebindReservationAsync(
                             con,tx,claim,record,digest,s.BeamJournalOutcome.Value) ||
+                            await blockRepo.IsBeamProofDisputedAsync(con,tx,claim) ||
                             !await blockRepo.CanClearBeamCreditAsync(con,tx,claim,digest) &&
                             await con.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM blocks WHERE poolid=@PoolId AND blockheight=@height)",
                                 new {claim.PoolId,height=checked((long)claim.BlockHeight)},tx))

@@ -74,7 +74,8 @@ internal sealed class RecoveryJournalOrigins
             if(scope=='l') values.Add(root);
             else
             {
-                var ids=await WalletLedger.JournalRelationsAsync(con,tx,scope=='b' ? WalletLedger.Scope.Intake : WalletScope(scope));
+                var ids=scope=='b' ? await WalletLedger.BeamReservationRelationsAsync(con,tx,true) :
+                    await WalletLedger.JournalRelationsAsync(con,tx,WalletScope(scope));
                 // Preflight can retain the original binding in a pending marker even
                 // when this destination lacks a table. Never approve such a rebind.
                 if(ids==null && tx==null) return null;

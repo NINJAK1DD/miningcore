@@ -381,7 +381,7 @@ def main(app, pg):
         with server(original, src), server(copy, dst):
             origin = origin_on_original()
             subprocess.run(["dotnet", host, "beam-journal-copy", src, dst, work / "pure-beam.txt"],
-                           env=app_env, check=True, timeout=60)
+                           env=dict(app_env, MININGCORE_SOCKET_TEST_PORT=port), check=True, timeout=60)
             evidence = json.dumps(dict(poolId="test", miner="lease-first", ipAddress="", blockHeight=7,
                                        difficulty=1, networkDifficulty=1, created="2026-01-02T00:00:00Z",
                                        recoveryOriginLedger=origin)).encode() + b"\n"

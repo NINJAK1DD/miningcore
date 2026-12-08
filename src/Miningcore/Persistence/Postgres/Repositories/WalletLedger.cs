@@ -23,6 +23,7 @@ internal static class WalletLedger
     private static readonly string[] Common = ["payout_manager_ownership", "balances", "miner_settings", "balance_changes", "payments", "payment_batches"];
     private static readonly string[] Reward = [.. Common, "blocks", "shares"];
     private static readonly string[] Intake = ["payout_manager_ownership", "blocks", "shares"];
+    private static readonly string[] BeamReservation = [.. Intake, "beam_proof_claims", "beam_journal_receipts", "beam_receipt_gate", "beam_receipt_windows"];
     // A replay of an identified non-PPS envelope checks the receipt and credit evidence.
     private static readonly string[] AccountedIntake = [.. Intake, "share_accounting_groups", "pps_share_credits"];
     private static readonly string[] Pps = [.. Reward, "share_accounting_groups", "pps_credit_remainders", "pps_share_credits", "pps_arithmetic_transitions"];
@@ -56,9 +57,14 @@ internal static class WalletLedger
     private static Task<string> CaptureAsync(IDbConnection con,IDbTransaction tx,string[] names,CancellationToken ct) =>
         con.QuerySingleOrDefaultAsync<string>(new CommandDefinition("SELECT ids.ids"+Relations,new { names },tx,cancellationToken:ct));
 
-    internal static async Task<string> JournalRelationsAsync(IDbConnection con,IDbTransaction tx,Scope scope,bool offline=true)
+    internal static Task<string> JournalRelationsAsync(IDbConnection con,IDbTransaction tx,Scope scope) =>
+        JournalRelationsAsync(con,tx,Names(scope),true);
+
+    internal static Task<string> BeamReservationRelationsAsync(IDbConnection con,IDbTransaction tx,bool offline) =>
+        JournalRelationsAsync(con,tx,BeamReservation,offline);
+
+    private static async Task<string> JournalRelationsAsync(IDbConnection con,IDbTransaction tx,string[] names,bool offline)
     {
-        var names=Names(scope);
         if(tx != null)
         {
             await con.ExecuteAsync("LOCK TABLE ONLY "+string.Join(", ONLY ",names)+" IN ACCESS SHARE MODE",transaction:tx);
