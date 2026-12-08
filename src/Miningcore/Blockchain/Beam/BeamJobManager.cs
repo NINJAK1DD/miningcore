@@ -562,8 +562,12 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         return (share, code);
     }
 
-    public async Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
-        string JobId, string nonce, string solution, CancellationToken ct)
+    public Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
+        string JobId, string nonce, string solution, CancellationToken ct) =>
+        SubmitShareAsync(worker,JobId,nonce,solution,ct,null);
+
+    internal async Task<(Share share, short stratumError, StratumError rejection)> SubmitShareAsync(StratumConnection worker,
+        string JobId, string nonce, string solution, CancellationToken ct, string intakeOrigin)
     {
         Contract.RequiresNonNull(worker);
         Contract.RequiresNonNull(JobId);
@@ -612,6 +616,7 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         
         // enrich share with common data
         share.PoolId = poolConfig.Id;
+        share.BeamIntakeOrigin = intakeOrigin;
         share.IpAddress = worker.RemoteEndpoint.Address.ToString();
         share.Miner = context.Miner;
         share.Worker = context.Worker;

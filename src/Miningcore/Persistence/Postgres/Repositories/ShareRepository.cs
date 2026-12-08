@@ -470,7 +470,8 @@ public class ShareRepository : IShareRepository
               ON index_record.indexrelid = constraint_record.conindid
             WHERE relation.oid = to_regclass('share_recovery_imports')
               AND pg_catalog.has_any_column_privilege(relation.oid,'UPDATE')
-              AND relation.relkind IN ('r', 'p')
+              AND relation.relkind = 'r'
+              AND NOT EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhparent=relation.oid OR inhrelid=relation.oid)
               AND constraint_record.contype = 'p'
               AND NOT constraint_record.condeferrable
               AND index_record.indisunique
@@ -516,6 +517,7 @@ public class ShareRepository : IShareRepository
         JOIN pg_catalog.pg_namespace n ON n.oid=s.relnamespace
         WHERE m.oid='share_recovery_imports'::regclass AND s.oid='shares'::regclass
         AND m.relkind='r' AND s.relkind IN ('r','p')
+        AND NOT EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhparent=m.oid OR inhrelid=m.oid)
         AND NOT row_security_active(m.oid) AND NOT row_security_active(s.oid)";
 
     private const string RegisteredClaims = @" AND EXISTS(SELECT FROM miningcore_beam_control.ledgers l
@@ -595,10 +597,13 @@ public class ShareRepository : IShareRepository
         }, tx, cancellationToken: ct)) > 0;
     }
 
+    public Task LockRetirementRoutesAsync(IDbConnection con, IDbTransaction tx) =>
+        WalletLedger.LockRetirementRoutesAsync(con,tx);
+
     public async Task LockRecoveryManifestAsync(IDbConnection con, IDbTransaction tx, string fileHash, string filename, int recordCount)
     {
         ArgumentNullException.ThrowIfNull(tx);
-        if(!await con.ExecuteScalarAsync<bool>(@"SELECT EXISTS(SELECT FROM share_recovery_imports
+        if(!await con.ExecuteScalarAsync<bool>(@"SELECT EXISTS(SELECT FROM ONLY share_recovery_imports
             WHERE filehash=@fileHash AND filename=@filename AND recordcount=@recordCount FOR SHARE)",
             new {fileHash,filename,recordCount},tx))
             throw new InvalidDataException("PostgreSQL cannot prove the committed recovery import; preserve the source and marker");
@@ -611,7 +616,7 @@ public class ShareRepository : IShareRepository
         var (identity,filter)=RecoveryContract(ledger.StartsWith("beam:",StringComparison.Ordinal),ledger.Length==64);
         var query = @"SELECT EXISTS (
             SELECT 1
-            FROM share_recovery_imports
+            FROM ONLY share_recovery_imports
             WHERE filehash = @fileHash
               AND filename = @filename
               AND recordcount = @recordCount) AND EXISTS(SELECT 1"+ManifestLedger+filter+

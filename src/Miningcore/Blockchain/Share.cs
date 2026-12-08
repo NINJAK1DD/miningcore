@@ -22,6 +22,8 @@ public class Share
     // The recorder owns an immutable snapshot, not the later node-result projection.
     internal bool BeamReceiptPublished { get; set; }
     internal bool BeamOriginReceipt { get; set; }
+    // Process-local readiness witness. Never accept this value from a miner or a journal.
+    internal string BeamIntakeOrigin { get; set; }
     internal Action ReleaseUnadmittedBeamProof;
     internal Func<bool?,Task> RecordBeamOutcome { get; set; }
     internal string ImportedRecordDigest { get; set; }

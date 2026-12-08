@@ -62,7 +62,10 @@ internal static class LedgerNamespaceGuard
 }
 
 // This can only originate before CommitAsync, never from an unknown commit outcome.
-internal class LedgerVerificationException(string message) : Exception(message);
+internal class LedgerVerificationException(string message,Exception inner=null) : Exception(message,inner);
+
+internal sealed class BeamIntakeLedgerChangedException() :
+    LedgerVerificationException("Beam intake no longer reaches the database approved at startup");
 
 internal sealed class LedgerNamespaceChangedException() :
     LedgerVerificationException("Ledger namespace changed before commit; transaction rolled back");

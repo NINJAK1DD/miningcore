@@ -403,6 +403,44 @@ internal static class SocketLedgerProbe
                         throw new InvalidOperationException("Beam intake resumed against the wrong ledger or probe count");
                 }
             }
+            // Separate miner and wallet processes: the mining-only factory has no
+            // local lease. A writable physical copy must not acknowledge either kind.
+            var mining=new PgConnectionFactory(new NpgsqlConnectionStringBuilder {Host="127.0.0.1",Port=port,
+                Database="postgres",Username="miningcore",Pooling=false,SslMode=SslMode.Disable}.ConnectionString);
+            var splitConfig=new PoolConfig {Id="split-beam",Template=new BeamCoinTemplate()};
+            var split=new Miningcore.Blockchain.Beam.BeamPool(scope,new(),mining,new StatsRepository(mapper,clock),
+                mapper,clock,bus,new(),new Miningcore.Nicehash.NicehashService(http.GetRequiredService<IHttpClientFactory>(),
+                    http.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>()));
+            split.Configure(splitConfig,new ClusterConfig());
+            await split.CheckStartupIntakeAsync(default);
+            var approved=split.ApprovedIntakeOrigin ?? throw new InvalidOperationException("Split intake did not pass startup");
+            var work=Directory.CreateTempSubdirectory("split-beam-");
+            try
+            {
+                var cluster=new ClusterConfig {Pools=[splitConfig],PaymentProcessing=new(),ShareRecoveryFile=Path.Combine(work.FullName,"shares.txt")};
+                using var recorder=new ShareRecorder(mining,mapper,new(),shares,blocks,cluster,bus);
+                await recorder.StartAsync(default);
+                try
+                {
+                    Route(copy);
+                    foreach(var candidate in new[]{false,true})
+                    {
+                        var s=new Miningcore.Blockchain.Share {PoolId=splitConfig.Id,Miner="finder",BlockHeight=9,IpAddress="",
+                            Created=DateTime.UtcNow,Difficulty=1,NetworkDifficulty=2,BeamOriginReceipt=true,
+                            BeamIntakeOrigin=approved,IsBlockCandidate=candidate};
+                        try
+                        {
+                            if(candidate) await Miningcore.Blockchain.Beam.BeamDeferredCredit.PersistCurrentAsync(bus,s,
+                                new string('0',Miningcore.Blockchain.Beam.BeamConstants.NonceSize),new string('a',Miningcore.Blockchain.Beam.BeamConstants.SolutionSize));
+                            else { bus.SendMessage(s); await s.PersistenceAdmission.WaitAsync(TimeSpan.FromSeconds(10)); }
+                            throw new InvalidOperationException("Split intake acknowledged the copy");
+                        }
+                        catch(Miningcore.Blockchain.Beam.BeamAdmissionRefusedException) { }
+                    }
+                }
+                finally { Route(original); await recorder.StopAsync(default); }
+            }
+            finally { work.Delete(true); }
             Route(copy);
             try
             {

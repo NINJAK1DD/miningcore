@@ -228,6 +228,10 @@ def main(app, pg):
                         (SELECT count(*) FROM payment_batches WHERE poolid='tcp-payout'),
                         (SELECT amount::int FROM balances WHERE poolid='tcp-payout')""") != "0|0|3":
                         raise RuntimeError("Misrouted post-send debit committed")
+                if sql(dst, "-c", """SELECT (SELECT count(*) FROM shares WHERE poolid='split-beam'),
+                    (SELECT count(*) FROM beam_journal_receipts WHERE poolid='split-beam'),
+                    (SELECT count(*) FROM beam_receipt_gate WHERE poolid='split-beam')""") != "0|0|0":
+                    raise RuntimeError("Split Beam intake credited the writable copy")
                 if sql(src, "-c", "SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id='tcp-payout' AND completed IS NULL") != "1":
                     raise RuntimeError("Uncertain original batch was not retained")
             if marker.read_bytes() != saved or journal.read_bytes() != source or sql(dst, "-c", counts) != "0|0":

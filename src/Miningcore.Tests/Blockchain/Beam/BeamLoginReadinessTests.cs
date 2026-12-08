@@ -96,6 +96,24 @@ public class BeamLoginReadinessTests
         }
     }
 
+    internal static async Task CheckMissingPendingPrivilegeAsync(IConnectionFactory database,Func<Task> repair)
+    {
+        var time=new ManualTimeProvider();
+        using var f=new Fixture(time:time,database:database);
+        await f.Pool.CheckStartupIntakeAsync(default);
+        for(var i=0;i<3;i++)
+        {
+            time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
+            Assert.False(await f.Pool.IntakeAvailableAsync(default));
+        }
+        await repair();
+        for(var i=0;i<3;i++)
+        {
+            time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
+            Assert.Equal(i==2,await f.Pool.IntakeAvailableAsync(default));
+        }
+    }
+
     internal static async Task CheckRecoveryProbeAsync(IConnectionFactory database)
     {
         var time=new ManualTimeProvider();
@@ -138,7 +156,6 @@ public class BeamLoginReadinessTests
         Assert.True(await f.Pool.IntakeAvailableAsync(default));
         Assert.Equal(0,await con.ExecuteScalarAsync<int>("SELECT count(*) FROM shares"));
         Assert.Equal(0,await con.ExecuteScalarAsync<int>("SELECT count(*) FROM beam_receipt_windows WHERE poolid='beam-first-login'"));
-        await con.ExecuteAsync("DROP TABLE shares; ALTER TABLE original_probe_shares RENAME TO shares");
         f.Pool.Validated.SetResult(true);
         await f.Login().WaitAsync(Timeout);
         Assert.Equal(BeamConstants.BeamRpcLoginSuccess,f.Read<BeamLoginResponse>().Code);
@@ -150,6 +167,15 @@ public class BeamLoginReadinessTests
             time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
             Assert.Equal(i==6,await f.Pool.IntakeAvailableAsync(default));
         }
+        await con.ExecuteAsync("DROP TABLE shares; ALTER TABLE original_probe_shares RENAME TO shares");
+        Assert.False(f.Pool.ObserveIntake(false));
+        time.AdvanceMonotonic(TimeSpan.FromSeconds(31));
+        Assert.True(f.Pool.ObserveIntake(false));
+        for(var i=0;i<3;i++)
+        {
+            time.AdvanceMonotonic(TimeSpan.FromMinutes(2));
+            Assert.False(await f.Pool.IntakeAvailableAsync(default)); // writable, but not the approved ledger
+        }
     }
 
     [Theory]
@@ -159,11 +185,17 @@ public class BeamLoginReadinessTests
     [InlineData(null)]
     public Task CandidateUsesIssuingLoginAndWaitsForCorrelatedResult(int? code) => CheckCandidate(code);
 
-    internal static async Task CheckCandidate(int? code, string physicalNonce = null, string physicalProof = null)
+    internal static async Task CheckCandidate(int? code, string physicalNonce = null, string physicalProof = null,
+        IConnectionFactory database=null, Action<Share> publish=null, Func<bool,Task> manifestVisible=null)
     {
         var upstreamPrefix = physicalNonce?[..2] ?? "abc";
         var suffix = physicalNonce?.Substring(2, 4) ?? Prefix;
-        using var f = new Fixture(suffix: suffix);
+        using var f = new Fixture(suffix: suffix,database:database);
+        if(database!=null)
+        {
+            await f.Pool.CheckStartupIntakeAsync(default);
+            Assert.NotNull(f.Pool.ApprovedIntakeOrigin);
+        }
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -227,7 +259,7 @@ public class BeamLoginReadinessTests
             {
                 typeof(StratumConnection).GetProperty(nameof(StratumConnection.RemoteEndpoint))
                     .SetValue(f.Connection, new IPEndPoint(IPAddress.Loopback, 12345));
-                var result = await f.Manager.SubmitShareAsync(f.Connection, first.Id, nonce, proof, deadline.Token);
+                var result = await f.Manager.SubmitShareAsync(f.Connection, first.Id, nonce, proof, deadline.Token,f.Pool.ApprovedIntakeOrigin);
                 Assert.Equal(BeamConstants.BeamRpcShareAccepted, result.stratumError);
                 share = result.share;
             }
@@ -236,12 +268,16 @@ public class BeamLoginReadinessTests
         {
             // Same current-job native proof, without replacing the worker assignment.
             var refuse = true;
-            f.Bus.When(b => b.SendMessage(Arg.Is<Share>(s => s.BeamOriginReceipt && !s.BlockOnly))).Do(c =>
-                c.Arg<Share>().SetPersistenceAdmission(refuse ? Task.FromException(new BeamAdmissionRefusedException()) : Task.CompletedTask));
+            f.Bus.When(b => b.SendMessage(Arg.Is<Share>(s => s.BeamOriginReceipt && !s.BlockOnly))).Do(c => {
+                if(publish!=null) publish(c.Arg<Share>());
+                else c.Arg<Share>().SetPersistenceAdmission(refuse ? Task.FromException(new BeamAdmissionRefusedException()) : Task.CompletedTask);
+            });
+            if(manifestVisible!=null) await manifestVisible(false);
             await Assert.ThrowsAsync<BeamAdmissionRefusedException>(Submit);
             Assert.False(daemon.GetStream().DataAvailable);
             Assert.Equal(0,f.Worker.Stats.InvalidShares);
             refuse=false;
+            if(manifestVisible!=null) await manifestVisible(true);
         }
         var submit = Submit();
         var wire = JObject.Parse(await reader.ReadLineAsync(deadline.Token));
@@ -1330,7 +1366,8 @@ public class BeamLoginReadinessTests
         {
             var builder = new ContainerBuilder();
             builder.RegisterInstance(new JsonSerializerSettings());
-            builder.RegisterInstance(Substitute.For<IBlockRepository>());
+            builder.RegisterInstance<IBlockRepository>(database==null ? Substitute.For<IBlockRepository>() :
+                new Miningcore.Persistence.Postgres.Repositories.BlockRepository(AutoMapperFactory.CreateMapper()));
             builder.RegisterInstance<IShareRepository>(database==null ? Substitute.For<IShareRepository>() :
                 new Miningcore.Persistence.Postgres.Repositories.ShareRepository(AutoMapperFactory.CreateMapper()));
             container = builder.Build();

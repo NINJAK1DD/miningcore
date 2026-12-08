@@ -82,7 +82,7 @@ public class PaymentRepository : IPaymentRepository
         query.Append("ORDER BY created DESC OFFSET @offset FETCH NEXT @pageSize ROWS ONLY");
 
         return (await con.QueryAsync<Entities.Payment>(new CommandDefinition(query.ToString(),
-                new { poolId, address, offset = page * pageSize, pageSize }, cancellationToken: ct)))
+                new { poolId, address, offset = (long)page * pageSize, pageSize }, cancellationToken: ct)))
             .Select(mapper.Map<Payment>)
             .ToArray();
     }
@@ -94,7 +94,7 @@ public class PaymentRepository : IPaymentRepository
             ORDER BY created DESC OFFSET @offset FETCH NEXT @pageSize ROWS ONLY";
 
         return (await con.QueryAsync<Entities.BalanceChange>(new CommandDefinition(query,
-                new { poolId, address, offset = page * pageSize, pageSize }, cancellationToken: ct)))
+                new { poolId, address, offset = (long)page * pageSize, pageSize }, cancellationToken: ct)))
             .Select(mapper.Map<BalanceChange>)
             .ToArray();
     }
@@ -140,7 +140,7 @@ public class PaymentRepository : IPaymentRepository
             GROUP BY date
             ORDER BY date DESC OFFSET @offset FETCH NEXT @pageSize ROWS ONLY";
 
-        return (await con.QueryAsync<AmountByDate>(new CommandDefinition(query, new { poolId, address, offset = page * pageSize, pageSize }, cancellationToken: ct)))
+        return (await con.QueryAsync<AmountByDate>(new CommandDefinition(query, new { poolId, address, offset = (long)page * pageSize, pageSize }, cancellationToken: ct)))
             .ToArray();
     }
 

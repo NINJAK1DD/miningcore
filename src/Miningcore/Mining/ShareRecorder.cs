@@ -1133,8 +1133,13 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             try
             {
                 var rows=batch.Select(x=>x.Share).ToArray();
-                await RunBeamAdmissionAsync(() => cf.RunTx(async (c,t) =>
+                await RunBeamAdmissionAsync(() => beamDatabase.RunTx(async (c,t) =>
                 {
+                    if(rows.Any(s=>s.BeamIntakeOrigin!=null))
+                    {
+                        var current=await CaptureBeamOriginAsync(c,t);
+                        foreach(var s in rows) RequireBeamIntakeOrigin(s.BeamIntakeOrigin,current);
+                    }
                     // Lock only affected windows; never queue these rows behind an entire payout scan.
                     foreach(var g in rows.GroupBy(s=>s.BlockHeight).OrderBy(g=>g.Key))
                         await blockRepo.FenceBeamShareBatchAsync(c,t,new Block {PoolId=poolId,
@@ -1168,12 +1173,25 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     internal static async Task<string> CaptureBeamOriginAsync(IConnectionFactory database,IShareRepository shares,
         IDbConnection con,IDbTransaction tx,CancellationToken ct)
     {
-        await BlockRepository.CheckVisibleBeamStorageAsync(con,tx);
-        var root=await shares.GetRecoveryLedgerAsync(con,true,ct);
-        if(database is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding:true } financial)
-            await financial.PinWalletLedgerAsync(con,tx,ct,WalletLedger.Scope.Intake);
-        await shares.PinRecoveryLedgerAsync(con,tx,ct,root);
-        return RecoveryJournalOrigins.Stamp(root,'b',await WalletLedger.BeamReservationRelationsAsync(con,tx,offline:false));
+        try
+        {
+            await BlockRepository.CheckVisibleBeamStorageAsync(con,tx);
+            var root=await shares.GetRecoveryLedgerAsync(con,true,ct);
+            if(database is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding:true } financial)
+                await financial.PinWalletLedgerAsync(con,tx,ct,WalletLedger.Scope.Intake);
+            await shares.PinRecoveryLedgerAsync(con,tx,ct,root);
+            return RecoveryJournalOrigins.Stamp(root,'b',await WalletLedger.BeamReservationRelationsAsync(con,tx,offline:false));
+        }
+        catch(InvalidDataException ex)
+        {
+            throw new LedgerVerificationException("Cannot verify the Beam intake ledger",ex);
+        }
+    }
+
+    internal static void RequireBeamIntakeOrigin(string approved,string actual)
+    {
+        if(approved!=null && approved!=actual)
+            throw new BeamIntakeLedgerChangedException();
     }
 
     private async Task VerifyBeamOriginAsync(IDbConnection con,IDbTransaction tx,Share share)
@@ -1199,6 +1217,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             await RunBeamAdmissionAsync(() => beamDatabase.RunTx(async(c,t) => {
                 if(c is Npgsql.NpgsqlConnection)
                     share.RecoveryOriginLedger=await CaptureBeamOriginAsync(c,t);
+                RequireBeamIntakeOrigin(share.BeamIntakeOrigin,share.RecoveryOriginLedger);
                 var record=JsonConvert.SerializeObject(share,jsonSerializerSettings);
                 ValidateRecoveryRecordLength(share,record,"Beam submission inbox");
                 receipt=RecordDigest(record);
@@ -1250,7 +1269,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         catch(Exception ex) when(ex is not (TransactionCommitOutcomeUncertainException or TransactionCommittedCleanupException)
             && (IsRetryablePersistenceException(ex) || ex is LedgerVerificationException))
         {
-            throw new Blockchain.Beam.BeamAdmissionRefusedException();
+            throw new Blockchain.Beam.BeamAdmissionRefusedException(ex is BeamIntakeLedgerChangedException);
         }
     }
 
@@ -2690,6 +2709,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         // Keep the approved physical relations pinned until the last filesystem
         // transition, not just while querying the manifest.
         using var retirementTx = manifestConnection.BeginTransaction(IsolationLevel.ReadCommitted);
+        await shareRepo.LockRetirementRoutesAsync(manifestConnection,retirementTx);
         if(marker.Origins != await RecoveryJournalOrigins.DestinationAsync(shareRepo,manifestConnection,retirementTx,marker.Origins))
             throw new InvalidDataException("Financial tables changed before journal retirement; preserve the source and marker");
         await shareRepo.PinRecoveryLedgerAsync(manifestConnection,retirementTx,default,marker.Ledger);

@@ -363,10 +363,17 @@ public class PoolApiController : ApiControllerBase
         return response;
     }
 
+    internal static void ValidateFinancialPage(int page,int pageSize)
+    {
+        if(page<0 || pageSize is <1 or >MaximumBlockPageSize)
+            throw new ApiException($"Financial history requires page >= 0 and pageSize between 1 and {MaximumBlockPageSize}", HttpStatusCode.BadRequest);
+    }
+
     [HttpGet("{poolId}/payments")]
     public async Task<Responses.Payment[]> PagePoolPaymentsAsync(
         string poolId, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -397,10 +404,10 @@ public class PoolApiController : ApiControllerBase
     public async Task<PagedResultResponse<Responses.Payment[]>> PagePoolPaymentsV2Async(
         string poolId, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
-        if(page < 0 || pageSize <= 0) throw new ApiException("Invalid pagination", HttpStatusCode.BadRequest);
         var (itemCount, rows) = await FinancialRead(ct, con => paymentsRepo.PaymentsPageAsync(con,pool.Id,null,page,pageSize,ct));
         uint pageCount = (uint)Math.Ceiling(itemCount / (double)pageSize);
         var payments = rows.Select(mapper.Map<Responses.Payment>).ToArray();
@@ -590,6 +597,7 @@ public class PoolApiController : ApiControllerBase
     public async Task<Responses.Payment[]> PageMinerPaymentsAsync(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -625,6 +633,7 @@ public class PoolApiController : ApiControllerBase
     public async Task<PagedResultResponse<Responses.Payment[]>> PageMinerPaymentsV2Async(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -633,7 +642,6 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
         
-        if(page < 0 || pageSize <= 0) throw new ApiException("Invalid pagination", HttpStatusCode.BadRequest);
         var (itemCount, rows) = await FinancialRead(ct,con=>paymentsRepo.PaymentsPageAsync(con,pool.Id,address,page,pageSize,ct));
         uint pageCount = (uint)Math.Ceiling(itemCount / (double)pageSize);
         var payments = rows.Select(mapper.Map<Responses.Payment>).ToArray();
@@ -661,6 +669,7 @@ public class PoolApiController : ApiControllerBase
     public async Task<Responses.BalanceChange[]> PageMinerBalanceChangesAsync(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -681,6 +690,7 @@ public class PoolApiController : ApiControllerBase
     public async Task<PagedResultResponse<Responses.BalanceChange[]>> PageMinerBalanceChangesV2Async(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -689,7 +699,6 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
         
-        if(page < 0 || pageSize <= 0) throw new ApiException("Invalid pagination", HttpStatusCode.BadRequest);
         var (itemCount, rows) = await FinancialRead(ct,con=>paymentsRepo.BalanceChangesPageAsync(con,pool.Id,address,page,pageSize,ct));
         uint pageCount = (uint)Math.Ceiling(itemCount / (double)pageSize);
         var balanceChanges = rows.Select(mapper.Map<Responses.BalanceChange>).ToArray();
@@ -702,6 +711,7 @@ public class PoolApiController : ApiControllerBase
     public async Task<AmountByDate[]> PageMinerEarningsByDayAsync(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -721,6 +731,7 @@ public class PoolApiController : ApiControllerBase
     public async Task<PagedResultResponse<AmountByDate[]>> PageMinerEarningsByDayV2Async(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -729,7 +740,6 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        if(page < 0 || pageSize <= 0) throw new ApiException("Invalid pagination", HttpStatusCode.BadRequest);
         var (itemCount, rows) = await FinancialRead(ct, con => paymentsRepo.DailyEarningsPageAsync(con,pool.Id,address,page,pageSize,ct));
         uint pageCount = (uint)Math.Ceiling(itemCount / (double)pageSize);
         var earnings = rows.ToArray();

@@ -34,6 +34,10 @@ public class BeamSettlementTests
     private static async Task MixedJournal_RechecksOrdinaryTablesOnManifestTransactionAndResume()
     {
         await using var db=await BitcoinBlake2bLedgerProbe.CreateAsync(fullSchema:true);
+        await db.Observer.ExecuteAsync(@"ALTER TABLE shares RENAME TO regular_shares;
+            CREATE TABLE shares (LIKE regular_shares INCLUDING DEFAULTS) PARTITION BY LIST(poolid);
+            CREATE TABLE imported_leaf PARTITION OF shares FOR VALUES IN ('ordinary','beam');
+            CREATE TABLE next_leaf (LIKE shares INCLUDING DEFAULTS)");
         var mapper=AutoMapperFactory.CreateMapper();
         var repo=new ShareRepository(mapper);
         var lease=await db.Factory.RunTx((c,t)=>WalletLedger.CaptureAsync(c,t,default));
@@ -67,18 +71,66 @@ public class BeamSettlementTests
             Assert.Equal(lines,await File.ReadAllLinesAsync(path));
             Assert.Equal((0L,0L),await db.Observer.QuerySingleAsync<(long,long)>("SELECT (SELECT count(*) FROM shares),(SELECT count(*) FROM share_recovery_imports)"));
             using var restored=new ShareRecorder(db.Factory,mapper,new(),repo,new BlockRepository(mapper),cfg,new MessageBus());
+            var pending=new ShareRecoveryImportState(path,cfg.ShareRecoveryStateDirectory).TryRead();
+            await db.Observer.ExecuteAsync(@"CREATE TABLE inherited_import () INHERITS(share_recovery_imports);
+                INSERT INTO inherited_import(filehash,filename,recordcount,created) VALUES(@FileHash,'mixed.txt',@RecordCount,now())",pending);
+            await Assert.ThrowsAsync<InvalidDataException>(()=>restored.RecoverSharesAsync(path));
+            Assert.Equal(lines,await File.ReadAllLinesAsync(path));
+            Assert.Equal(pending.Phase,new ShareRecoveryImportState(path,cfg.ShareRecoveryStateDirectory).TryRead().Phase);
+            Assert.False(File.Exists(pending.ArchiveFilename));
+            await db.Observer.ExecuteAsync("DROP TABLE inherited_import");
+            var attachBlocked=false;
+            restored.RecoveryArchiveMoveCheckpoint=()=>{
+                using var ddl=db.Observer.BeginTransaction();
+                db.Observer.Execute("SET LOCAL lock_timeout='150ms'",transaction:ddl);
+                var ex=Assert.Throws<Npgsql.PostgresException>(()=>db.Observer.Execute(
+                    "ALTER TABLE shares ATTACH PARTITION next_leaf FOR VALUES IN ('next')",transaction:ddl));
+                Assert.Equal("55P03",ex.SqlState);
+                ddl.Rollback();
+                attachBlocked=true;
+            };
             await restored.RecoverSharesAsync(path);
+            Assert.True(attachBlocked);
             await File.WriteAllLinesAsync(path,lines);
             await restored.RecoverSharesAsync(path);
             Assert.Equal((2L,1L),await db.Observer.QuerySingleAsync<(long,long)>("SELECT (SELECT count(*) FROM shares),(SELECT count(*) FROM share_recovery_imports)"));
+            await db.Observer.ExecuteAsync("ALTER TABLE shares ATTACH PARTITION next_leaf FOR VALUES IN ('next')");
         }
         finally {dir.Delete(true);}
+    }
+
+    private static async Task CheckManifestLossAfterLoginAsync()
+    {
+        await using var db=await BitcoinBlake2bLedgerProbe.CreateAsync(fullSchema:true);
+        var folder=Directory.CreateTempSubdirectory("beam-native-retry-");
+        try
+        {
+            var cfg=new ClusterConfig { Pools=[new(){Id="beam-first-login",Template=new BeamCoinTemplate()}],
+                PaymentProcessing=new(),ShareRecoveryFile=Path.Combine(folder.FullName,"shares.txt") };
+            var bus=new MessageBus();
+            var mapper=AutoMapperFactory.CreateMapper();
+            using var recorder=new ShareRecorder(db.Factory,mapper,new(),new ShareRepository(mapper),new BlockRepository(mapper),cfg,bus);
+            await recorder.StartAsync(default);
+            try
+            {
+                using var input=typeof(BeamSettlementTests).Assembly.GetManifestResourceStream("Miningcore.Tests.Fixtures.Beam.gpu-beamhash3.json");
+                using var reader=new StreamReader(input);
+                var proof=Newtonsoft.Json.Linq.JObject.Parse(await reader.ReadToEndAsync())["proofs"][0];
+                await BeamLoginReadinessTests.CheckCandidate(1,(string)proof["nonce"],(string)proof["solution"],db.Factory,
+                    s=>bus.SendMessage(s), visible=>db.Observer.ExecuteAsync(visible ? "DROP TABLE inherited_manifest" :
+                        "CREATE TABLE inherited_manifest () INHERITS (share_recovery_imports)"));
+                Assert.Equal(1,await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid='beam-first-login'"));
+            }
+            finally { await recorder.StopAsync(default); }
+        }
+        finally { folder.Delete(true); }
     }
 
     [PostgresIntegrationFact]
     public async Task KnownNodeOutcomeSurvivesDatabaseOutageAndRestart()
     {
         await MixedJournal_RechecksOrdinaryTablesOnManifestTransactionAndResume();
+        if(OperatingSystem.IsLinux()) await CheckManifestLossAfterLoginAsync();
         await using var db=await BitcoinBlake2bLedgerProbe.CreateAsync(fullSchema:true);
         await BeamLoginReadinessTests.CheckRecoveryProbeAsync(db.Factory);
         await CheckMultiHeightImportAsync(db);

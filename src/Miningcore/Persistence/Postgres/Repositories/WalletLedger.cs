@@ -71,6 +71,15 @@ internal static class WalletLedger
     internal static Task<string> BeamReservationRelationsAsync(IDbConnection con,IDbTransaction tx,bool offline) =>
         JournalRelationsAsync(con,tx,BeamReservation,offline);
 
+    internal static async Task LockRetirementRoutesAsync(IDbConnection con,IDbTransaction tx)
+    {
+        await con.ExecuteAsync("LOCK TABLE ONLY shares IN ACCESS SHARE MODE",transaction:tx);
+        if(await con.ExecuteScalarAsync<bool>("SELECT relkind='p' FROM pg_catalog.pg_class WHERE oid='shares'::regclass",transaction:tx))
+            // Recursive: a subpartitioned child is a routing parent too. Unlike ACCESS
+            // SHARE, this conflicts with attachment of a previously unknown leaf.
+            await con.ExecuteAsync("LOCK TABLE shares IN SHARE UPDATE EXCLUSIVE MODE",transaction:tx);
+    }
+
     private static async Task<string> JournalRelationsAsync(IDbConnection con,IDbTransaction tx,string[] names,bool offline)
     {
         if(tx != null)
@@ -81,7 +90,17 @@ internal static class WalletLedger
             if(offline && names.Contains("shares"))
                 await con.ExecuteAsync("LOCK TABLE shares IN ACCESS SHARE MODE",transaction:tx);
         }
-        return await CaptureAsync(con,tx,names,default);
+        var ids=await CaptureAsync(con,tx,names,default);
+        if(!offline && tx!=null && ids!=null)
+        {
+            // The caller has already pinned the recovery namespace. Verify this same
+            // table set and share route again before acknowledging the transaction.
+            var physical=ids.Split('/');
+            LedgerNamespaceGuard.RememberLeafRelations(tx,names,physical);
+            if(physical.FirstOrDefault(id=>id.Contains('@')) is {} route)
+                LedgerNamespaceGuard.RememberShareRoutes(tx,route.Split('@')[1]);
+        }
+        return ids;
     }
 
     internal static async Task<Snapshot> CaptureAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct)
@@ -100,7 +119,7 @@ internal static class WalletLedger
                 AND c.relkind IN ('r','p')",
             new {names},tx,cancellationToken:ct));
         if(rows.Any(row=>!row.Supported))
-            throw new LedgerVerificationException("Unsupported financial table layout; only shares may have declarative partitions, and inheritance parents are not supported");
+            throw new LedgerVerificationException($"Unsupported financial table layout for {string.Join(", ",rows.Where(row=>!row.Supported).Select(row=>row.Name))}; only shares may have declarative partitions, and inheritance parents are not supported");
         var relations=rows.ToDictionary(x=>x.Name,x=>x.Id,StringComparer.Ordinal);
         string Id(string[] required) => required.All(relations.ContainsKey)
             ? string.Join("/",required.Select(name=>relations[name])) : null;

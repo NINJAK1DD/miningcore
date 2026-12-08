@@ -51,9 +51,11 @@ public class BeamPool : PoolBase
     private long? firstRefusal, lastProbe, lastResume;
     private int probeDelaySeconds = 10, consecutiveProbes;
     private volatile bool intakePaused;
+    private string approvedIntakeOrigin;
+    internal string ApprovedIntakeOrigin => Volatile.Read(ref approvedIntakeOrigin);
     private bool probing;
 
-    internal bool ObserveIntake(bool success)
+    internal bool ObserveIntake(bool success,bool ledgerChanged=false)
     {
         lock(intakeGate)
         {
@@ -61,7 +63,7 @@ public class BeamPool : PoolBase
             if(success) { firstRefusal=null; return false; }
             var now=VarDiffTimeProvider.GetTimestamp();
             firstRefusal ??= now;
-            if(VarDiffTimeProvider.GetElapsedTime(firstRefusal.Value,now)<TimeSpan.FromSeconds(30)) return false;
+            if(!ledgerChanged && VarDiffTimeProvider.GetElapsedTime(firstRefusal.Value,now)<TimeSpan.FromSeconds(30)) return false;
             intakePaused=true;
             probeDelaySeconds = lastResume.HasValue && VarDiffTimeProvider.GetElapsedTime(lastResume.Value,now)<TimeSpan.FromMinutes(10)
                 ? Math.Min(120, probeDelaySeconds * 2) : 10;
@@ -107,27 +109,36 @@ public class BeamPool : PoolBase
     private async Task ProbeReservationAsync(CancellationToken ct)
     {
         var intake=Persistence.Postgres.PgConnectionFactory.ForBeamReservation(Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf));
-        await intake.RunTx(async (c,t) =>
+        var origin = await intake.RunTx(async (c,t) =>
         {
-            await ShareRecorder.CaptureBeamOriginAsync(intake,ctx.Resolve<IShareRepository>(),c,t,ct);
+            var current=await ShareRecorder.CaptureBeamOriginAsync(intake,ctx.Resolve<IShareRepository>(),c,t,ct);
+            ShareRecorder.RequireBeamIntakeOrigin(ApprovedIntakeOrigin,current);
             await Persistence.Postgres.Repositories.BlockRepository.RequireBeamStorageAsync(c,t);
             await c.ExecuteAsync(new CommandDefinition(
             @"INSERT INTO beam_receipt_gate(poolid) VALUES(@Id) ON CONFLICT(poolid) DO NOTHING;
-              SAVEPOINT beam_probe;
-              UPDATE beam_receipt_gate SET revision=revision+1 WHERE poolid=@Id;
-              INSERT INTO beam_receipt_windows(poolid,height,earliest,revision) VALUES(@Id,-1,now(),0)
-                ON CONFLICT(poolid,height) DO UPDATE SET revision=excluded.revision;
-              INSERT INTO beam_journal_receipts(poolid,receipt,record,height,observed)
-                VALUES(@Id,'intake-probe','',0,now());
-              UPDATE beam_journal_receipts SET accepted=false WHERE poolid=@Id AND receipt='intake-probe';
-              DELETE FROM beam_journal_receipts WHERE poolid=@Id AND receipt='intake-probe';
+              SAVEPOINT beam_probe; SET LOCAL statement_timeout='5s'; SET LOCAL lock_timeout='5s'", new {poolConfig.Id},t,commandTimeout:5,cancellationToken:ct));
+            var blocks=ctx.Resolve<IBlockRepository>();
+            var receipt="intake-probe-"+Guid.NewGuid().ToString("N");
+            var claim=new Persistence.Model.Block { PoolId=poolConfig.Id, BlockHeight=int.MaxValue, Created=clock.Now,
+                Miner="intake-probe", NetworkDifficulty=1, TransactionConfirmationData=BeamDeferredCredit.Encode(1),
+                Hash=new string('0',BeamConstants.SolutionSize+BeamConstants.NonceSize) };
+            await blocks.FenceBeamJournalAsync(c,t,poolConfig.Id,receipt,"",claim);
+            await blocks.SetBeamOutcomePendingAsync(c,t,poolConfig.Id,receipt,true);
+            if(!await c.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT EXISTS(SELECT FROM beam_journal_receipts WHERE poolid=@Id AND receipt=@receipt AND outcomepending AND accepted IS NULL)",
+                new {poolConfig.Id,receipt},t,cancellationToken:ct)))
+                throw new InvalidDataException("Beam reservation probe did not create an outcome-pending receipt");
+            await c.ExecuteAsync(new CommandDefinition(@"
+              UPDATE beam_journal_receipts SET accepted=false WHERE poolid=@Id AND receipt=@receipt;
+              DELETE FROM beam_journal_receipts WHERE poolid=@Id AND receipt=@receipt;
               INSERT INTO beam_proof_claims(poolid,proofkey,claimkey) VALUES(@Id,'probe','probe');
               UPDATE beam_proof_claims SET outcomes=1 WHERE poolid=@Id AND proofkey='probe' AND claimkey='probe';
               INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,ipaddress,created,beamproof)
                 VALUES(@Id,0,'intake-probe',1,1,'',now(),NULL);
               ROLLBACK TO SAVEPOINT beam_probe; RELEASE SAVEPOINT beam_probe",
-            new {poolConfig.Id},t,commandTimeout:5,cancellationToken:ct));
+            new {poolConfig.Id,receipt},t,commandTimeout:5,cancellationToken:ct));
+            return current;
         },ct:ct);
+        ShareRecorder.RequireBeamIntakeOrigin(Interlocked.CompareExchange(ref approvedIntakeOrigin,origin,null),origin);
     }
 
     internal async Task CheckStartupIntakeAsync(CancellationToken ct)
@@ -425,7 +436,8 @@ public class BeamPool : PoolBase
                 return;
             }
 
-            var (share, code, rejection) = await manager.SubmitShareAsync(connection, request.Id, request.Nonce, request.Output, ct);
+            var (share, code, rejection) = await manager.SubmitShareAsync(connection, request.Id, request.Nonce, request.Output, ct,
+                ApprovedIntakeOrigin);
             if(code == BeamProofHistory.CandidateCapacityRejected)
             {
                 await connection.RespondNativeAsync(new BeamSubmitResponse { Id = request.Id, Code = BeamConstants.BeamRpcCapacityRejected,
@@ -493,13 +505,13 @@ public class BeamPool : PoolBase
             context.Stats.ValidShares++;
             await UpdateVarDiffAsync(connection, false, ct);
         }
-        catch(BeamAdmissionRefusedException) when(connection.ResponseSequence == responseSequence)
+        catch(BeamAdmissionRefusedException ex) when(connection.ResponseSequence == responseSequence)
         {
-            if(ObserveIntake(false))
+            if(ObserveIntake(false,ex.LedgerChanged))
             {
                 logger.Warn("Beam durable intake paused; disconnecting miners for failover");
                 try { messageBus.SendMessage(new AdminNotification("Beam intake paused",
-                    "Durable share admission has failed for at least 30 seconds. Check database connectivity and capacity; miners may fail over.",
+                    "Durable share admission failed. Check the original database identity, connectivity and capacity; miners may fail over.",
                     AdminNotificationImportance.FinancialOrSecurity,poolConfig.Id)); }
                 catch(Exception) { logger.Warn("Beam intake pause notification unavailable"); }
                 foreach(var miner in connections.Values) Disconnect(miner);

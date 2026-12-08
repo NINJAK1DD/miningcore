@@ -60,6 +60,23 @@ public partial class WalletPayoutControlIntegrationTests
         await Assert.ThrowsAsync<LedgerVerificationException>(()=>lease.TryAcquireAsync(default));
         Assert.True(await db.Admin.ExecuteScalarAsync<bool>("SELECT owner_id IS NULL FROM payout_manager_ownership"));
         await db.Admin.ExecuteAsync("DROP TABLE balances; DROP TABLE balance_leaf; ALTER TABLE regular_balances RENAME TO balances");
+        await db.Admin.ExecuteAsync("CREATE TABLE obsolete_share_child () INHERITS (shares)");
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>lease.TryAcquireAsync(default));
+        await db.Admin.ExecuteAsync("DROP TABLE obsolete_share_child");
+        var plain=new PgConnectionFactory(db.ConnectionString);
+        await db.Admin.ExecuteAsync($"REVOKE UPDATE ON share_recovery_imports FROM {db.AppRole}");
+        using(var con=await plain.OpenConnectionAsync())
+        {
+            var repo=new ShareRepository(AutoMapperFactory.CreateMapper());
+            Assert.False(await repo.HasRecoveryImportSchemaAsync(con,default));
+            await db.Admin.ExecuteAsync($"GRANT UPDATE(created) ON share_recovery_imports TO {db.AppRole}");
+            Assert.True(await repo.HasRecoveryImportSchemaAsync(con,default));
+        }
+        await db.Admin.ExecuteAsync($"GRANT UPDATE ON share_recovery_imports TO {db.AppRole}");
+        await db.Admin.ExecuteAsync($"REVOKE UPDATE ON beam_journal_receipts FROM {db.AppRole}; GRANT UPDATE(accepted,observed) ON beam_journal_receipts TO {db.AppRole}");
+        await Miningcore.Tests.Blockchain.Beam.BeamLoginReadinessTests.CheckMissingPendingPrivilegeAsync(plain,
+            ()=>db.Admin.ExecuteAsync($"GRANT UPDATE(outcomepending) ON beam_journal_receipts TO {db.AppRole}"));
+        await db.Admin.ExecuteAsync($"GRANT UPDATE ON beam_journal_receipts TO {db.AppRole}");
         await db.Admin.ExecuteAsync("ALTER TABLE share_recovery_imports RENAME TO missing_manifest");
         Assert.Contains("share_recovery_imports",(await Assert.ThrowsAsync<InvalidDataException>(()=>lease.TryAcquireAsync(default))).Message);
         Assert.True(await db.Admin.ExecuteScalarAsync<bool>("SELECT owner_id IS NULL FROM payout_manager_ownership"));
@@ -647,6 +664,11 @@ public partial class WalletPayoutControlIntegrationTests
             new {role=db.AppRole,kind}), 10);
 
         // Pause inside the aggregate's statement snapshot, not before the HTTP request.
+        Assert.Empty((await dashboard.PagePoolPaymentsV2Async(poolId,int.MaxValue,100)).Result);
+        foreach(var call in new Func<Task>[] {
+            ()=>dashboard.PagePoolPaymentsV2Async(poolId,0,101), ()=>dashboard.PageMinerPaymentsAsync(poolId,"alice",0,101),
+            ()=>dashboard.PageMinerEarningsByDayV2Async(poolId,"alice",-1,100), ()=>dashboard.PageMinerBalanceChangesV2Async(poolId,"alice",0,101)})
+            Assert.Equal(400,(await Assert.ThrowsAsync<Miningcore.Api.ApiException>(call)).ResponseStatusCode);
         Assert.Equal(0u,(await dashboard.PagePoolPaymentsV2Async(poolId,0)).PageCount);
         Assert.Empty((await dashboard.PageMinerEarningsByDayV2Async(poolId,"alice",0)).Result);
         // The separate payment transaction commits before the dashboard can read on.

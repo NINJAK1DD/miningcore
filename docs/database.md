@@ -720,6 +720,11 @@ import role**, verify that it has `SELECT`, `INSERT` and at least column-level `
 on the original schema's `share_recovery_imports` table. The usual table owner already qualifies.
 The importer does not update the timestamp; PostgreSQL requires an update privilege for the
 row lock. Do not grant table-wide update/delete or change wallet-operator privileges for this.
+The manifest must be a plain table with no inheritance parents or children. On a
+declaratively partitioned `shares` ledger, the offline importer also takes a recursive
+`SHARE UPDATE EXCLUSIVE` lock on `shares` through archive and marker retirement. Use an
+authorized offline import role that can take this lock on the partition tree; do not broaden
+miner-facing or wallet-operator permissions. Complete recovery before partition maintenance.
 
 The direct-SOLO migration is required before running a canonical Bitcoin `SOLO` pool under
 `v0.3.0`, where `soloCoinbasePayout` defaults to `true`. An operator retaining the older custodial

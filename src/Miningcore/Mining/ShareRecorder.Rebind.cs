@@ -60,7 +60,7 @@ public partial class ShareRecorder
             if(!matching)
             {
                 if(marker.RequireManifest || marker.Phase!=ShareRecoveryImportState.ImportPhase.Pending ||
-                    await con.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM share_recovery_imports WHERE filehash=@FileHash)",marker,tx))
+                    await con.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM ONLY share_recovery_imports WHERE filehash=@FileHash)",marker,tx))
                     throw new InvalidDataException("Recovery manifest missing or contradictory; refusing rebind");
                 stream.Position=0;
                 if(beamPools.Count!=0)

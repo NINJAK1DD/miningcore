@@ -4,7 +4,10 @@ using System.Buffers.Binary;
 namespace Miningcore.Blockchain.Beam;
 
 internal sealed class RetiredBeamPuzzleException() : Exception("Beam upstream repeated retired credited work") { }
-internal sealed class BeamAdmissionRefusedException() : InvalidOperationException("Beam durable intake unavailable; no work admitted") { }
+internal sealed class BeamAdmissionRefusedException(bool ledgerChanged=false) : InvalidOperationException("Beam durable intake unavailable; no work admitted")
+{
+    internal bool LedgerChanged { get; }=ledgerChanged;
+}
 internal sealed class BeamArchiveFullException(bool firstRefusal) : Exception("Beam replay archive capacity reached")
 {
     internal bool FirstRefusal { get; } = firstRefusal;

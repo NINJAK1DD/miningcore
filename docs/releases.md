@@ -7,14 +7,24 @@ A TCP proxy with a Unix-socket backend cannot identify the server for recovery.
 Connect directly to PostgreSQL's Unix socket or configure a TCP backend for
 the proxy. A payout owner refuses to start without a verifiable ledger. A Beam miner-facing node
 keeps work paused until its recovery identity and durable reservation path can be verified.
+A running Beam pool will not accept ordinary shares or reserve candidates on a different
+ledger from the one that passed readiness. After a database restart or planned failover,
+verify the mining and payout processes reach the same reconciled database before restarting the pool.
 For Unix sockets, the resolved physical directory (not just its alias) must fit the socket path limit.
 
 Before changing the `shares` partition layout, stop all recorders and payout owners sharing the
 database and reconcile outstanding journals on the original layout. Restart against the new layout
-after maintenance. Other financial tables must not be partitioned or have inheritance children.
+after maintenance. Use a plain `shares` table or the documented declarative LIST layout.
+Inheritance-based partitions, including legacy trigger-based pg_partman layouts and
+TimescaleDB hypertables with inheritance children, are refused at payout-owner startup.
+Other financial tables must not be partitioned or have inheritance children.
+For grant-only offline import (`-rs`), verify `SELECT`, `INSERT` and `UPDATE(created)`
+on the plain `share_recovery_imports` manifest before an incident. See the
+[recovery role and partition requirements](database.md).
 
 The paginated financial API now rounds `pageCount` up for a partial last page. Negative page
-numbers and nonpositive page sizes return HTTP 400; remove any client workaround for a missing final page.
+numbers and page sizes outside 1–100 return HTTP 400 on payment, balance-change and daily
+earnings routes (both API versions). Remove any client workaround for a missing final page.
 
 Beam now advertises the node's login-specific nonce prefix as part of each
 worker's nonce range. It sends a candidate's full verified nonce and solution
