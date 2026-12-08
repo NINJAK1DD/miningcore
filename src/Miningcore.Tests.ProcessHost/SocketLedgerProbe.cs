@@ -41,10 +41,12 @@ internal static class SocketLedgerProbe
         using var a=await db.OpenConnectionAsync();
         using var b=await second.OpenConnectionAsync();
         var row=await a.QuerySingleAsync<(string Record,string Json)>("SELECT record,to_jsonb(r)::text FROM beam_journal_receipts r WHERE poolid=@Id",new {pool.Id});
+        // The simulated copy must contain a valid reservation, including its parent gate.
+        await b.ExecuteAsync("INSERT INTO beam_receipt_gate(poolid) VALUES (@Id)",new {pool.Id});
         await b.ExecuteAsync("INSERT INTO beam_journal_receipts SELECT (jsonb_populate_record(NULL::beam_journal_receipts,@Json::jsonb)).*",new {row.Json});
         var note=Newtonsoft.Json.JsonConvert.DeserializeObject<Miningcore.Blockchain.Share>(row.Record);
         note.BeamJournalOutcome=true;
-        var bytes=Newtonsoft.Json.JsonConvert.SerializeObject(note);
+        var bytes=Newtonsoft.Json.JsonConvert.SerializeObject(note)+"\n";
         await File.WriteAllTextAsync(path,bytes);
         using var redirected=Recorder(second);
         try { await redirected.RecoverSharesAsync(path); return 1; }
