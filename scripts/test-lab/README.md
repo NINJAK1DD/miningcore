@@ -443,6 +443,16 @@ shares/second, recorder queue depth and p95 time to durable acknowledgement, fir
 without a payout scan and then during one. Compare a mixed BTC/LTC/DOGE run
 separately from Beam: its proof reservations have a different write cost. A
 passing correctness suite is not a throughput or production-soak result.
+For Beam, populate a disposable ledger to a representative number of historical allocated
+windows and confirmed blocks, then repeat with a settlement backlog. Record the row counts,
+the conflict query's `EXPLAIN (ANALYZE, BUFFERS)` plan and actual rows visited, and p95
+end-to-end batch admission latency during a payout scan. Measure without a real wallet send;
+an empty fixture does not establish a production latency bound.
+To collect a synthetic reference point, set `MININGCORE_TEST_BEAM_ADMISSION_REPORT` to an
+absolute, unused output filename and run `NonOwnerRuntime_PreflightAdmissionMetadataAndApiContract`
+under the documented PostgreSQL fixture. It records actual query plans and the p95 of 40
+warmed admissions for 25,000 allocated heights, first with no backlog, then with 5,000
+pending blocks. It completes each test batch without invoking a wallet.
 
 ### Pearl precommitted PPS relay regression
 

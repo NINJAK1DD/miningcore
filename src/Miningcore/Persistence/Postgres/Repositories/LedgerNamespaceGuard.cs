@@ -13,6 +13,7 @@ internal static class LedgerNamespaceGuard
     private sealed record Witness(string Version,long TransactionId)
     {
         internal string ShareRoutes { get; set; }
+        internal Dictionary<string,string> LeafRelations { get; } = new(StringComparer.Ordinal);
     }
     private static readonly ConditionalWeakTable<IDbTransaction,Witness> witnesses = new();
     internal const string VersionSql = "n.oid::text||':'||n.xmin::text";
@@ -34,12 +35,25 @@ internal static class LedgerNamespaceGuard
     internal static void Forget(IDbTransaction tx) => witnesses.Remove(tx);
     internal static void RememberShareRoutes(IDbTransaction tx,string routes) => witnesses.GetValue(tx,
         _=>throw new LedgerVerificationException("Missing payout transaction witness")).ShareRoutes=routes;
+    internal static void RememberLeafRelations(IDbTransaction tx,string[] names,string[] ids)
+    {
+        var bound=witnesses.GetValue(tx,_=>throw new LedgerVerificationException("Missing payout transaction witness")).LeafRelations;
+        for(var i=0;i<names.Length;i++)
+            if(!ids[i].Contains('@'))
+            {
+                if(bound.TryGetValue(names[i],out var prior) && prior!=ids[i]) throw new LedgerNamespaceChangedException();
+                bound[names[i]]=ids[i];
+            }
+    }
 
     internal static async Task VerifyAsync(IDbConnection con, IDbTransaction tx, CancellationToken ct)
     {
         if(witnesses.TryGetValue(tx,out var witness) && !await con.ExecuteScalarAsync<bool>(new CommandDefinition(
             "SELECT EXISTS(SELECT FROM pg_catalog.pg_namespace n WHERE n.oid=split_part(@version,':',1)::oid AND "+
-            VersionSql+"=@version)",new {version=witness.Version},tx,cancellationToken:ct)))
+            VersionSql+@"=@version) AND NOT EXISTS(SELECT FROM unnest(@names::text[],@ids::oid[]) AS leaf(name,id)
+                WHERE pg_catalog.to_regclass(leaf.name)::oid IS DISTINCT FROM leaf.id OR EXISTS(
+                    SELECT FROM pg_catalog.pg_inherits WHERE inhparent=leaf.id))",
+            new {version=witness.Version,names=witness.LeafRelations.Keys.ToArray(),ids=witness.LeafRelations.Values.ToArray()},tx,cancellationToken:ct)))
             throw new LedgerNamespaceChangedException();
         if(witness?.ShareRoutes is {} expected && !await con.ExecuteScalarAsync<bool>(new CommandDefinition(
             "SELECT "+WalletLedger.RouteVersion+"=@expected",new {expected},tx,cancellationToken:ct)))

@@ -61,6 +61,19 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 // share one transaction. Never hold an intake lock across a wallet RPC.
                 var bindWallet=batch.CheckBeamOutcomes || batch.CheckWalletTables;
                 using var tx = bindWallet ? connection.BeginTransaction(IsolationLevel.ReadCommitted) : null;
+                if(batch.CheckBeamOutcomes && cf is PgConnectionFactory beamFactory)
+                {
+                    // Pin the original lease's entire conflict-query route, before examining
+                    // any rows. PinAsync validates the caller's path before narrowing it.
+                    try { await beamFactory.PinWalletLedgerAsync(connection,tx,ct,WalletLedger.Scope.BeamWallet); }
+                    catch(LedgerVerificationException)
+                    {
+                        tx.Rollback();
+                        CompleteFinancialOperation();
+                        logger.Warn("Beam wallet batch not admitted: settlement tables differ from the original payout ledger");
+                        return false;
+                    }
+                }
                 if(batch.CheckBeamOutcomes && (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
                     "SELECT pg_try_advisory_xact_lock_shared(@ns,hashtext(@PoolId))",new { ns=BlockRepository.BeamWalletFence,batch.PoolId },tx,cancellationToken:ct)) ||
                     await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.BeamConflictSql+
@@ -72,7 +85,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                     logger.Warn("Beam wallet batch not admitted: a Beam outcome conflict is being recorded or requires reconciliation");
                     return false;
                 }
-                if(bindWallet && cf is PgConnectionFactory pg)
+                if(bindWallet && !batch.CheckBeamOutcomes && cf is PgConnectionFactory pg)
                     await pg.PinWalletLedgerAsync(connection,tx,ct,batch.WalletScope);
                 ct.ThrowIfCancellationRequested();
                 admissionSent = true;

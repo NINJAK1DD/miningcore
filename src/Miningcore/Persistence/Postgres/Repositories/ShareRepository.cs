@@ -469,6 +469,7 @@ public class ShareRepository : IShareRepository
             JOIN pg_index index_record
               ON index_record.indexrelid = constraint_record.conindid
             WHERE relation.oid = to_regclass('share_recovery_imports')
+              AND pg_catalog.has_any_column_privilege(relation.oid,'UPDATE')
               AND relation.relkind IN ('r', 'p')
               AND constraint_record.contype = 'p'
               AND NOT constraint_record.condeferrable
@@ -592,6 +593,15 @@ public class ShareRepository : IShareRepository
             filename,
             recordCount,
         }, tx, cancellationToken: ct)) > 0;
+    }
+
+    public async Task LockRecoveryManifestAsync(IDbConnection con, IDbTransaction tx, string fileHash, string filename, int recordCount)
+    {
+        ArgumentNullException.ThrowIfNull(tx);
+        if(!await con.ExecuteScalarAsync<bool>(@"SELECT EXISTS(SELECT FROM share_recovery_imports
+            WHERE filehash=@fileHash AND filename=@filename AND recordcount=@recordCount FOR SHARE)",
+            new {fileHash,filename,recordCount},tx))
+            throw new InvalidDataException("PostgreSQL cannot prove the committed recovery import; preserve the source and marker");
     }
 
     public async Task<bool> HasMatchingRecoveryImportAsync(IDbConnection con,

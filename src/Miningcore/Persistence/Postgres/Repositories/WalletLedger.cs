@@ -4,17 +4,18 @@ using Dapper;
 namespace Miningcore.Persistence.Postgres.Repositories;
 
 // Bound at ownership acquisition, not inferred from whatever a later wallet
-// connection happens to resolve. All six physical relations must be visible
-// in the ownership namespace. Missing tables never authorize a wallet send.
+// connection happens to resolve. Accounting tables belong to the ownership
+// namespace; the protected Beam control tables are explicitly schema-qualified.
 internal static class WalletLedger
 {
-    internal enum Scope { Wallet, Intake, AccountedIntake, Reward, Pps, Pearl, Retention }
+    internal enum Scope { Wallet, Intake, AccountedIntake, Reward, Pps, Pearl, Retention, BeamWallet }
     internal sealed record Snapshot(string Wallet, string Intake, string AccountedIntake, string Reward, string Pps, string Pearl, string Retention)
     {
         internal string JournalOrigin { get; init; }
+        internal string BeamWalletId { get; init; }
         internal string For(Scope scope) => scope switch
         {
-            Scope.Wallet => Wallet, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
+            Scope.Wallet => Wallet, Scope.BeamWallet => BeamWalletId, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
             Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl, Scope.Retention => Retention,
             _ => throw new ArgumentOutOfRangeException(nameof(scope))
         };
@@ -24,6 +25,8 @@ internal static class WalletLedger
     private static readonly string[] Reward = [.. Common, "blocks", "shares"];
     private static readonly string[] Intake = ["payout_manager_ownership", "blocks", "shares"];
     private static readonly string[] BeamReservation = [.. Intake, "beam_proof_claims", "beam_journal_receipts", "beam_receipt_gate", "beam_receipt_windows"];
+    private static readonly string[] BeamWallet = [.. Common, .. BeamReservation.Skip(1),
+        "miningcore_beam_control.ledgers","miningcore_beam_control.decisions","miningcore_beam_control.holds"];
     // A replay of an identified non-PPS envelope checks the receipt and credit evidence.
     private static readonly string[] AccountedIntake = [.. Intake, "share_accounting_groups", "pps_share_credits"];
     private static readonly string[] Pps = [.. Reward, "share_accounting_groups", "pps_credit_remainders", "pps_share_credits", "pps_arithmetic_transitions"];
@@ -31,7 +34,7 @@ internal static class WalletLedger
     private static readonly string[] Retention = ["payout_manager_ownership", "shares", "balance_changes", "pps_share_credits", "share_accounting_groups", "share_accounting_prune_state"];
     private static string[] Names(Scope scope) => scope switch
     {
-        Scope.Wallet => Common, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
+        Scope.Wallet => Common, Scope.BeamWallet => BeamWallet, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
         Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl, Scope.Retention => Retention,
         _ => throw new ArgumentOutOfRangeException(nameof(scope))
     };
@@ -45,13 +48,18 @@ internal static class WalletLedger
         FROM tree JOIN pg_catalog.pg_class c ON c.oid=tree.child)";
     private const string RelationId = @"c.oid::text || CASE WHEN c.relkind='p' AND c.oid=pg_catalog.to_regclass('shares')
         THEN '@'||"+RouteVersion+" ELSE '' END";
+    // The shares appendix is the only supported partitioned financial layout.
+    // A regular inheritance parent can also route reads into unbound children.
+    private const string SupportedLayout = @"((c.relkind='p' AND c.oid=pg_catalog.to_regclass('shares')) OR
+        (c.relkind='r' AND NOT EXISTS(SELECT FROM pg_catalog.pg_inherits i WHERE i.inhparent=c.oid)))";
+    private const string Control = " IN ('miningcore_beam_control.ledgers','miningcore_beam_control.decisions','miningcore_beam_control.holds')";
     private const string Relations = @" FROM pg_catalog.pg_class o
         JOIN pg_catalog.pg_namespace n ON n.oid=o.relnamespace
         CROSS JOIN LATERAL (SELECT string_agg("+RelationId+@", '/' ORDER BY names.pos) AS ids
           FROM pg_catalog.unnest(@names::text[])
             WITH ORDINALITY AS names(name,pos)
           JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(names.name)
-          WHERE c.relnamespace=n.oid AND c.relkind IN ('r','p') AND NOT pg_catalog.row_security_active(c.oid)
+          WHERE (names.name"+Control+@" OR (c.relnamespace=n.oid AND NOT pg_catalog.row_security_active(c.oid))) AND "+SupportedLayout+@"
           HAVING count(*)=pg_catalog.cardinality(@names::text[])) ids
         WHERE o.oid=pg_catalog.to_regclass('payout_manager_ownership')";
     private static Task<string> CaptureAsync(IDbConnection con,IDbTransaction tx,string[] names,CancellationToken ct) =>
@@ -80,18 +88,24 @@ internal static class WalletLedger
     {
         // All scopes must derive from the same statement snapshot. An optional
         // scheme's missing migration must not stop unrelated coin families.
-        var names=Pps.Concat(Pearl).Concat(Retention).Distinct().ToArray();
-        var relations=(await con.QueryAsync<(string Name,string Id)>(new CommandDefinition(@"
-            SELECT s.name,"+RelationId+@" FROM pg_catalog.unnest(@names::text[]) s(name)
-            JOIN pg_catalog.pg_class c ON c.oid=pg_catalog.to_regclass(s.name)
+        var names=Pps.Concat(Pearl).Concat(Retention).Concat(BeamWallet).Distinct().ToArray();
+        var rows=await con.QueryAsync<(string Name,string Id,bool Supported)>(new CommandDefinition(@"
+            SELECT s.name,"+RelationId+","+SupportedLayout+@" FROM pg_catalog.unnest(@names::text[]) s(name)
+            JOIN pg_catalog.pg_class c ON c.oid=CASE WHEN s.name"+Control+@" THEN
+                (SELECT t.oid FROM pg_catalog.pg_class t JOIN pg_catalog.pg_namespace ns ON ns.oid=t.relnamespace
+                 WHERE ns.nspname='miningcore_beam_control' AND t.relname=split_part(s.name,'.',2))
+                ELSE pg_catalog.to_regclass(s.name)::oid END
             JOIN pg_catalog.pg_class owner_table ON owner_table.oid=pg_catalog.to_regclass('payout_manager_ownership')
-                AND owner_table.relnamespace=c.relnamespace
-            WHERE c.relkind IN ('r','p') AND NOT pg_catalog.row_security_active(c.oid)",
-            new {names},tx,cancellationToken:ct))).ToDictionary(x=>x.Name,x=>x.Id,StringComparer.Ordinal);
+            WHERE (s.name"+Control+@" OR (owner_table.relnamespace=c.relnamespace AND NOT pg_catalog.row_security_active(c.oid)))
+                AND c.relkind IN ('r','p')",
+            new {names},tx,cancellationToken:ct));
+        if(rows.Any(row=>!row.Supported))
+            throw new LedgerVerificationException("Unsupported financial table layout; only shares may have declarative partitions, and inheritance parents are not supported");
+        var relations=rows.ToDictionary(x=>x.Name,x=>x.Id,StringComparer.Ordinal);
         string Id(string[] required) => required.All(relations.ContainsKey)
             ? string.Join("/",required.Select(name=>relations[name])) : null;
         return new Snapshot(Id(Common),Id(Intake),Id(AccountedIntake),Id(Reward),Id(Pps),Id(Pearl),Id(Retention))
-            { JournalOrigin = await ShareRepository.CaptureJournalOriginAsync(con,tx,ct) };
+            { BeamWalletId=Id(BeamWallet), JournalOrigin = await ShareRepository.CaptureJournalOriginAsync(con,tx,ct) };
     }
 
     internal static async Task PinAsync(IDbConnection con,IDbTransaction tx,Snapshot snapshot,Scope scope,CancellationToken ct)
@@ -109,7 +123,9 @@ internal static class WalletLedger
             transaction:tx,cancellationToken:ct));
         if(await CaptureAsync(con,tx,names,ct)!=expected)
             throw new LedgerVerificationException("Wallet accounting tables changed while binding the payout ledger");
-        var route=expected.Split('/').FirstOrDefault(id=>id.Contains('@'));
+        var physical=expected.Split('/');
+        LedgerNamespaceGuard.RememberLeafRelations(tx,names,physical);
+        var route=physical.FirstOrDefault(id=>id.Contains('@'));
         if(route!=null) LedgerNamespaceGuard.RememberShareRoutes(tx,route.Split('@')[1]);
     }
 }

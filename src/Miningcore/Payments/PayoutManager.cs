@@ -566,7 +566,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     await BlockRepository.CheckVisibleBeamStorageAsync(con,tx,block.Status==BlockStatus.Confirmed);
                 await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None,
                     block.Status == BlockStatus.Confirmed &&
-                    !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block) ? WalletLedger.Scope.Reward : WalletLedger.Scope.Intake);
+                    !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block) ?
+                        (poolConfig.Template is BeamCoinTemplate ? WalletLedger.Scope.BeamWallet : WalletLedger.Scope.Reward) : WalletLedger.Scope.Intake);
             }
             // Serialize classification and crediting on the persisted block row. A second
             // process that classified the same pending block must wait, then observes the
@@ -1010,7 +1011,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
              (handler is PayoutHandlerBase real && !ReferenceEquals(real.FinancialFactory,cf))))
             throw new InvalidDataException("Wallet selection, admission and debit must use the same payout owner");
         var bindWallet=financial?.RequiresWalletBinding==true;
-        var scope=handler is Miningcore.Blockchain.Pearl.PearlPayoutHandler ? WalletLedger.Scope.Pearl : WalletLedger.Scope.Wallet;
+        var scope=beam ? WalletLedger.Scope.BeamWallet :
+            handler is Miningcore.Blockchain.Pearl.PearlPayoutHandler ? WalletLedger.Scope.Pearl : WalletLedger.Scope.Wallet;
         var (balanceLedger,poolBalancesOverMinimum)=beam
             ? (bindWallet ? await cf.RunTx(async (con,tx) =>
                 {

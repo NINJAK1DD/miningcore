@@ -49,6 +49,17 @@ public partial class WalletPayoutControlIntegrationTests
         await Assert.ThrowsAsync<InvalidDataException>(()=>lease.TryAcquireAsync(default));
         Assert.True(await db.Admin.ExecuteScalarAsync<bool>("SELECT owner_id IS NULL FROM payout_manager_ownership"));
         await db.Admin.ExecuteAsync("ALTER TABLE public.balances DISABLE ROW LEVEL SECURITY");
+        await db.Admin.ExecuteAsync($@"ALTER TABLE balances RENAME TO regular_balances;
+            CREATE TABLE balances (LIKE regular_balances) PARTITION BY LIST(poolid);
+            CREATE TABLE balance_leaf PARTITION OF balances FOR VALUES IN ('solo');
+            GRANT SELECT ON balances TO {db.AppRole}");
+        var parent=await db.Admin.ExecuteScalarAsync<long>("SELECT 'balances'::regclass::oid::bigint");
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>lease.TryAcquireAsync(default));
+        await db.Admin.ExecuteAsync("ALTER TABLE balances DETACH PARTITION balance_leaf; CREATE TABLE other_balance_leaf PARTITION OF balances FOR VALUES IN ('solo')");
+        Assert.Equal(parent,await db.Admin.ExecuteScalarAsync<long>("SELECT 'balances'::regclass::oid::bigint"));
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>lease.TryAcquireAsync(default));
+        Assert.True(await db.Admin.ExecuteScalarAsync<bool>("SELECT owner_id IS NULL FROM payout_manager_ownership"));
+        await db.Admin.ExecuteAsync("DROP TABLE balances; DROP TABLE balance_leaf; ALTER TABLE regular_balances RENAME TO balances");
         await db.Admin.ExecuteAsync("ALTER TABLE share_recovery_imports RENAME TO missing_manifest");
         Assert.Contains("share_recovery_imports",(await Assert.ThrowsAsync<InvalidDataException>(()=>lease.TryAcquireAsync(default))).Message);
         Assert.True(await db.Admin.ExecuteScalarAsync<bool>("SELECT owner_id IS NULL FROM payout_manager_ownership"));
@@ -378,7 +389,17 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(new[]{line},await File.ReadAllLinesAsync(file));
         Assert.False(File.Exists(pending.ArchiveFilename));
         await db.Admin.ExecuteAsync(restore);
+        var checkedLock=false;
+        lab.Recorder.RecoveryArchiveMoveCheckpoint=()=>{
+            using var other=db.Admin.BeginTransaction();
+            db.Admin.Execute("SET LOCAL lock_timeout='150ms'",transaction:other);
+            Assert.Equal("55P03",Assert.Throws<PostgresException>(()=>db.Admin.Execute(
+                "DELETE FROM share_recovery_imports WHERE filehash=@FileHash",new {pending.FileHash},other)).SqlState);
+            other.Rollback();
+            checkedLock=true;
+        };
         Assert.True(File.Exists(await lab.Recorder.RecoverSharesAsync(file)));
+        Assert.True(checkedLock);
         Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM pps_share_credits WHERE accountingid=@id",new{id=Guid.Parse(s.AccountingId)}));
     }
 
@@ -391,7 +412,20 @@ public partial class WalletPayoutControlIntegrationTests
             records.Insert(gap+1,records[0]);
             var file=Path.Combine(Path.GetDirectoryName(config.ShareRecoveryFile)!,"duplicates.txt");
             await File.WriteAllLinesAsync(file,records.Select(x=>Newtonsoft.Json.JsonConvert.SerializeObject(x)));
+            var retirementObserved=false;
+            lab.Recorder.RecoveryArchiveMoveCheckpoint=()=>{
+                var marker=new ShareRecoveryImportState(file,config.ShareRecoveryStateDirectory).TryRead();
+                Assert.Null(marker.Origins); // Legacy unstamped journal takes the same row lock.
+                using var other=db.Admin.BeginTransaction();
+                db.Admin.Execute("SET LOCAL lock_timeout='150ms'",transaction:other);
+                Assert.Equal("55P03",Assert.Throws<PostgresException>(()=>db.Admin.Execute(
+                    "UPDATE share_recovery_imports SET recordcount=recordcount+1 WHERE filehash=@FileHash",
+                    new {marker.FileHash},other)).SqlState);
+                other.Rollback();
+                retirementObserved=true;
+            };
             await lab.Recorder.RecoverSharesAsync(file);
+            Assert.True(retirementObserved);
             var ids=records.Select(x=>Guid.Parse(x.AccountingId)).Distinct().ToArray();
             Assert.Equal(ids.Length,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM pps_share_credits WHERE accountingid=ANY(@ids)",new{ids}));
             var conflict=records[0].SnapshotForBeamReceipt();
@@ -641,6 +675,18 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(0m,after.PendingBalance);
         Assert.Equal(4m,after.TotalPaid);
         Assert.NotNull(after.LastPayment);
+        var candidate=await db.Admin.ExecuteScalarAsync<long>(@"INSERT INTO blocks
+            (poolid,blockheight,networkdifficulty,status,type,miner,transactionconfirmationdata,created)
+            VALUES(@poolId,456,1,'pending','beam-submission-uncertain','alice','456',now()) RETURNING id",new {poolId});
+        foreach(var visible in new[]{false,true})
+        {
+            if(visible) await db.Admin.ExecuteAsync("UPDATE blocks SET type=NULL WHERE id=@candidate",new {candidate});
+            var info=await dashboard.GetMinerInfoAsync(poolId,"alice");
+            var page=await dashboard.PageMinerBlocksAsync(poolId,"alice",0,state:[BlockStatus.Pending]);
+            Assert.Equal(visible ? 1u : 0u,info.TotalPendingBlocks);
+            Assert.Equal((int)info.TotalPendingBlocks,page.Length);
+        }
+        await db.Admin.ExecuteAsync("DELETE FROM blocks WHERE id=@candidate",new {candidate});
 
         for(var count=1;count<=16;count++)
         {

@@ -714,6 +714,13 @@ requires manual review. Recovery mode validates the `share_recovery_imports` tab
 immediate `filehash` primary key before scanning the journal, so a missing or stale migration fails
 early with an actionable message.
 
+During offline import (`-rs`), retirement holds a PostgreSQL `FOR SHARE` lock on the matching
+manifest row until the final filesystem marker is removed. If you use a grant-only **offline
+import role**, verify that it has `SELECT`, `INSERT` and at least column-level `UPDATE(created)`
+on the original schema's `share_recovery_imports` table. The usual table owner already qualifies.
+The importer does not update the timestamp; PostgreSQL requires an update privilege for the
+row lock. Do not grant table-wide update/delete or change wallet-operator privileges for this.
+
 The direct-SOLO migration is required before running a canonical Bitcoin `SOLO` pool under
 `v0.3.0`, where `soloCoinbasePayout` defaults to `true`. An operator retaining the older custodial
 flow may instead set `soloCoinbasePayout: false` before upgrading. The migration adds immutable
@@ -2242,8 +2249,11 @@ FOR VALUES IN ('doge1-solo');
 RESET ROLE;
 ```
 
-Use your actual enabled pool IDs, not the examples. Create a partition before enabling any new
-pool later. Merged mining now creates one ordinary auxiliary projection for every attributed proof,
+Use your actual enabled pool IDs, not the examples. Before enabling a new pool, stop every recorder
+and payout owner using this database and reconcile outstanding recovery journals on the original
+partition layout. Create the partition while those writers remain stopped, then restart them so
+they bind the new layout. Only `shares` supports declarative partitioning; do not partition
+other financial tables or use inheritance children for them. Merged mining creates one ordinary auxiliary projection for every attributed proof,
 so the auxiliary pool always needs a partition even when its direct Stratum listener is disabled.
 
 Miningcore now checks this during startup on direct recorder nodes, share-relay receivers and

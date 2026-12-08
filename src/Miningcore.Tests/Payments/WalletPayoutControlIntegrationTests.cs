@@ -230,6 +230,8 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         var ledger=await remote.ExecuteScalarAsync<string>("SELECT "+BalanceRepository.BeamBalanceLedger);
         await using var lease=new PostgresPayoutManagerLease(db.Factory);
         Assert.True(await lease.TryAcquireAsync(default));
+        if(Environment.GetEnvironmentVariable("MININGCORE_TEST_BEAM_ADMISSION_REPORT") is {Length:>0} reportPath)
+            await MeasureBeamAdmissionAsync(db,remote,lease,ledger,reportPath);
         foreach(var released in new[]{false,true})
         {
             var pool=released ? "duplicate-released":"different-ordinary";
@@ -246,6 +248,40 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             Assert.Contains(pool,await remote.QueryAsync<string>(report));
             Assert.False(await lease.TryBeginWalletPayoutAsync(default,batch with {Digest=new string('e',64)}));
             Assert.Equal(1,await remote.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@pool",new {pool}));
+        }
+    }
+
+    // Opt-in qualification against the disposable wallet-control fixture. Never contact a wallet.
+    private static async Task MeasureBeamAdmissionAsync(Database db,IDbConnection app,PostgresPayoutManagerLease lease,
+        string ledger,string reportPath)
+    {
+        const string poolId="beam-admission-measurement";
+        const int windows=25000;
+        var batch=new WalletPayoutBatch(poolId,new string('d',64)){CheckBeamOutcomes=true,BeamBalanceLedger=ledger};
+        await db.Admin.ExecuteAsync(@"INSERT INTO beam_receipt_gate(poolid) VALUES(@poolId);
+            INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,hash,transactionconfirmationdata)
+            SELECT @poolId,i,now(),'confirmed',1,md5(i::text),i::text FROM generate_series(1,@windows) i;
+            INSERT INTO beam_receipt_windows(poolid,height,revision,allocatedmarker)
+            SELECT poolid,blockheight,0,jsonb_build_array('ordinary-v1',id,lower(hash),transactionconfirmationdata)::text
+            FROM blocks WHERE poolid=@poolId; ANALYZE beam_receipt_windows; ANALYZE blocks",new {poolId,windows});
+        using var output=new StreamWriter(new FileStream(reportPath,FileMode.CreateNew,FileAccess.Write));
+        foreach(var backlog in new[]{0,5000})
+        {
+            if(backlog>0) await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,transactionconfirmationdata)
+                SELECT @poolId,@windows+i,now(),'pending',1,i::text FROM generate_series(1,@backlog) i; ANALYZE blocks",
+                new {poolId,windows,backlog});
+            var plan=await app.QueryAsync<string>("EXPLAIN (ANALYZE, BUFFERS) "+BlockRepository.BeamConflictSql,new {poolId});
+            var samples=new double[40];
+            for(var i=-1;i<samples.Length;i++)
+            {
+                var elapsed=Stopwatch.StartNew();
+                Assert.True(await lease.TryBeginWalletPayoutAsync(default,batch));
+                if(i>=0) samples[i]=elapsed.Elapsed.TotalMilliseconds;
+                await lease.CompleteWalletPayoutAsync(default);
+            }
+            Array.Sort(samples);
+            await output.WriteLineAsync(FormattableString.Invariant($"windows={windows} backlog={backlog} samples={samples.Length} p95_ms={samples[37]:F2}"));
+            foreach(var line in plan) await output.WriteLineAsync(line);
         }
     }
 
@@ -619,6 +655,18 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
 
         var boundManager=new PayoutManager(services,factory,blocks,new ShareRepository(mapper),balances,
             new ClusterConfig {PaymentProcessing=new ClusterPaymentProcessingConfig()},new MessageBus(),lease,new ProcessStatus());
+        await db.Admin.ExecuteAsync($@"INSERT INTO beam_receipt_gate(poolid) VALUES(@shared) ON CONFLICT DO NOTHING;
+            INSERT INTO beam_receipt_windows(poolid,height,revision,allocatedmarker) VALUES(@shared,777,1,'held');
+            ALTER TABLE public.beam_receipt_windows RENAME TO witnessed_windows;
+            CREATE TABLE public.beam_receipt_windows (LIKE public.witnessed_windows INCLUDING ALL);
+            GRANT ALL ON public.beam_receipt_windows TO {db.AppRole}",new {shared});
+        Assert.False(await lease.TryBeginWalletPayoutAsync(default,new WalletPayoutBatch(shared,new string('d',64)){
+            CheckBeamOutcomes=true,BeamBalanceLedger=ledger}));
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>boundManager.PayoutPoolBalancesAsync(pool,config,handler,default));
+        await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@shared",new {shared}));
+        await db.Admin.ExecuteAsync(@"DROP TABLE public.beam_receipt_windows; ALTER TABLE public.witnessed_windows RENAME TO beam_receipt_windows;
+            DELETE FROM beam_receipt_windows WHERE poolid=@shared AND height=777",new {shared});
         await db.Admin.ExecuteAsync($@"ALTER TABLE public.balances RENAME TO original_balances;
             CREATE TABLE public.balances (LIKE public.original_balances INCLUDING ALL);
             GRANT SELECT ON public.balances TO {db.AppRole};

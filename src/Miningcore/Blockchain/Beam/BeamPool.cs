@@ -87,32 +87,7 @@ public class BeamPool : PoolBase
         {
             // Exercise the runtime role, routing and insert/update paths, not just
             // an already-existing gate row. No observer can see the probe share.
-            var intake=Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf);
-            await intake.RunTx(async (c,t) =>
-            {
-                if(intake is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial)
-                {
-                    await Persistence.Postgres.Repositories.BlockRepository.CheckVisibleBeamStorageAsync(c,t);
-                    await financial.PinWalletLedgerAsync(c,t,ct,Persistence.Postgres.Repositories.WalletLedger.Scope.Intake);
-                }
-                await Persistence.Postgres.Repositories.BlockRepository.RequireBeamStorageAsync(c,t);
-                await c.ExecuteAsync(new CommandDefinition(
-                @"INSERT INTO beam_receipt_gate(poolid) VALUES(@Id) ON CONFLICT(poolid) DO NOTHING;
-                  SAVEPOINT beam_probe;
-                  UPDATE beam_receipt_gate SET revision=revision+1 WHERE poolid=@Id;
-                  INSERT INTO beam_receipt_windows(poolid,height,earliest,revision) VALUES(@Id,-1,now(),0)
-                    ON CONFLICT(poolid,height) DO UPDATE SET revision=excluded.revision;
-                  INSERT INTO beam_journal_receipts(poolid,receipt,record,height,observed)
-                    VALUES(@Id,'intake-probe','',0,now());
-                  UPDATE beam_journal_receipts SET accepted=false WHERE poolid=@Id AND receipt='intake-probe';
-                  DELETE FROM beam_journal_receipts WHERE poolid=@Id AND receipt='intake-probe';
-                  INSERT INTO beam_proof_claims(poolid,proofkey,claimkey) VALUES(@Id,'probe','probe');
-                  UPDATE beam_proof_claims SET outcomes=1 WHERE poolid=@Id AND proofkey='probe' AND claimkey='probe';
-                  INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,ipaddress,created,beamproof)
-                    VALUES(@Id,0,'intake-probe',1,1,'',now(),NULL);
-                  ROLLBACK TO SAVEPOINT beam_probe; RELEASE SAVEPOINT beam_probe",
-                new {poolConfig.Id},t,commandTimeout:5,cancellationToken:ct));
-            },ct:ct);
+            await ProbeReservationAsync(ct);
             lock(intakeGate)
             {
                 if(++consecutiveProbes<3) return false;
@@ -127,6 +102,42 @@ public class BeamPool : PoolBase
             return false;
         }
         finally { lock(intakeGate) probing=false; }
+    }
+
+    private async Task ProbeReservationAsync(CancellationToken ct)
+    {
+        var intake=Persistence.Postgres.PgConnectionFactory.ForBeamReservation(Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf));
+        await intake.RunTx(async (c,t) =>
+        {
+            await ShareRecorder.CaptureBeamOriginAsync(intake,ctx.Resolve<IShareRepository>(),c,t,ct);
+            await Persistence.Postgres.Repositories.BlockRepository.RequireBeamStorageAsync(c,t);
+            await c.ExecuteAsync(new CommandDefinition(
+            @"INSERT INTO beam_receipt_gate(poolid) VALUES(@Id) ON CONFLICT(poolid) DO NOTHING;
+              SAVEPOINT beam_probe;
+              UPDATE beam_receipt_gate SET revision=revision+1 WHERE poolid=@Id;
+              INSERT INTO beam_receipt_windows(poolid,height,earliest,revision) VALUES(@Id,-1,now(),0)
+                ON CONFLICT(poolid,height) DO UPDATE SET revision=excluded.revision;
+              INSERT INTO beam_journal_receipts(poolid,receipt,record,height,observed)
+                VALUES(@Id,'intake-probe','',0,now());
+              UPDATE beam_journal_receipts SET accepted=false WHERE poolid=@Id AND receipt='intake-probe';
+              DELETE FROM beam_journal_receipts WHERE poolid=@Id AND receipt='intake-probe';
+              INSERT INTO beam_proof_claims(poolid,proofkey,claimkey) VALUES(@Id,'probe','probe');
+              UPDATE beam_proof_claims SET outcomes=1 WHERE poolid=@Id AND proofkey='probe' AND claimkey='probe';
+              INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,ipaddress,created,beamproof)
+                VALUES(@Id,0,'intake-probe',1,1,'',now(),NULL);
+              ROLLBACK TO SAVEPOINT beam_probe; RELEASE SAVEPOINT beam_probe",
+            new {poolConfig.Id},t,commandTimeout:5,cancellationToken:ct));
+        },ct:ct);
+    }
+
+    internal async Task CheckStartupIntakeAsync(CancellationToken ct)
+    {
+        try { await ProbeReservationAsync(ct); }
+        catch(Exception) when(!ct.IsCancellationRequested)
+        {
+            lock(intakeGate) { intakePaused=true; consecutiveProbes=0; lastProbe=VarDiffTimeProvider.GetTimestamp(); }
+            logger.Warn("Beam work paused: cannot verify durable candidate reservations. Check the recovery manifest, writer permissions, and direct PostgreSQL socket or TCP backend. Intake will retry.");
+        }
     }
     
     internal virtual Task<bool?> ValidateLoginAddressAsync(string address, CancellationToken ct) =>
@@ -156,13 +167,17 @@ public class BeamPool : PoolBase
     {
         // Beam stratum API: https://github.com/BeamMW/beam/wiki/Beam-mining-protocol-API-(Stratum)
         var request = JsonConvert.DeserializeObject<BeamLoginRequest>(JsonConvert.SerializeObject(tsRequest.Value));
+        if(string.IsNullOrWhiteSpace(request.Login))
+        {
+            if(await SetWorkerUnauthorizedAsync(connection,ct))
+                await connection.RespondNativeAsync(new BeamLoginResponse { Id=tsRequest.Value.Id,
+                    Code=BeamConstants.BeamRpcLoginFailure,Description="Login failed: missing 'api_key'" });
+            return;
+        }
         var staticDiff = GetStaticDiffFromPassparts(request.Password?.Split(PasswordControlVarsSeparator));
         if(!await AdmitDifficultyRequestCoreAsync(connection, tsRequest.Value,
             loginRequestsDifficulty: staticDiff.HasValue || WorkerContextBase.IsNicehashAgent(request.UserAgent)))
             return;
-        
-        if(request.Login == null)
-            throw new StratumException(StratumError.MinusOne, "Login failed: missing 'api_key'");
         
         var context = connection.ContextAs<BeamWorkerContext>();
         var workerValue = request?.Login;
@@ -568,6 +583,7 @@ public class BeamPool : PoolBase
 
         if(poolConfig.EnableInternalStratum == true)
         {
+            await CheckStartupIntakeAsync(ct);
             // A paused pool may have no miners left to trigger the next probe.
             disposables.Add(Observable.Interval(TimeSpan.FromSeconds(10))
                 .SelectMany(_ => Observable.FromAsync(IntakeAvailableAsync))

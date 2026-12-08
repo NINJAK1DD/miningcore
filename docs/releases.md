@@ -2,10 +2,19 @@
 
 ## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
 
-Before upgrading a local payout owner, verify its PostgreSQL connection path.
+Before upgrading a local payout owner or a Beam mining-only node, verify its PostgreSQL connection path.
 A TCP proxy with a Unix-socket backend cannot identify the server for recovery.
 Connect directly to PostgreSQL's Unix socket or configure a TCP backend for
-the proxy; otherwise the payout owner refuses to start.
+the proxy. A payout owner refuses to start without a verifiable ledger. A Beam miner-facing node
+keeps work paused until its recovery identity and durable reservation path can be verified.
+For Unix sockets, the resolved physical directory (not just its alias) must fit the socket path limit.
+
+Before changing the `shares` partition layout, stop all recorders and payout owners sharing the
+database and reconcile outstanding journals on the original layout. Restart against the new layout
+after maintenance. Other financial tables must not be partitioned or have inheritance children.
+
+The paginated financial API now rounds `pageCount` up for a partial last page. Negative page
+numbers and nonpositive page sizes return HTTP 400; remove any client workaround for a missing final page.
 
 Beam now advertises the node's login-specific nonce prefix as part of each
 worker's nonce range. It sends a candidate's full verified nonce and solution

@@ -162,6 +162,7 @@ public abstract class PayoutHandlerBase
             if(poolConfig.Template is BeamCoinTemplate)
                 await Persistence.Postgres.Repositories.BlockRepository.CheckVisibleBeamStorageAsync(con,tx,true);
             await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None,
+                poolConfig.Template is BeamCoinTemplate ? Persistence.Postgres.Repositories.WalletLedger.Scope.BeamWallet :
                 this is Blockchain.Pearl.PearlPayoutHandler ? Persistence.Postgres.Repositories.WalletLedger.Scope.Pearl : Persistence.Postgres.Repositories.WalletLedger.Scope.Wallet);
         }
         if(poolConfig.Template is not BeamCoinTemplate)

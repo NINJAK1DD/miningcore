@@ -44,6 +44,22 @@ public class BeamLoginReadinessTests
     private const string Prefix = "1234";
 
     [Fact]
+    public async Task MissingApiKeyRevokesReloginWithOneNativeReply()
+    {
+        using var f=new Fixture();
+        f.Pool.Validated.SetResult(true);
+        await f.Login();
+        Assert.Equal(BeamConstants.BeamRpcLoginSuccess,f.Read<BeamLoginResponse>().Code);
+        f.Read<BeamJobResponse>();
+        await f.Pool.WireRequest(f.Connection,new JsonRpcRequest(BeamStratumMethods.Login,null,"retry-id"),default);
+        Assert.False(f.Worker.IsAuthorized);
+        var denied=f.Read<BeamLoginResponse>();
+        Assert.Equal("retry-id",denied.Id);
+        Assert.Equal(BeamConstants.BeamRpcLoginFailure,denied.Code);
+        Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
+    }
+
+    [Fact]
     public async Task SustainedDurabilityRefusalPausesOnlyThisBeamPool()
     {
         var time=new ManualTimeProvider();
@@ -83,12 +99,30 @@ public class BeamLoginReadinessTests
     internal static async Task CheckRecoveryProbeAsync(IConnectionFactory database)
     {
         var time=new ManualTimeProvider();
+        using var con=await database.OpenConnectionAsync();
+        using(var startup=new Fixture(time:time,database:database))
+        {
+            await con.ExecuteAsync("ALTER TABLE share_recovery_imports RENAME TO offline_probe_manifest");
+            try
+            {
+                await startup.Pool.CheckStartupIntakeAsync(default);
+                for(var i=0;i<3;i++)
+                {
+                    time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
+                    Assert.False(await startup.Pool.IntakeAvailableAsync(default));
+                }
+                await startup.Login().WaitAsync(Timeout);
+                Assert.Equal(BeamConstants.BeamRpcLoginFailure,startup.Read<BeamLoginResponse>().Code);
+                Assert.False(startup.Worker.IsAuthorized);
+                Assert.False(startup.Connection.TryReceiveQueuedMessage(out _));
+            }
+            finally { await con.ExecuteAsync("ALTER TABLE offline_probe_manifest RENAME TO share_recovery_imports"); }
+        }
         using var f=new Fixture(time:time,database:database);
         Assert.False(f.Pool.ObserveIntake(false));
         time.AdvanceMonotonic(TimeSpan.FromSeconds(31));
         Assert.True(f.Pool.ObserveIntake(false));
         Assert.False(await f.Pool.IntakeAvailableAsync(default));
-        using var con=await database.OpenConnectionAsync();
         await con.ExecuteAsync(@"INSERT INTO beam_receipt_gate(poolid) VALUES('beam-first-login') ON CONFLICT DO NOTHING;
             ALTER TABLE shares RENAME TO original_probe_shares;
             CREATE TABLE shares (LIKE original_probe_shares INCLUDING DEFAULTS) PARTITION BY LIST(poolid)");
@@ -1297,7 +1331,8 @@ public class BeamLoginReadinessTests
             var builder = new ContainerBuilder();
             builder.RegisterInstance(new JsonSerializerSettings());
             builder.RegisterInstance(Substitute.For<IBlockRepository>());
-            builder.RegisterInstance(Substitute.For<IShareRepository>());
+            builder.RegisterInstance<IShareRepository>(database==null ? Substitute.For<IShareRepository>() :
+                new Miningcore.Persistence.Postgres.Repositories.ShareRepository(AutoMapperFactory.CreateMapper()));
             container = builder.Build();
             var clients = Substitute.For<IHttpClientFactory>();
             var bus = Bus;

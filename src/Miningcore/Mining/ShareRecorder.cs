@@ -1162,12 +1162,17 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         }
     }
 
-    private async Task<string> CaptureBeamOriginAsync(IDbConnection con,IDbTransaction tx)
+    private Task<string> CaptureBeamOriginAsync(IDbConnection con,IDbTransaction tx) =>
+        CaptureBeamOriginAsync(beamDatabase,shareRepo,con,tx,default);
+
+    internal static async Task<string> CaptureBeamOriginAsync(IConnectionFactory database,IShareRepository shares,
+        IDbConnection con,IDbTransaction tx,CancellationToken ct)
     {
         await BlockRepository.CheckVisibleBeamStorageAsync(con,tx);
-        var root=await shareRepo.GetRecoveryLedgerAsync(con,true,default);
-        await PinIntakeAsync(con,tx,default);
-        await shareRepo.PinRecoveryLedgerAsync(con,tx,default,root);
+        var root=await shares.GetRecoveryLedgerAsync(con,true,ct);
+        if(database is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding:true } financial)
+            await financial.PinWalletLedgerAsync(con,tx,ct,WalletLedger.Scope.Intake);
+        await shares.PinRecoveryLedgerAsync(con,tx,ct,root);
         return RecoveryJournalOrigins.Stamp(root,'b',await WalletLedger.BeamReservationRelationsAsync(con,tx,offline:false));
     }
 
@@ -2684,13 +2689,11 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         using var manifestConnection = await cf.OpenConnectionAsync();
         // Keep the approved physical relations pinned until the last filesystem
         // transition, not just while querying the manifest.
-        using var retirementTx = marker.Origins == null ? null : manifestConnection.BeginTransaction();
-        if(retirementTx != null)
-        {
-            if(marker.Origins != await RecoveryJournalOrigins.DestinationAsync(shareRepo,manifestConnection,retirementTx,marker.Origins))
-                throw new InvalidDataException("Financial tables changed before journal retirement; preserve the source and marker");
-            await shareRepo.PinRecoveryLedgerAsync(manifestConnection,retirementTx,default,marker.Ledger);
-        }
+        using var retirementTx = manifestConnection.BeginTransaction(IsolationLevel.ReadCommitted);
+        if(marker.Origins != await RecoveryJournalOrigins.DestinationAsync(shareRepo,manifestConnection,retirementTx,marker.Origins))
+            throw new InvalidDataException("Financial tables changed before journal retirement; preserve the source and marker");
+        await shareRepo.PinRecoveryLedgerAsync(manifestConnection,retirementTx,default,marker.Ledger);
+        await shareRepo.LockRecoveryManifestAsync(manifestConnection,retirementTx,marker.FileHash,Path.GetFileName(filename),marker.RecordCount);
         var manifestExists = await shareRepo.HasMatchingRecoveryImportAsync(
             manifestConnection, marker.FileHash, Path.GetFileName(filename),
             marker.RecordCount, CancellationToken.None, marker.Ledger);
@@ -2734,7 +2737,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         if(sourceExists)
         {
             RecoveryArchiveMoveCheckpoint();
-            if(retirementTx!=null) await LedgerNamespaceGuard.VerifyAsync(manifestConnection,retirementTx,default);
+            await LedgerNamespaceGuard.VerifyAsync(manifestConnection,retirementTx,default);
             importState.EnsureCurrent(marker);
             operationOwnership.EnsureJournalPathIsExclusive();
             MoveRecoveryEntry(operationOwnership, filename,
@@ -2797,7 +2800,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         // the completed retirement durable and prevents a stale marker from being resurrected.
         if(marker.Phase == ShareRecoveryImportState.ImportPhase.AnchorRetired)
         {
-            if(retirementTx!=null) await LedgerNamespaceGuard.VerifyAsync(manifestConnection,retirementTx,default);
+            await LedgerNamespaceGuard.VerifyAsync(manifestConnection,retirementTx,default);
             importState.EnsureCurrent(marker);
             importState.RemoveAfterRetirement();
         }

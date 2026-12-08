@@ -801,7 +801,9 @@ A local payout owner must be able to witness the shares, blocks and recovery
 manifest before taking its lease. A TCP proxy whose PostgreSQL backend uses
 Unix sockets cannot supply that TCP witness; use a witnessable PostgreSQL TCP
 backend or configure the original Unix socket directly. This prerequisite does
-not enable payouts on a mining-only node.
+not enable payouts on a mining-only node. Beam mining-only nodes also need this witness for candidate
+reservations. An unverifiable route keeps Beam intake paused; configure a direct, usable socket
+path or a TCP backend and allow the readiness probes to succeed before directing miners there.
 For TCP, v7 markers bind the PostgreSQL server address, port, physical ledger and postmaster
 start time. A physical copy taking over the same listener cannot resume the import. A hostname
 alias works only if it reaches the same server address: IPv4 and IPv6 loopback are distinct.

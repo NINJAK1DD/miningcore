@@ -2575,7 +2575,7 @@ public class Program : ProcessStatusBackgroundService
 
         if(!await shareRepo.HasRecoveryImportSchemaAsync(con, ct))
             throw new PoolStartupException(
-                "Share recovery schema is missing or malformed. Apply " +
+                "Share recovery schema is missing or malformed, or the offline import role cannot lock the manifest row. Verify SELECT, INSERT and UPDATE(created) on share_recovery_imports. Apply " +
                 "src/Miningcore/Persistence/Postgres/Scripts/add_payout_manager_ownership.sql " +
                 "before rerunning -rs; the recovery journal has not been imported.");
     }
