@@ -86,6 +86,10 @@ do not commit. A combined payout owner's ordinary/PPS journal carries the verifi
 identity from its lease. A redirected first import must not credit the copy: retain the
 journal and return to the original database. If the original database has restarted, use
 the documented offline ledger-rebind procedure after independently checking its lineage.
+This also applies to files spanning multiple payout leases. Inspection lists their
+origins and binds explicit confirmation to the entire journal. Mixed Beam/ordinary
+imports verify both obligations on the manifest transaction; PPS recovery checks
+the original physical balance and accounting tables, not just their names.
 A definitive Beam node reply is journaled if its reserved ledger cannot be
 verified; do not resubmit the proof while the receipt is awaiting import. An unknown
 reply cannot clear the settlement hold using a block from another ledger, or using a

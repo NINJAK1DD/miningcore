@@ -791,6 +791,17 @@ enable it for production pools.
 ## Share recovery storage
 
 Recovery pins each import to its original PostgreSQL destination before inserting any shares.
+For work journaled by a local payout owner, a v8 marker also binds the ordinary
+intake or PPS tables used by those records. A same-name replacement of a balance
+table is not the same PPS ledger. In a file containing Beam and ordinary work,
+both bindings must match on the transaction that registers the import. Recovery
+locks the selected tables through commit. Older records cannot establish table
+identities that were never recorded.
+A local payout owner must be able to witness the shares, blocks and recovery
+manifest before taking its lease. A TCP proxy whose PostgreSQL backend uses
+Unix sockets cannot supply that TCP witness; use a witnessable PostgreSQL TCP
+backend or configure the original Unix socket directly. This prerequisite does
+not enable payouts on a mining-only node.
 For TCP, v7 markers bind the PostgreSQL server address, port, physical ledger and postmaster
 start time. A physical copy taking over the same listener cannot resume the import. A hostname
 alias works only if it reaches the same server address: IPv4 and IPv6 loopback are distinct.
@@ -837,6 +848,15 @@ the selected database is the original accounting history (deployment and restore
 manifest, share data, credits and wallet evidence); a matching OID, address, copied
 manifest or system identifier alone is not proof. Do not use this to bless a partial
 restore, unresolved wallet outcome or unexplained discrepancy.
+
+If work was appended both before and after a PostgreSQL restart, the file can
+contain several lease origins. First run ordinary `-rs` against the intended
+original database. On an origin mismatch it retains the file and writes a pending
+marker. Use inspection below to review **every** printed origin and the financial
+scope binding; confirmation applies to this exact file, not to other journals.
+Do not split the journal, edit its stamps, or approve a replacement table merely
+because its name and columns match. A historical `unverified` stamp is not
+proof of origin: if you cannot independently establish its history, stop.
 
 ```bash
 Miningcore -c config.json -rs /path/to/shares.json --rebind-recovery-ledger inspect

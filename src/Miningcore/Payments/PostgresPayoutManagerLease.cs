@@ -331,6 +331,8 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                         if(cf is PgConnectionFactory factory)
                         {
                             walletLedger=await WalletLedger.CaptureAsync(candidate,tx,ct);
+                            if(factory.IsLocalPayoutProcessor && (walletLedger.JournalOrigin == null || walletLedger.Intake == null))
+                                throw new InvalidDataException("Cannot acquire payout ownership: verify shares, blocks and the share_recovery_imports manifest before enabling local payouts");
                             if(factory.IsLocalPayoutProcessor && walletLedger.Wallet == null)
                                 throw new InvalidDataException("Cannot acquire payout ownership: verify the accounting tables and restart the payout owner after schema changes");
                         }

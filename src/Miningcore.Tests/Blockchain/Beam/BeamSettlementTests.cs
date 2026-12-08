@@ -31,9 +31,54 @@ namespace Miningcore.Tests.Blockchain.Beam;
 
 public class BeamSettlementTests
 {
+    private static async Task MixedJournal_RechecksOrdinaryTablesOnManifestTransactionAndResume()
+    {
+        await using var db=await BitcoinBlake2bLedgerProbe.CreateAsync(fullSchema:true);
+        var mapper=AutoMapperFactory.CreateMapper();
+        var repo=new ShareRepository(mapper);
+        var lease=await db.Factory.RunTx((c,t)=>WalletLedger.CaptureAsync(c,t,default));
+        var ordinary=new Miningcore.Blockchain.Share {PoolId="ordinary",BlockHeight=7,Miner="ordinary",IpAddress="",
+            Difficulty=1,NetworkDifficulty=1,Created=DateTime.UtcNow,RecoveryOriginLedger=RecoveryJournalOrigins.Stamp(lease.JournalOrigin,'i',lease.Intake)};
+        var beam=ordinary.SnapshotForBeamReceipt();
+        beam.PoolId="beam"; beam.RecoveryOriginLedger=null;
+        var dir=Directory.CreateTempSubdirectory("mixed-manifest-");
+        try
+        {
+            var cfg=new ClusterConfig {Pools=[new(){Id="ordinary"},new(){Id="beam",Template=new BeamCoinTemplate()}],
+                PaymentProcessing=new(),ShareRecoveryFile=Path.Combine(dir.FullName,"active.txt"),ShareRecoveryStateDirectory=Path.Combine(dir.FullName,"state")};
+            var path=Path.Combine(dir.FullName,"mixed.txt");
+            var lines=new[]{ordinary,beam}.Select(s=>Newtonsoft.Json.JsonConvert.SerializeObject(s)).ToArray();
+            await File.WriteAllLinesAsync(path,lines);
+            var route=Substitute.For<IConnectionFactory>();
+            var checkouts=0;
+            async Task<IDbConnection> Open()
+            {
+                var con=await db.Factory.OpenConnectionAsync();
+                // Preflight sees the original; only the import transaction is redirected.
+                // Its shares, manifest and Beam claims still resolve to the original OIDs.
+                if(++checkouts==2)
+                    await con.ExecuteAsync("CREATE TEMP TABLE blocks (LIKE blocks)");
+                return con;
+            }
+            route.OpenConnectionAsync().Returns(_=>Open());
+            using var refused=new ShareRecorder(route,mapper,new(),repo,new BlockRepository(mapper),cfg,new MessageBus());
+            await Assert.ThrowsAsync<InvalidDataException>(()=>refused.RecoverSharesAsync(path));
+            Assert.Equal(2,checkouts);
+            Assert.Equal(lines,await File.ReadAllLinesAsync(path));
+            Assert.Equal((0L,0L),await db.Observer.QuerySingleAsync<(long,long)>("SELECT (SELECT count(*) FROM shares),(SELECT count(*) FROM share_recovery_imports)"));
+            using var restored=new ShareRecorder(db.Factory,mapper,new(),repo,new BlockRepository(mapper),cfg,new MessageBus());
+            await restored.RecoverSharesAsync(path);
+            await File.WriteAllLinesAsync(path,lines);
+            await restored.RecoverSharesAsync(path);
+            Assert.Equal((2L,1L),await db.Observer.QuerySingleAsync<(long,long)>("SELECT (SELECT count(*) FROM shares),(SELECT count(*) FROM share_recovery_imports)"));
+        }
+        finally {dir.Delete(true);}
+    }
+
     [PostgresIntegrationFact]
     public async Task KnownNodeOutcomeSurvivesDatabaseOutageAndRestart()
     {
+        await MixedJournal_RechecksOrdinaryTablesOnManifestTransactionAndResume();
         await using var db=await BitcoinBlake2bLedgerProbe.CreateAsync(fullSchema:true);
         await BeamLoginReadinessTests.CheckRecoveryProbeAsync(db.Factory);
         await CheckMultiHeightImportAsync(db);

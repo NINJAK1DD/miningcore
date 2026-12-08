@@ -1774,7 +1774,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial && !IsBeamEnvelope(share))
                 {
                     share = share.SnapshotForBeamReceipt();
-                    share.RecoveryOriginLedger = financial.JournalOrigin ?? "unverified";
+                    share.RecoveryOriginLedger = financial.JournalStamp(ShareAccounting.HasPpsLiability(share) ? 'p' :
+                        !share.BlockOnly && !string.IsNullOrEmpty(share.AccountingId) ? 'a' : 'i');
                 }
                 var record = JsonConvert.SerializeObject(share,
                     jsonSerializerSettings);
@@ -2113,8 +2114,12 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             {
                 if(existingMarker.Ledger == null)
                     throw new InvalidDataException("Recovery marker does not identify its original ledger; preserve the journal and marker");
-                importLedger = await cf.Run(con => shareRepo.GetRecoveryLedgerAsync(con,
-                    existingMarker.Ledger.StartsWith("beam:",StringComparison.Ordinal),CancellationToken.None,existingMarker.Ledger.Length==64));
+                importLedger = await cf.Run(async con => {
+                    if(existingMarker.Origins != await RecoveryJournalOrigins.DestinationAsync(shareRepo,con,null,existingMarker.Origins))
+                        throw new InvalidDataException("Recovery origin binding differs; preserve the evidence and inspect the original ledger before rebind");
+                    return await shareRepo.GetRecoveryLedgerAsync(con,
+                        existingMarker.Ledger.StartsWith("beam:",StringComparison.Ordinal),CancellationToken.None,existingMarker.Ledger.Length==64);
+                });
                 if(existingMarker.Ledger != importLedger)
                     throw new InvalidDataException("Recovery marker does not identify this ledger; preserve the journal and marker and verify the original destination");
             }
@@ -2186,18 +2191,14 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 var recoveryFences = new HashSet<string>(StringComparer.Ordinal);
                 var journalPools = new HashSet<string>(StringComparer.Ordinal);
                 var matchedReservation = false;
-                string journalOrigin = null;
+                var journalOrigins = new RecoveryJournalOrigins();
                 validatedCount = await ProcessRecoveryRecordsAsync(reader, shares =>
                 {
                     validationHash.Append(shares);
                     foreach(var s in shares)
                     {
                         journalPools.Add(s.PoolId);
-                        if(s.RecoveryOriginLedger is not {} origin) continue;
-                        if(!(origin.StartsWith("shares:unix-live:",StringComparison.Ordinal) || origin.StartsWith("shares:tcp-live:",StringComparison.Ordinal)) ||
-                           !Stratum.ProofHex.IsExact(origin[(origin.LastIndexOf(':')+1)..],64) || (journalOrigin != null && journalOrigin != origin))
-                            throw new InvalidDataException("Unverified or conflicting journal origin ledgers; retain the source for manual reconciliation");
-                        journalOrigin = origin;
+                        journalOrigins.Add(s.RecoveryOriginLedger);
                     }
                     foreach(var s in shares.Where(s => IsBeamEnvelope(s) || s.BeamJournalOutcome.HasValue ||
                         s.BlockType == Blockchain.Beam.BeamConstants.UncertainBlockType))
@@ -2233,6 +2234,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     }
                 }
                 var needsBeam = recoveryFences.Count!=0 || matchedReservation;
+                var requiredOrigins = existingMarker?.Origins ?? journalOrigins.Binding;
                 if(needsBeam && importLedger?.StartsWith("shares:",StringComparison.Ordinal)==true)
                     throw new InvalidDataException("Beam obligations differ from the pending recovery scope; preserve the journal and reconcile the reservation");
                 if(pendingImportAlreadyCommitted)
@@ -2242,7 +2244,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     marker = importState.Begin(fileHash, validatedCount,
                         reservedArchiveFilename, configuredTail?.Sequence,
                         configuredTail?.FrameDigest,
-                        configuredSource && configuredTail?.IsChainedFormat == true, importLedger);
+                        configuredSource && configuredTail?.IsChainedFormat == true, importLedger,existingMarker.Origins);
                 }
                 else
                 {
@@ -2277,21 +2279,21 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                         operationOwnership.EnsureJournalPathIsExclusive();
                     }
 
-                    var destination = await cf.Run(con => shareRepo.GetRecoveryLedgerAsync(con,
-                        needsBeam || importLedger?.StartsWith("beam:",StringComparison.Ordinal)==true,
-                        CancellationToken.None,importLedger?.Length==64));
+                    var (destination,observedOrigins) = await cf.Run(async con => (
+                        await shareRepo.GetRecoveryLedgerAsync(con,needsBeam || importLedger?.StartsWith("beam:",StringComparison.Ordinal)==true,
+                            CancellationToken.None,importLedger?.Length==64),
+                        await RecoveryJournalOrigins.DestinationAsync(shareRepo,con,null,requiredOrigins)));
                     if(existingMarker != null && destination != importLedger)
                         throw new InvalidDataException("Recovery destination changed; preserve source and marker");
-                    if(existingMarker == null && journalOrigin != null)
+                    if(observedOrigins != requiredOrigins)
                     {
-                        var currentOrigin = needsBeam ? await cf.Run(con => shareRepo.GetRecoveryLedgerAsync(con,false,default)) : destination;
-                        if(currentOrigin != journalOrigin)
-                        {
-                            if(!needsBeam)
-                                importState.Begin(fileHash,validatedCount,reservedArchiveFilename,configuredTail?.Sequence,
-                                    configuredTail?.FrameDigest,configuredSource && configuredTail?.IsChainedFormat==true,journalOrigin);
-                            throw new InvalidDataException("Recovery destination differs from the recorder's payout ledger; retain the source, restore the original destination or explicitly reconcile before import");
-                        }
+                        if(existingMarker == null)
+                            importState.Begin(fileHash,validatedCount,reservedArchiveFilename,configuredTail?.Sequence,
+                                configuredTail?.FrameDigest,configuredSource && configuredTail?.IsChainedFormat==true,
+                                !needsBeam && journalOrigins.FirstLedger != null ? journalOrigins.FirstLedger : destination,requiredOrigins);
+                        const string mismatch = "Recovery destination differs from the recorder's payout ledger; retain the journal and marker, restore the original destination or explicitly reconcile before import";
+                        logger.Warn(mismatch);
+                        throw new InvalidDataException(mismatch);
                     }
                     importLedger = destination;
                     // Publish an independent pending marker before the database transaction.
@@ -2300,7 +2302,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     marker = importState.Begin(fileHash, validatedCount,
                         reservedArchiveFilename, configuredTail?.Sequence,
                         configuredTail?.FrameDigest,
-                        configuredSource && configuredTail?.IsChainedFormat == true, importLedger);
+                        configuredSource && configuredTail?.IsChainedFormat == true, importLedger,
+                        existingMarker == null ? requiredOrigins : existingMarker.Origins);
                 }
 
                 reader.DiscardBufferedData();
@@ -2315,11 +2318,13 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     var importResult = await cf.RunTx(async (con, tx) =>
                     {
                         var registered = false;
+                        // Bind the ordinary liabilities on the very connection that takes the
+                        // Beam fence and registers the manifest. Relation locks survive to commit.
+                        if(requiredOrigins != await RecoveryJournalOrigins.DestinationAsync(shareRepo,con,tx,requiredOrigins))
+                            throw new InvalidDataException("Recorder origin changed before import; preserve the journal and marker");
                         if(pendingImportAlreadyCommitted)
                         {
                             await shareRepo.PinRecoveryLedgerAsync(con,tx,CancellationToken.None,marker.Ledger);
-                            if(existingMarker == null && journalOrigin != null)
-                                await shareRepo.PinRecoveryLedgerAsync(con,tx,CancellationToken.None,journalOrigin);
                             if(!await shareRepo.HasMatchingRecoveryImportAsync(con,fileHash,Path.GetFileName(filename),
                                 validatedCount,CancellationToken.None,marker.Ledger))
                                 throw new InvalidDataException("Previously committed recovery manifest disappeared; keep the journal and reconcile");

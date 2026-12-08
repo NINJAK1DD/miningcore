@@ -48,8 +48,14 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
     private bool leaseRequired;
     private sealed record LeaseWitness(int Pid, Guid Owner, long Generation, int Namespace, int Key, Repositories.WalletLedger.Snapshot WalletLedger);
     private LeaseWitness witness;
-    private string journalOrigin;
-    internal string JournalOrigin => Volatile.Read(ref journalOrigin);
+    private Repositories.WalletLedger.Snapshot journalSnapshot;
+    internal string JournalOrigin => Volatile.Read(ref journalSnapshot)?.JournalOrigin;
+    internal string JournalStamp(char scope)
+    {
+        var snapshot=Volatile.Read(ref journalSnapshot);
+        if(snapshot?.JournalOrigin == null) throw new InvalidDataException("Cannot journal work without the payout owner's verified recovery identity");
+        return Mining.RecoveryJournalOrigins.Stamp(snapshot.JournalOrigin,scope,snapshot.For(Mining.RecoveryJournalOrigins.WalletScope(scope)));
+    }
 
     public Task<IDbConnection> OpenConnectionAsync() =>
         OpenConnectionAsync(CancellationToken.None);
@@ -125,7 +131,7 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
     {
         if(guard is NpgsqlConnection pg)
         {
-            Volatile.Write(ref journalOrigin,ledger?.JournalOrigin);
+            Volatile.Write(ref journalSnapshot,ledger);
             Volatile.Write(ref witness, new LeaseWitness(pg.ProcessID, owner, generation, ns, key, ledger));
         }
     }

@@ -317,7 +317,7 @@ internal static class SocketLedgerProbe
             using var refused=new NpgsqlConnection(new NpgsqlConnectionStringBuilder {Host="127.0.0.1",Port=port,
                 Database="postgres",Username=user,Password=Guid.NewGuid().ToString("N"),Pooling=false,SslMode=SslMode.Disable}.ConnectionString);
             try { await refused.OpenAsync(); throw new InvalidOperationException("Relay accepted an invalid credential"); }
-            catch(PostgresException ex) when(ex.SqlState=="28P01") { }
+            catch(PostgresException ex) when(ex.SqlState=="28P01" || user=="postgres" && ex.SqlState=="28000") { }
         }
         var mapper=AutoMapperFactory.CreateMapper();
         var blocks=new BlockRepository(mapper);

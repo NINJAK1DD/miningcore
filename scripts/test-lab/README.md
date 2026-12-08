@@ -215,8 +215,12 @@ wallet selection against the active ledger.
 Compatibility CI also runs this fixture on PostgreSQL 15–18 using the job's service image
 in a separate network-disabled container; no additional database installation is needed.
 The same-listener **TCP recovery** takeover runs in the native Linux lab, not in those
-network-disabled containers. The loopback relay uses SCRAM even when its backend hop
-is a Unix socket; the fixture administrator uses a separate private credential.
+network-disabled containers. The payout-routing relay uses SCRAM and connects to private
+PostgreSQL loopback listeners (via docker exec in the network-disabled lanes). A separate
+TCP-to-Unix relay must refuse local payout ownership: PostgreSQL cannot attest a TCP
+endpoint on that connection. The fixture administrator uses a separate private credential.
+The restart drill also rebinds a mixed journal containing work from two server starts
+and verifies that only the original database receives one manifest and the expected shares.
 Restart coverage includes a multi-batch manifest-absent journal and rejection of
 source-only restores after archive durability. The wallet-control integration
 suite separately exercises same-database schema changes during settlement,

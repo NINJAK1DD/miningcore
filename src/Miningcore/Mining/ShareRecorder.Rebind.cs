@@ -32,12 +32,21 @@ public partial class ShareRecorder
         var stream=source ?? archive;
         await ValidateCommittedRecoveryFileAsync(stream,filename,marker,configured,
             marker.Phase<ShareRecoveryImportState.ImportPhase.AnchorRetirementAuthorised);
+        var sourceOrigins=new RecoveryJournalOrigins();
+        stream.Position=0;
+        using(var reader=new StreamReader(stream,Encoding.UTF8,true,4096,true))
+            await ProcessRecoveryRecordsAsync(reader,batch=>{
+                foreach(var share in batch) sourceOrigins.Add(share.RecoveryOriginLedger);
+                return Task.CompletedTask;
+            },false);
+        var priorOrigins=marker.Origins ?? sourceOrigins.Binding;
         var beam=marker.Ledger.StartsWith("beam:",StringComparison.Ordinal);
         var result=await cf.RunTx(async (con,tx) =>
         {
             var ledger=await shareRepo.GetRecoveryLedgerAsync(con,beam,default);
             await shareRepo.PinRecoveryLedgerAsync(con,tx,default,ledger);
-            if(ledger==marker.Ledger) throw new InvalidDataException("Already bound to this live ledger; use ordinary -rs");
+            var origins=await RecoveryJournalOrigins.DestinationAsync(shareRepo,con,tx,priorOrigins);
+            if(ledger==marker.Ledger && origins==priorOrigins) throw new InvalidDataException("Already bound to this live ledger; use ordinary -rs");
             var matching=await shareRepo.HasMatchingRecoveryImportAsync(con,marker.FileHash,Path.GetFileName(filename),
                 marker.RecordCount,default,ledger);
             if(!matching)
@@ -70,21 +79,23 @@ public partial class ShareRecorder
                     if(scanned/10000!=prior/10000) Console.WriteLine($"Recovery records checked: {scanned}");
                 },true);
             }
-            return (Ledger:ledger,Manifest:matching);
+            return (Ledger:ledger,Manifest:matching,Origins:origins);
         });
         var evidence=result.Manifest ? "manifest-present" : "manifest-absent";
         var token=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n",
             ShareRecoveryFatalState.ComputeRecoveryPathHash(filename),marker.FileHash,marker.RecordCount,marker.Phase,
-            marker.Ledger,result.Ledger,evidence))));
+            marker.Ledger,result.Ledger,evidence,priorOrigins,result.Origins))));
         if(approval=="inspect")
         {
+            foreach(var stamp in sourceOrigins.Stamps) Console.WriteLine($"Recorded journal origin: {stamp}");
+            if(priorOrigins != null) Console.WriteLine($"Financial scope binding: old={priorOrigins}, destination={result.Origins}");
             Console.WriteLine($"Recovery rebind inspection: phase={marker.Phase}, {evidence}, old={marker.Ledger}, destination={result.Ledger}, confirmation={token}");
             return filename;
         }
         if(!string.Equals(token,approval,StringComparison.Ordinal))
             throw new InvalidDataException("Rebind confirmation does not match the inspected evidence");
         ownership.EnsureJournalPathIsExclusive();
-        state.Rebind(marker,result.Ledger,evidence,token);
+        state.Rebind(marker,result.Ledger,evidence,token,result.Origins);
         Console.WriteLine("Recovery ledger rebind recorded. No shares imported or retired. Resume with ordinary -rs.");
         return filename;
     }

@@ -49,6 +49,10 @@ public partial class WalletPayoutControlIntegrationTests
         await Assert.ThrowsAsync<InvalidDataException>(()=>lease.TryAcquireAsync(default));
         Assert.True(await db.Admin.ExecuteScalarAsync<bool>("SELECT owner_id IS NULL FROM payout_manager_ownership"));
         await db.Admin.ExecuteAsync("ALTER TABLE public.balances DISABLE ROW LEVEL SECURITY");
+        await db.Admin.ExecuteAsync("ALTER TABLE share_recovery_imports RENAME TO missing_manifest");
+        Assert.Contains("share_recovery_imports",(await Assert.ThrowsAsync<InvalidDataException>(()=>lease.TryAcquireAsync(default))).Message);
+        Assert.True(await db.Admin.ExecuteScalarAsync<bool>("SELECT owner_id IS NULL FROM payout_manager_ownership"));
+        await db.Admin.ExecuteAsync("ALTER TABLE missing_manifest RENAME TO share_recovery_imports");
         Assert.True(await lease.TryAcquireAsync(default));
         await db.Admin.ExecuteAsync($@"CREATE SCHEMA overlay; GRANT USAGE ON SCHEMA overlay TO {db.AppRole};
             CREATE TABLE overlay.dormant (LIKE public.balances INCLUDING ALL);
@@ -178,7 +182,12 @@ public partial class WalletPayoutControlIntegrationTests
             await intake.Start();
             var mixed = lane.StartsWith("mixed", StringComparison.Ordinal);
             var relation=lane=="pps" || mixed ? "balances" : lane;
-            if(lane!="malformed")
+            var sameSchema=lane=="mixed";
+            if(sameSchema)
+                await db.Admin.ExecuteAsync($@"ALTER TABLE public.balances RENAME TO original_balances;
+                    CREATE TABLE public.balances (LIKE public.original_balances INCLUDING ALL);
+                    GRANT ALL ON public.balances TO {db.AppRole}");
+            else if(lane!="malformed")
                 await db.Admin.ExecuteAsync($@"CREATE TABLE overlay.{relation} (LIKE public.{relation} INCLUDING ALL);
                     GRANT ALL ON overlay.{relation} TO {db.AppRole}");
             var first=PpsShare(pps);
@@ -242,14 +251,24 @@ public partial class WalletPayoutControlIntegrationTests
             }
             else Assert.Empty(quarantine);
             Assert.True(File.Exists(config.ShareRecoveryFile));
-            Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>($"SELECT count(*) FROM overlay.{relation}"));
+            Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>($"SELECT count(*) FROM {(sameSchema?"public":"overlay")}.{relation}"));
             Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>(lane switch {
                 "shares"=>"SELECT count(*) FROM public.shares WHERE poolid='window'",
                 "blocks"=>"SELECT count(*) FROM public.blocks WHERE poolid='window'",
                 _=>"SELECT count(*) FROM pps_share_credits WHERE accountingid=ANY(@ids)"},new {ids=new[]{Guid.Parse(first.AccountingId),Guid.Parse(second.AccountingId)}}));
-            await db.Admin.ExecuteAsync($"DROP TABLE overlay.{relation}");
+            if(!sameSchema) await db.Admin.ExecuteAsync($"DROP TABLE overlay.{relation}");
             if(mixed)
             {
+                if(sameSchema)
+                {
+                    var manifests=await db.Admin.ExecuteScalarAsync<long>("SELECT count(*) FROM share_recovery_imports");
+                    await ImportWithRecoveryCli(db,config,pps,expectSuccess:false);
+                    Assert.True(File.Exists(config.ShareRecoveryFile));
+                    Assert.Equal((manifests,0L,0L),await db.Admin.QuerySingleAsync<(long,long,long)>(@"SELECT
+                        (SELECT count(*) FROM share_recovery_imports),(SELECT count(*) FROM public.balances),
+                        (SELECT count(*) FROM pps_share_credits WHERE accountingid=@id)",new{id=Guid.Parse(first.AccountingId)}));
+                    await db.Admin.ExecuteAsync("DROP TABLE public.balances; ALTER TABLE public.original_balances RENAME TO balances");
+                }
                 await ImportWithRecoveryCli(db,config,pps);
                 await using var exact=new AccountingLab(db,config,reuseDirectory:true,recorderFactory:factory);
                 await exact.Recorder.PersistSharesCoreAsync([first]);
@@ -353,6 +372,7 @@ public partial class WalletPayoutControlIntegrationTests
     {
         const string id = "xmr-classification";
         var first = true;
+        var depth=1;
         await using var server = await RpcDiagnosticTests.Server.Start(async ctx =>
         {
             using var reader = new StreamReader(ctx.Request.Body);
@@ -365,7 +385,7 @@ public partial class WalletPayoutControlIntegrationTests
                     first = false;
                     await db.Admin.ExecuteAsync("UPDATE blocks SET miner='repaired' WHERE poolid=@id AND status='pending'", new {id});
                 }
-                result = JObject.FromObject(new {block_header=new {hash="proof",depth=1000,reward=1_000_000_000_000L}});
+                result = JObject.FromObject(new {block_header=new {hash="proof",depth,reward=1_000_000_000_000L}});
             }
             await ctx.Response.WriteAsync(new JObject {["id"]=request["id"],["result"]=result}.ToString());
         });
@@ -391,16 +411,22 @@ public partial class WalletPayoutControlIntegrationTests
         await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,miner,reward,transactionconfirmationdata,created)
             VALUES(@id,1,1,'confirmed','old',1,'old',now()-interval '2 hours'),(@id,2,1,'pending','first',1,'proof',now());
             INSERT INTO shares(poolid,blockheight,difficulty,networkdifficulty,miner,ipaddress,created) VALUES
-            (@id,1,100,1,'repaired','',now()-interval '3 hours'),(@id,2,6,2,'repaired','',now()-interval '1 hour'),
+            (@id,1,100,1,'repaired','',now()-interval '3 hours'),
             (@id,2,2,2,'peer','',now()-interval '1 hour')",new{id});
         Task Classify() => manager.UpdatePoolBalancesAsync(pool,cfg,handler,scheme,default);
         await Classify();
         Assert.Equal((0,0),(unlocks,progress));
         Assert.Equal("pending",await db.Admin.ExecuteScalarAsync<string>("SELECT status FROM blocks WHERE poolid=@id AND blockheight=2",new{id}));
         await Classify();
+        Assert.Equal(("pending",1d,(double?)null),await db.Admin.QuerySingleAsync<(string,double,double?)>(
+            "SELECT status,effort,minereffort FROM blocks WHERE poolid=@id AND blockheight=2",new{id}));
+        await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,blockheight,difficulty,networkdifficulty,miner,ipaddress,created)
+            VALUES(@id,2,6,2,'repaired','',now()-interval '1 hour')",new{id});
+        depth=1000;
+        await Classify();
         Assert.Equal(("confirmed",4d,3d),await db.Admin.QuerySingleAsync<(string,double,double)>(
             "SELECT status,effort,minereffort FROM blocks WHERE poolid=@id AND blockheight=2",new{id}));
-        Assert.Equal((1,1),(unlocks,progress));
+        Assert.Equal((1,2),(unlocks,progress));
     }
 
     private sealed class DelayedDashboardCheckout(IConnectionFactory inner) : IConnectionFactory, ICancellableConnectionFactory
@@ -417,7 +443,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
     }
 
-    private static async Task ImportWithRecoveryCli(Database db, ClusterConfig cluster, PoolConfig pool)
+    private static async Task ImportWithRecoveryCli(Database db, ClusterConfig cluster, PoolConfig pool,bool expectSuccess=true)
     {
         var pg = new NpgsqlConnectionStringBuilder(db.ConnectionString);
         var directory = Path.GetDirectoryName(cluster.ShareRecoveryFile)!;
@@ -441,7 +467,9 @@ public partial class WalletPayoutControlIntegrationTests
             var stderr=child.StandardError.ReadToEndAsync();
             try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(1)); }
             finally { if(!child.HasExited) { child.Kill(true); await child.WaitForExitAsync(); } }
-            Assert.True(child.ExitCode==0, ((await stdout)+(await stderr)).Replace(pg.Password,"[redacted]"));
+            var output=((await stdout)+(await stderr)).Replace(pg.Password,"[redacted]");
+            Assert.True((child.ExitCode==0)==expectSuccess,output);
+            if(!expectSuccess) Assert.Contains("recorder's payout ledger",output);
         }
         finally { File.Delete(file); }
     }

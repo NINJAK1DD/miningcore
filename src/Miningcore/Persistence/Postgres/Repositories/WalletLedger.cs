@@ -46,6 +46,14 @@ internal static class WalletLedger
     private static Task<string> CaptureAsync(IDbConnection con,IDbTransaction tx,string[] names,CancellationToken ct) =>
         con.QuerySingleOrDefaultAsync<string>(new CommandDefinition("SELECT ids.ids"+Relations,new { names },tx,cancellationToken:ct));
 
+    internal static async Task<string> JournalRelationsAsync(IDbConnection con,IDbTransaction tx,Scope scope)
+    {
+        var names=Names(scope);
+        if(tx != null)
+            await con.ExecuteAsync("LOCK TABLE ONLY "+string.Join(", ONLY ",names)+" IN ACCESS SHARE MODE",transaction:tx);
+        return await CaptureAsync(con,tx,names,default);
+    }
+
     internal static async Task<Snapshot> CaptureAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct)
     {
         // All scopes must derive from the same statement snapshot. An optional

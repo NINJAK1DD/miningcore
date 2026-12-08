@@ -19,12 +19,33 @@ from contextlib import contextmanager, ExitStack
 
 
 @contextmanager
-def local_tcp_route(alias):
+def local_tcp_route(alias, addresses=None, container=None):
     """Route each new loopback connection; established test sessions stay attached."""
     class Route(socketserver.BaseRequestHandler):
         def handle(self):
-            with socket.socket(socket.AF_UNIX) as backend:
-                backend.connect(str(alias / ".s.PGSQL.5432"))
+            with ExitStack() as stack:
+                if not addresses:
+                    backend = stack.enter_context(socket.socket(socket.AF_UNIX))
+                    backend.connect(str(alias / ".s.PGSQL.5432"))
+                elif not container:
+                    backend = stack.enter_context(socket.create_connection((addresses[alias.resolve()], 5432)))
+                else:
+                    # The compatibility container has no external network. Bridge its
+                    # private loopback stream over docker exec, without publishing a port.
+                    backend, child = socket.socketpair()
+                    stack.enter_context(backend)
+                    with child:
+                        proc = subprocess.Popen(["docker", "exec", "-i", container, "bash", "-c",
+                            'exec 3<>"/dev/tcp/$1/5432" 4<&0 || exit 1; cat <&3 & r=$!; cat <&4 >&3 & w=$!; wait -n; kill "$r" "$w" 2>/dev/null || :; wait', "sh",
+                            addresses[alias.resolve()]], stdin=child, stdout=child)
+                    def finish():
+                        backend.shutdown(socket.SHUT_RDWR)
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+                    stack.callback(finish)
                 peers = {self.request: backend, backend: self.request}
                 while True:
                     readable, _, _ = select.select(list(peers), [], [], 60)
@@ -92,7 +113,7 @@ def main(app, pg):
         @contextmanager
         def server(data, sock, tcp=False):
             ctl = [*prefix, pg / "pg_ctl", "-D", data, "-w"]
-            address = "127.0.0.1" if tcp else "''"
+            address = "127.0.0.1" if tcp is True else tcp or "''"
             subprocess.run([*ctl, "-l", data / "test.log", "-o", f"-c listen_addresses={address} -p {port} -k {sock}",
                             "start"], check=True, stdout=subprocess.DEVNULL)
             try:
@@ -106,7 +127,7 @@ def main(app, pg):
                                            *args], text=True, env=admin_env, input=input).strip()
 
         def recover(sock, success, *options):
-            cfg.write_text(json.dumps({"pools": [{"id": "test", "coin": "bitcoin"}],
+            cfg.write_text(json.dumps({"pools": [{"id": "test", "coin": "bitcoin"}, {"id": "beam-journal", "coin": "beam"}],
                 "shareRecoveryFile": str(work / "active.txt"), "shareRecoveryStateDirectory": str(work / "state"),
                 "persistence": {"postgres": {"host": str(sock), "port": int(port), "database": "postgres",
                                             "user": "miningcore", "password": password}}}))
@@ -127,7 +148,11 @@ def main(app, pg):
                 "-f", root / "src/Miningcore/Persistence/Postgres/Scripts/add_wallet_payout_control.sql")
         # Clean physical copy, including all OIDs. Do not copy a running cluster.
         shutil.copytree(original, copy)
-        with server(original, src), server(copy, dst):
+        addresses = {src: "127.74.53.11", dst: "127.74.53.12"}
+        for data in (original, copy):
+            hba = data / "pg_hba.conf"
+            hba.write_text("host postgres miningcore 127.0.0.0/8 scram-sha-256\nhost all all 127.0.0.0/8 reject\n" + hba.read_text())
+        with server(original, src, addresses[src]), server(copy, dst, addresses[dst]):
             journal.write_text(json.dumps({"poolId": "test", "miner": "miner", "ipAddress": "127.0.0.1",
                                            "blockHeight": 1, "difficulty": 1, "networkDifficulty": 1,
                                            "created": "2026-01-01T00:00:00Z"}) + "\n")
@@ -183,6 +208,12 @@ def main(app, pg):
             if not re.fullmatch(r"[a-f0-9]{64}", v3):
                 raise RuntimeError("Missing historical endpoint witness")
             with local_tcp_route(alias) as routed_port:
+                # TCP terminating on a Unix socket cannot supply a TCP journal witness.
+                refused = subprocess.run(["dotnet", host, "tcp-ledger-probe", alias, src, dst, str(routed_port)],
+                                         env=app_env, capture_output=True, text=True, timeout=60)
+                if refused.returncode == 0 or "Cannot acquire payout ownership" not in refused.stderr:
+                    raise RuntimeError("Unwitnessed TCP relay did not refuse payout ownership")
+            with local_tcp_route(alias, addresses, cid if image else None) as routed_port:
                 for sock, recipient in ((src, "original-only"), (dst, "copy-only")):
                     sql(sock, "-c", f"""INSERT INTO balances(poolid,address,amount,created,updated)
                         VALUES('tcp-payout','{recipient}',3,now(),now())""")
@@ -337,12 +368,14 @@ def main(app, pg):
         # A first import has no pending marker yet. Use a witness from the live
         # original socket server; the offline copy has the same relation OIDs.
         journal = work / "lease-origin.txt"
-        with server(original, src), server(copy, dst):
-            origin = sql(src, "-v", f"directory={src}", "-f", "-", input="""SELECT 'shares:unix-live:'||encode(sha256(convert_to((jsonb_build_array(
+        def origin_on_original():
+            return sql(src, "-v", f"directory={src}", "-f", "-", input="""SELECT 'shares:unix-live:'||encode(sha256(convert_to((jsonb_build_array(
                 :'directory'::text,current_setting('port'),current_database(),
                 (SELECT oid::text FROM pg_database WHERE datname=current_database()),
                 'public'::regnamespace::oid::text,'shares'::regclass::oid::text,'share_recovery_imports'::regclass::oid::text)
                 || jsonb_build_array(extract(epoch FROM pg_postmaster_start_time())))::text,'UTF8')),'hex');""")
+        with server(original, src), server(copy, dst):
+            origin = origin_on_original()
             evidence = json.dumps(dict(poolId="test", miner="lease-first", ipAddress="", blockHeight=7,
                                        difficulty=1, networkDifficulty=1, created="2026-01-02T00:00:00Z",
                                        recoveryOriginLedger=origin)).encode() + b"\n"
@@ -356,6 +389,41 @@ def main(app, pg):
             recover(src, True)
             if sql(src, "-c", "SELECT count(*) FROM shares WHERE miner='lease-first'") != "1":
                 raise RuntimeError("First import was not exactly once on the verified original")
+            journal = work / "mixed-restart.txt"
+            row = dict(json.loads(evidence), miner="before-restart", recoveryOriginLedger=origin)
+            journal.write_text(json.dumps(row) + "\n")
+        with server(original, src), server(copy, dst):
+            new_origin = origin_on_original()
+            if new_origin == origin:
+                raise RuntimeError("The restarted PostgreSQL server did not produce a new witness")
+            with journal.open("a") as out:
+                print(json.dumps(dict(row, miner="after-restart", recoveryOriginLedger=new_origin)), file=out)
+                print(json.dumps(dict(poolId="beam-journal", miner="beam-restart", difficulty=1,
+                      networkDifficulty=1, blockHeight=8, ipAddress="", created=row["created"])), file=out)
+            content = journal.read_bytes()
+            check = """SELECT (SELECT count(*) FROM shares WHERE miner IN ('before-restart','after-restart','beam-restart')),
+                (SELECT count(*) FROM share_recovery_imports WHERE filename='mixed-restart.txt')"""
+            recover(dst, False)
+            recover(src, False)
+            if sql(dst, "-c", check) != "0|0" or sql(src, "-c", check) != "0|0" or journal.read_bytes() != content:
+                raise RuntimeError("Mixed-origin refusal changed the evidence, shares or manifest")
+            inspected = recover(src, True, "--rebind-recovery-ledger", "inspect")
+            if origin not in inspected or new_origin not in inspected:
+                raise RuntimeError("Inspection omitted a recorded server origin")
+            token = re.search(r"confirmation=([A-F0-9]{64})", inspected)[1]
+            recover(dst, False, "--rebind-recovery-ledger", token)
+            recover(src, True, "--rebind-recovery-ledger", token)
+            recover(dst, False)
+            recover(src, True)
+            if sql(src, "-c", check) != "3|1" or sql(dst, "-c", check) != "0|0":
+                raise RuntimeError("Rebound mixed journal did not settle exclusively on its original ledger")
+            journal.write_bytes(content)
+            recover(src, False)
+            recover(src, True, "--rebind-recovery-ledger", inspect(src))
+            recover(src, True)
+            if sql(src, "-c", check) != "3|1":
+                raise RuntimeError("Replaying the reconciled journal duplicated credit")
+            print("PASS: mixed Beam and two restart-era journal origins reconciled on the original exactly once")
     print("PASS: redirected socket, same-path copy, legacy socket markers and restart refused; original v6 retired once")
     print("PASS: witnessed Beam intake and API status; rerouted TCP selection and post-send debit refused")
     print("PASS: copied balances never reached the wallet; original payment and debit persisted only on the lease ledger")
