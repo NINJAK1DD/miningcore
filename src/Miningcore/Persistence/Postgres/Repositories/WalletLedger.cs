@@ -73,11 +73,8 @@ internal static class WalletLedger
 
     internal static async Task LockRetirementRoutesAsync(IDbConnection con,IDbTransaction tx)
     {
-        await con.ExecuteAsync("LOCK TABLE ONLY shares IN ACCESS SHARE MODE",transaction:tx);
-        if(await con.ExecuteScalarAsync<bool>("SELECT relkind='p' FROM pg_catalog.pg_class WHERE oid='shares'::regclass",transaction:tx))
-            // Recursive: a subpartitioned child is a routing parent too. Unlike ACCESS
-            // SHARE, this conflicts with attachment of a previously unknown leaf.
-            await con.ExecuteAsync("LOCK TABLE shares IN SHARE UPDATE EXCLUSIVE MODE",transaction:tx);
+        // Also exclude INHERIT on an initially childless plain table.
+        await con.ExecuteAsync("LOCK TABLE shares IN SHARE UPDATE EXCLUSIVE MODE",transaction:tx);
     }
 
     private static async Task<string> JournalRelationsAsync(IDbConnection con,IDbTransaction tx,string[] names,bool offline)

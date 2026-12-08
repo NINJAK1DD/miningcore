@@ -110,8 +110,12 @@ public class BeamLoginReadinessTests
         for(var i=0;i<3;i++)
         {
             time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
-            Assert.Equal(i==2,await f.Pool.IntakeAvailableAsync(default));
+            Assert.False(await f.Pool.IntakeAvailableAsync(default));
         }
+        Assert.Null(f.Pool.ApprovedIntakeOrigin);
+        using var restarted=new Fixture(time:time,database:database);
+        await restarted.Pool.CheckStartupIntakeAsync(default);
+        Assert.NotNull(restarted.Pool.ApprovedIntakeOrigin);
     }
 
     internal static async Task CheckRecoveryProbeAsync(IConnectionFactory database)
@@ -137,16 +141,19 @@ public class BeamLoginReadinessTests
             finally { await con.ExecuteAsync("ALTER TABLE offline_probe_manifest RENAME TO share_recovery_imports"); }
         }
         using var f=new Fixture(time:time,database:database);
-        Assert.False(f.Pool.ObserveIntake(false));
-        time.AdvanceMonotonic(TimeSpan.FromSeconds(31));
-        Assert.True(f.Pool.ObserveIntake(false));
-        Assert.False(await f.Pool.IntakeAvailableAsync(default));
         await con.ExecuteAsync(@"INSERT INTO beam_receipt_gate(poolid) VALUES('beam-first-login') ON CONFLICT DO NOTHING;
             ALTER TABLE shares RENAME TO original_probe_shares;
             CREATE TABLE shares (LIKE original_probe_shares INCLUDING DEFAULTS) PARTITION BY LIST(poolid)");
-        time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
-        Assert.False(await f.Pool.IntakeAvailableAsync(default)); // parent exists, partition missing
+        using(var missing=new Fixture(time:time,database:database))
+        {
+            await missing.Pool.CheckStartupIntakeAsync(default);
+            Assert.Null(missing.Pool.ApprovedIntakeOrigin);
+            Assert.False(await missing.Pool.IntakeAvailableAsync(default));
+        }
         await con.ExecuteAsync("CREATE TABLE probe_partition PARTITION OF shares FOR VALUES IN ('beam-first-login')");
+        await f.Pool.CheckStartupIntakeAsync(default);
+        Assert.NotNull(f.Pool.ApprovedIntakeOrigin);
+        Assert.True(f.Pool.ObserveIntake(false,true));
         for(var i=0;i<2;i++)
         {
             time.AdvanceMonotonic(TimeSpan.FromSeconds(10));
@@ -176,6 +183,8 @@ public class BeamLoginReadinessTests
             time.AdvanceMonotonic(TimeSpan.FromMinutes(2));
             Assert.False(await f.Pool.IntakeAvailableAsync(default)); // writable, but not the approved ledger
         }
+        f.Bus.Received(1).SendMessage(Arg.Is<Miningcore.Notifications.Messages.AdminNotification>(x =>
+            x.Message.Contains("different ledger") && x.Importance==Miningcore.Notifications.Messages.AdminNotificationImportance.FinancialOrSecurity));
     }
 
     [Theory]

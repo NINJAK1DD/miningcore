@@ -188,30 +188,34 @@ public class SharePartitionIntegrationTests
                     poolid text NOT NULL, created timestamptz NOT NULL)
                     PARTITION BY LIST(poolid);
                 CREATE TABLE shares_ltc PARTITION OF shares
-                    FOR VALUES IN ('ltc');
+                    FOR VALUES IN ('ltc') PARTITION BY RANGE(created);
+                CREATE TABLE shares_old PARTITION OF shares_ltc FOR VALUES FROM (MINVALUE) TO ('2001-01-01');
+                CREATE TABLE shares_current PARTITION OF shares_ltc DEFAULT;
                 CREATE TABLE shares_doge PARTITION OF shares
                     FOR VALUES IN ('doge');
                 INSERT INTO shares(poolid, created)
-                    SELECT 'ltc', now() - interval '30 days'
+                    SELECT 'ltc', '2000-01-01'::timestamptz
                     FROM generate_series(1, 4);
+                INSERT INTO shares VALUES ('ltc', now());
                 INSERT INTO shares(poolid, created)
                     SELECT 'doge', now()
                     FROM generate_series(1, 4);
             ");
             var repository = new ShareRepository(AutoMapperFactory.CreateMapper());
 
+            Assert.True(await connection.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM shares_old o JOIN shares_current n ON n.ctid=o.ctid)"));
             await using(var transaction = await connection.BeginTransactionAsync())
             {
                 var result = await repository.PruneSharesBeforeInclusiveAsync(
                     connection, transaction, "ltc", DateTime.UtcNow.AddDays(-7),
-                    3, CancellationToken.None);
-                Assert.Equal(3, result.PrunedRows);
+                    1, CancellationToken.None);
+                Assert.Equal(1, result.PrunedRows);
                 Assert.True(result.HasMore);
                 await transaction.CommitAsync();
             }
 
-            Assert.Equal(1, await connection.ExecuteScalarAsync<int>(
-                "SELECT count(*) FROM shares WHERE poolid='ltc'"));
+            Assert.Equal(1, await connection.ExecuteScalarAsync<int>("SELECT count(*) FROM shares_current"));
+            Assert.Equal(3, await connection.ExecuteScalarAsync<int>("SELECT count(*) FROM shares_old"));
             Assert.Equal(4, await connection.ExecuteScalarAsync<int>(
                 "SELECT count(*) FROM shares WHERE poolid='doge'"));
         }

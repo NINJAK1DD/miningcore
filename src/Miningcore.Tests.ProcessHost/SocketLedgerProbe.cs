@@ -408,9 +408,22 @@ internal static class SocketLedgerProbe
             var mining=new PgConnectionFactory(new NpgsqlConnectionStringBuilder {Host="127.0.0.1",Port=port,
                 Database="postgres",Username="miningcore",Pooling=false,SslMode=SslMode.Disable}.ConnectionString);
             var splitConfig=new PoolConfig {Id="split-beam",Template=new BeamCoinTemplate()};
-            var split=new Miningcore.Blockchain.Beam.BeamPool(scope,new(),mining,new StatsRepository(mapper,clock),
+            Miningcore.Blockchain.Beam.BeamPool NewSplit() => new(scope,new(),mining,new StatsRepository(mapper,clock),
                 mapper,clock,bus,new(),new Miningcore.Nicehash.NicehashService(http.GetRequiredService<IHttpClientFactory>(),
-                    http.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>()));
+                    http.GetRequiredService<Microsoft.Extensions.Caching.Memory.IMemoryCache>())) {VarDiffTimeProvider=time};
+            var cold=NewSplit();
+            cold.Configure(splitConfig,new ClusterConfig());
+            Route(Path.Combine(original,"unavailable"));
+            await cold.CheckStartupIntakeAsync(default);
+            Route(copy);
+            for(var i=0;i<4;i++)
+            {
+                time.Advance(11);
+                if(await cold.IntakeAvailableAsync(default) || cold.ApprovedIntakeOrigin!=null)
+                    throw new InvalidOperationException("Unbound split miner adopted an unverified ledger");
+            }
+            Route(original);
+            var split=NewSplit();
             split.Configure(splitConfig,new ClusterConfig());
             await split.CheckStartupIntakeAsync(default);
             var approved=split.ApprovedIntakeOrigin ?? throw new InvalidOperationException("Split intake did not pass startup");

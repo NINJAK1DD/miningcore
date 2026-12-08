@@ -21,7 +21,7 @@ internal sealed class RecoveryJournalOrigins
     {
         var fields = value?.Split(':');
         return fields is {Length:2} && fields[0].Length > 0 &&
-            string.Concat("abilp".Where(fields[0].Contains)) == fields[0] &&
+            string.Concat("abilpr".Where(fields[0].Contains)) == fields[0] &&
             Stratum.ProofHex.IsExact(fields[1],64);
     }
 
@@ -64,14 +64,25 @@ internal sealed class RecoveryJournalOrigins
     internal static async Task<string> DestinationAsync(IShareRepository shares, IDbConnection con, IDbTransaction tx, string binding,
         IEnumerable<char> additionalScopes = null)
     {
-        if(binding == null && !(additionalScopes?.Any() ?? false)) return null;
+        if(binding == null && !(additionalScopes?.Any() ?? false))
+        {
+            // Legacy unstamped records still acquire a destination route at import.
+            var route=await shares.GetRecoveryPartitionRouteAsync(con,tx);
+            if(string.IsNullOrEmpty(route)) return null;
+            return Bind(new(StringComparer.Ordinal) { Stamp(await shares.GetRecoveryLedgerAsync(con,false,default),'r',route) });
+        }
         if(binding != null && !ValidBinding(binding)) throw new InvalidDataException("Malformed journal origin binding");
         var root = await shares.GetRecoveryLedgerAsync(con,false,default);
         var values = new SortedSet<string>(StringComparer.Ordinal);
         var scopes = binding == null ? "" : binding[..binding.IndexOf(':')];
         foreach(var scope in scopes.Concat(additionalScopes ?? []).Distinct().Order())
         {
-            if(scope=='l') values.Add(root);
+            if(scope=='r')
+            {
+                if(await shares.GetRecoveryPartitionRouteAsync(con,tx) is not {} route) return null;
+                values.Add(Stamp(root,'r',route));
+            }
+            else if(scope=='l') values.Add(root);
             else
             {
                 var ids=scope=='b' ? await WalletLedger.BeamReservationRelationsAsync(con,tx,true) :

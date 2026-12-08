@@ -210,6 +210,13 @@ public class PoolApiController : ApiControllerBase
         if(poolInfo.PaymentProcessing == null)
             return;
 
+        if(payoutConfig.PayoutScheme == PayoutScheme.PPLNSBF)
+        {
+            var effective = Miningcore.Payments.PaymentSchemes.PPLNSBFPaymentScheme.Config.Resolve(payoutConfig.PayoutSchemeConfig);
+            poolInfo.PaymentProcessing.PayoutSchemeConfig = new() { Factor = effective.Factor, BlockFinderPercentage = effective.BlockFinderPercentage };
+            return;
+        }
+
         poolInfo.PaymentProcessing.PayoutSchemeConfig =
             payoutConfig.PayoutSchemeConfig?
                 .ToObject<ApiPoolPayoutSchemeConfig>() ??

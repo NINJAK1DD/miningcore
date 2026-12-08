@@ -2344,6 +2344,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                         await RecoveryJournalOrigins.DestinationAsync(shareRepo,con,null,requiredOrigins)));
                     if(existingMarker != null && destination != importLedger)
                         throw new InvalidDataException("Recovery destination changed; preserve source and marker");
+                    if(existingMarker == null && requiredOrigins == null) requiredOrigins=observedOrigins;
                     if(observedOrigins != requiredOrigins)
                     {
                         if(existingMarker == null)
@@ -2377,6 +2378,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     var importResult = await cf.RunTx(async (con, tx) =>
                     {
                         var registered = false;
+                        await shareRepo.LockRetirementRoutesAsync(con,tx);
                         // Bind the ordinary liabilities on the very connection that takes the
                         // Beam fence and registers the manifest. Relation locks survive to commit.
                         if(requiredOrigins != await RecoveryJournalOrigins.DestinationAsync(shareRepo,con,tx,requiredOrigins))

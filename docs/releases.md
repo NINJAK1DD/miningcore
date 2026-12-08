@@ -10,6 +10,8 @@ keeps work paused until its recovery identity and durable reservation path can b
 A running Beam pool will not accept ordinary shares or reserve candidates on a different
 ledger from the one that passed readiness. After a database restart or planned failover,
 verify the mining and payout processes reach the same reconciled database before restarting the pool.
+A mining-only node that could not establish its ledger at startup stays paused even if a
+later probe could write. Verify the payout writer's destination and restart Miningcore.
 For Unix sockets, the resolved physical directory (not just its alias) must fit the socket path limit.
 
 Before changing the `shares` partition layout, stop all recorders and payout owners sharing the
@@ -21,6 +23,13 @@ Other financial tables must not be partitioned or have inheritance children.
 For grant-only offline import (`-rs`), verify `SELECT`, `INSERT` and `UPDATE(created)`
 on the plain `share_recovery_imports` manifest before an incident. See the
 [recovery role and partition requirements](database.md).
+The offline role must also be able to lock the entire shares tree before import:
+table-level `UPDATE`, `DELETE`, or `TRUNCATE` suffices (`MAINTAIN` also qualifies on PG 17+).
+Do not grant these rights to wallet operators.
+
+PPLNSBF now applies the advertised defaults independently: an omitted factor uses 2 and
+an omitted finder percentage uses 5%, even if the other field is present. An explicit
+zero finder percentage still pays no bonus. This affects future allocations, not posted balances.
 
 The paginated financial API now rounds `pageCount` up for a partial last page. Negative page
 numbers and page sizes outside 1–100 return HTTP 400 on payment, balance-change and daily

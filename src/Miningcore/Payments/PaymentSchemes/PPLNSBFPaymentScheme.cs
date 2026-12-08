@@ -36,10 +36,11 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
     private static readonly ILogger logger = LogManager.GetLogger("PPLNSBF Payment");
 
 
-    private class Config
+    internal sealed class Config
     {
-        public decimal Factor { get; set; }
-        public decimal BlockFinderPercentage { get; set; }
+        public decimal Factor { get; set; } = 2m;
+        public decimal BlockFinderPercentage { get; set; } = 5m;
+        internal static Config Resolve(Newtonsoft.Json.Linq.JToken token) => token?.ToObject<Config>() ?? new();
     }
 
     #region IPayoutScheme
@@ -51,12 +52,12 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
         var payoutConfig = poolConfig.PaymentProcessing.PayoutSchemeConfig;
 
         // PPLNS window (see https://bitcointalk.org/index.php?topic=39832)
-        var window = payoutConfig?.ToObject<Config>()?.Factor ?? 2.0m;
+        var config = Config.Resolve(payoutConfig);
 
         // calculate rewards
         var shares = new Dictionary<string, double>();
         var rewards = new Dictionary<string, decimal>();
-        var shareCutOffDate = await CalculateRewardsAsync(con, tx, pool, payoutHandler, window, block, blockReward, shares, rewards, ct);
+        var shareCutOffDate = await CalculateRewardsAsync(con, tx, pool, payoutHandler, config, block, blockReward, shares, rewards, ct);
 
         // update balances
         foreach(var address in rewards.Keys)
@@ -113,13 +114,13 @@ public class PPLNSBFPaymentScheme : IPayoutScheme
 
     #endregion // IPayoutScheme
 
-    private async Task<DateTime?> CalculateRewardsAsync(IDbConnection con, IDbTransaction tx, IMiningPool pool, IPayoutHandler payoutHandler, decimal window, Block block, decimal blockReward,
+    private async Task<DateTime?> CalculateRewardsAsync(IDbConnection con, IDbTransaction tx, IMiningPool pool, IPayoutHandler payoutHandler, Config config, Block block, decimal blockReward,
         Dictionary<string, double> shares, Dictionary<string, decimal> rewards, CancellationToken ct)
     {
         var poolConfig = pool.Config;
-        var payoutConfig = poolConfig.PaymentProcessing.PayoutSchemeConfig;
+        var window = config.Factor;
         // calculate the block finder reward (% of the block reward)
-        var blockFinderPercentage = payoutConfig?.ToObject<Config>()?.BlockFinderPercentage ?? 5.0m;
+        var blockFinderPercentage = config.BlockFinderPercentage;
         var blockFinderReward = blockReward * (blockFinderPercentage / 100);
         var done = false;
         var cursor = Guid.NewGuid();

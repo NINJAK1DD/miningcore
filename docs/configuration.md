@@ -826,6 +826,10 @@ checkout, even from a pool, adds a database round trip to check ownership and th
 During soak, compare sustained accepted shares per second, recorder queue depth and p95
 durable acknowledgement latency at comparable load, especially for Beam and PPS.
 Mining-only and API-only processes do not need a local payout lease.
+A mining-only Beam process that cannot verify its reservation ledger at startup stays
+paused. A writable database copy is not evidence that the remote payout writer uses it.
+Verify both endpoints against the original ledger, correct routing or grants, and restart
+Miningcore. Automatic retries can resume an already verified identity, not choose a new one.
 Both payouts and `-rs` recovery require a single real socket file (not a symlink) in a
 trusted directory. Do not replace or move the physical socket directory while either is
 running. The resolved socket filename must fit the operating system limit. If it is too long, configure

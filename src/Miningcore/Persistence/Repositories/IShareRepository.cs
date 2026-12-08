@@ -17,6 +17,7 @@ public interface IShareRepository
     Task<string> GetRecoveryLedgerAsync(IDbConnection con, bool requireBeam, CancellationToken ct, bool legacy=false);
     Task PinRecoveryLedgerAsync(IDbConnection con, IDbTransaction tx, CancellationToken ct, string ledger);
     Task LockRetirementRoutesAsync(IDbConnection con, IDbTransaction tx);
+    Task<string> GetRecoveryPartitionRouteAsync(IDbConnection con, IDbTransaction tx);
     Task LockRecoveryManifestAsync(IDbConnection con, IDbTransaction tx, string fileHash, string filename, int recordCount);
     Task<bool> HasMatchingRecoveryImportAsync(IDbConnection con,
         string fileHash, string filename, int recordCount,

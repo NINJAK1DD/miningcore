@@ -19,6 +19,7 @@ using Miningcore.Mining;
 using Miningcore.Nicehash;
 using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
+using Miningcore.Persistence.Postgres.Repositories;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Stratum;
 using Miningcore.Time;
@@ -54,6 +55,28 @@ public class BeamPool : PoolBase
     private string approvedIntakeOrigin;
     internal string ApprovedIntakeOrigin => Volatile.Read(ref approvedIntakeOrigin);
     private bool probing;
+    private Type lastProbeFailure;
+    private bool HasPayoutWitness => Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf)
+        is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true };
+
+    private void ReportProbeFailure(Exception failure)
+    {
+        lock(intakeGate)
+        {
+            if(lastProbeFailure == failure.GetType()) return;
+            lastProbeFailure = failure.GetType();
+        }
+        var changed = failure is BeamIntakeLedgerChangedException;
+        var unbound = ApprovedIntakeOrigin == null && !HasPayoutWitness;
+        var message = changed ? "Beam intake reached a different ledger than the one approved at startup. Verify the payout ledger and restart Miningcore." :
+            unbound ? "Beam intake could not establish its startup ledger. Verify the original payout database, writer permissions and routing, then restart Miningcore. Intake stays paused." :
+            "Beam durable reservation check failed. Verify the original ledger, connectivity and writer permissions. Intake will retry.";
+        logger.Warn(message + " Failure category: " + failure.GetType().Name);
+        if(!changed && !unbound) return;
+        try { messageBus.SendMessage(new AdminNotification("Beam intake paused",message,
+            AdminNotificationImportance.FinancialOrSecurity,poolConfig.Id)); }
+        catch(Exception) { logger.Warn("Beam intake pause notification unavailable"); }
+    }
 
     internal bool ObserveIntake(bool success,bool ledgerChanged=false)
     {
@@ -76,6 +99,9 @@ public class BeamPool : PoolBase
     internal async Task<bool> IntakeAvailableAsync(CancellationToken ct)
     {
         if(!intakePaused) return true;
+        // A successful write proves writability, not that a remote payout writer
+        // uses this ledger. A retry may verify an identity, never choose one.
+        if(ApprovedIntakeOrigin == null && !HasPayoutWitness) return false;
         lock(intakeGate)
         {
             if(!intakePaused) return true;
@@ -92,15 +118,17 @@ public class BeamPool : PoolBase
             await ProbeReservationAsync(ct);
             lock(intakeGate)
             {
+                lastProbeFailure=null;
                 if(++consecutiveProbes<3) return false;
                 firstRefusal=null; lastResume=VarDiffTimeProvider.GetTimestamp(); intakePaused=false;
             }
             logger.Info("Beam durable intake available; resuming work");
             return true;
         }
-        catch(Exception) when(!ct.IsCancellationRequested)
+        catch(Exception ex) when(!ct.IsCancellationRequested)
         {
             lock(intakeGate) consecutiveProbes=0;
+            ReportProbeFailure(ex);
             return false;
         }
         finally { lock(intakeGate) probing=false; }
@@ -144,10 +172,10 @@ public class BeamPool : PoolBase
     internal async Task CheckStartupIntakeAsync(CancellationToken ct)
     {
         try { await ProbeReservationAsync(ct); }
-        catch(Exception) when(!ct.IsCancellationRequested)
+        catch(Exception ex) when(!ct.IsCancellationRequested)
         {
             lock(intakeGate) { intakePaused=true; consecutiveProbes=0; lastProbe=VarDiffTimeProvider.GetTimestamp(); }
-            logger.Warn("Beam work paused: cannot verify durable candidate reservations. Check the recovery manifest, writer permissions, and direct PostgreSQL socket or TCP backend. Intake will retry.");
+            ReportProbeFailure(ex);
         }
     }
     

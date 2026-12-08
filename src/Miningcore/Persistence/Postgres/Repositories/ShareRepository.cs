@@ -517,6 +517,7 @@ public class ShareRepository : IShareRepository
         JOIN pg_catalog.pg_namespace n ON n.oid=s.relnamespace
         WHERE m.oid='share_recovery_imports'::regclass AND s.oid='shares'::regclass
         AND m.relkind='r' AND s.relkind IN ('r','p')
+        AND (s.relkind='p' OR NOT EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhparent=s.oid))
         AND NOT EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhparent=m.oid OR inhrelid=m.oid)
         AND NOT row_security_active(m.oid) AND NOT row_security_active(s.oid)";
 
@@ -599,6 +600,10 @@ public class ShareRepository : IShareRepository
 
     public Task LockRetirementRoutesAsync(IDbConnection con, IDbTransaction tx) =>
         WalletLedger.LockRetirementRoutesAsync(con,tx);
+
+    public Task<string> GetRecoveryPartitionRouteAsync(IDbConnection con, IDbTransaction tx) =>
+        con.QuerySingleAsync<string>("SELECT CASE WHEN relkind='p' THEN "+WalletLedger.RouteVersion+
+            " END FROM pg_catalog.pg_class WHERE oid='shares'::regclass",transaction:tx);
 
     public async Task LockRecoveryManifestAsync(IDbConnection con, IDbTransaction tx, string fileHash, string filename, int recordCount)
     {
@@ -1225,11 +1230,12 @@ public class ShareRepository : IShareRepository
             throw new ArgumentOutOfRangeException(nameof(batchSize));
 
         const string query = @"WITH candidates AS (
-                SELECT ctid FROM shares
+                SELECT tableoid, ctid FROM shares
                 WHERE poolid = @poolId AND created <= @before
-                ORDER BY created, ctid LIMIT @batchSize), deleted AS (
+                ORDER BY created, tableoid, ctid LIMIT @batchSize), deleted AS (
                 DELETE FROM shares value USING candidates
-                WHERE value.poolid = @poolId
+                WHERE value.poolid = @poolId AND value.created <= @before
+                  AND value.tableoid = candidates.tableoid
                   AND value.ctid = candidates.ctid RETURNING 1)
             SELECT count(*)::int FROM deleted;
             SELECT EXISTS(SELECT 1 FROM shares

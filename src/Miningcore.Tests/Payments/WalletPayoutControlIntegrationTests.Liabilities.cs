@@ -73,6 +73,14 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.True(await repo.HasRecoveryImportSchemaAsync(con,default));
         }
         await db.Admin.ExecuteAsync($"GRANT UPDATE ON share_recovery_imports TO {db.AppRole}");
+        var recoveryConfig=new ClusterConfig {Persistence=new(){Postgres=new()}};
+        var recoveryRepo=new ShareRepository(AutoMapperFactory.CreateMapper());
+        await db.Admin.ExecuteAsync($"REVOKE UPDATE,DELETE ON shares FROM {db.AppRole}");
+        Assert.Contains("SHARE UPDATE EXCLUSIVE",(await Assert.ThrowsAsync<PoolStartupException>(()=>
+            Program.EnsureShareRecoverySchemaAsync(true,recoveryConfig,plain,recoveryRepo,default))).Message);
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM share_recovery_imports"));
+        await db.Admin.ExecuteAsync($"GRANT UPDATE,DELETE ON shares TO {db.AppRole}");
+        await Program.EnsureShareRecoverySchemaAsync(true,recoveryConfig,plain,recoveryRepo,default);
         await db.Admin.ExecuteAsync($"REVOKE UPDATE ON beam_journal_receipts FROM {db.AppRole}; GRANT UPDATE(accepted,observed) ON beam_journal_receipts TO {db.AppRole}");
         await Miningcore.Tests.Blockchain.Beam.BeamLoginReadinessTests.CheckMissingPendingPrivilegeAsync(plain,
             ()=>db.Admin.ExecuteAsync($"GRANT UPDATE(outcomepending) ON beam_journal_receipts TO {db.AppRole}"));
@@ -439,6 +447,11 @@ public partial class WalletPayoutControlIntegrationTests
                     "UPDATE share_recovery_imports SET recordcount=recordcount+1 WHERE filehash=@FileHash",
                     new {marker.FileHash},other)).SqlState);
                 other.Rollback();
+                using var inherit=db.Admin.BeginTransaction();
+                db.Admin.Execute("SET LOCAL lock_timeout='150ms'",transaction:inherit);
+                Assert.Equal("55P03",Assert.Throws<PostgresException>(()=>db.Admin.Execute(
+                    "CREATE TABLE retirement_child () INHERITS (shares)",transaction:inherit)).SqlState);
+                inherit.Rollback();
                 retirementObserved=true;
             };
             await lab.Recorder.RecoverSharesAsync(file);

@@ -2578,6 +2578,12 @@ public class Program : ProcessStatusBackgroundService
                 "Share recovery schema is missing or malformed, or the offline import role cannot lock the manifest row. Verify share_recovery_imports is a plain table without inheritance and has SELECT, INSERT and UPDATE(created) for the import role. Apply " +
                 "src/Miningcore/Persistence/Postgres/Scripts/add_payout_manager_ownership.sql " +
                 "before rerunning -rs; the recovery journal has not been imported.");
+        using var tx=con.BeginTransaction();
+        try { await shareRepo.LockRetirementRoutesAsync(con,tx); }
+        catch(Npgsql.PostgresException ex) when(ex.SqlState=="42501")
+        {
+            throw new PoolStartupException("Offline import role cannot lock the shares tree in SHARE UPDATE EXCLUSIVE mode. Verify the offline role and table privileges in docs/database.md; no journal records imported.");
+        }
     }
 
     private static async Task ConfigurePostgresCompatibilityOptions(IServiceProvider services)

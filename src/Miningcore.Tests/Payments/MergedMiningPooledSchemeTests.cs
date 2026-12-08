@@ -179,11 +179,16 @@ public class MergedMiningPooledSchemeTests
     [Theory]
     [InlineData(1e100, 1)]
     [InlineData(double.MaxValue, 1e-200)]
-    public async Task PplnsBf_LargeLegacyRatioCannotOverflowWindowOrFinderReward(double difficulty, double network)
+    [InlineData(2, 1, null)]
+    [InlineData(2, 1, "{'factor':2}")]
+    [InlineData(2, 1, "{'blockFinderPercentage':5}")]
+    [InlineData(2, 1, "{'blockFinderPercentage':0}", 0)]
+    public async Task PplnsBf_LargeLegacyRatioCannotOverflowWindowOrFinderReward(double difficulty, double network,
+        string config="{'factor':2,'blockFinderPercentage':5}", int bonus=5)
     {
         var fixture = CreateFixture();
         var pool = CreatePool("large-bf", PayoutScheme.PPLNSBF, 2m);
-        pool.Config.PaymentProcessing.PayoutSchemeConfig = JObject.FromObject(new { Factor = 2m, BlockFinderPercentage = 5m });
+        pool.Config.PaymentProcessing.PayoutSchemeConfig = config==null ? null : JObject.Parse(config);
         var id = pool.Config.Id;
         var block = CreateBlock(id, 100);
         block.Miner = "finder";
@@ -195,9 +200,13 @@ public class MergedMiningPooledSchemeTests
         await scheme.UpdateBalancesAsync(fixture.WriteConnection, fixture.Transaction, pool,
             fixture.PayoutHandler, block, 50m, CancellationToken.None);
         await fixture.BalanceRepository.Received(1).AddAmountAsync(fixture.WriteConnection,
-            fixture.Transaction, id, "miner", 47.5m, Arg.Any<string>());
-        await fixture.BalanceRepository.Received(1).AddAmountAsync(fixture.WriteConnection,
-            fixture.Transaction, id, "finder", 2.5m, Arg.Any<string>());
+            fixture.Transaction, id, "miner", 50m-bonus/2m, Arg.Any<string>());
+        if(bonus!=0)
+            await fixture.BalanceRepository.Received(1).AddAmountAsync(fixture.WriteConnection,
+                fixture.Transaction, id, "finder", bonus/2m, Arg.Any<string>());
+        else
+            await fixture.BalanceRepository.DidNotReceive().AddAmountAsync(fixture.WriteConnection,
+                fixture.Transaction, id, "finder", Arg.Any<decimal>(), Arg.Any<string>());
     }
 
     [Theory]
