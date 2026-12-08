@@ -195,11 +195,12 @@ public class MergedMiningPooledSchemeTests
         var pool=CreatePool("window-settings",kind);
         var payment=pool.Config.PaymentProcessing;
         payment.PayoutSchemeConfig=json==null ? null : JObject.Parse(json);
-        var block=CreateBlock(pool.Config.Id,10);
+        var id=pool.Config.Id;
+        var block=CreateBlock(id,10);
         block.Miner="finder";
-        f.ShareRepository.ReadRewardPageAsync(f.WriteConnection,f.Transaction,Arg.Any<Guid>(),pool.Config.Id,block.Created,
+        f.ShareRepository.ReadRewardPageAsync(f.WriteConnection,f.Transaction,Arg.Any<Guid>(),id,block.Created,
             Arg.Any<bool>(),Arg.Any<int>(),Arg.Any<CancellationToken>()).Returns(new[]{
-                CreateShare(pool.Config.Id,"first",1,1,block.Created),CreateShare(pool.Config.Id,"second",1,1,block.Created.AddSeconds(-1))});
+                CreateShare(id,"first",1,1,block.Created),CreateShare(id,"second",1,1,block.Created.AddSeconds(-1))});
         IPayoutScheme scheme=kind==PayoutScheme.PPLNS ? new PPLNSPaymentScheme(f.ConnectionFactory,f.ShareRepository,f.BlockRepository,f.BalanceRepository)
             : new PPLNSBFPaymentScheme(f.ConnectionFactory,f.ShareRepository,f.BlockRepository,f.BalanceRepository);
         Task Settle()=>scheme.UpdateBalancesAsync(f.WriteConnection,f.Transaction,pool,f.PayoutHandler,block,50m,default);

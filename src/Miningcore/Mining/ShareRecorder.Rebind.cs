@@ -54,6 +54,8 @@ public partial class ShareRecorder
             var ledger=await shareRepo.GetRecoveryLedgerAsync(con,beam,default);
             await shareRepo.PinRecoveryLedgerAsync(con,tx,default,ledger);
             var origins=await RecoveryJournalOrigins.DestinationAsync(shareRepo,con,tx,priorOrigins,legacyScopes);
+            if(priorOrigins!=null && origins==null)
+                throw new InvalidDataException("Cannot verify the required recovery scopes on this destination; preserve source and marker");
             if(ledger==marker.Ledger && origins==priorOrigins) throw new InvalidDataException("Already bound to this live ledger; use ordinary -rs");
             var matching=await shareRepo.HasMatchingRecoveryImportAsync(con,marker.FileHash,Path.GetFileName(filename),
                 marker.RecordCount,default,ledger);
