@@ -390,6 +390,9 @@ header independently. If the original hash is unknown, it requires a different
 active block at the exact same height, checked by hash and at the configured
 maturity depth, to orphan the reservation. Absence, time elapsed, an immature
 replacement or an active DOGE block without parent proof is not sufficient.
+Recording an ambiguous submission reply does not shorten this wait. The DOGE
+parent header must be a JSON string containing exactly 160 hex characters;
+a numeric JSON token, even with 160 digits, is not proof.
 This recovers accounting; it does not rebroadcast an unsubmitted block. If an
 outcome journal exists, use normal recovery. An unpaid accepted block that
 leaves the active chain before maturity is an ordinary reorg: its shares roll
@@ -402,6 +405,8 @@ New wallet batches for the affected currency pool are refused even on a separate
 payout process; other pools remain independent. A batch already admitted cannot
 be recalled. Keep payouts paused, compare the exact proofs on synchronized nodes, then audit
 all later allocations and wallet history before any manual reconciliation.
+This hold also applies when an older winner is first discovered after a later
+round has paid. Its quarantine records the original evidence and the settled row ID.
 If neither verified chain evidence nor an intact journal resolves the hold,
 leave payouts for that pool stopped and escalate
 to the pool operator responsible for funds and the maintainer for a documented
@@ -428,6 +433,15 @@ pooled intake, reconcile any journals and open rounds against the authoritative
 ledger, inspect there again, and restart the senders with the reviewed value.
 Missing or mismatched approval refuses the work; copying the database or
 redirecting the sender does not transfer approval. SOLO/SOLO needs no new setting.
+Pooled senders probe the approved ledger on job refresh and on cached-job submissions
+(five-second cache). A failed check pauses the pair and raises a financial alert;
+the same approval must verify before intake resumes. The server start time is
+deliberately part of the approval: a restarted physical copy can retain catalog IDs.
+Ordinary merged work, including PPS credits, is checked again in the recording
+transaction. Supply the reviewed fingerprint to offline recovery even for an
+old journal containing only a PPS-side block with no winning-share ID.
+If an old SOLO claim contains a malformed stored header, preserve it for manual
+reconciliation; do not manufacture a replacement proof to clear the hold.
 
 ### Required scripts
 

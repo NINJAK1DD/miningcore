@@ -810,6 +810,9 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     // The later round may have consumed this one's work. Keep
                     // original evidence, do not pay fees, and never reconstruct it.
                     persisted.Status = BlockStatus.Quarantined;
+                    if(persisted.IsMergedReward)
+                        persisted.TransactionConfirmationData = AuxPowBlockConfirmation.Conflict(
+                            "late-winner", persisted.TransactionConfirmationData, $"settled-row:{hold.Id}");
                     block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
                     allocationHeld = await blockRepo.UpdateBlockAsync(con, tx, persisted);
                     if(allocationHeld)

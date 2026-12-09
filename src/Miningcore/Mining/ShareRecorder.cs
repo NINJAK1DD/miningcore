@@ -13,6 +13,7 @@ using System.Threading.Channels;
 using AutoMapper;
 using Miningcore.Blockchain;
 using Miningcore.Blockchain.Bitcoin;
+using Miningcore.Blockchain.Bitcoin.Configuration;
 using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.Messaging;
@@ -156,6 +157,17 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         this.blockRepo = blockRepo;
 
         pools = clusterConfig.Pools.ToDictionary(x => x.Id, x => x);
+        foreach(var parent in pools.Values.Where(p => p.Enabled))
+        {
+            var pair = MergedMiningConfigLoader.GetNormalizedConfig(parent);
+            if(pair?.Enabled == true && pools.Values.FirstOrDefault(p =>
+                    string.Equals(p.Id,pair.AuxPoolId,StringComparison.OrdinalIgnoreCase)) is {} aux &&
+                (aux.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO || parent.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO))
+            {
+                pooledMergedSides.Add(parent.Id);
+                pooledMergedSides.Add(aux.Id);
+            }
+        }
 
         BuildFaultHandlingPolicy();
         recoveryFilename = ShareRecoveryFatalState.ResolveRecoveryFilename(clusterConfig);
@@ -183,6 +195,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     private readonly ClusterConfig clusterConfig;
     private readonly IMasterClock clock;
     private readonly Dictionary<string, PoolConfig> pools;
+    private readonly HashSet<string> pooledMergedSides = new(StringComparer.OrdinalIgnoreCase);
     private readonly IMapper mapper;
 
     private IAsyncPolicy faultPolicy;
@@ -332,6 +345,27 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         await faultPolicy.ExecuteAsync((ctx, token) =>
                 PersistSharesCoreAsync((IList<Share>) ctx[PolicyContextKeyShares], token),
                 context, ct);
+    }
+
+    public Task VerifyMergedIntakeAsync(bool pps, CancellationToken ct) =>
+        cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: false } ?
+            cf.RunTx((c,t) => WalletLedger.PinMergedApprovalAsync(c,t,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,
+                pps ? WalletLedger.Scope.Pps : WalletLedger.Scope.AccountedIntake, ct), ct:ct) : Task.CompletedTask;
+
+    private bool RequiresMergedApproval(Share s, bool recovery)
+    {
+        if(s.RequiresMergedLedger) return true;
+        var configured = !string.IsNullOrEmpty(clusterConfig.Persistence?.Postgres?.MergedMiningLedger);
+        var accounted = !s.BlockOnly && !string.IsNullOrEmpty(s.AccountingId);
+        if(accounted && (pooledMergedSides.Contains(s.PoolId) ||
+            (Guid.TryParse(s.AccountingId,out var id) && id.Version == 8) ||
+            (configured && (recovery || s.PairedShare != null || s.AccountingRole is ShareAccountingRole.Parent or ShareAccountingRole.Auxiliary))))
+            return true;
+        // Offline recovery intentionally strips pool payment settings. A configured
+        // approval still governs legacy PPS block-only outcomes without a winning ID.
+        return s.BlockOnly && s.BlockType is ("auxpow" or "auxpow-claim" or "merged-parent" or "merged-parent-uncertain") &&
+            (s.WinningAccountingId.HasValue || pooledMergedSides.Contains(s.PoolId) ||
+             pools.GetValueOrDefault(s.PoolId)?.PaymentProcessing?.PayoutScheme == PayoutScheme.PPS || (recovery && configured));
     }
 
     public async Task ReserveMergedCandidatesAsync(Share[] reservations, Share accounting, CancellationToken ct)
@@ -787,10 +821,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 WalletLedger.Scope.Intake;
             if(financial.RequiresWalletBinding)
                 await financial.PinWalletLedgerAsync(con, tx, ct, scope);
-            else if(mergedAdmission || shares.Any(s=>
-                (s.AccountingId!=null && Guid.TryParse(s.AccountingId,out var id) && id.Version==8) ||
-                (s.BlockOnly && s.BlockType is ("auxpow" or "auxpow-claim" or "merged-parent" or "merged-parent-uncertain") &&
-                 (s.WinningAccountingId.HasValue || pools.GetValueOrDefault(s.PoolId)?.PaymentProcessing?.PayoutScheme==PayoutScheme.PPS))))
+            else if(mergedAdmission || shares.Any(s => RequiresMergedApproval(s, allowMissingPpsConfiguration)))
                 await WalletLedger.PinMergedApprovalAsync(con,tx,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,scope,ct);
         }
 
@@ -1880,6 +1911,11 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     share = share.SnapshotForBeamReceipt();
                     share.RecoveryOriginLedger = financial.JournalStamp(RecoveryJournalOrigins.FinancialScope(share));
                 }
+                else if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding:false } && RequiresMergedApproval(share,false))
+                {
+                    share = share.SnapshotForBeamReceipt();
+                    share.RequiresMergedLedger = true;
+                }
                 var record = JsonConvert.SerializeObject(share,
                     jsonSerializerSettings);
                 ValidateRecoveryRecordLength(share, record,
@@ -2296,6 +2332,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 var matchedReservation = false;
                 var journalOrigins = new RecoveryJournalOrigins();
                 var obligations = new RecoveryJournalOrigins.Obligations();
+                var mergedApprovalRequired = false;
                 validatedCount = await ProcessRecoveryRecordsAsync(reader, shares =>
                 {
                     validationHash.Append(shares);
@@ -2304,6 +2341,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                         journalPools.Add(s.PoolId);
                         journalOrigins.Add(s.RecoveryOriginLedger);
                         obligations.Observe(s);
+                        mergedApprovalRequired |= RequiresMergedApproval(s,true);
                     }
                     foreach(var s in shares.Where(s => IsBeamEnvelope(s) || s.BeamJournalOutcome.HasValue ||
                         s.BlockType == Blockchain.Beam.BeamConstants.UncertainBlockType))
@@ -2316,6 +2354,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     return Task.CompletedTask;
                 }, !pendingImportAlreadyCommitted);
                 fileHash = validationHash.GetHash();
+                if(mergedApprovalRequired)
+                    await VerifyMergedIntakeAsync(obligations.Required=='p',CancellationToken.None);
                 operationOwnership.EnsureJournalPathIsExclusive();
 
                 var reservedArchiveFilename = existingMarker?.ArchiveFilename ??
@@ -2429,6 +2469,9 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     {
                         var registered = false;
                         await shareRepo.LockRetirementRoutesAsync(con,tx);
+                        if(mergedApprovalRequired && cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding:false })
+                            await WalletLedger.PinMergedApprovalAsync(con,tx,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,
+                                obligations.Required=='p' ? WalletLedger.Scope.Pps : WalletLedger.Scope.AccountedIntake,default);
                         await RecoveryJournalOrigins.RequireCoverageAsync(shareRepo,con,tx,requiredOrigins,obligations);
                         // Bind the ordinary liabilities on the very connection that takes the
                         // Beam fence and registers the manifest. Relation locks survive to commit.
@@ -2802,9 +2845,13 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         var anchorMustRemain = marker.Phase <
             ShareRecoveryImportState.ImportPhase.AnchorRetirementAuthorised;
         var obligations=new RecoveryJournalOrigins.Obligations {Beam=marker.Ledger.StartsWith("beam:",StringComparison.Ordinal)};
+        var mergedApprovalRequired=false;
         var validatedTail = await ValidateCommittedRecoveryFileAsync(retained,
             retainedFilename, marker, configuredSource, anchorMustRemain,
-            obligations.Observe);
+            s=>{ obligations.Observe(s); mergedApprovalRequired |= RequiresMergedApproval(s,true); });
+        if(mergedApprovalRequired && cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding:false })
+            await WalletLedger.PinMergedApprovalAsync(manifestConnection,retirementTx,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,
+                obligations.Required=='p' ? WalletLedger.Scope.Pps : WalletLedger.Scope.AccountedIntake,default);
         await RecoveryJournalOrigins.RequireCoverageAsync(shareRepo,manifestConnection,retirementTx,marker.Origins,obligations);
 
         if(!marker.TerminalSequence.HasValue)

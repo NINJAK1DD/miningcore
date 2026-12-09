@@ -16,6 +16,10 @@ and offline importers must pin the reviewed payout ledger as described in the
 cutover guide. The fresh schema's share-height index improves merged effort
 queries at the cost of storage and index maintenance on all share inserts;
 existing installations acquire it only by running the optional index script.
+Late merged winners that call booked allocations into question also block wallet
+admission. On split deployments, a failed ledger check pauses pooled merged intake;
+ordinary share batches and offline PPS-side outcomes must reach the approved ledger.
+An ambiguous daemon reply or malformed DOGE header cannot by itself release a pooled round.
 CryptoNote, Conceal and Ethereum still allocate configured recipient percentages
 from the gross reward, but fund their fixed transaction-fee reserve only up to
 the remaining reward. Any fee shortfall is the operator's expense; it does not

@@ -610,7 +610,10 @@ public partial class WalletPayoutControlIntegrationTests
                 await CheckMergedOrderAsync(db,cf,manager,cfg,pool,handler,scheme,blocks);
                 await CheckRemoteMergedJournalAsync(db,manager,cfg,pool,handler,scheme,blocks);
                 foreach(var parentPps in new[]{true,false})
+                {
                     await CheckLostMergedAdmissionAsync(db,manager,cfg.Template,scheme,blocks,parentPps);
+                    await CheckLostMergedAdmissionAsync(db,manager,cfg.Template,scheme,blocks,parentPps,ambiguous:true);
+                }
                 await CheckConcurrentRoundAsync(db,cf,manager,cfg,pool,handler,scheme,blocks,notices);
             }
             await CheckAuxiliaryCutoffAsync(db,cf,manager,cfg,pool,scheme,blocks,shares,balances);
@@ -731,10 +734,10 @@ public partial class WalletPayoutControlIntegrationTests
     }
 
     private static async Task CheckLostMergedAdmissionAsync(Database db,PayoutManager manager,CoinTemplate template,
-        IPayoutScheme scheme,IBlockRepository blocks,bool parentPps)
+        IPayoutScheme scheme,IBlockRepository blocks,bool parentPps,bool ambiguous=false)
     {
         var config=CapacityConfig();
-        PoolConfig Side(string side,bool pps)=>new(){Id=$"crash-{parentPps}-{side}",Template=template,
+        PoolConfig Side(string side,bool pps)=>new(){Id=$"crash-{parentPps}-{ambiguous}-{side}",Template=template,
             PaymentProcessing=new(){Enabled=true,PayoutScheme=pps?PayoutScheme.PPS:PayoutScheme.PROP},RewardRecipients=[]};
         var parent=Side("parent",parentPps);
         var aux=Side("aux",!parentPps);
@@ -743,7 +746,7 @@ public partial class WalletPayoutControlIntegrationTests
         var pooled=parentPps?aux:parent;
         var pps=parentPps?parent:aux;
         var finder=parentPps?"alice":"parent-miner";
-        var time=DateTime.UtcNow.AddMinutes(-10);
+        var time=DateTime.UtcNow.AddHours(-2);
         var header=string.Concat(Enumerable.Repeat(Guid.NewGuid().ToString("N"),5));
         var alerts=new List<AdminNotification>();
         Guid win=default;
@@ -759,13 +762,19 @@ public partial class WalletPayoutControlIntegrationTests
                     ()=>{daemonCalls++;return Task.CompletedTask;},async (rows,envelope)=>{
                         row=Assert.Single(rows); row.PoolId=pooled.Id;
                         envelope.PoolId=parent.Id; envelope.PairedShare.PoolId=aux.Id;
+                        var ordinary=Guid.NewGuid().ToString("N");
+                        envelope.AccountingId=envelope.PairedShare.AccountingId=ordinary;
+                        envelope.IpAddress=envelope.PairedShare.IpAddress="127.0.0.1";
+                        await Assert.ThrowsAsync<LedgerVerificationException>(()=>redirected.Recorder.PersistSharesCoreAsync([envelope]));
+                        envelope.AccountingId=envelope.PairedShare.AccountingId=row.WinningAccountingId.Value.ToString("N");
                         await redirected.Recorder.ReserveMergedCandidatesAsync(rows,envelope,default);
                     },header,parent.PaymentProcessing.PayoutScheme));
             row.TransactionConfirmationData=AuxPowBlockConfirmation.RejectionPrefix+row.TransactionConfirmationData;
             await Assert.ThrowsAsync<LedgerVerificationException>(()=>redirected.Recorder.PersistSharesCoreAsync([row]));
             Assert.Equal(0,daemonCalls);
-            Assert.Equal((0L,0L,0L),await copy.Admin.QuerySingleAsync<(long,long,long)>(@"SELECT
-                (SELECT count(*) FROM blocks),(SELECT count(*) FROM share_accounting_groups),(SELECT count(*) FROM balances)"));
+            Assert.Equal((0L,0L,0L,0L,0L),await copy.Admin.QuerySingleAsync<(long,long,long,long,long)>(@"SELECT
+                (SELECT count(*) FROM blocks),(SELECT count(*) FROM share_accounting_groups),(SELECT count(*) FROM balances),
+                (SELECT count(*) FROM shares),(SELECT count(*) FROM pps_share_credits)"));
         }
         using(var cancel=new CancellationTokenSource())
         {
@@ -811,6 +820,15 @@ public partial class WalletPayoutControlIntegrationTests
         handler.UpdateBlockRewardBalancesAsync(default,default,default,default,default).ReturnsForAnyArgs(c=>c.Arg<Block>().Reward);
         var mature=false;
         var classify=await new BitcoinPayoutHandlerTests().ReplacementClassifierAsync(new string('f',64));
+        if(ambiguous)
+        {
+            await using var outcome=new AccountingLab(db,config);
+            row.TransactionConfirmationData=row.TransactionConfirmationData[AuxPowBlockConfirmation.ReservationPrefix.Length..];
+            await outcome.Recorder.PersistBlockCandidateAsync(row);
+            // A lagging daemon knows neither the winner nor a mature replacement.
+            classify=await new BitcoinPayoutHandlerTests().ReplacementClassifierAsync(new string('f',64),depth:1);
+            mature=true;
+        }
         handler.ClassifyBlocksAsync(pool,Arg.Any<Block[]>(),default).Returns(async c=>{
             var rows=c.Arg<Block[]>();
             foreach(var b in rows)
@@ -820,6 +838,18 @@ public partial class WalletPayoutControlIntegrationTests
         });
         Task Cycle()=>manager.UpdatePoolBalancesAsync(pool,pooled,handler,scheme,default);
         await Cycle();
+        if(ambiguous)
+        {
+            await Cycle(); await Cycle(); await Cycle();
+            Assert.Equal(2,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@id AND status='pending'",new{id}));
+            Assert.Equal(2,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id",new{id}));
+            Assert.Equal(0,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@id",new{id}));
+            classify=await new BitcoinPayoutHandlerTests().MatureAuxClassifierAsync(row.BlockHash,header);
+            await Cycle(); await Cycle(); await Cycle();
+            Assert.Equal(new[]{("bob",50m),(finder,50m)}.OrderBy(x=>x.Item1),
+                await db.Admin.QueryAsync<(string,decimal)>("SELECT address,amount FROM balance_changes WHERE poolid=@id ORDER BY address",new{id}));
+            return;
+        }
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM balances WHERE poolid=@id",new{id}));
         mature=true;
         await Cycle(); await Cycle();
@@ -872,7 +902,7 @@ public partial class WalletPayoutControlIntegrationTests
         config.Persistence.Postgres.MergedMiningLedger=await WalletLedger.InspectMergedApprovalAsync(db.Factory,default);
     }
 
-    private static async Task CheckMergedWalletConflictAsync()
+    private static async Task CheckMergedWalletConflictAsync(bool lateOnly=false)
     {
         await using var db=await Database.Create();
         await db.SetPaused(false);
@@ -909,7 +939,7 @@ public partial class WalletPayoutControlIntegrationTests
             return selected;
         });
         using var services=new ContainerBuilder().Build();
-        for(var pass=0;pass<2;pass++)
+        for(var pass=0;!lateOnly && pass<2;pass++)
         {
             await using var lease=new PostgresPayoutManagerLease(db.Factory);
             Assert.True(await lease.TryAcquireAsync(default));
@@ -953,6 +983,19 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal((0L,1L,50m),await db.Admin.QuerySingleAsync<(long,long,decimal)>(@"SELECT
             (SELECT count(*) FROM balance_changes WHERE poolid=@PoolId),(SELECT count(*) FROM shares WHERE poolid=@PoolId),
             (SELECT amount FROM balances WHERE poolid=@PoolId)",older));
+        if(lateOnly)
+        {
+            Assert.Equal("confirmed",await db.Admin.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@id AND blockheight=101",new{id=cfg.Id}));
+            Assert.Contains("older",await db.Admin.QuerySingleAsync<string>("SELECT transactionconfirmationdata FROM blocks WHERE id=@Id",older));
+            await writer.PayoutPoolBalancesAsync(pool,cfg,handler,default);
+            await settlementOwner.DisposeAsync();
+            await using var restarted=new PostgresPayoutManagerLease(db.Factory);
+            Assert.True(await restarted.TryAcquireAsync(default));
+            var next=new PayoutManager(services,db.Factory,blocks,new ShareRepository(mapper),balances,cluster,new MessageBus(),restarted,new ProcessStatus());
+            await next.PayoutPoolBalancesAsync(pool,cfg,handler,default);
+            await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
+            Assert.Equal(0,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches"));
+        }
     }
 
     private static async Task CheckMergedOrderAsync(Database db,IConnectionFactory cf,PayoutManager manager,PoolConfig cfg,

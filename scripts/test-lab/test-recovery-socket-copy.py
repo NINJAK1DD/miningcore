@@ -130,11 +130,16 @@ def main(app, pg):
                                            "-h", sock, "-p", port, "-U", "postgres", "-d", "postgres",
                                            *args], text=True, env=admin_env, input=input).strip()
 
-        def recover(sock, success, *options):
-            cfg.write_text(json.dumps({"pools": [{"id": "test", "coin": "bitcoin"}, {"id": "beam-journal", "coin": "beam"}],
+        def write_config(sock, approval=None):
+            cfg.write_text(json.dumps({"pools": [{"id": name, "coin": coin, "daemons": [], "ports": {}}
+                                                 for name, coin in (("test", "bitcoin"), ("beam-journal", "beam"))],
                 "shareRecoveryFile": str(work / "active.txt"), "shareRecoveryStateDirectory": str(work / "state"),
                 "persistence": {"postgres": {"host": str(sock), "port": int(port), "database": "postgres",
-                                            "user": "miningcore", "password": password}}}))
+                                            "user": "miningcore", "password": password,
+                                            **({"mergedMiningLedger": approval} if approval else {})}}}))
+
+        def recover(sock, success, *options, approval=None):
+            write_config(sock, approval)
             p = subprocess.run(["dotnet", str(app), "-c", str(cfg), "-rs", str(journal), *options], cwd=root,
                                capture_output=True, text=True, timeout=60)
             if (p.returncode == 0) != success:
@@ -447,6 +452,35 @@ def main(app, pg):
             if sql(src, "-c", check) != "3|1":
                 raise RuntimeError("Replaying the reconciled journal duplicated credit")
             print("PASS: mixed Beam and two restart-era journal origins reconciled on the original exactly once")
+            journal = work / "pps-side-outcome.txt"
+            write_config(src)
+            for args in (["--inspect-merged-ledger"], ["--inspect-merged-ledger", "-c", str(cfg), "-rs", str(journal)]):
+                refused = subprocess.run(["dotnet", str(app), *args], cwd=root, capture_output=True, timeout=30)
+                if refused.returncode == 0:
+                    raise RuntimeError("Ledger inspection accepted missing or conflicting arguments")
+            output = subprocess.check_output(["dotnet", str(app), "-c", str(cfg), "--inspect-merged-ledger"],
+                                             cwd=root, text=True, timeout=30)
+            approval, = re.findall(r"(?m)^[0-9a-f]{64}$", output)
+            block = dict(poolId="test", miner="pps-finder", created="2026-01-02T00:00:00Z", blockHeight=8,
+                         blockType="auxpow", blockHash="a"*64, isBlockCandidate=True, blockOnly=True,
+                         networkDifficulty=1, transactionConfirmationData="coinbase")
+            count = "SELECT count(*) FROM blocks WHERE miner='pps-finder'"
+            for marked in (True, False):  # New private journals, then legacy unstamped PPS outcomes.
+                if marked:
+                    block["requiresMergedLedger"] = True
+                else:
+                    del block["requiresMergedLedger"]
+                content = (json.dumps(block) + "\n").encode()
+                journal.write_bytes(content)
+                if marked:
+                    recover(dst, False)
+                recover(dst, False, approval=approval)
+                if journal.read_bytes() != content or sql(dst, "-c", count) != "0":
+                    raise RuntimeError("Wrong-ledger PPS outcome inserted or retired")
+                recover(src, True, approval=approval)
+                if journal.exists() or sql(src, "-c", count) != "1":
+                    raise RuntimeError("Approved PPS outcome was not recovered exactly once")
+            print("PASS: -rs refuses PPS-side merged outcomes on the copy and recovers on the approved ledger")
     print("PASS: redirected socket, same-path copy, legacy socket markers and restart refused; original v6 retired once")
     print("PASS: witnessed Beam intake and API status; rerouted TCP selection and post-send debit refused")
     print("PASS: copied balances never reached the wallet; original payment and debit persisted only on the lease ledger")

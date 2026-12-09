@@ -639,8 +639,12 @@ public class BlockRepository : IBlockRepository
     // autocommit inserts; the financial writer takes it only to seal COMMIT.
     private const string RoundGate = "1111834963,pg_catalog.hashtext(@poolid)";
     internal const string MergedWalletGate = "1297567564,pg_catalog.hashtext(@poolid)";
-    internal const string MergedWalletHold = @"SELECT EXISTS (SELECT FROM blocks WHERE poolid=@poolId
-        AND status='quarantined' AND type IN "+MergedRoundTypes+@" AND starts_with(transactionconfirmationdata,'merged-conflict:'))";
+    internal const string MergedWalletHold = @"SELECT EXISTS (SELECT FROM blocks q WHERE q.poolid=@poolId
+        AND q.status='quarantined' AND q.type IN "+MergedRoundTypes+@" AND
+        (starts_with(q.transactionconfirmationdata,'merged-conflict:') OR EXISTS (
+            SELECT FROM blocks paid WHERE paid.poolid=q.poolid AND paid.id<>q.id
+              AND paid.type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+              AND paid.status='confirmed' AND paid.created>=q.created)))";
     private static Task FenceMergedConflictAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(tx);
@@ -865,8 +869,7 @@ public class BlockRepository : IBlockRepository
     public async Task<bool> UpdateBlockAsync(IDbConnection con, IDbTransaction tx, Block block)
     {
         var mapped = mapper.Map<Entities.Block>(block);
-        if(block.IsMergedReward && block.Status==BlockStatus.Quarantined &&
-           block.TransactionConfirmationData?.StartsWith("merged-conflict:",StringComparison.Ordinal)==true)
+        if(block.IsMergedReward && block.Status==BlockStatus.Quarantined)
             await FenceMergedConflictAsync(con,tx,block.PoolId,default);
 
         if(string.Equals(block.SettlementMode,

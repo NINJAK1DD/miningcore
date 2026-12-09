@@ -1969,7 +1969,7 @@ public partial class MergedMiningManagerReorgTests
     // submitauxblock is outstanding, then return the actual recorded candidate.
     internal static async Task<Share> RecordDelayedAuxiliaryAsync(DateTime proofTime,
         bool uncertain, Func<Task> duringSubmit, Func<Share[],Share,Task> reserve = null,
-        string header=null, PayoutScheme? dualPps=null, Action<AdminNotification> observe=null,string lookupHeader=null)
+        string header=null, PayoutScheme? dualPps=null, Action<AdminNotification> observe=null,JToken lookupHeader=null)
     {
         var hash = new string('a',64);
         header ??= new string('b',160);
@@ -2047,6 +2047,53 @@ public partial class MergedMiningManagerReorgTests
             lookupHeader:new string(digit,length));
         Assert.True(AuxPowBlockConfirmation.TryGetClaim(claim.TransactionConfirmationData,out _,out var header,out _));
         Assert.Equal(new string('b',160),header);
+    }
+
+    [Fact]
+    public async Task NumericParentProofAfterSuccessfulSubmit_RetainsExactClaim()
+    {
+        var claim=await RecordDelayedAuxiliaryAsync(DateTime.UtcNow,false,()=>Task.CompletedTask,
+            lookupHeader:JToken.Parse(new string('7',160)));
+        Assert.True(AuxPowBlockConfirmation.TryGetClaim(claim.TransactionConfirmationData,out _,out var header,out _));
+        Assert.Equal(new string('b',160),header);
+    }
+
+    [Fact]
+    public async Task ChangedLedgerStopsCachedJobsAndRefusesSharesUntilVerified()
+    {
+        var builder=new ContainerBuilder();
+        builder.RegisterInstance(new JsonSerializerSettings());
+        using var container=builder.Build();
+        var recorder=Substitute.For<IBlockCandidateRecorder>();
+        var trusted=true;
+        recorder.VerifyMergedIntakeAsync(true,Arg.Any<CancellationToken>()).Returns(_=>
+            trusted ? Task.CompletedTask : Task.FromException(new IOException("ledger changed")));
+        var bus=new MessageBus();
+        var notices=new List<AdminNotification>();
+        using var subscription=bus.Listen<AdminNotification>().Subscribe(notices.Add);
+        var timer=new ManualTimeProvider();
+        var manager=new TestManager(container,Substitute.For<IMasterClock>(),bus,Substitute.For<IExtraNonceProvider>(),recorder){LedgerClock=timer};
+        var (parent,aux,cluster)=CreateConfig();
+        aux.PaymentProcessing.PayoutScheme=PayoutScheme.PPS;
+        manager.Configure(parent,cluster);
+        manager.Seed(CreateParentTemplate(),CreateAuxiliaryTemplate());
+        var worker=new StratumConnection(new NullLogger(LogManager.LogFactory),new RecyclableMemoryStreamManager(),new StandardClock(),"paused",false);
+        var context=new MergedMiningBitcoinWorkerContext {Miner="parent-miner",AuxiliaryMiner="alice"};
+        context.AddJob(manager.Current,4); worker.SetContext(context);
+        Assert.True(await manager.MergedIntakeReadyAsync(default));
+        trusted=false; timer.AdvanceMonotonic(TimeSpan.FromSeconds(6));
+        Assert.Equal((false,false),await manager.ForceUpdate(default));
+        for(var i=0;i<2;i++)
+        {
+            var ex=await Assert.ThrowsAsync<StratumException>(async ()=>await manager.SubmitShareAsync(worker,
+                new object[]{"parent-miner",manager.Current.JobId,"00","00000000","00000000"},default));
+            Assert.Equal(StratumError.JobNotFound,ex.Code);
+            timer.AdvanceMonotonic(TimeSpan.FromSeconds(6));
+        }
+        Assert.Single(notices.Where(n=>n.Subject=="Merged mining intake paused"));
+        Assert.Equal(0,manager.ParentSubmissionCalls);
+        trusted=true;
+        Assert.True(await manager.MergedIntakeReadyAsync(default));
     }
 
     private sealed class SequenceJsonRpcServer : IAsyncDisposable

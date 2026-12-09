@@ -261,7 +261,8 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     continue;
                 }
 
-                if(reserved && (!blockIsActive || (isAuxPowClaim && !Stratum.ProofHex.IsExact(response.Response?.AuxPow?.ParentBlock,160))))
+                if((reserved || block.WinningAccountingId.HasValue) &&
+                    (!blockIsActive || (isAuxPowClaim && !Stratum.ProofHex.IsExact(response.Response?.AuxPow?.ParentBlock,160))))
                 {
                     ResetCustodialNotificationFlags(block);
                     // A sender may have died before issuing its RPC. A lookup miss
@@ -277,6 +278,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     }
                     DeferCustodialEvidence(block, "merged-submission-outcome-unverified");
                     result.Add(block);
+                    deferredWalletBlocks.Add(block);
                     continue;
                 }
 
