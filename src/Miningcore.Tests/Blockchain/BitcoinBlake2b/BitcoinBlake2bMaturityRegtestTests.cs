@@ -570,9 +570,7 @@ public class BitcoinBlake2bMaturityRegtestTests : TestBase
     public async Task AllocationHistoryQuery_ScopesPoolStatusTypeAndTimeWithoutOptionalDirectSchema()
     {
         await using var db = await BitcoinBlake2bLedgerProbe.CreateAsync();
-        await db.Observer.ExecuteAsync(@"CREATE TABLE blocks(id bigint PRIMARY KEY,
-            poolid text, status text, type text, created timestamptz);
-            INSERT INTO blocks VALUES
+        await db.Observer.ExecuteAsync(@"INSERT INTO blocks(id,poolid,status,type,created) VALUES
             (1, 'review', 'confirmed', NULL, '2026-01-02T00:00:00Z'),
             (2, 'review', 'confirmed', NULL, '2026-01-01T00:00:00Z'),
             (3, 'other', 'confirmed', NULL, '2026-01-03T00:00:00Z'),
