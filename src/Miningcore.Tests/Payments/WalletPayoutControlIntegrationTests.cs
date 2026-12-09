@@ -36,7 +36,7 @@ using Node = Miningcore.Tests.Blockchain.Bitcoin.BitcoinPayoutHandlerRegtestTest
 namespace Miningcore.Tests.Payments;
 
 [Collection(BitcoinCorePayoutIntegrationCollection.Name)]
-public partial class WalletPayoutControlIntegrationTests(Xunit.Abstractions.ITestOutputHelper output) : TestBase
+public partial class WalletPayoutControlIntegrationTests : TestBase
 {
     private static async Task CheckRenamedBeamLedgerAsync()
     {
