@@ -567,9 +567,11 @@ public class BitcoinBlake2bMaturityRegtestTests : TestBase
             contracts = new BitcoinBlake2bPayoutContractTracker();
             handler = await NewHandler();
             await AssertHeld();
-            var alerts = messages.ReceivedCalls().Select(x => x.GetArguments()[0]).OfType<AdminNotification>()
-                .Where(x => x.Subject.Contains("allocation recovery", StringComparison.Ordinal));
-            Assert.Single(alerts);
+            var alert = Assert.Single(messages.ReceivedCalls().Select(x => x.GetArguments()[0]).OfType<AdminNotification>()
+                .Where(x => x.Importance == AdminNotificationImportance.FinancialOrSecurity));
+            Assert.Equal(config.Id, alert.PoolId);
+            Assert.Equal("Shared reward allocation held", alert.Subject);
+            Assert.Contains($"rows {older.Id} and {later.Id}: later round already settled", alert.Message);
             Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM payments"));
             Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM payment_batches"));
         }
