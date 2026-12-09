@@ -751,6 +751,7 @@ public partial class WalletPayoutControlIntegrationTests
         var alerts=new List<AdminNotification>();
         Guid win=default;
         Miningcore.Blockchain.Share row=null;
+        Miningcore.Blockchain.Share ordinary=null;
         var daemonCalls=0;
         // The sender configuration was commissioned on db. Both schemas are
         // writable, but an identical deployed schema is not the approved ledger.
@@ -762,13 +763,15 @@ public partial class WalletPayoutControlIntegrationTests
                     ()=>{daemonCalls++;return Task.CompletedTask;},async (rows,envelope)=>{
                         row=Assert.Single(rows); row.PoolId=pooled.Id;
                         envelope.PoolId=parent.Id; envelope.PairedShare.PoolId=aux.Id;
-                        var ordinary=Guid.NewGuid().ToString("N");
-                        envelope.AccountingId=envelope.PairedShare.AccountingId=ordinary;
+                        envelope.AccountingId=envelope.PairedShare.AccountingId=Guid.NewGuid().ToString("N");
                         envelope.IpAddress=envelope.PairedShare.IpAddress="127.0.0.1";
-                        await Assert.ThrowsAsync<LedgerVerificationException>(()=>redirected.Recorder.PersistSharesCoreAsync([envelope]));
+                        ordinary=envelope.CreateRelaySnapshot(envelope.Source);
+                        await Assert.ThrowsAsync<LedgerVerificationException>(()=>redirected.Recorder.PersistSharesCoreAsync([ordinary]));
                         envelope.AccountingId=envelope.PairedShare.AccountingId=row.WinningAccountingId.Value.ToString("N");
                         await redirected.Recorder.ReserveMergedCandidatesAsync(rows,envelope,default);
-                    },header,parent.PaymentProcessing.PayoutScheme));
+                    },header,parent.PaymentProcessing.PayoutScheme,alerts.Add));
+            Assert.Single(alerts.Where(n=>n.Subject=="Merged mining intake paused"));
+            alerts.Clear();
             row.TransactionConfirmationData=AuxPowBlockConfirmation.RejectionPrefix+row.TransactionConfirmationData;
             await Assert.ThrowsAsync<LedgerVerificationException>(()=>redirected.Recorder.PersistSharesCoreAsync([row]));
             Assert.Equal(0,daemonCalls);
@@ -848,6 +851,15 @@ public partial class WalletPayoutControlIntegrationTests
             await Cycle(); await Cycle(); await Cycle();
             Assert.Equal(new[]{("bob",50m),(finder,50m)}.OrderBy(x=>x.Item1),
                 await db.Admin.QueryAsync<(string,decimal)>("SELECT address,amount FROM balance_changes WHERE poolid=@id ORDER BY address",new{id}));
+            // Same ordinary work rejected on the copy: two projections and one
+            // PPS liability on the approved ledger, including after redelivery.
+            await using var healthy=new AccountingLab(db,config);
+            await healthy.Recorder.PersistSharesCoreAsync([ordinary]);
+            await healthy.Recorder.PersistSharesCoreAsync([ordinary]);
+            Assert.Equal((1L,2L,1L),await db.Admin.QuerySingleAsync<(long,long,long)>(@"SELECT
+                (SELECT count(*) FROM share_accounting_groups WHERE accountingid=@a),
+                (SELECT count(*) FROM shares WHERE accountingid=@a),
+                (SELECT count(*) FROM pps_share_credits WHERE accountingid=@a)",new{a=Guid.Parse(ordinary.AccountingId)}));
             return;
         }
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM balances WHERE poolid=@id",new{id}));

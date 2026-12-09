@@ -116,5 +116,8 @@ public partial class MergedMiningManagerReorgTests
 
         internal Task Dispatch(StratumConnection connection, JsonRpcRequest request) =>
             OnRequestAsync(connection, new System.Reactive.Timestamped<JsonRpcRequest>(request, clock.Now), CancellationToken.None);
+
+        internal Task Submit(StratumConnection connection, JsonRpcRequest request) =>
+            OnSubmitAsync(connection, new System.Reactive.Timestamped<JsonRpcRequest>(request, clock.Now), CancellationToken.None);
     }
 }

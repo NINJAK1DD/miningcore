@@ -11,6 +11,7 @@ using Miningcore.Extensions;
 using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Notifications.Messages;
+using Miningcore.Persistence.Postgres.Repositories;
 using Miningcore.Rpc;
 using Miningcore.Stratum;
 using Miningcore.Time;
@@ -19,6 +20,9 @@ using Newtonsoft.Json.Linq;
 using DaemonBlock = Miningcore.Blockchain.Bitcoin.DaemonResponses.Block;
 
 namespace Miningcore.Blockchain.Bitcoin.MergedMining;
+
+internal sealed class MergedIntakePausedException() :
+    StratumException(StratumError.JobNotFound,"pooled merged intake paused: payout ledger unavailable");
 
 internal enum AuxiliaryTemplateChange
 {
@@ -691,7 +695,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             throw new StratumException(StratumError.JobNotFound, "job not found");
 
         if(!await MergedIntakeReadyAsync(ct))
-            throw new StratumException(StratumError.JobNotFound,"pooled merged intake paused: payout ledger unavailable");
+            throw new MergedIntakePausedException();
         using var candidatePreparation = BeginCandidatePreparation();
         var result = ProcessMergedShare(job, worker, extraNonce2, nTime, nonce, versionBits);
         context.MarkProofAccepted();
@@ -803,7 +807,24 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
                     if(!ProofHex.IsExact(result.ParentHeaderHex,160))
                         throw new InvalidDataException("A pooled merged candidate requires its exact parent header");
                     using var admission = new CancellationTokenSource(BlockSubmissionTimeout);
-                    await blockCandidateRecorder.ReserveMergedCandidatesAsync(reservations, statisticalShare, admission.Token);
+                    try
+                    {
+                        await blockCandidateRecorder.ReserveMergedCandidatesAsync(reservations, statisticalShare, admission.Token);
+                    }
+                    catch(LedgerVerificationException)
+                    {
+                        // The write saw a newer route than the cached intake probe.
+                        // Don't keep offering work for the remainder of its TTL.
+                        await ledgerProbeGate.WaitAsync();
+                        try
+                        {
+                            var prior = Volatile.Read(ref lastLedgerProbe);
+                            Volatile.Write(ref lastLedgerProbe,new LedgerProbe(LedgerClock.GetTimestamp(),false));
+                            if(prior?.Ready != false) ReportLedgerPause();
+                        }
+                        finally { ledgerProbeGate.Release(); }
+                        throw;
+                    }
                 }
                 result.PooledAdmissionFailed = false;
             }

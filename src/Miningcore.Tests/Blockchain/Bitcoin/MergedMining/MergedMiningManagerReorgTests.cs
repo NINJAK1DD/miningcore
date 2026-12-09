@@ -2063,6 +2063,8 @@ public partial class MergedMiningManagerReorgTests
     {
         var builder=new ContainerBuilder();
         builder.RegisterInstance(new JsonSerializerSettings());
+        builder.RegisterInstance(Substitute.For<Miningcore.Persistence.Repositories.IBlockRepository>());
+        builder.RegisterInstance(Substitute.For<Miningcore.Persistence.Repositories.IShareRepository>());
         using var container=builder.Build();
         var recorder=Substitute.For<IBlockCandidateRecorder>();
         var trusted=true;
@@ -2072,26 +2074,33 @@ public partial class MergedMiningManagerReorgTests
         var notices=new List<AdminNotification>();
         using var subscription=bus.Listen<AdminNotification>().Subscribe(notices.Add);
         var timer=new ManualTimeProvider();
-        var manager=new TestManager(container,Substitute.For<IMasterClock>(),bus,Substitute.For<IExtraNonceProvider>(),recorder){LedgerClock=timer};
+        var clock=new StandardClock();
+        var manager=new TestManager(container,clock,bus,Substitute.For<IExtraNonceProvider>(),recorder){LedgerClock=timer};
         var (parent,aux,cluster)=CreateConfig();
         aux.PaymentProcessing.PayoutScheme=PayoutScheme.PPS;
         manager.Configure(parent,cluster);
         manager.Seed(CreateParentTemplate(),CreateAuxiliaryTemplate());
-        var worker=new StratumConnection(new NullLogger(LogManager.LogFactory),new RecyclableMemoryStreamManager(),new StandardClock(),"paused",false);
+        var pool=new PublicationPool(container,clock,bus,manager);
+        pool.Configure(parent,cluster);
+        var worker=new StratumConnection(new NullLogger(LogManager.LogFactory),new RecyclableMemoryStreamManager(),clock,"paused",false);
         var context=new MergedMiningBitcoinWorkerContext {Miner="parent-miner",AuxiliaryMiner="alice"};
+        context.Init(1,null,clock);
+        context.IsAuthorized=context.IsSubscribed=true;
         context.AddJob(manager.Current,4); worker.SetContext(context);
         Assert.True(await manager.MergedIntakeReadyAsync(default));
         trusted=false; timer.AdvanceMonotonic(TimeSpan.FromSeconds(6));
         Assert.Equal((false,false),await manager.ForceUpdate(default));
         for(var i=0;i<2;i++)
         {
-            var ex=await Assert.ThrowsAsync<StratumException>(async ()=>await manager.SubmitShareAsync(worker,
-                new object[]{"parent-miner",manager.Current.JobId,"00","00000000","00000000"},default));
+            var ex=await Assert.ThrowsAsync<MergedIntakePausedException>(()=>pool.Submit(worker,new JsonRpcRequest {Id=1,
+                Method="mining.submit",Params=JArray.FromObject(new[]{"parent-miner",manager.Current.JobId,"00","00000000","00000000"})}));
             Assert.Equal(StratumError.JobNotFound,ex.Code);
             timer.AdvanceMonotonic(TimeSpan.FromSeconds(6));
         }
         Assert.Single(notices.Where(n=>n.Subject=="Merged mining intake paused"));
         Assert.Equal(0,manager.ParentSubmissionCalls);
+        Assert.Equal(0,context.Stats.InvalidShares);
+        pool.Bans.DidNotReceiveWithAnyArgs().Ban(default,default);
         trusted=true;
         Assert.True(await manager.MergedIntakeReadyAsync(default));
     }

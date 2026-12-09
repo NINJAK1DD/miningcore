@@ -499,7 +499,8 @@ public class BitcoinPool : PoolBase
                     requestParams, ct);
         }
 
-        catch(StratumException ex) when(context.AcceptedProofSequence == acceptedProofSequence)
+        catch(StratumException ex) when(ex is not MergedIntakePausedException &&
+            context.AcceptedProofSequence == acceptedProofSequence)
         {
             PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, false);
             context.Stats.InvalidShares++;

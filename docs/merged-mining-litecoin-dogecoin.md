@@ -434,8 +434,9 @@ ledger, inspect there again, and restart the senders with the reviewed value.
 Missing or mismatched approval refuses the work; copying the database or
 redirecting the sender does not transfer approval. SOLO/SOLO needs no new setting.
 Pooled senders probe the approved ledger on job refresh and on cached-job submissions
-(five-second cache). A failed check pauses the pair and raises a financial alert;
-the same approval must verify before intake resumes. The server start time is
+(five-second cache). A failed check pauses the pair and raises a financial alert.
+Submissions refused for this reason do not count as invalid shares or toward a
+miner ban. The same approval must verify before intake resumes. The server start time is
 deliberately part of the approval: a restarted physical copy can retain catalog IDs.
 Ordinary merged work, including PPS credits, is checked again in the recording
 transaction. Supply the reviewed fingerprint to offline recovery even for an
