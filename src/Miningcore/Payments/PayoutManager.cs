@@ -785,7 +785,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 poolConfig.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
             {
                 var hold = await blockRepo.GetSharedRoundHoldAsync(con, tx, persisted);
-                if(hold == "later-settled")
+                if(hold is { AlreadySettled: true })
                 {
                     // The later round may have consumed this one's work. Keep
                     // original evidence, do not pay fees, and never reconstruct it.
@@ -796,7 +796,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 }
                 if(hold != null)
                 {
-                    logger.Info(() => $"[{poolConfig.Id}] Deferring reward for row {block.Id}: an earlier or equal-time round is unresolved");
+                    logger.Info(() => $"[{poolConfig.Id}] Deferring reward for row {block.Id}: earlier or equal-time row {hold.Id} is unresolved");
                     return false;
                 }
             }

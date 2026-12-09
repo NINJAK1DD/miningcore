@@ -578,8 +578,8 @@ public class BlockRepository : IBlockRepository
     // Shares are selected by pool and timestamp, not height, miner, or type.
     // Classifications may be absent from this cycle. Consult persisted history
     // through the writer, including merged rewards but not direct coinbases.
-    public Task<string> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block) =>
-        con.ExecuteScalarAsync<string>(@"SELECT CASE WHEN status='confirmed' THEN 'later-settled' ELSE 'earlier-unresolved' END
+    public Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block) =>
+        con.QuerySingleOrDefaultAsync<SharedRoundHold>(@"SELECT id, status='confirmed' AS AlreadySettled
             FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
               AND ((status='confirmed' AND created>=@Created)
                 OR (status IN ('pending','quarantined') AND created<=@Created))
