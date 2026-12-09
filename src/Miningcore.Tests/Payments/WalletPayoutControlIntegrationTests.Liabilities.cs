@@ -930,7 +930,9 @@ public partial class WalletPayoutControlIntegrationTests
             Reward=50,Created=at.AddSeconds(-1),Status=BlockStatus.Pending,WinningAccountingId=Guid.NewGuid(),
             TransactionConfirmationData="older",NetworkDifficulty=1};
         Assert.True(await blocks.InsertAsync(db.Admin,null,older));
-        older.Id=await db.Admin.QuerySingleAsync<long>("SELECT id FROM blocks WHERE poolid=@id AND blockheight=100",new{id=cfg.Id});
+        // Classify the persisted observation, as the real payout loop does. An
+        // in-memory UTC timestamp can have finer precision than PostgreSQL's.
+        older=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Admin,cfg.Id));
         await db.Admin.ExecuteAsync(@"INSERT INTO share_accounting_groups VALUES(@w,2,repeat('A',64),@t);
             INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created,accountingid,accountingrole,rewardbasissatoshis)
             VALUES(@id,'finder','',100,1,1,@t,@w,3,5000000000)",new{id=cfg.Id,t=older.Created,w=older.WinningAccountingId});
