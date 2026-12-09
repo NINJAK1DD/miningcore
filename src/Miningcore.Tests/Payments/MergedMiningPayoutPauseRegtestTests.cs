@@ -78,6 +78,7 @@ public partial class MergedMiningPayoutRegtestTests
             var filename = Path.Combine(directory, "config.json");
             await File.WriteAllTextAsync(filename, json.ToString());
             var cluster = Program.ReadConfig(filename);
+            cluster.Persistence.Postgres.MergedMiningLedger = await WalletLedger.InspectMergedApprovalAsync(database,default);
             Program.ValidateConfig(cluster, recoveryMode: false);
             Program.AssignPoolTemplates(cluster.Pools, ModuleInitializer.CoinTemplates);
             var clock = new StandardClock();

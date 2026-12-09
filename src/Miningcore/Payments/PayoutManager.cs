@@ -790,17 +790,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 return false;
             }
 
-            if(block.Status == BlockStatus.Orphaned && persisted.WinningAccountingId.HasValue &&
-                persisted.Type is "auxpow" or "merged-parent")
-            {
-                block.Status = BlockStatus.Quarantined;
-                block.Reward = persisted.Reward;
-                block.TransactionConfirmationData = AuxPowBlockConfirmation.Conflict(persisted.Status.ToString(),
-                    persisted.TransactionConfirmationData,"classifier:orphaned");
-                block.NotifyBlockFoundOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = block.NotifyBlockUnlockedOnUpdate = false;
-                missingWinner = "accepted merged proof subsequently classified orphaned; reconcile intervening allocations";
-                return await blockRepo.UpdateBlockAsync(con,tx,block);
-            }
+            // Acceptance is not finality. A pending, previously accepted block can
+            // leave the active chain normally, before any balance was credited.
             if(block.Status==BlockStatus.Quarantined && persisted.IsMergedReward &&
                 block.TransactionConfirmationData?.StartsWith("merged-conflict:",StringComparison.Ordinal)==true)
             {
@@ -1131,13 +1122,18 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             return;
         }
         var beam=config.Template is BeamCoinTemplate;
+        // Check the coin, not the current scheme: changing the configuration
+        // cannot clear a dispute recorded while this pool used shared rewards.
+        var mergedCurrency=config.Template is BitcoinTemplate &&
+            (string.Equals(config.Template.Symbol,"DOGE",StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(config.Template.Symbol,"LTC",StringComparison.OrdinalIgnoreCase));
         var financial=cf as PgConnectionFactory;
         if(payoutLease is PostgresPayoutManagerLease owner &&
             (!ReferenceEquals(owner.FinancialFactory,cf) ||
              (handler is PayoutHandlerBase real && !ReferenceEquals(real.FinancialFactory,cf))))
             throw new InvalidDataException("Wallet selection, admission and debit must use the same payout owner");
         var bindWallet=financial?.RequiresWalletBinding==true;
-        var scope=beam ? WalletLedger.Scope.BeamWallet :
+        var scope=beam ? WalletLedger.Scope.BeamWallet : mergedCurrency ? WalletLedger.Scope.MergedWallet :
             handler is Miningcore.Blockchain.Pearl.PearlPayoutHandler ? WalletLedger.Scope.Pearl : WalletLedger.Scope.Wallet;
         var (balanceLedger,poolBalancesOverMinimum)=beam
             ? (bindWallet ? await cf.RunTx(async (con,tx) =>
@@ -1164,7 +1160,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 logger.Warn("Beam wallet batch not admitted: balance selection is not bound to the registered ledger");
                 return;
             }
-            var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam, BeamBalanceLedger=balanceLedger, CheckWalletTables=bindWallet, WalletScope=scope };
+            var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam,
+                CheckMergedOutcomes=mergedCurrency, BeamBalanceLedger=balanceLedger, CheckWalletTables=bindWallet, WalletScope=scope };
             if(!await payoutLease.TryBeginWalletPayoutAsync(ct, batch))
                 return;
 

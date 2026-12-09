@@ -391,15 +391,43 @@ active block at the exact same height, checked by hash and at the configured
 maturity depth, to orphan the reservation. Absence, time elapsed, an immature
 replacement or an active DOGE block without parent proof is not sufficient.
 This recovers accounting; it does not rebroadcast an unsubmitted block. If an
-outcome journal exists, use normal recovery. Conflicting acceptance and orphan
-observations quarantine the round, without reversing balances or paying again.
-Keep payouts paused, compare the exact proofs on synchronized nodes, then audit
+outcome journal exists, use normal recovery. An unpaid accepted block that
+leaves the active chain before maturity is an ordinary reorg: its shares roll
+forward, and replaying its old acceptance does not reopen it. A truncated or
+non-hex DOGE parent header does not prove a competing win. A definitive sender
+rejection conflicting with acceptance, a positive outcome contradicting an
+orphaned reservation, or a conflicting verified parent at maturity is different:
+the row is quarantined. An already allocated round retains its paid boundary.
+New wallet batches for the affected currency pool are refused even on a separate
+payout process; other pools remain independent. A batch already admitted cannot
+be recalled. Keep payouts paused, compare the exact proofs on synchronized nodes, then audit
 all later allocations and wallet history before any manual reconciliation.
 If neither verified chain evidence nor an intact journal resolves the hold,
 leave payouts for that pool stopped and escalate
 to the pool operator responsible for funds and the maintainer for a documented
 reconciliation decision. There is no automatic bypass. Do not invent a UUID,
 alter timestamps, delete evidence or mark a row paid to unblock later rounds.
+
+**Sender without a local payout lease (including paused mining).** Before
+starting a pooled merged pair, run the following read-only command using the
+payout host's independently verified database configuration, with the intended
+runtime role and search path. It prints a fingerprint and does not start services.
+
+```console
+./Miningcore -c /etc/miningcore/config.json --inspect-merged-ledger
+```
+
+Set `persistence.postgres.mergedMiningLedger` on each mining-only sender and
+offline importer to that exact value. Compare against the payout host; never
+approve a new value merely because the sender reports a mismatch. Both hosts
+must identify the same server endpoint, database, schema, tables and share
+partition layout. Use the same verified TCP backend address or resolved Unix
+socket directory; a TCP proxy terminating in a Unix socket is not sufficient.
+A PostgreSQL restart, failover or layout change can invalidate approval. Stop
+pooled intake, reconcile any journals and open rounds against the authoritative
+ledger, inspect there again, and restart the senders with the reviewed value.
+Missing or mismatched approval refuses the work; copying the database or
+redirecting the sender does not transfer approval. SOLO/SOLO needs no new setting.
 
 ### Required scripts
 

@@ -9,6 +9,13 @@ the winning share from its reservation. An unconfirmed database admission can
 forfeit the pooled block, including on a PPS side; a financial alert identifies
 the find. Conflicting observations hold rather than reopen the round. See the [merged round
 cutover and clock requirements](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+Unpaid pre-maturity reorgs do not freeze later rounds. Genuine merged conflicts
+block new wallet batches for the affected pool, and quarantining a previously
+paid round does not erase its allocation boundary. Mining-only pooled senders
+and offline importers must pin the reviewed payout ledger as described in the
+cutover guide. The fresh schema's share-height index improves merged effort
+queries at the cost of storage and index maintenance on all share inserts;
+existing installations acquire it only by running the optional index script.
 CryptoNote, Conceal and Ethereum still allocate configured recipient percentages
 from the gross reward, but fund their fixed transaction-fee reserve only up to
 the remaining reward. Any fee shortfall is the operator's expense; it does not

@@ -59,7 +59,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
             {
                 // The lock, fresh READ COMMITTED snapshot and durable batch admission
                 // share one transaction. Never hold an intake lock across a wallet RPC.
-                var bindWallet=batch.CheckBeamOutcomes || batch.CheckWalletTables;
+                var bindWallet=batch.CheckBeamOutcomes || batch.CheckMergedOutcomes || batch.CheckWalletTables;
                 using var tx = bindWallet ? connection.BeginTransaction(IsolationLevel.ReadCommitted) : null;
                 if(batch.CheckBeamOutcomes && cf is PgConnectionFactory beamFactory)
                 {
@@ -87,6 +87,21 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 }
                 if(bindWallet && !batch.CheckBeamOutcomes && cf is PgConnectionFactory pg)
                     await pg.PinWalletLedgerAsync(connection,tx,ct,batch.WalletScope);
+                // Separate READ COMMITTED statements: if a conflict was recorded
+                // after balance selection we must see it. Seal the decision through
+                // begin_batch COMMIT, never across the wallet RPC itself.
+                if(batch.CheckMergedOutcomes &&
+                    (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
+                        "SELECT pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.MergedWalletGate+")",
+                        new {poolid=batch.PoolId},tx,cancellationToken:ct)) ||
+                     await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.MergedWalletHold,
+                        new {poolId=batch.PoolId},tx,cancellationToken:ct))))
+                {
+                    tx.Rollback();
+                    CompleteFinancialOperation();
+                    logger.Warn("Merged wallet batch not admitted: a reward conflict is being recorded or needs reconciliation");
+                    return false;
+                }
                 ct.ThrowIfCancellationRequested();
                 admissionSent = true;
                 bool admitted;

@@ -211,13 +211,13 @@ public partial class BitcoinPayoutHandlerTests
         var tracker = new ActiveBlockGracePeriodTracker();
         var start = DateTime.UtcNow;
         var block = PendingBlock(parent ? AuxPowBlockConfirmation.CreateParentUncertain("doge-block")
-            : AuxPowBlockConfirmation.CreateClaim("doge-block", "parent-header"));
+            : AuxPowBlockConfirmation.CreateClaim("doge-block", new string('a',160)));
         block.Type = parent ? "parent-uncertain" : "auxpow-claim";
         var first = await CreateFixtureAsync(tracker, start);
         first.Handler.BlockLookupOverride = _ => Task.FromException<RpcResponse<Miningcore.Blockchain.Bitcoin.DaemonResponses.Block>>(new IOException());
         await first.Handler.ClassifyBlocksAsync(first.Pool, new[] { block }, CancellationToken.None);
         var resolved = await CreateFixtureAsync(tracker, start.AddMinutes(10));
-        resolved.Handler.BlockResponse.Response.AuxPow = new AuxPow { ParentBlock = "parent-header" };
+        resolved.Handler.BlockResponse.Response.AuxPow = new AuxPow { ParentBlock = new string('a',160) };
         await resolved.Handler.ClassifyBlocksAsync(resolved.Pool, new[] { block }, CancellationToken.None);
         Assert.Equal(parent ? "merged-parent" : "auxpow", block.Type);
         Assert.Equal("coinbase-txid", block.TransactionConfirmationData);

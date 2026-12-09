@@ -772,6 +772,12 @@
             "null"
           ]
         },
+        "mergedMiningLedger": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "password": {
           "type": [
             "string",

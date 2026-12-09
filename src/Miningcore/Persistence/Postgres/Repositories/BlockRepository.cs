@@ -584,6 +584,11 @@ public class BlockRepository : IBlockRepository
             (SELECT id,status,created,0 AS priority FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
                 AND status='confirmed' AND created>=@Created ORDER BY created,id LIMIT 1)
             UNION ALL
+            (SELECT id,'confirmed' AS status,created,0 AS priority FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+                AND status='quarantined' AND created>=@Created AND
+                    (starts_with(transactionconfirmationdata,'merged-conflict:allocated:') OR
+                     starts_with(transactionconfirmationdata,'merged-conflict:{""previousStatus"":""confirmed"",')) ORDER BY created,id LIMIT 1)
+            UNION ALL
             (SELECT id,status,created,1 AS priority FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
                 AND status IN ('pending','quarantined') AND created=@Created ORDER BY id LIMIT 1)
             UNION ALL
@@ -633,6 +638,15 @@ public class BlockRepository : IBlockRepository
     // Independent of the Beam locks. Recorders share the gate, including
     // autocommit inserts; the financial writer takes it only to seal COMMIT.
     private const string RoundGate = "1111834963,pg_catalog.hashtext(@poolid)";
+    internal const string MergedWalletGate = "1297567564,pg_catalog.hashtext(@poolid)";
+    internal const string MergedWalletHold = @"SELECT EXISTS (SELECT FROM blocks WHERE poolid=@poolId
+        AND status='quarantined' AND type IN "+MergedRoundTypes+@" AND starts_with(transactionconfirmationdata,'merged-conflict:'))";
+    private static Task FenceMergedConflictAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(tx);
+        return con.ExecuteAsync(new CommandDefinition("SELECT pg_catalog.pg_advisory_xact_lock_shared("+MergedWalletGate+")",
+            new {poolid=poolId},tx,cancellationToken:ct));
+    }
     public async Task<bool> SharedRoundChangedAtCommitAsync(IDbConnection con, IDbTransaction tx, Block block)
     {
         ArgumentNullException.ThrowIfNull(tx);
@@ -700,12 +714,17 @@ public class BlockRepository : IBlockRepository
             if(previous != null)
             {
                 var accepted = block.Type is "auxpow" or "merged-parent";
-                if((accepted && previous.Status == "orphaned") ||
+                // A replay of acceptance after an ordinary pre-maturity reorg is not
+                // new evidence. Distinguish it from a new positive outcome for an
+                // unsubmitted/rejected reservation that never reached acceptance.
+                if((accepted && previous.Status == "orphaned" &&
+                    previous.Type is "auxpow-claim" or "merged-parent-uncertain") ||
                     (rejected && previous.Status is "pending" or "confirmed" && previous.Type is "auxpow" or "merged-parent"))
                 {
                     // Keep both observations, including whether funds had already been
                     // booked. Never reopen a paid round or consume any further shares.
                     var evidence = AuxPowBlockConfirmation.Conflict(previous.Status,previous.TransactionConfirmationData,block.TransactionConfirmationData);
+                    await FenceMergedConflictAsync(con,tx,block.PoolId,ct);
                     await con.ExecuteAsync(new CommandDefinition(@"UPDATE blocks SET status='quarantined',
                         transactionconfirmationdata=@evidence WHERE id=@Id",new{previous.Id,evidence},tx,cancellationToken:ct));
                     block.Status=BlockStatus.Quarantined;
@@ -846,6 +865,9 @@ public class BlockRepository : IBlockRepository
     public async Task<bool> UpdateBlockAsync(IDbConnection con, IDbTransaction tx, Block block)
     {
         var mapped = mapper.Map<Entities.Block>(block);
+        if(block.IsMergedReward && block.Status==BlockStatus.Quarantined &&
+           block.TransactionConfirmationData?.StartsWith("merged-conflict:",StringComparison.Ordinal)==true)
+            await FenceMergedConflictAsync(con,tx,block.PoolId,default);
 
         if(string.Equals(block.SettlementMode,
                BitcoinDirectCoinbaseSettlement.Mode,

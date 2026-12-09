@@ -179,6 +179,16 @@ public class Program : ProcessStatusBackgroundService
             AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException;
             var app = ParseCommandLine(args);
 
+            if(inspectMergedLedgerOption.HasValue())
+            {
+                if(!configFileOption.HasValue() || args.Length!=3)
+                    throw new PoolStartupException("Use --inspect-merged-ledger on its own with -c <configfile>.");
+                var inspected=ReadConfig(configFileOption.Value(),ConfigurationReadOptions.Quiet);
+                var settings=PostgresConnectionPolicy.Build(inspected.Persistence?.Postgres);
+                Console.WriteLine(await WalletLedger.InspectMergedApprovalAsync(new PgConnectionFactory(settings.ToString()),default));
+                return;
+            }
+
             if(reconcileLostBeamRepliesOption.HasValue() && !shareRecoveryOption.HasValue())
                 throw new PoolStartupException("--reconcile-lost-beam-replies requires -rs and an offline, reconciled recovery source.");
             if(rebindRecoveryLedgerOption.HasValue() && (!shareRecoveryOption.HasValue() ||
@@ -560,6 +570,7 @@ public class Program : ProcessStatusBackgroundService
     private static CommandOption shareRecoveryOption;
     private static CommandOption reconcileLostBeamRepliesOption;
     private static CommandOption rebindRecoveryLedgerOption;
+    private static CommandOption inspectMergedLedgerOption;
     private static CommandOption verifyShareRecoveryStateOption;
     private static CommandOption acknowledgeShareRecoveryStateOption;
     private static CommandOption recoverPayoutOwnershipOption;
@@ -1643,6 +1654,7 @@ public class Program : ProcessStatusBackgroundService
         // Handled early in Main; registered here for help text and parse acceptance.
         app.Option("-dc|--dumpconfig", "Dump a safe, lossy diagnostic projection of -c <configfile>; omits credential values, paths and extension data (not a configuration export)", CommandOptionType.NoValue);
         shareRecoveryOption = app.Option("-rs", "Import lost shares using existing recovery file", CommandOptionType.SingleValue);
+        inspectMergedLedgerOption = app.Option("--inspect-merged-ledger", "Print the verified destination fingerprint for a pooled merged sender; no services or payouts start.", CommandOptionType.NoValue);
         rebindRecoveryLedgerOption = app.Option("--rebind-recovery-ledger <inspect-or-token>", "Offline only: inspect or attest the reconciled recovery destination. Does not replay shares.", CommandOptionType.SingleValue);
         reconcileLostBeamRepliesOption = app.Option("--reconcile-lost-beam-replies", "With -rs only: release matching Beam outcome holds after offline reconciliation of all origin journals", CommandOptionType.NoValue);
         verifyShareRecoveryStateOption = app.Option("--verify-share-recovery-state",
@@ -2969,12 +2981,17 @@ public class Program : ProcessStatusBackgroundService
         if(!schemaReady)
             throw new PoolStartupException(
                 "Synchronous merged-mining and direct-PPS block persistence requires the block idempotency migration. Apply add_auxpow_block_idempotency.sql before enabling Litecoin-Dogecoin merged mining or direct Bitcoin-family PPS.");
-        var sharedPools = config.Pools.Where(p=>p.Enabled)
+        var mergedSides = config.Pools.Where(p=>p.Enabled)
             .Select(p=>(Parent:p, Merged:MergedMiningConfigLoader.GetNormalizedConfig(p)))
             .Where(x=>x.Merged?.Enabled == true)
             .SelectMany(x=>new[] { x.Parent, config.Pools.FirstOrDefault(p=>
                 string.Equals(p.Id,x.Merged.AuxPoolId,StringComparison.OrdinalIgnoreCase)) })
-            .Where(MergedMiningBitcoinJobManager.RequiresWinningShare).Select(p=>p.Id).Distinct().ToArray();
+            .OfType<PoolConfig>().ToArray();
+        if(cf is PgConnectionFactory { RequiresWalletBinding:false } &&
+            mergedSides.Any(p=>p.PaymentProcessing?.PayoutScheme!=PayoutScheme.SOLO))
+            await PgConnectionFactory.ForBeamReservation(cf).RunTx((c,t)=>WalletLedger.PinMergedApprovalAsync(c,t,
+                config.Persistence?.Postgres?.MergedMiningLedger,WalletLedger.Scope.AccountedIntake,ct),ct:ct);
+        var sharedPools=mergedSides.Where(MergedMiningBitcoinJobManager.RequiresWinningShare).Select(p=>p.Id).Distinct().ToArray();
         if(sharedPools.Length != 0)
         {
             if(!await cf.Run(con=>blockRepo.HasWinningShareColumnAsync(con,ct)))

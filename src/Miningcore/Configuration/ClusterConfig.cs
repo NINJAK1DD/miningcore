@@ -1077,6 +1077,9 @@ public class DatabaseConfig : AuthenticatedNetworkEndpointConfig
 
 public class PostgresConfig : DatabaseConfig
 {
+    /// <summary>Operator-approved payout ledger for pooled merged intake without a local wallet lease.</summary>
+    public string MergedMiningLedger { get; set; }
+
     /// <summary>
     /// Explicit connection security policy. Omit legacy TLS flags when specifying this.
     /// </summary>

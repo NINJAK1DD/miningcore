@@ -1406,7 +1406,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             return AuxiliaryBlockLookupResult.Unavailable;
 
         var acceptedParentBlock = response.Response.AuxPow?.ParentBlock;
-        if(string.IsNullOrWhiteSpace(acceptedParentBlock))
+        if(!ProofHex.IsExact(acceptedParentBlock,160) || !ProofHex.IsExact(parentHeaderHex,160))
             return AuxiliaryBlockLookupResult.MissingProof;
 
         return string.Equals(acceptedParentBlock, parentHeaderHex,

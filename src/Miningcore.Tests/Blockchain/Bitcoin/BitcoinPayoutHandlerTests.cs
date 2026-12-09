@@ -1923,13 +1923,13 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     {
         var fixture = await CreateFixtureAsync();
         var block = PendingBlock(AuxPowBlockConfirmation.CreateClaim(
-            "doge-block", "parent-header"));
+            "doge-block", new string('a',160)));
         block.Type = "auxpow-claim";
         fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(new DaemonBlock
         {
             Hash = "doge-block",
             Confirmations = 1,
-            AuxPow = new AuxPow { ParentBlock = "parent-header" },
+            AuxPow = new AuxPow { ParentBlock = new string('a',160) },
         });
 
         var result = await fixture.Handler.ClassifyBlocksAsync(fixture.Pool,
@@ -1947,13 +1947,13 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     {
         var fixture = await CreateFixtureAsync();
         var block = PendingBlock(AuxPowBlockConfirmation.CreateClaim(
-            "doge-block", "parent-a"));
+            "doge-block", new string('a',160)));
         block.Type = "auxpow-claim";
         fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(new DaemonBlock
         {
             Hash = "doge-block",
             Confirmations = 1,
-            AuxPow = new AuxPow { ParentBlock = "parent-b" },
+            AuxPow = new AuxPow { ParentBlock = new string('b',160) },
         });
 
         var result = await fixture.Handler.ClassifyBlocksAsync(fixture.Pool,
@@ -1973,15 +1973,15 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     {
         var fixture = await CreateFixtureAsync();
         var losingClaim = PendingBlock(AuxPowBlockConfirmation.CreateClaim(
-            "doge-block", "parent-a"), 1, "MinerA");
+            "doge-block", new string('a',160)), 1, "MinerA");
         var winningClaim = PendingBlock(AuxPowBlockConfirmation.CreateClaim(
-            "doge-block", "parent-b"), 2, "MinerB");
+            "doge-block", new string('b',160)), 2, "MinerB");
         fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(new DaemonBlock
         {
             Hash = "doge-block",
             Confirmations = 1,
             Transactions = new[] { "coinbase-txid" },
-            AuxPow = new AuxPow { ParentBlock = "parent-b" },
+            AuxPow = new AuxPow { ParentBlock = new string('b',160) },
         });
 
         var result = await fixture.Handler.ClassifyBlocksAsync(fixture.Pool,
@@ -2006,14 +2006,14 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     {
         var fixture = await CreateFixtureAsync();
         var block = PendingBlock(AuxPowBlockConfirmation.CreateClaim(
-            "doge-block", "parent-header"));
+            "doge-block", new string('a',160)));
         block.Type = "auxpow-claim";
         fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(new DaemonBlock
         {
             Hash = "doge-block",
             Confirmations = -1,
             Transactions = new[] { "coinbase-txid" },
-            AuxPow = new AuxPow { ParentBlock = "parent-header" },
+            AuxPow = new AuxPow { ParentBlock = new string('a',160) },
         });
 
         var result = await fixture.Handler.ClassifyBlocksAsync(fixture.Pool,
@@ -2057,7 +2057,7 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     {
         var fixture = await CreateFixtureAsync();
         var block = PendingBlock(AuxPowBlockConfirmation.CreateClaim(
-            "doge-block", "parent-header"));
+            "doge-block", new string('a',160)));
         fixture.Handler.FinalizedAuxPowBlock = PendingBlock("coinbase-txid", 99);
         fixture.Handler.FinalizedAuxPowBlock.Type = "auxpow";
         fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(new DaemonBlock
@@ -2065,7 +2065,7 @@ public partial class BitcoinPayoutHandlerTests : TestBase
             Hash = "doge-block",
             Confirmations = 1,
             Transactions = new[] { "coinbase-txid" },
-            AuxPow = new AuxPow { ParentBlock = "parent-header" },
+            AuxPow = new AuxPow { ParentBlock = new string('a',160) },
         });
 
         var result = await fixture.Handler.ClassifyBlocksAsync(fixture.Pool,
@@ -2105,7 +2105,7 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     {
         var fixture = await CreateFixtureAsync();
         var block = PendingBlock(AuxPowBlockConfirmation.CreateClaim(
-            "doge-block", "parent-header"));
+            "doge-block", new string('a',160)));
         block.Created = fixture.Now - TimeSpan.FromMinutes(31);
         fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(new DaemonBlock
         {
@@ -2119,7 +2119,7 @@ public partial class BitcoinPayoutHandlerTests : TestBase
 
         Assert.Equal(new[] { block }, result);
         Assert.Equal(BlockStatus.Pending, block.Status);
-        Assert.Equal(AuxPowBlockConfirmation.CreateClaim("doge-block", "parent-header", 1,
+        Assert.Equal(AuxPowBlockConfirmation.CreateClaim("doge-block", new string('a',160), 1,
             AuxPowBlockConfirmation.ClaimMissKind.MissingProof), block.TransactionConfirmationData);
     }
 
@@ -2128,7 +2128,7 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     {
         var fixture = await CreateFixtureAsync();
         var block = PendingBlock(AuxPowBlockConfirmation.CreateClaim(
-            "doge-block", "parent-header", 2));
+            "doge-block", new string('a',160), 2));
         block.Created = fixture.Now - TimeSpan.FromMinutes(31);
         fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(new DaemonBlock
         {
@@ -2142,7 +2142,7 @@ public partial class BitcoinPayoutHandlerTests : TestBase
 
         Assert.Equal(new[] { block }, result);
         Assert.Equal(BlockStatus.Pending, block.Status);
-        Assert.Equal(AuxPowBlockConfirmation.CreateClaim("doge-block", "parent-header", 1,
+        Assert.Equal(AuxPowBlockConfirmation.CreateClaim("doge-block", new string('a',160), 1,
             AuxPowBlockConfirmation.ClaimMissKind.MissingProof), block.TransactionConfirmationData);
         fixture.MessageBus.DidNotReceive().SendMessage(Arg.Any<BlockUnlockedNotification>(),
             Arg.Any<string>());
@@ -2153,7 +2153,7 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     {
         var fixture = await CreateFixtureAsync();
         var block = PendingBlock(AuxPowBlockConfirmation.CreateClaim(
-            "doge-block", "parent-header", 2,
+            "doge-block", new string('a',160), 2,
             AuxPowBlockConfirmation.ClaimMissKind.MissingProof));
         block.Created = fixture.Now - TimeSpan.FromMinutes(31);
         fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(new DaemonBlock
@@ -2198,7 +2198,7 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     {
         var fixture = await CreateFixtureAsync();
         var block = PendingBlock(AuxPowBlockConfirmation.CreateClaim(
-            "doge-block", "parent-header", 2));
+            "doge-block", new string('a',160), 2));
         block.Created = fixture.Now - TimeSpan.FromMinutes(31);
         fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(null,
             new JsonRpcError(-5, "Block not found", null));
@@ -2216,7 +2216,7 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     {
         var fixture = await CreateFixtureAsync();
         var marker = AuxPowBlockConfirmation.ReservationPrefix +
-            AuxPowBlockConfirmation.CreateClaim("doge-block", "parent-header");
+            AuxPowBlockConfirmation.CreateClaim("doge-block", new string('a',160));
         var block = PendingBlock(marker);
         block.Created = fixture.Now - TimeSpan.FromDays(2);
         foreach(var response in new[] {
@@ -2238,7 +2238,7 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     {
         var fixture = await CreateFixtureAsync();
         var block = PendingBlock(AuxPowBlockConfirmation.CreateClaim(
-            "doge-block", "parent-header"));
+            "doge-block", new string('a',160)));
         block.Created = fixture.Now - TimeSpan.FromMinutes(31);
         fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(null,
             new JsonRpcError(-5, "Block not found", null));
@@ -2248,7 +2248,7 @@ public partial class BitcoinPayoutHandlerTests : TestBase
 
         Assert.Equal(new[] { block }, result);
         Assert.Equal(BlockStatus.Pending, block.Status);
-        Assert.Equal("auxpow-claim:doge-block:parent-header:1",
+        Assert.Equal(AuxPowBlockConfirmation.CreateClaim("doge-block",new string('a',160),1),
             block.TransactionConfirmationData);
     }
 

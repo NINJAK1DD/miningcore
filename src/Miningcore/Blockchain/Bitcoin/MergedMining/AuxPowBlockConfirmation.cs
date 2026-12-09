@@ -14,7 +14,8 @@ internal static class AuxPowBlockConfirmation
         return new Guid(digest.AsSpan(0,16),bigEndian:true);
     }
     internal static string Conflict(string previousStatus,string previousEvidence,string outcome) =>
-        "merged-conflict:" + Newtonsoft.Json.JsonConvert.SerializeObject(new {previousStatus, previousEvidence, outcome});
+        (previousStatus == "confirmed" ? "merged-conflict:allocated:" : "merged-conflict:") +
+        Newtonsoft.Json.JsonConvert.SerializeObject(new {previousStatus, previousEvidence, outcome});
     internal static bool IsReservation(string marker) => marker?.StartsWith(ReservationPrefix, StringComparison.Ordinal) == true;
     private const string PendingPrefix = "auxpow-block:";
     private const string ClaimPrefix = "auxpow-claim:";

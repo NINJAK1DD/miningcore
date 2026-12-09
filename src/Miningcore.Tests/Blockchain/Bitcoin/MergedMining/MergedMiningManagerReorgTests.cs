@@ -1969,12 +1969,12 @@ public partial class MergedMiningManagerReorgTests
     // submitauxblock is outstanding, then return the actual recorded candidate.
     internal static async Task<Share> RecordDelayedAuxiliaryAsync(DateTime proofTime,
         bool uncertain, Func<Task> duringSubmit, Func<Share[],Share,Task> reserve = null,
-        string header=null, PayoutScheme? dualPps=null, Action<AdminNotification> observe=null)
+        string header=null, PayoutScheme? dualPps=null, Action<AdminNotification> observe=null,string lookupHeader=null)
     {
         var hash = new string('a',64);
         header ??= new string('b',160);
         var lookup = new JObject { ["hash"]=hash, ["confirmations"]=1,
-            ["auxpow"]=new JObject { ["parentblock"]=header } };
+            ["auxpow"]=new JObject { ["parentblock"]=lookupHeader ?? header } };
         await using var rpc = new SequenceJsonRpcServer(new JObject { ["result"]=true },
             uncertain ? SequenceJsonRpcServer.RpcError(-5,"unavailable") : new JObject { ["result"]=lookup });
         var clock=Substitute.For<IMasterClock>();
@@ -2022,7 +2022,7 @@ public partial class MergedMiningManagerReorgTests
         try { share=await manager.SubmitShareAsync(worker,new object[]{"parent-miner.rig",job.JobId,"00","00000000","00000000"},default); }
         catch when(dualPps.HasValue) { Assert.Equal(0,manager.ParentSubmissionCalls); throw; }
         Assert.Equal(proofTime,share.PairedShare.Created);
-        Assert.Equal(uncertain?"auxpow-claim":"auxpow",captured.BlockType);
+        Assert.Equal(uncertain || lookupHeader!=null?"auxpow-claim":"auxpow",captured.BlockType);
         Assert.Equal(share.PairedShare.Created,captured.Created);
         Assert.Equal(Guid.ParseExact(share.PairedShare.AccountingId,"N"),captured.WinningAccountingId);
         Assert.Null(captured.AccountingId);
@@ -2036,6 +2036,17 @@ public partial class MergedMiningManagerReorgTests
         await Assert.ThrowsAsync<IOException>(()=>RecordDelayedAuxiliaryAsync(DateTime.UtcNow,false,
             ()=>{submitted=true;return Task.CompletedTask;},(_,_)=>throw new IOException("writer unavailable")));
         Assert.False(submitted);
+    }
+
+    [Theory]
+    [InlineData(158,'a')]
+    [InlineData(160,'g')]
+    public async Task MalformedParentProofAfterSuccessfulSubmit_RetainsExactClaim(int length,char digit)
+    {
+        var claim=await RecordDelayedAuxiliaryAsync(DateTime.UtcNow,false,()=>Task.CompletedTask,
+            lookupHeader:new string(digit,length));
+        Assert.True(AuxPowBlockConfirmation.TryGetClaim(claim.TransactionConfirmationData,out _,out var header,out _));
+        Assert.Equal(new string('b',160),header);
     }
 
     private sealed class SequenceJsonRpcServer : IAsyncDisposable

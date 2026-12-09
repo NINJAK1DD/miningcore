@@ -1,5 +1,6 @@
 using System.Data;
 using Dapper;
+using Miningcore.Extensions;
 
 namespace Miningcore.Persistence.Postgres.Repositories;
 
@@ -8,20 +9,22 @@ namespace Miningcore.Persistence.Postgres.Repositories;
 // namespace; the protected Beam control tables are explicitly schema-qualified.
 internal static class WalletLedger
 {
-    internal enum Scope { Wallet, Intake, AccountedIntake, Reward, Pps, Pearl, Retention, BeamWallet }
+    internal enum Scope { Wallet, Intake, AccountedIntake, Reward, Pps, Pearl, Retention, BeamWallet, MergedWallet }
     internal sealed record Snapshot(string Wallet, string Intake, string AccountedIntake, string Reward, string Pps, string Pearl, string Retention)
     {
         internal string JournalOrigin { get; init; }
         internal string BeamWalletId { get; init; }
+        internal string MergedWalletId { get; init; }
         internal string For(Scope scope) => scope switch
         {
-            Scope.Wallet => Wallet, Scope.BeamWallet => BeamWalletId, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
+            Scope.Wallet => Wallet, Scope.BeamWallet => BeamWalletId, Scope.MergedWallet => MergedWalletId, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
             Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl, Scope.Retention => Retention,
             _ => throw new ArgumentOutOfRangeException(nameof(scope))
         };
     }
 
     private static readonly string[] Common = ["payout_manager_ownership", "balances", "miner_settings", "balance_changes", "payments", "payment_batches"];
+    private static readonly string[] MergedWallet = [.. Common, "blocks"];
     private static readonly string[] Reward = [.. Common, "blocks", "shares"];
     private static readonly string[] Intake = ["payout_manager_ownership", "blocks", "shares"];
     private static readonly string[] BeamReservation = [.. Intake, "beam_proof_claims", "beam_journal_receipts", "beam_receipt_gate", "beam_receipt_windows"];
@@ -34,7 +37,7 @@ internal static class WalletLedger
     private static readonly string[] Retention = ["payout_manager_ownership", "shares", "balance_changes", "pps_share_credits", "share_accounting_groups", "share_accounting_prune_state"];
     private static string[] Names(Scope scope) => scope switch
     {
-        Scope.Wallet => Common, Scope.BeamWallet => BeamWallet, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
+        Scope.Wallet => Common, Scope.BeamWallet => BeamWallet, Scope.MergedWallet => MergedWallet, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,
         Scope.Reward => Reward, Scope.Pps => Pps, Scope.Pearl => Pearl, Scope.Retention => Retention,
         _ => throw new ArgumentOutOfRangeException(nameof(scope))
     };
@@ -135,7 +138,28 @@ internal static class WalletLedger
         string Id(string[] required) => required.All(relations.ContainsKey)
             ? string.Join("/",required.Select(name=>relations[name])) : null;
         return new Snapshot(Id(Common),Id(Intake),Id(AccountedIntake),Id(Reward),Id(Pps),Id(Pearl),Id(Retention))
-            { BeamWalletId=Id(BeamWallet), JournalOrigin = await ShareRepository.CaptureJournalOriginAsync(con,tx,ct) };
+            { BeamWalletId=Id(BeamWallet), MergedWalletId=Id(MergedWallet), JournalOrigin = await ShareRepository.CaptureJournalOriginAsync(con,tx,ct) };
+    }
+
+    private static string MergedApproval(Snapshot snapshot)
+    {
+        if(snapshot.JournalOrigin==null || snapshot.AccountedIntake==null || snapshot.Reward==null)
+            throw new LedgerVerificationException("Cannot identify the pooled merged payout ledger and its financial tables");
+        var evidence=string.Join("|","merged-ledger-v1",snapshot.JournalOrigin,snapshot.AccountedIntake,snapshot.Reward,snapshot.Pps ?? "-");
+        return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(evidence)));
+    }
+
+    internal static Task<string> InspectMergedApprovalAsync(IConnectionFactory cf,CancellationToken ct) =>
+        PgConnectionFactory.ForBeamReservation(cf).RunTx(async (c,t)=>MergedApproval(await CaptureAsync(c,t,ct)),ct:ct);
+
+    internal static async Task PinMergedApprovalAsync(IDbConnection con,IDbTransaction tx,string approved,Scope scope,CancellationToken ct)
+    {
+        if(string.IsNullOrEmpty(approved))
+            throw new LedgerVerificationException("No approved merged mining ledger. Set persistence.postgres.mergedMiningLedger from the verified payout database before starting pooled merged intake");
+        var snapshot=await CaptureAsync(con,tx,ct);
+        if(!string.Equals(approved,MergedApproval(snapshot),StringComparison.Ordinal))
+            throw new LedgerVerificationException("Merged mining ledger differs from the approved payout database; reconcile the route before resuming");
+        await PinAsync(con,tx,snapshot,scope,ct);
     }
 
     internal static async Task PinAsync(IDbConnection con,IDbTransaction tx,Snapshot snapshot,Scope scope,CancellationToken ct)

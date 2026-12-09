@@ -138,6 +138,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         ArgumentNullException.ThrowIfNull(recoveryPathOwnership);
 
         this.cf = Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(cf);
+        if(!string.IsNullOrEmpty(clusterConfig.Persistence?.Postgres?.MergedMiningLedger))
+            this.cf=Persistence.Postgres.PgConnectionFactory.ForBeamReservation(this.cf);
         beamDatabase=Persistence.Postgres.PgConnectionFactory.ForBeamReservation(this.cf);
         this.mapper = mapper;
         this.jsonSerializerSettings = jsonSerializerSettings;
@@ -342,7 +344,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 throw new InvalidDataException("Merged candidate and statistical accounting identity differ");
             // Same financial transaction: neither a sender crash nor a lost relay frame
             // can expose a round without its original projections and PPS liability.
-            var admitted=await PersistSharesBatchAsync(con,tx,[accounting],ct);
+            var admitted=await PersistSharesBatchAsync(con,tx,[accounting],ct,mergedAdmission:true);
             if(admitted.Accounting.Single().Outcome != ShareAccountingInsertResult.Inserted)
                 throw new InvalidDataException("Merged proof accounting already exists; refusing a second submission");
             foreach(var share in reservations)
@@ -762,7 +764,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     private async Task<ShareBatchPersistenceResult> PersistSharesBatchAsync(
         IDbConnection con, IDbTransaction tx, IList<Share> shares,
         CancellationToken ct = default,
-        bool allowMissingPpsConfiguration = false, IReadOnlySet<string> recoveryFences = null)
+        bool allowMissingPpsConfiguration = false, IReadOnlySet<string> recoveryFences = null,bool mergedAdmission=false)
     {
         var blocks = new List<(string PoolId, Block Block)>();
         var accounting = new List<ShareAccountingTelemetryEvent>();
@@ -778,12 +780,18 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
 
         // Verify the destination before any write, including the early Beam receipt
         // and block-only paths. A destination failure is not malformed miner evidence.
-        if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial)
+        if(cf is Persistence.Postgres.PgConnectionFactory financial)
         {
             var scope = shares.Any(ShareAccounting.HasPpsLiability) ? WalletLedger.Scope.Pps :
                 shares.Any(s => !s.BlockOnly && !string.IsNullOrEmpty(s.AccountingId)) ? WalletLedger.Scope.AccountedIntake :
                 WalletLedger.Scope.Intake;
-            await financial.PinWalletLedgerAsync(con, tx, ct, scope);
+            if(financial.RequiresWalletBinding)
+                await financial.PinWalletLedgerAsync(con, tx, ct, scope);
+            else if(mergedAdmission || shares.Any(s=>
+                (s.AccountingId!=null && Guid.TryParse(s.AccountingId,out var id) && id.Version==8) ||
+                (s.BlockOnly && s.BlockType is ("auxpow" or "auxpow-claim" or "merged-parent" or "merged-parent-uncertain") &&
+                 (s.WinningAccountingId.HasValue || pools.GetValueOrDefault(s.PoolId)?.PaymentProcessing?.PayoutScheme==PayoutScheme.PPS))))
+                await WalletLedger.PinMergedApprovalAsync(con,tx,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,scope,ct);
         }
 
         foreach(var envelope in shares.Where(x => !x.BlockOnly))

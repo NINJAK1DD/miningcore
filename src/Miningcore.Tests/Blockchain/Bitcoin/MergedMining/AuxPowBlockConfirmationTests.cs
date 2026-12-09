@@ -255,20 +255,20 @@ public class AuxPowBlockConfirmationTests
     {
         Assert.Equal(AuxiliaryBlockLookupResult.Accepted,
             MergedMiningBitcoinJobManager.ClassifyAuxiliaryBlockLookup("doge-block",
-                "parent-a", new RpcResponse<Block>(new Block
+                new string('a',160), new RpcResponse<Block>(new Block
                 {
                     Hash = "doge-block",
                     Confirmations = 1,
-                    AuxPow = new AuxPow { ParentBlock = "parent-a" },
+                    AuxPow = new AuxPow { ParentBlock = new string('a',160) },
                 })));
 
         Assert.Equal(AuxiliaryBlockLookupResult.LostToDifferentProof,
             MergedMiningBitcoinJobManager.ClassifyAuxiliaryBlockLookup("doge-block",
-                "parent-b", new RpcResponse<Block>(new Block
+                new string('b',160), new RpcResponse<Block>(new Block
                 {
                     Hash = "doge-block",
                     Confirmations = 1,
-                    AuxPow = new AuxPow { ParentBlock = "parent-a" },
+                    AuxPow = new AuxPow { ParentBlock = new string('a',160) },
                 })));
     }
 
@@ -277,7 +277,7 @@ public class AuxPowBlockConfirmationTests
     {
         Assert.Equal(AuxiliaryBlockLookupResult.MissingProof,
             MergedMiningBitcoinJobManager.ClassifyAuxiliaryBlockLookup("doge-block",
-                "parent-a", new RpcResponse<Block>(new Block
+                new string('a',160), new RpcResponse<Block>(new Block
                 {
                     Hash = "doge-block",
                     Confirmations = 1,
@@ -285,7 +285,7 @@ public class AuxPowBlockConfirmationTests
 
         Assert.Equal(AuxiliaryBlockLookupResult.Unavailable,
             MergedMiningBitcoinJobManager.ClassifyAuxiliaryBlockLookup("doge-block",
-                "parent-a", new RpcResponse<Block>(null,
+                new string('a',160), new RpcResponse<Block>(null,
                     new JsonRpcError(-5, "Block not found", null))));
     }
 
@@ -294,11 +294,11 @@ public class AuxPowBlockConfirmationTests
     {
         Assert.Equal(AuxiliaryBlockLookupResult.Orphaned,
             MergedMiningBitcoinJobManager.ClassifyAuxiliaryBlockLookup("doge-block",
-                "parent-a", new RpcResponse<Block>(new Block
+                new string('a',160), new RpcResponse<Block>(new Block
                 {
                     Hash = "doge-block",
                     Confirmations = -1,
-                    AuxPow = new AuxPow { ParentBlock = "parent-a" },
+                    AuxPow = new AuxPow { ParentBlock = new string('a',160) },
                 })));
     }
 

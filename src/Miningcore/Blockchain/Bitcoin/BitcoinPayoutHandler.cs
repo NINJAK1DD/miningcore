@@ -261,7 +261,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     continue;
                 }
 
-                if(reserved && (!blockIsActive || (isAuxPowClaim && string.IsNullOrEmpty(response.Response?.AuxPow?.ParentBlock))))
+                if(reserved && (!blockIsActive || (isAuxPowClaim && !Stratum.ProofHex.IsExact(response.Response?.AuxPow?.ParentBlock,160))))
                 {
                     ResetCustodialNotificationFlags(block);
                     // A sender may have died before issuing its RPC. A lookup miss
@@ -283,6 +283,17 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 if(isAuxPowClaim && blockIsActive)
                 {
                     var acceptedParentBlock = response.Response?.AuxPow?.ParentBlock;
+                    // A partial response is not a competing proof. Nor can repeated
+                    // missing evidence release a pooled winning-share reservation.
+                    if(!Stratum.ProofHex.IsExact(claimedParentBlock,160) ||
+                        (!Stratum.ProofHex.IsExact(acceptedParentBlock,160) &&
+                         (block.WinningAccountingId.HasValue || !string.IsNullOrEmpty(acceptedParentBlock))))
+                    {
+                        DeferCustodialEvidence(block,"active-block-parent-proof-missing");
+                        result.Add(block);
+                        deferredWalletBlocks.Add(block);
+                        continue;
+                    }
                     if(string.IsNullOrEmpty(acceptedParentBlock))
                     {
                         var nextMiss = claimMissKind == AuxPowBlockConfirmation.ClaimMissKind.MissingProof
