@@ -355,7 +355,10 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             return admitted.Accounting;
         },ct:ct,classifyCommitOutcome:true);
         try { PublishAccountingTelemetry(events); }
-        catch(Exception ex) { RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"ShareRecorder.MergedAdmissionTelemetry",failure:ex); }
+        catch(Exception ex)
+        {
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ShareRecorder.MergedAdmissionTelemetry", failure: ex);
+        }
     }
 
     public Task PersistBlockCandidateAsync(Share share)

@@ -1167,7 +1167,10 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
         logger.Warn(message);
         try { messageBus.SendMessage(new AdminNotification("Merged candidate not submitted", message,
             AdminNotificationImportance.FinancialOrSecurity, pool)); }
-        catch(Exception ex) { RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"MergedMining.AdmissionNotification",failure:ex); }
+        catch(Exception ex)
+        {
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "MergedMiningBitcoinJobManager.ReportUnsubmittedCandidate", failure: ex);
+        }
     }
 
     private Share CreateParentBlockOnlyShare(Share share)
