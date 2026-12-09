@@ -313,6 +313,36 @@ active/inactive lookup clears the episode.
 
 ## Database migrations
 
+### Pooled round cutover
+
+When either side uses PROP, PPLNS or PPLNSBF, stop all senders, receivers and
+payout writers, take a verified backup and apply `add_merged_winning_share.sql`
+to the existing shared database as the table owner (`psql -X -v ON_ERROR_STOP=1`).
+Use the migration from the same release; a fresh `createdb.sql` needs no replay.
+Upgrade all participants before resuming. Inventory unpaid legacy rows for the
+affected pool IDs (substitute your actual IDs):
+
+```sql
+SELECT id, poolid, type, blockheight, created, status
+FROM blocks
+WHERE poolid IN ('ltc-pooled', 'doge-pooled') AND status IN ('pending','quarantined')
+  AND type IN ('merged-parent','merged-parent-uncertain','auxpow','auxpow-claim')
+  AND winningaccountingid IS NULL
+ORDER BY poolid, created, id;
+```
+
+New candidates reference their winning accounting UUID without creating a
+second share. Settlement needs that exact projection in the right pool, for
+the recorded miner, role, height and proof time. Later-height shares are not
+scored, consumed or pruned even if their sender clock is behind. If the share
+has not arrived, restore the original accounting envelope through the normal
+recorder recovery procedure. A legacy candidate without the reference remains
+held even after daemon confirmation: its old response timestamp is not proof.
+If the journal is irrecoverable, leave payouts for that pool stopped and escalate
+to the pool operator responsible for funds and the maintainer for a documented
+reconciliation decision. There is no automatic bypass. Do not invent a UUID,
+alter timestamps, delete evidence or mark a row paid to unblock later rounds.
+
 ### Required scripts
 
 For an existing PostgreSQL database, stop Miningcore block writers and payout managers or schedule a

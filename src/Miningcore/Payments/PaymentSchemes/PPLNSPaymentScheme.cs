@@ -66,14 +66,14 @@ public class PPLNSPaymentScheme : IPayoutScheme
         // delete discarded shares
         if(shareCutOffDate.HasValue)
         {
-            var cutOffCount = await shareRepo.CountSharesBeforeAsync(con, tx, poolConfig.Id, shareCutOffDate.Value, ct);
+            var cutOffCount = await shareRepo.CountSharesBeforeAsync(con, tx, poolConfig.Id, shareCutOffDate.Value, ct, block.RewardHeightLimit);
 
             if(cutOffCount > 0)
             {
                 await LogDiscardedSharesAsync(con, tx, ct, poolConfig, block, shareCutOffDate.Value);
 
                 logger.Info(() => $"Deleting {cutOffCount} discarded shares before {shareCutOffDate.Value:O}");
-                await shareRepo.DeleteSharesBeforeAsync(con, tx, poolConfig.Id, shareCutOffDate.Value, ct);
+                await shareRepo.DeleteSharesBeforeAsync(con, tx, poolConfig.Id, shareCutOffDate.Value, ct, block.RewardHeightLimit);
             }
         }
 
@@ -87,7 +87,7 @@ public class PPLNSPaymentScheme : IPayoutScheme
 
     private async Task LogDiscardedSharesAsync(IDbConnection con, IDbTransaction tx, CancellationToken ct, PoolConfig poolConfig, Block block, DateTime value)
     {
-        var shares = await shareRepo.GetDiscardedDifficultyAsync(con, tx, poolConfig.Id, value, ct);
+        var shares = await shareRepo.GetDiscardedDifficultyAsync(con, tx, poolConfig.Id, value, ct, block.RewardHeightLimit);
 
         if(shares.Keys.Count > 0)
         {
@@ -119,7 +119,7 @@ public class PPLNSPaymentScheme : IPayoutScheme
             logger.Info(() => $"Fetching page {currentPage} of shares for pool {poolConfig.Id}, block {block.BlockHeight}");
 
             ct.ThrowIfCancellationRequested();
-            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, currentPage == 0, pageSize, ct);
+            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, currentPage == 0, pageSize, ct, block.RewardHeightLimit);
             currentPage++;
 
             for(var i = 0; !done && i < page.Length; i++)

@@ -561,6 +561,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         var allocationHeld = false;
         BeamSettlementBlocker beamHold = null;
         SharedRoundHold sharedHold = null;
+        string missingWinner = null;
         Task<bool> UpdateAsync() => cf.RunTx(async (con, tx) =>
         {
             if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
@@ -818,6 +819,12 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     logger.Info(() => $"[{poolConfig.Id}] Deferring reward for row {block.Id}: earlier or equal-time row {hold.Id} is unresolved");
                     return false;
                 }
+                if(persisted.IsMergedReward && (!persisted.WinningAccountingId.HasValue ||
+                    !await blockRepo.LockWinningShareAsync(con,tx,persisted)))
+                {
+                    missingWinner = persisted.WinningAccountingId.HasValue ? "winning share not recorded" : "unbound legacy winning share";
+                    return false;
+                }
                 var allocated = await Allocate();
                 if(allocated && await blockRepo.SharedRoundChangedAtCommitAsync(con,tx,persisted))
                     throw new SharedRoundChangedException();
@@ -848,6 +855,9 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             observedRoundHolds.TryGetValue(poolConfig.Id, out var previousRoot) && previousRoot.Id == block.Id)
             observedRoundHolds.TryRemove(new KeyValuePair<string,(long,long)>(poolConfig.Id,previousRoot));
 
+        if(missingWinner != null)
+            ReportSharedHold(poolConfig.Id,block,missingWinner,$"row {block.Id}",BeamHoldClock.GetTimestamp());
+
         if(sharedHold != null)
         {
             var now = BeamHoldClock.GetTimestamp();
@@ -861,7 +871,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 notify = BeamHoldClock.GetElapsedTime(first.Since,now)>=TimeSpan.FromMinutes(15);
             }
             if(notify)
-                ReportSharedHold(poolConfig.Id,block,reason,$"rows {block.Id} and {sharedHold.Id}",now,sharedHold.AlreadySettled);
+                ReportSharedHold(poolConfig.Id,block,reason,$"rows {block.Id} and {sharedHold.Id}",now,
+                    updated && (sharedHold.AlreadySettled || sharedHold.EqualTime));
         }
         if(beamHold?.Reason == "node-rejected")
         {
@@ -888,7 +899,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     new AdminNotification("Beam payout hold", detail, AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id)));
             }
         }
-        if(updated && allocationHeld)
+        if(updated && allocationHeld && sharedHold == null)
         {
             logger.Warn(() => $"[{poolConfig.Id}] Block {block.BlockHeight}: quarantined for historical share and wallet audit before pooled allocation");
             TryNotifyPostCommit(poolConfig.Id, block, "allocation-hold",

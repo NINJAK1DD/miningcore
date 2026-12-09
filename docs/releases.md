@@ -51,6 +51,13 @@ New auxiliary candidates and uncertain claims use the winning proof's validation
 time, not the daemon reply time, as their pooled reward cutoff. This does not
 rewrite historical candidates or change SOLO finder selection.
 
+**Pooled LTC/DOGE upgrade:** stop all submitting nodes, relay recorders and payout
+writers, back up the shared database, then apply `add_merged_winning_share.sql`
+as the table owner before restarting on the same version. Fresh databases already
+include the column. This migration is not required for SOLO/SOLO. It does not
+guess which ordinary share won a legacy round. See the [merged round cutover
+and hold procedure](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+
 New databases include the two round-history lookup indexes. On existing pooled
 deployments with long block histories, run `add_shared_round_indexes.sql` from
 the release migrations as the table owner during a stopped-writer maintenance

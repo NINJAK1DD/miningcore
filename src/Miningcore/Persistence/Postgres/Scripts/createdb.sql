@@ -376,6 +376,7 @@ CREATE TABLE share_recovery_imports
 
 CREATE TABLE blocks
 (
+    winningaccountingid UUID NULL,
 	id BIGSERIAL NOT NULL PRIMARY KEY,
 	poolid TEXT NOT NULL,
 	blockheight BIGINT NOT NULL,

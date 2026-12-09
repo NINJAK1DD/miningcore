@@ -48,6 +48,11 @@ internal static class ShareAccounting
         ArgumentNullException.ThrowIfNull(envelope);
         ArgumentNullException.ThrowIfNull(pools);
 
+        if(envelope.PairedShare?.WinningAccountingId != null || (envelope.WinningAccountingId.HasValue &&
+            (!envelope.BlockOnly || !envelope.IsBlockCandidate || envelope.WinningAccountingId == Guid.Empty ||
+             envelope.BlockType is not ("auxpow" or "auxpow-claim" or "merged-parent" or "merged-parent-uncertain"))))
+            throw new InvalidDataException("A winning accounting reference is valid only on merged block candidates");
+
         if(envelope.BlockOnly)
         {
             if(envelope.PairedShare != null || !string.IsNullOrEmpty(envelope.AccountingId) ||

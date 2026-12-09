@@ -709,7 +709,9 @@ recovery-only deployments using the `-rs` importer. The AuxPoW and share-account
 required before enabling pooled LTC/DOGE merged mining or direct Bitcoin-family PPS, including a PPS
 share-relay sender: it relays ordinary accounting evidence but still persists accepted block
 candidates synchronously and owns an emergency candidate journal. Share accounting is not required
-by an unchanged SOLO/SOLO topology. All scripts stop instead of guessing when incompatible or duplicate state
+by an unchanged SOLO/SOLO topology. For merged PROP/PPLNS/PPLNSBF also apply
+`add_merged_winning_share.sql` and follow the [pooled round cutover](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+All scripts stop instead of guessing when incompatible or duplicate state
 requires manual review. Recovery mode validates the `share_recovery_imports` table, its required columns and its
 immediate `filehash` primary key before scanning the journal, so a missing or stale migration fails
 early with an actionable message.

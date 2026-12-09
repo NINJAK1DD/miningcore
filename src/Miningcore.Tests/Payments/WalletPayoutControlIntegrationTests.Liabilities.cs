@@ -226,6 +226,7 @@ public partial class WalletPayoutControlIntegrationTests
             RewardRecipients=[], PaymentProcessing=new() {Enabled=true,PayoutScheme=PayoutScheme.PPLNS}};
         config.Pools=[pps,pool];
         var created=DateTime.UtcNow.AddMinutes(-2);
+        var winning=ShareAccounting.CreateId();
         Miningcore.Blockchain.Share Work(string miner)=>new() {PoolId=pool.Id, Miner=miner, Difficulty=1, ActualDifficulty=1,
             NetworkDifficulty=1, ShareDifficulty=1, IpAddress="127.0.0.1", BlockHeight=19, Created=created, PreserveCreated=true};
         foreach(var lane in new[]{"shares","blocks","pps","malformed","mixed","mixed-height","mixed-divisor","mixed-expired"})
@@ -265,14 +266,16 @@ public partial class WalletPayoutControlIntegrationTests
             else if(lane=="blocks")
             {
                 var candidate=Work("a");
-                candidate.IsBlockCandidate=true; candidate.BlockOnly=true; candidate.BlockType="auxpow"; candidate.BlockReward=4m;
+                candidate.IsBlockCandidate=true; candidate.BlockOnly=true; candidate.BlockType="merged-parent"; candidate.BlockReward=4m;
                 candidate.BlockHash=new string('b',64); candidate.TransactionConfirmationData="19";
-                candidate.Created=created.AddSeconds(1);
+                candidate.WinningAccountingId=Guid.ParseExact(winning,"N");
                 intake.Bus.SendMessage(candidate);
             }
             else if(lane=="shares")
             {
-                intake.Bus.SendMessage(Work("a")); intake.Bus.SendMessage(Work("b"));
+                var a=Work("a"); a.AccountingId=winning; a.SessionId="round-winner"; a.RewardBasisSatoshis=400000000;
+                a.AccountingRole=Miningcore.Blockchain.ShareAccountingRole.Single;
+                intake.Bus.SendMessage(a); intake.Bus.SendMessage(Work("b"));
             }
             else
             {
@@ -518,6 +521,20 @@ public partial class WalletPayoutControlIntegrationTests
     private async Task CheckRoundOrderAsync(Database db,IConnectionFactory cf,PayoutManager manager,PoolConfig prototype,
         IShareRepository shares,IBlockRepository blocks,IBalanceRepository balances,IMessageBus notices)
     {
+        // Exercise the shipped migration against a legacy-shaped table without
+        // changing the real ledger or manufacturing winner IDs for old rows.
+        using(var con=await cf.OpenConnectionAsync())
+        {
+            await con.ExecuteAsync("CREATE TEMP TABLE blocks(id int); INSERT INTO blocks VALUES(1)");
+            Assert.False(await blocks.HasWinningShareColumnAsync(con,default));
+            var migration=(await File.ReadAllTextAsync(Miningcore.Tests.Util.Postgres.PostgresTestScripts.PathFor(
+                "add_merged_winning_share.sql"))).Replace("\\set ON_ERROR_STOP on","");
+            await con.ExecuteAsync(migration);
+            await con.ExecuteAsync(migration);
+            Assert.True(await blocks.HasWinningShareColumnAsync(con,default));
+            Assert.Null(await con.QuerySingleAsync<Guid?>("SELECT winningaccountingid FROM pg_temp.blocks"));
+            await con.ExecuteAsync("DROP TABLE pg_temp.blocks");
+        }
         foreach(var mode in new[]{PayoutScheme.PROP,PayoutScheme.PPLNS,PayoutScheme.PPLNSBF})
         {
             var id="ordered-"+mode;
@@ -564,7 +581,7 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Equal(100m,await db.Admin.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balance_changes WHERE poolid=@id",new{id}));
             if(mode==PayoutScheme.PROP)
                 await CheckConcurrentRoundAsync(db,cf,manager,cfg,pool,handler,scheme,blocks,notices);
-            await CheckAuxiliaryCutoffAsync(db,manager,cfg,pool,handler,scheme,blocks);
+            await CheckAuxiliaryCutoffAsync(db,cf,manager,cfg,pool,scheme,blocks,shares,balances);
             if(mode!=PayoutScheme.PPLNS) continue;
 
             // A long, partial window; independently compute earned units in SQL at
@@ -647,10 +664,13 @@ public partial class WalletPayoutControlIntegrationTests
             (SELECT count(*) FROM balances WHERE poolid=@id),(SELECT count(*) FROM balance_changes WHERE poolid=@id)",new{id}));
         AdminNotification[] Alerts(string reason)=>notices.ReceivedCalls().Select(call=>call.GetArguments()[0]).OfType<AdminNotification>()
             .Where(n=>n.PoolId==id && n.Subject=="Shared reward allocation held" && n.Message.Contains(reason)).ToArray();
-        var alert=Assert.Single(Alerts("ambiguous equal timestamps"));
-        Assert.Contains("ambiguous equal timestamps",alert.Message);
+        foreach(var row in new[]{Candidate(4,4),Candidate(5,4)})
+            Assert.True(await blocks.InsertAsync(db.Admin,null,row));
+        await manager.UpdatePoolBalancesAsync(pool,cfg,handler,scheme,default);
+        var alerts=Alerts("ambiguous equal timestamps");
+        Assert.Equal(4,alerts.Length);
         foreach(var row in await db.Admin.QueryAsync<long>("SELECT id FROM blocks WHERE poolid=@id AND status='quarantined'",new{id}))
-            Assert.Contains(row.ToString(),alert.Message);
+            Assert.Contains(alerts,n=>n.Message.Contains($"rows {row} and "));
         // Check the production lookup on real history, without forcing a plan.
         await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,miner,status,blockheight,networkdifficulty,created,transactionconfirmationdata)
             SELECT @id,'old','confirmed',i,1,@t-i*interval '1 minute',i::text FROM generate_series(1,20000)i;
@@ -709,36 +729,63 @@ public partial class WalletPayoutControlIntegrationTests
 
     }
 
-    private static async Task CheckAuxiliaryCutoffAsync(Database db,PayoutManager manager,PoolConfig cfg,
-        IMiningPool pool,IPayoutHandler handler,IPayoutScheme scheme,IBlockRepository blocks)
+    private static async Task CheckAuxiliaryCutoffAsync(Database db,IConnectionFactory cf,PayoutManager manager,PoolConfig cfg,
+        IMiningPool pool,IPayoutScheme scheme,IBlockRepository blocks,IShareRepository shares,IBalanceRepository balances)
     {
         var prop=cfg.PaymentProcessing.PayoutScheme==PayoutScheme.PROP;
         var time=new DateTime(2026,1,1,0,0,0,DateTimeKind.Utc);
         foreach(var uncertain in new[]{false,true})
+        foreach(var legacy in new[]{false,true})
         {
-            var id=cfg.Id=$"aux-boundary-{cfg.PaymentProcessing.PayoutScheme}-{uncertain}";
+            var id=cfg.Id=$"aux-boundary-{cfg.PaymentProcessing.PayoutScheme}-{uncertain}-{legacy}";
             Task Share(string miner,int height,DateTime created)=>db.Admin.ExecuteAsync(@"INSERT INTO shares
                 (poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created) VALUES(@id,@miner,'',@height,1,1,@created)",
                 new{id,miner,height,created});
-            await Share("alice",100,time);
+            await Share("bob",100,time.AddMinutes(-2));
             var marker=await Blockchain.Bitcoin.MergedMining.MergedMiningManagerReorgTests.RecordDelayedAuxiliaryAsync(
-                time,uncertain,()=>Share("bob",101,time.AddMinutes(1)));
+                time,uncertain,async ()=>
+                {
+                    await Share("next",101,time.AddMinutes(-1)); // Earlier timestamp: must survive pruning.
+                    await Share("ahead",101,time); // Sorts before Alice in an equal-time PPLNS window.
+                });
             var alice=new Block { PoolId=id, Miner=marker.Miner, BlockHeight=(ulong)marker.BlockHeight, NetworkDifficulty=marker.NetworkDifficulty,
-                Reward=50,Status=BlockStatus.Pending,Type=marker.BlockType,Hash=marker.BlockHash,Created=marker.Created,
+                Reward=50,Status=BlockStatus.Pending,Type=marker.BlockType,Hash=marker.BlockHash,Created=legacy?time.AddMinutes(2):marker.Created,
+                WinningAccountingId=legacy?null:marker.WinningAccountingId,
                 TransactionConfirmationData=marker.TransactionConfirmationData };
             Assert.True(await blocks.InsertAsync(db.Admin,null,alice));
-            var row=await db.Admin.QuerySingleAsync<Block>("SELECT * FROM blocks WHERE poolid=@id",new{id});
-            row.CustodialClassificationIdentity=CustodialBlockIdentity.Capture(row);
-            row.Type="auxpow"; row.Status=BlockStatus.Confirmed; row.TransactionConfirmationData="coinbase-txid";
-            for(var pass=0;pass<2;pass++)
-                await manager.RunBlockUpdateTransactionAsync(cfg,row,(c,tx)=>manager.ApplyConfirmedBlockAsync(c,tx,pool,row,handler,scheme,default));
+            cfg.Address="pool"; cfg.RewardRecipients=[new(){Address="fee",Percentage=10m}];
+            var fee=new PayoutHandlerBaseTests.TestPayoutHandler(cf,AutoMapperFactory.CreateMapper(),shares,blocks,balances,
+                Substitute.For<IPaymentRepository>(),new StandardClock(),new MessageBus());
+            fee.Configure(cfg);
+            var handler=Substitute.For<IPayoutHandler>();
+            var classify=await new BitcoinPayoutHandlerTests().MatureAuxClassifierAsync(marker.BlockHash,new string('b',160));
+            handler.ClassifyBlocksAsync(pool,Arg.Any<Block[]>(),default).Returns(c=>classify(c.Arg<Block[]>()));
+            handler.AdjustShareDifficulty(Arg.Any<double>()).Returns(c=>c.Arg<double>());
+            handler.UpdateBlockRewardBalancesAsync(default,default,default,default,default).ReturnsForAnyArgs(c=>
+                fee.UpdateBlockRewardBalancesAsync(c.ArgAt<IDbConnection>(0),c.ArgAt<IDbTransaction>(1),pool,c.ArgAt<Block>(3),default));
+            Task Cycle()=>manager.UpdatePoolBalancesAsync(pool,cfg,handler,scheme,default);
+            await Cycle(); await Cycle(); await Cycle();
+            async Task Held(int count)
+            {
+                Assert.Equal(("auxpow","pending",count,0L,0L),await db.Admin.QuerySingleAsync<(string,string,int,long,long)>(
+                    @"SELECT type,status,(SELECT count(*) FROM shares WHERE poolid=@id),(SELECT count(*) FROM balances WHERE poolid=@id),
+                      (SELECT count(*) FROM balance_changes WHERE poolid=@id) FROM blocks WHERE poolid=@id",new{id}));
+            }
+            await Held(3);
+            // Same sender timestamp alone is not evidence; only the recorded UUID and
+            // the right pool, miner, height and role authorize this allocation.
+            await db.Admin.ExecuteAsync(@"INSERT INTO share_accounting_groups VALUES(@win,2,repeat('A',64),@time);
+                INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created,accountingid,accountingrole,rewardbasissatoshis)
+                VALUES(@id,'alice','',100,1,1,@time,@win,3,5000000000)",new{id,time,win=marker.WinningAccountingId});
+            await Cycle(); await Cycle();
+            if(legacy) { await Held(4); continue; }
             Assert.Equal(("auxpow","confirmed"),await db.Admin.QuerySingleAsync<(string,string)>(
                 "SELECT type,status FROM blocks WHERE poolid=@id",new{id}));
             foreach(var table in new[]{"balances","balance_changes"})
-                Assert.Equal(new[]{("alice",50m)},(await db.Admin.QueryAsync<(string,decimal)>(
-                    $"SELECT address,amount FROM {table} WHERE poolid=@id",new{id})).ToArray());
-            Assert.Equal(prop?new[]{"bob"}:new[]{"alice","bob"},(await db.Admin.QueryAsync<string>(
-                "SELECT miner FROM shares WHERE poolid=@id ORDER BY created",new{id})).ToArray());
+                Assert.Equal(prop?new[]{("alice",22.5m),("bob",22.5m),("fee",5m)}:new[]{("alice",45m),("fee",5m)},
+                    (await db.Admin.QueryAsync<(string,decimal)>($"SELECT address,amount FROM {table} WHERE poolid=@id ORDER BY address",new{id})).ToArray());
+            Assert.Equal(prop?new[]{"ahead","next"}:new[]{"ahead","alice","next"},(await db.Admin.QueryAsync<string>(
+                "SELECT miner FROM shares WHERE poolid=@id ORDER BY miner",new{id})).ToArray());
         }
     }
 

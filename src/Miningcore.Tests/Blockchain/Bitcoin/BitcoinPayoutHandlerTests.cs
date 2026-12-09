@@ -2805,6 +2805,16 @@ public partial class BitcoinPayoutHandlerTests : TestBase
         };
     }
 
+    internal async Task<Func<PersistedBlock[],Task<PersistedBlock[]>>> MatureAuxClassifierAsync(string hash,string header)
+    {
+        var fixture = await CreateFixtureAsync();
+        fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(new DaemonBlock {
+            Hash=hash,Height=100,Confirmations=300,Transactions=["coinbase-txid"],AuxPow=new AuxPow {ParentBlock=header} });
+        fixture.Handler.TransactionResponse=SuccessTransaction("generate",50m,300);
+        fixture.Handler.TransactionResponse[0].Response["blockhash"]=hash;
+        return rows=>fixture.Handler.ClassifyBlocksAsync(fixture.Pool,rows,CancellationToken.None);
+    }
+
     private static RpcResponse<JToken>[] SuccessTransaction(string category, decimal amount,
         int confirmations)
     {

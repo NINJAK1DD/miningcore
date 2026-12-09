@@ -8,6 +8,9 @@ public class Block
     public double NetworkDifficulty { get; set; }
     public BlockStatus Status { get; set; }
     public string Type { get; set; }
+    public Guid? WinningAccountingId { get; set; }
+    internal bool IsMergedReward => Type is "merged-parent" or "merged-parent-uncertain" or "auxpow" or "auxpow-claim";
+    internal long? RewardHeightLimit => IsMergedReward ? checked((long)BlockHeight) : null;
     public double ConfirmationProgress { get; set; }
     public double? Effort { get; set; }
     public double? MinerEffort { get; set; }

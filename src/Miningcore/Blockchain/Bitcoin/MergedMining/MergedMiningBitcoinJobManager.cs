@@ -1110,7 +1110,10 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
         }
     }
 
-    private static Share CreateParentBlockOnlyShare(Share share)
+    internal static bool RequiresWinningShare(PoolConfig pool) =>
+        pool?.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF;
+
+    private Share CreateParentBlockOnlyShare(Share share)
     {
         return new Share
         {
@@ -1125,6 +1128,8 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             ActualDifficulty = share.ActualDifficulty,
             SessionId = share.SessionId,
             BlockOnly = true,
+            WinningAccountingId = RequiresWinningShare(poolConfig) && share.AccountingId != null ?
+                ShareAccounting.ParseCanonicalId(share.AccountingId) : null,
             BlockHeight = share.BlockHeight,
             BlockReward = share.BlockReward,
             BlockRewardDouble = share.BlockRewardDouble,
@@ -1233,6 +1238,8 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             BlockHeight = template.Height,
             BlockHash = template.Hash,
             BlockType = uncertain ? "auxpow-claim" : "auxpow",
+            WinningAccountingId = RequiresWinningShare(auxiliaryPoolConfig) && result.Share.AccountingId != null ?
+                ShareAccounting.ParseCanonicalId(result.Share.AccountingId) : null,
             IsBlockCandidate = true,
             BlockOnly = true,
             // submitauxblock only confirms acceptance. Persist the accepted block immediately;

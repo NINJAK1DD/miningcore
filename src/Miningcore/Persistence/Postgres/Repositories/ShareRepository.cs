@@ -1108,19 +1108,19 @@ public class ShareRepository : IShareRepository
     }
 
     public async Task OpenPropRewardCursorAsync(IDbConnection con, IDbTransaction tx, Guid cursor,
-        string poolId, DateTime through, CancellationToken ct)
+        string poolId, DateTime through, CancellationToken ct, long? maxHeight = null)
     {
         ArgumentNullException.ThrowIfNull(tx);
         // Consume and score exactly the same rows at READ COMMITTED. Anything arriving
         // later stays in shares; rollback restores the entire round, including its credits.
         await con.ExecuteAsync(new CommandDefinition($@"DECLARE reward_{cursor:N} NO SCROLL CURSOR FOR
             SELECT s.*,tableoid::bigint AS relation,ctid::text AS tuple FROM shares s
-            WHERE poolid=@poolId AND created<=@through ORDER BY {RewardOrder} FOR UPDATE",
-            new {poolId,through},tx,cancellationToken:ct));
+            WHERE poolid=@poolId AND created<=@through {HeightFilter(maxHeight)} ORDER BY {RewardOrder} FOR UPDATE",
+            new {poolId,through,maxHeight},tx,cancellationToken:ct));
     }
 
     public async Task<Share[]> ReadRewardPageAsync(IDbConnection con, IDbTransaction tx, Guid cursor,
-        string poolId, DateTime through, bool first, int pageSize, CancellationToken ct)
+        string poolId, DateTime through, bool first, int pageSize, CancellationToken ct, long? maxHeight = null)
     {
         ArgumentNullException.ThrowIfNull(tx);
         if(pageSize is <= 0 or > 100000) throw new ArgumentOutOfRangeException(nameof(pageSize));
@@ -1129,8 +1129,8 @@ public class ShareRepository : IShareRepository
         // transaction end.
         if(first)
             await con.ExecuteAsync(new CommandDefinition($@"DECLARE {name} NO SCROLL CURSOR FOR
-                SELECT * FROM shares WHERE poolid=@poolId AND created<=@through
-                ORDER BY {RewardOrder}", new {poolId,through},tx,cancellationToken:ct));
+                SELECT * FROM shares WHERE poolid=@poolId AND created<=@through {HeightFilter(maxHeight)}
+                ORDER BY {RewardOrder}", new {poolId,through,maxHeight},tx,cancellationToken:ct));
         var page = (await con.QueryAsync<RewardRow>(new CommandDefinition(
             $"FETCH FORWARD {pageSize} FROM {name}", transaction:tx,cancellationToken:ct))).AsList();
         if(page.Count > 0 && page[0].Relation.HasValue)
@@ -1147,11 +1147,13 @@ public class ShareRepository : IShareRepository
         return page.Select(mapper.Map<Share>).ToArray();
     }
 
-    public Task<long> CountSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct)
-    {
-        const string query = "SELECT count(*) FROM shares WHERE poolid = @poolId AND created < @before";
+    private static string HeightFilter(long? maxHeight) => maxHeight.HasValue ? "AND blockheight<=@maxHeight" : "";
 
-        return con.QuerySingleAsync<long>(new CommandDefinition(query, new { poolId, before }, tx, cancellationToken: ct));
+    public Task<long> CountSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct, long? maxHeight = null)
+    {
+        var query = "SELECT count(*) FROM shares WHERE poolid = @poolId AND created < @before " + HeightFilter(maxHeight);
+
+        return con.QuerySingleAsync<long>(new CommandDefinition(query, new { poolId, before, maxHeight }, tx, cancellationToken: ct));
     }
 
     public Task<long> CountSharesBeforeInclusiveAsync(IDbConnection con, IDbTransaction tx,
@@ -1209,11 +1211,11 @@ public class ShareRepository : IShareRepository
                        (s.created <= b.created AND (b.preceding IS NULL OR s.created > b.preceding)))",
             new { poolId, miner, height, through }, tx, cancellationToken: ct));
 
-    public async Task DeleteSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct)
+    public async Task DeleteSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct, long? maxHeight = null)
     {
-        const string query = "DELETE FROM shares WHERE poolid = @poolId AND created < @before";
+        var query = "DELETE FROM shares WHERE poolid = @poolId AND created < @before " + HeightFilter(maxHeight);
 
-        await con.ExecuteAsync(new CommandDefinition(query, new { poolId, before }, tx, cancellationToken: ct));
+        await con.ExecuteAsync(new CommandDefinition(query, new { poolId, before, maxHeight }, tx, cancellationToken: ct));
     }
 
     public async Task DeleteSharesBeforeInclusiveAsync(IDbConnection con, IDbTransaction tx,
@@ -1376,10 +1378,10 @@ public class ShareRepository : IShareRepository
         public int BalanceCount { get; init; }
     }
 
-    public async Task<Dictionary<string,double>> GetDiscardedDifficultyAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct) =>
+    public async Task<Dictionary<string,double>> GetDiscardedDifficultyAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct, long? maxHeight = null) =>
         (await con.QueryAsync<(string Miner,double Difficulty)>(new CommandDefinition(
-            "SELECT miner,sum(difficulty) FROM shares WHERE poolid=@poolId AND created<@before GROUP BY miner",
-            new {poolId,before},tx,cancellationToken:ct))).ToDictionary(x=>x.Miner,x=>x.Difficulty);
+            $"SELECT miner,sum(difficulty) FROM shares WHERE poolid=@poolId AND created<@before {HeightFilter(maxHeight)} GROUP BY miner",
+            new {poolId,before,maxHeight},tx,cancellationToken:ct))).ToDictionary(x=>x.Miner,x=>x.Difficulty);
 
     public Task<(double? Pool,double? Finder)> GetRoundEffortAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner, DateTime start, DateTime end, CancellationToken ct) =>
         con.QuerySingleAsync<(double?,double?)>(new CommandDefinition(

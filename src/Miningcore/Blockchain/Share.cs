@@ -137,6 +137,10 @@ public class Share
     [ProtoMember(20)]
     public bool BlockOnly { get; set; }
 
+    // Reference only: the candidate is not another accounting projection.
+    [ProtoMember(34)]
+    public Guid? WinningAccountingId { get; set; }
+
     /// <summary>
     /// The block record was emitted independently as a block-only message. The original share is
     /// still persisted for statistics, but must not create a duplicate block row.

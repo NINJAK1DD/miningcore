@@ -2660,7 +2660,7 @@ public class Program : ProcessStatusBackgroundService
     }
 
     private static bool MergedMiningUsesPooledAccounting(ClusterConfig config,
-        PoolConfig parent)
+        PoolConfig parent, bool onlySharedRewards = false)
     {
         var merged = MergedMiningConfigLoader.GetNormalizedConfig(parent);
         if(merged?.Enabled != true)
@@ -2670,6 +2670,9 @@ public class Program : ProcessStatusBackgroundService
             string.Equals(pool.Id, merged.AuxPoolId,
                 StringComparison.OrdinalIgnoreCase));
 
+        if(onlySharedRewards)
+            return MergedMiningBitcoinJobManager.RequiresWinningShare(parent) ||
+                MergedMiningBitcoinJobManager.RequiresWinningShare(auxiliary);
         return parent.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO ||
             auxiliary?.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO;
     }
@@ -2969,6 +2972,9 @@ public class Program : ProcessStatusBackgroundService
         if(!schemaReady)
             throw new PoolStartupException(
                 "Synchronous merged-mining and direct-PPS block persistence requires the block idempotency migration. Apply add_auxpow_block_idempotency.sql before enabling Litecoin-Dogecoin merged mining or direct Bitcoin-family PPS.");
+        if(config.Pools.Any(p=>p.Enabled && MergedMiningUsesPooledAccounting(config,p,onlySharedRewards:true)) &&
+            !await cf.Run(con=>blockRepo.HasWinningShareColumnAsync(con,ct)))
+            throw new PoolStartupException("Pooled merged mining requires the winning share reference. Apply add_merged_winning_share.sql before restarting writers.");
     }
 
     internal static async Task EnsureShareAccountingSchemaAsync(ClusterConfig config,

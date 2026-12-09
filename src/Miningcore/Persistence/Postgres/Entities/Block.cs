@@ -8,6 +8,7 @@ public class Block
     public double NetworkDifficulty { get; set; }
     public string Status { get; set; }
     public string Type { get; set; }
+    public Guid? WinningAccountingId { get; set; }
     public double ConfirmationProgress { get; set; }
     public double? Effort { get; set; }
     public double? MinerEffort { get; set; }

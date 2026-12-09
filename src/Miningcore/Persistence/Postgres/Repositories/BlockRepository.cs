@@ -592,6 +592,18 @@ public class BlockRepository : IBlockRepository
     public Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block) =>
         con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,new {block.PoolId, block.Id, block.Created}, tx);
 
+    public Task<bool> HasWinningShareColumnAsync(IDbConnection con, CancellationToken ct) =>
+        con.ExecuteScalarAsync<bool>(new CommandDefinition(@"SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute
+            WHERE attrelid=to_regclass('blocks') AND attname='winningaccountingid' AND NOT attisdropped
+              AND atttypid='uuid'::regtype AND NOT attnotnull)",cancellationToken:ct));
+
+    public Task<bool> LockWinningShareAsync(IDbConnection con, IDbTransaction tx, Block block) =>
+        con.ExecuteScalarAsync<bool>(@"SELECT EXISTS (SELECT FROM shares WHERE poolid=@PoolId AND accountingid=@WinningAccountingId
+            AND miner=@Miner AND blockheight=@height AND created=@Created AND
+            ((@aux AND accountingrole=3) OR (NOT @aux AND accountingrole IN (1,2))) FOR SHARE)",
+            new {block.PoolId,block.WinningAccountingId,block.Miner,height=checked((long)block.BlockHeight),block.Created,
+                aux=block.Type is "auxpow" or "auxpow-claim"},tx);
+
     // Independent of the Beam locks. Recorders share the gate, including
     // autocommit inserts; the financial writer takes it only to seal COMMIT.
     private const string RoundGate = "1111834963,pg_catalog.hashtext(@poolid)";
@@ -656,11 +668,13 @@ public class BlockRepository : IBlockRepository
                 VALUES(@PoolId,@proof,@claim) ON CONFLICT DO NOTHING",receipt,tx);
         }
 
-        const string legacyQuery =
+        var winningColumn = block.WinningAccountingId.HasValue ? ",winningaccountingid" : "";
+        var winningValue = block.WinningAccountingId.HasValue ? ",@WinningAccountingId" : "";
+        var legacyQuery =
             @"INSERT INTO blocks(poolid, blockheight, networkdifficulty, status, type, transactionconfirmationdata,
-                miner, reward, effort, minereffort, confirmationprogress, source, hash, created)
+                miner, reward, effort, minereffort, confirmationprogress, source, hash, created"+winningColumn+@")
             SELECT @poolid, @blockheight, @networkdifficulty, @status, @type, @transactionconfirmationdata,
-                @miner, @reward, @effort, @minereffort, @confirmationprogress, @source, @hash, @created
+                @miner, @reward, @effort, @minereffort, @confirmationprogress, @source, @hash, @created"+winningValue+@"
             FROM pg_catalog.pg_advisory_xact_lock_shared("+RoundGate+") WHERE true";
         const string directQuery =
             @"INSERT INTO blocks(poolid, blockheight, networkdifficulty, status, type, transactionconfirmationdata,

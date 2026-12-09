@@ -2015,6 +2015,8 @@ public partial class MergedMiningManagerReorgTests
         Assert.Equal(proofTime,share.PairedShare.Created);
         Assert.Equal(uncertain?"auxpow-claim":"auxpow",captured.BlockType);
         Assert.Equal(share.PairedShare.Created,captured.Created);
+        Assert.Equal(Guid.ParseExact(share.PairedShare.AccountingId,"N"),captured.WinningAccountingId);
+        Assert.Null(captured.AccountingId);
         return captured;
     }
 

@@ -79,13 +79,13 @@ public class PROPPaymentScheme : IPayoutScheme
         DateTime? shareCutOffDate = null;
         var scores = new WindowAllocation();
 
-        await shareRepo.OpenPropRewardCursorAsync(con, tx, cursor, poolConfig.Id, block.Created, ct);
+        await shareRepo.OpenPropRewardCursorAsync(con, tx, cursor, poolConfig.Id, block.Created, ct, block.RewardHeightLimit);
         while(!done)
         {
             logger.Info(() => $"Fetching page {currentPage} of shares for pool {poolConfig.Id}, block {block.BlockHeight}");
 
             ct.ThrowIfCancellationRequested();
-            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, false, pageSize, ct);
+            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, false, pageSize, ct, block.RewardHeightLimit);
             currentPage++;
 
             for(var i = 0; i < page.Length; i++)
