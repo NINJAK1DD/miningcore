@@ -589,8 +589,30 @@ public class BlockRepository : IBlockRepository
             (SELECT id,status,created,2 AS priority FROM blocks WHERE poolid=@PoolId AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
                 AND status IN ('pending','quarantined') AND created<@Created ORDER BY created,id LIMIT 1)
             ) candidates ORDER BY priority LIMIT 1";
-    public Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block) =>
-        con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,new {block.PoolId, block.Id, block.Created}, tx);
+    private const string MergedRoundTypes = "('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain')";
+
+    public async Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block)
+    {
+        // Sender time bounds the share cursor, but cannot reverse chain order.
+        // Check both sides, including already-paid history. Reuse this lookup
+        // under the commit gate so a conflicting arrival rolls back the allocation.
+        if(block.RewardHeightLimit is {} height)
+        {
+            var conflict = await con.QueryFirstOrDefaultAsync<long?>($@"SELECT id FROM blocks
+                WHERE poolid=@PoolId AND type IN {MergedRoundTypes}
+                AND status IN ('pending','quarantined','confirmed')
+                AND ((blockheight<@height AND created>@Created) OR (blockheight>@height AND created<@Created))
+                LIMIT 1", new {block.PoolId,height,block.Created}, tx);
+            if(conflict.HasValue)
+                return new SharedRoundHold(conflict.Value,false,false,false) { HeightConflict=true };
+        }
+        return await con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,new {block.PoolId, block.Id, block.Created}, tx);
+    }
+
+    public Task<bool> HasUnboundMergedRoundsAsync(IDbConnection con, string[] poolIds, CancellationToken ct) =>
+        con.ExecuteScalarAsync<bool>(new CommandDefinition($@"SELECT EXISTS (SELECT FROM blocks WHERE poolid=ANY(@poolIds)
+            AND type IN {MergedRoundTypes} AND status IN ('pending','quarantined') AND winningaccountingid IS NULL)",
+            new {poolIds},cancellationToken:ct));
 
     public Task<bool> HasWinningShareColumnAsync(IDbConnection con, CancellationToken ct) =>
         con.ExecuteScalarAsync<bool>(new CommandDefinition(@"SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute

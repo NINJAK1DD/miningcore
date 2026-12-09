@@ -1106,6 +1106,26 @@ public partial class ProgramPoolTemplateTests
         await connectionFactory.Received(1).OpenConnectionAsync();
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task MergedCutover_RefusesUnboundRoundsOnlyOnConfiguredSharedSide(int shared)
+    {
+        var config=MergedMiningCluster();
+        config.Pools[shared].PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        var factory=Substitute.For<IConnectionFactory>();
+        var con=Substitute.For<IDbConnection>();
+        var blocks=Substitute.For<IBlockRepository>();
+        factory.OpenConnectionAsync().Returns(Task.FromResult(con));
+        blocks.HasMergedMiningBlockIndexesAsync(con,default).Returns(true);
+        blocks.HasWinningShareColumnAsync(con,default).Returns(true);
+        blocks.HasUnboundMergedRoundsAsync(con,Arg.Is<string[]>(ids=>ids.Length==1 && ids[0]==config.Pools[shared].Id),default)
+            .Returns(true,false);
+        var ex=await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureMergedMiningSchemaAsync(config,factory,blocks,default));
+        Assert.Contains("Unbound pending or quarantined",ex.Message);
+        await Program.EnsureMergedMiningSchemaAsync(config,factory,blocks,default);
+    }
+
     private static ClusterConfig MergedMiningCluster(bool shareRelaySender = false,
         bool relayReceiver = false, bool globalPaymentProcessing = true,
         bool postgres = true)

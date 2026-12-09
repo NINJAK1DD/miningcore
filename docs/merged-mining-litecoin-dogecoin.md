@@ -315,8 +315,30 @@ active/inactive lookup clears the episode.
 
 ### Pooled round cutover
 
-When either side uses PROP, PPLNS or PPLNSBF, stop all senders, receivers and
-payout writers, take a verified backup and apply `add_merged_winning_share.sql`
+When either side uses PROP or PPLNS, **drain the previous version before upgrading**.
+PPLNSBF is not a supported LTC/DOGE merged-mining configuration.
+Pause miner ingress on every sender, but keep the nodes, recorders and daemons
+running to finish in-flight submissions, deliver all ordinary accounting records
+and flush the journals. Keep ingress closed throughout the drain. Back up the
+ledger and journals and reconcile the shares and cutoffs for each unpaid round
+before letting the previous payout writer finish classification and settlement.
+Do not let it settle ambiguous work (including inverted sender timestamps or
+an incomplete journal); keep payouts paused and escalate instead.
+
+On the **pre-migration** database, repeat the following read-only check for the
+actual PROP/PPLNS pool IDs. Wait for daemon maturity and normal settlement or
+definitive orphan classification; this may take hours. A nonzero result on
+either chain is **not ready for cutover**. Do not clear the result by editing rows.
+
+```sql
+SELECT poolid, status, count(*) FROM blocks
+WHERE poolid IN ('ltc-pooled', 'doge-pooled')
+  AND type IN ('merged-parent','merged-parent-uncertain','auxpow','auxpow-claim')
+  AND status IN ('pending','quarantined') GROUP BY poolid, status;
+```
+
+Once this returns no rows, stop all senders, receivers and
+payout writers, recheck with writes stopped, take a verified backup and apply `add_merged_winning_share.sql`
 to the existing shared database as the table owner (`psql -X -v ON_ERROR_STOP=1`).
 Use the migration from the same release; a fresh `createdb.sql` needs no replay.
 Upgrade all participants before resuming. Inventory unpaid legacy rows for the
@@ -338,6 +360,14 @@ scored, consumed or pruned even if their sender clock is behind. If the share
 has not arrived, restore the original accounting envelope through the normal
 recorder recovery procedure. A legacy candidate without the reference remains
 held even after daemon confirmation: its old response timestamp is not proof.
+Unbound pending or quarantined legacy rows prevent pooled merged startup; restoring
+a share alone cannot supply their missing reference. If already migrated, keep
+writers stopped. Return to the verified pre-cutover backup and previous version
+for the drain **only if no subsequent mining, ledger or wallet activity would be
+lost or replayed**. Otherwise preserve both histories and reconcile offline.
+Conflicting height and timestamp order also holds rewards: inspect both block
+IDs and active-chain evidence. Only a genuine orphan classification removes
+that candidate from the ordering check; a reminder is not permission to pay.
 If the journal is irrecoverable, leave payouts for that pool stopped and escalate
 to the pool operator responsible for funds and the maintainer for a documented
 reconciliation decision. There is no automatic bypass. Do not invent a UUID,

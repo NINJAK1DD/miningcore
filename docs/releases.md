@@ -51,7 +51,13 @@ New auxiliary candidates and uncertain claims use the winning proof's validation
 time, not the daemon reply time, as their pooled reward cutoff. This does not
 rewrite historical candidates or change SOLO finder selection.
 
-**Pooled LTC/DOGE upgrade:** stop all submitting nodes, relay recorders and payout
+**Pooled LTC/DOGE upgrade:** for PROP or PPLNS, pause mining and drain unpaid
+merged rewards on the previous version before cutover. Unbound pending or quarantined
+rows prevent startup. PPLNSBF is not supported on merged LTC/DOGE. Conflicting
+height and timestamp order holds allocation; higher-height work is excluded
+from both payout selection and reported pool/finder effort. Custodial recipient
+percentages must total at most 100%; a reward outside its gross budget rolls back.
+Then stop all submitting nodes, relay recorders and payout
 writers, back up the shared database, then apply `add_merged_winning_share.sql`
 as the table owner before restarting on the same version. Fresh databases already
 include the column. This migration is not required for SOLO/SOLO. It does not

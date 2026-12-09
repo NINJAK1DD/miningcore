@@ -3,6 +3,7 @@ using System.ComponentModel.DataAnnotations;
 using System.Runtime.Serialization;
 using AspNetCoreRateLimit;
 using Miningcore.Serialization;
+using Miningcore.Payments.PaymentSchemes;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
 using Newtonsoft.Json.Linq;
@@ -1323,6 +1324,22 @@ public partial class PersistenceConfig
 
 public class RewardRecipient
 {
+    internal static bool WithinRewardBudget(RewardRecipient[] recipients)
+    {
+        // At decimal's maximum scale 100m - a tiny fee can round back to
+        // 100m. Use the same exact units as the ledger's fee allocator.
+        var remaining = 100 * WindowAllocation.Scale;
+        foreach(var recipient in recipients ?? Array.Empty<RewardRecipient>())
+        {
+            if(recipient == null || recipient.Percentage < 0)
+                return false;
+            remaining -= WindowAllocation.Scaled(recipient.Percentage);
+            if(remaining.Sign < 0)
+                return false;
+        }
+        return true;
+    }
+
     public string Address { get; set; }
     public decimal Percentage { get; set; }
 

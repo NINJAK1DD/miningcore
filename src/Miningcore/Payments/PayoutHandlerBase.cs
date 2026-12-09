@@ -135,9 +135,12 @@ public abstract class PayoutHandlerBase
     public virtual async Task<decimal> UpdateBlockRewardBalancesAsync(IDbConnection con, IDbTransaction tx, IMiningPool pool, Block block, CancellationToken ct)
     {
         var blockRewardRemaining = block.Reward;
+        var recipients = RewardRecipients;
+        if(!RewardRecipient.WithinRewardBudget(recipients))
+            throw new InvalidDataException("Reward-recipient percentages must be non-negative and total at most 100%");
 
         // Distribute funds to configured reward recipients
-        foreach(var recipient in RewardRecipients.Where(x => x.Percentage > 0))
+        foreach(var recipient in recipients.Where(x => x.Percentage > 0))
         {
             // Reserve exactly the whole ledger units that will be booked.
             var amount = PaymentSchemes.WindowAllocation.Fee(block.Reward, recipient.Percentage);

@@ -233,6 +233,11 @@ public class PoolConfigValidator : AbstractValidator<PoolConfig>
             .MaximumLength(200)
             .WithMessage("Pool: id must not exceed the 200-character wallet-control limit");
 
+        RuleFor(j => j.RewardRecipients)
+            .Must(RewardRecipient.WithinRewardBudget)
+            .When(j => !recoveryMode && j.Enabled && j.PaymentProcessing?.Enabled == true)
+            .WithMessage("Pool: reward-recipient percentages must be non-negative and total at most 100%");
+
         RuleFor(j => j.Coin)
             .NotNull()
             .When(_ => !recoveryMode)

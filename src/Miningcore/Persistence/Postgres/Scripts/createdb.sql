@@ -376,7 +376,6 @@ CREATE TABLE share_recovery_imports
 
 CREATE TABLE blocks
 (
-    winningaccountingid UUID NULL,
 	id BIGSERIAL NOT NULL PRIMARY KEY,
 	poolid TEXT NOT NULL,
 	blockheight BIGINT NOT NULL,
@@ -403,6 +402,7 @@ CREATE TABLE blocks
     directsubmissionattempts INT NULL,
     directsubmissiondefinitivemisses INT NULL,
     directsubmissionlastattempt TIMESTAMPTZ NULL,
+    winningaccountingid UUID NULL,
     CONSTRAINT CHK_BLOCKS_BITCOIN_DIRECT_SETTLEMENT CHECK (
         (num_nonnulls(settlementmode, grossrewardsatoshis,
             directminerrewardsatoshis, directminerscriptpubkey,

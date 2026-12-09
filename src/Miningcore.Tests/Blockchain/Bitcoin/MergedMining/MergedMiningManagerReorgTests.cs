@@ -567,10 +567,13 @@ public partial class MergedMiningManagerReorgTests
                 "JSON-RPC batch response IDs were malformed"),
         };
         var (parent, _, cluster) = CreateConfig();
+        parent.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
         manager.Configure(parent, cluster);
+        var winning=Guid.NewGuid();
         var candidate = new Share
         {
             PoolId = parent.Id,
+            AccountingId=winning.ToString("N"),
             Miner = "ltc-miner",
             Worker = "rig01",
             BlockHeight = 456,
@@ -589,6 +592,7 @@ public partial class MergedMiningManagerReorgTests
         await recorder.Received(1).PersistBlockCandidateAsync(Arg.Is<Share>(x =>
             x.BlockOnly && x.IsBlockCandidate &&
             x.BlockType == "merged-parent-uncertain" &&
+            x.WinningAccountingId == winning && x.AccountingId == null &&
             x.BlockHash == candidate.BlockHash &&
             x.TransactionConfirmationData.StartsWith("parent-uncertain:")));
     }

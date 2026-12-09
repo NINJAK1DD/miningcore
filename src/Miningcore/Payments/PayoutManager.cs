@@ -816,7 +816,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                         block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
                         return await blockRepo.UpdateBlockAsync(con, tx, persisted);
                     }
-                    logger.Info(() => $"[{poolConfig.Id}] Deferring reward for row {block.Id}: earlier or equal-time row {hold.Id} is unresolved");
+                    logger.Info(() => $"[{poolConfig.Id}] Deferring reward for row {block.Id}: conflicting round {hold.Id}");
                     return false;
                 }
                 if(persisted.IsMergedReward && (!persisted.WinningAccountingId.HasValue ||
@@ -861,9 +861,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         if(sharedHold != null)
         {
             var now = BeamHoldClock.GetTimestamp();
-            var reason = sharedHold.AlreadySettled ? (sharedHold.EqualTime ? "equal timestamp with settled round" : "later round already settled") :
+            var reason = sharedHold.HeightConflict ? "merged height and timestamp order disagree" :
+                sharedHold.AlreadySettled ? (sharedHold.EqualTime ? "equal timestamp with settled round" : "later round already settled") :
                 sharedHold.EqualTime ? "ambiguous equal timestamps" : sharedHold.Quarantined ? "quarantined round" : "persistent unresolved round";
-            var notify = sharedHold.AlreadySettled || sharedHold.EqualTime || sharedHold.Quarantined;
+            var notify = sharedHold.HeightConflict || sharedHold.AlreadySettled || sharedHold.EqualTime || sharedHold.Quarantined;
             if(!notify)
             {
                 var first = observedRoundHolds.AddOrUpdate(poolConfig.Id,(sharedHold.Id,now),
@@ -1060,9 +1061,12 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
 
         // Blockchains that do not support block-reward payments via coinbase Tx
         // must generate balance records for all reward recipients instead.
+        var gross = block.Reward;
         var blockReward = await handler.UpdateBlockRewardBalancesAsync(con, tx, pool,
             block, ct);
 
+        if(blockReward < 0 || blockReward > gross)
+            throw new InvalidDataException("Distributable reward is outside the confirmed gross reward; rolling back settlement");
         await scheme.UpdateBalancesAsync(con, tx, pool, handler, block, blockReward, ct);
         return true;
     }
@@ -1286,8 +1290,15 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             [BlockStatus.Confirmed, BlockStatus.Orphaned, BlockStatus.Pending, BlockStatus.Quarantined],
             block.Created, tx, ct);
         var from = previous?.Created ?? DateTime.MinValue;
-        var effort = await shareRepo.GetRoundEffortAsync(writer, tx, config.Id, block.Miner, from, block.Created, ct);
-        if(effort.Pool.HasValue)
+        var effort = await shareRepo.GetRoundEffortAsync(writer, tx, config.Id, block.Miner, from, block.Created, ct, block.RewardHeightLimit);
+        if(block.IsMergedReward)
+        {
+            // A pending marker may already contain an unbounded estimate from a
+            // previous binary. A maximum would preserve next-height work forever.
+            block.Effort = effort.Pool is {} total ? handler.AdjustBlockEffort(total) : null;
+            block.MinerEffort = effort.Finder is {} finder ? handler.AdjustBlockEffort(finder) : null;
+        }
+        else if(effort.Pool.HasValue)
         {
             block.Effort = Math.Max(block.Effort ?? 0, handler.AdjustBlockEffort(effort.Pool.Value));
             if(effort.Finder.HasValue)
