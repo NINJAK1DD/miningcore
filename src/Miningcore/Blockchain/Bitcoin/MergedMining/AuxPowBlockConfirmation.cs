@@ -2,6 +2,9 @@ namespace Miningcore.Blockchain.Bitcoin.MergedMining;
 
 internal static class AuxPowBlockConfirmation
 {
+    internal const string ReservationPrefix = "merged-intake:";
+    internal const string RejectionPrefix = "merged-rejected:";
+    internal static bool IsReservation(string marker) => marker?.StartsWith(ReservationPrefix, StringComparison.Ordinal) == true;
     private const string PendingPrefix = "auxpow-block:";
     private const string ClaimPrefix = "auxpow-claim:";
     private const string ParentUncertainPrefix = "parent-uncertain:";

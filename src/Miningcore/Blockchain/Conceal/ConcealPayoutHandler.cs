@@ -372,10 +372,7 @@ public class ConcealPayoutHandler : PayoutHandlerBase,
     {
         var blockRewardRemaining = await base.UpdateBlockRewardBalancesAsync(con, tx, pool, block, ct);
 
-        // Deduct static reserve for tx fees
-        blockRewardRemaining -= ConcealConstants.StaticTransactionFeeReserve;
-
-        return blockRewardRemaining;
+        return DeductTransactionFeeReserve(blockRewardRemaining, ConcealConstants.StaticTransactionFeeReserve);
     }
 
     public async Task PayoutAsync(IMiningPool pool, Balance[] balances, CancellationToken ct)

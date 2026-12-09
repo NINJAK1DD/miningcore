@@ -2212,6 +2212,28 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     }
 
     [Fact]
+    public async Task UnresolvedReservation_CannotExpireOnDaemonAbsenceOrMissingProof()
+    {
+        var fixture = await CreateFixtureAsync();
+        var marker = AuxPowBlockConfirmation.ReservationPrefix +
+            AuxPowBlockConfirmation.CreateClaim("doge-block", "parent-header");
+        var block = PendingBlock(marker);
+        block.Created = fixture.Now - TimeSpan.FromDays(2);
+        foreach(var response in new[] {
+            new RpcResponse<DaemonBlock>(null,new JsonRpcError(-5,"Block not found",null)),
+            new RpcResponse<DaemonBlock>(new DaemonBlock { Hash="doge-block",Confirmations=300,Transactions=["coinbase-txid"] }) })
+        {
+            fixture.Handler.BlockResponse = response;
+            for(var i=0;i<4;i++)
+            {
+                Assert.Same(block,Assert.Single(await fixture.Handler.ClassifyBlocksAsync(fixture.Pool,[block],default)));
+                Assert.Equal(BlockStatus.Pending,block.Status);
+                Assert.Equal(marker,block.TransactionConfirmationData);
+            }
+        }
+    }
+
+    [Fact]
     public async Task Reconciliation_UncertainSubmissionPersistsDefinitiveMissCount()
     {
         var fixture = await CreateFixtureAsync();
@@ -2805,11 +2827,11 @@ public partial class BitcoinPayoutHandlerTests : TestBase
         };
     }
 
-    internal async Task<Func<PersistedBlock[],Task<PersistedBlock[]>>> MatureAuxClassifierAsync(string hash,string header)
+    internal async Task<Func<PersistedBlock[],Task<PersistedBlock[]>>> MatureAuxClassifierAsync(string hash,string header,uint height=100)
     {
         var fixture = await CreateFixtureAsync();
         fixture.Handler.BlockResponse = new RpcResponse<DaemonBlock>(new DaemonBlock {
-            Hash=hash,Height=100,Confirmations=300,Transactions=["coinbase-txid"],AuxPow=new AuxPow {ParentBlock=header} });
+            Hash=hash,Height=height,Confirmations=300,Transactions=["coinbase-txid"],AuxPow=new AuxPow {ParentBlock=header} });
         fixture.Handler.TransactionResponse=SuccessTransaction("generate",50m,300);
         fixture.Handler.TransactionResponse[0].Response["blockhash"]=hash;
         return rows=>fixture.Handler.ClassifyBlocksAsync(fixture.Pool,rows,CancellationToken.None);

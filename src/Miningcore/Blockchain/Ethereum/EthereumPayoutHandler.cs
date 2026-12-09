@@ -336,10 +336,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
     {
         var blockRewardRemaining = await base.UpdateBlockRewardBalancesAsync(con, tx, pool, block, ct);
 
-        // Deduct static reserve for tx fees
-        blockRewardRemaining -= EthereumConstants.StaticTransactionFeeReserve;
-
-        return blockRewardRemaining;
+        return DeductTransactionFeeReserve(blockRewardRemaining, EthereumConstants.StaticTransactionFeeReserve);
     }
 
     public async Task PayoutAsync(IMiningPool pool, Balance[] balances, CancellationToken ct)

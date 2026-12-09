@@ -332,6 +332,19 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 context, ct);
     }
 
+    public Task ReserveMergedCandidatesAsync(Share[] reservations, CancellationToken ct) =>
+        cf.RunTx(async (con,tx) =>
+        {
+            await PinIntakeAsync(con,tx,ct);
+            foreach(var share in reservations)
+            {
+                var row=mapper.Map<Block>(share);
+                row.Status=BlockStatus.Pending;
+                if(!row.WinningAccountingId.HasValue || !await blockRepo.InsertAsync(con,tx,row,ct))
+                    throw new InvalidDataException("Merged candidate reservation was not inserted; refusing submission");
+            }
+        },ct:ct,classifyCommitOutcome:true);
+
     public Task PersistBlockCandidateAsync(Share share)
     {
         ArgumentNullException.ThrowIfNull(share);

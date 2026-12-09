@@ -14,6 +14,9 @@ namespace Miningcore.Blockchain.Bitcoin.MergedMining;
 
 public class MergedMiningShareResult
 {
+    internal bool PooledAdmissionFailed { get; set; }
+    internal Share ParentReservation { get; set; }
+    internal Share AuxiliaryReservation { get; set; }
     public Share Share { get; init; }
     public string ParentBlockHex { get; init; }
     public string ParentHeaderHex { get; init; }

@@ -160,6 +160,11 @@ public abstract class PayoutHandlerBase
         return blockRewardRemaining;
     }
 
+    // Recipient percentages apply to gross reward. Only the unallocated reward
+    // funds the reserve; a fee shortfall is not a debit against miner balances.
+    protected static decimal DeductTransactionFeeReserve(decimal remaining, decimal reserve) =>
+        remaining - Math.Min(Math.Max(remaining, 0m), reserve);
+
     private async Task BindPaymentLedgerAsync(IDbConnection con, IDbTransaction tx, IEnumerable<Balance> balances)
     {
         if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)

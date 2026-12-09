@@ -595,10 +595,7 @@ public class CryptonotePayoutHandler : PayoutHandlerBase,
     {
         var blockRewardRemaining = await base.UpdateBlockRewardBalancesAsync(con, tx, pool, block, ct);
 
-        // Deduct static reserve for tx fees
-        blockRewardRemaining -= CryptonoteConstants.StaticTransactionFeeReserve;
-
-        return blockRewardRemaining;
+        return DeductTransactionFeeReserve(blockRewardRemaining, CryptonoteConstants.StaticTransactionFeeReserve);
     }
 
     public async Task PayoutAsync(IMiningPool pool, Balance[] balances, CancellationToken ct)

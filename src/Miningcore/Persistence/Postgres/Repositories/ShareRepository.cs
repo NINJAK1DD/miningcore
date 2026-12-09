@@ -1383,11 +1383,12 @@ public class ShareRepository : IShareRepository
             $"SELECT miner,sum(difficulty) FROM shares WHERE poolid=@poolId AND created<@before {HeightFilter(maxHeight)} GROUP BY miner",
             new {poolId,before,maxHeight},tx,cancellationToken:ct))).ToDictionary(x=>x.Miner,x=>x.Difficulty);
 
-    public Task<(double? Pool,double? Finder)> GetRoundEffortAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner, DateTime start, DateTime end, CancellationToken ct, long? maxHeight = null) =>
+    public Task<(double? Pool,double? Finder)> GetRoundEffortAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner, DateTime start, DateTime end, CancellationToken ct, long? maxHeight = null, long? previousHeight = null) =>
         con.QuerySingleAsync<(double?,double?)>(new CommandDefinition(
             @"SELECT sum(difficulty/networkdifficulty), sum(difficulty/networkdifficulty) FILTER (WHERE miner=@miner)
-              FROM shares WHERE poolid=@poolId AND created>@start AND created<=@end " + HeightFilter(maxHeight),
-            new {poolId,miner,start,end,maxHeight},tx,cancellationToken:ct));
+              FROM shares WHERE poolid=@poolId AND created<=@end AND " +
+              (previousHeight.HasValue ? "(created>@start OR blockheight>@previousHeight) " : "created>@start ") + HeightFilter(maxHeight),
+            new {poolId,miner,start,end,maxHeight,previousHeight},tx,cancellationToken:ct));
 
     public Task<double?> GetAccumulatedShareDifficultyBetweenAsync(IDbConnection con, string poolId, DateTime start, DateTime end, CancellationToken ct)
     {

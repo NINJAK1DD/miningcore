@@ -36,7 +36,7 @@ public interface IShareRepository
     Task<Share[]> ReadRewardPageAsync(IDbConnection con, IDbTransaction tx, Guid cursor, string poolId, DateTime through, bool first, int pageSize, CancellationToken ct, long? maxHeight = null);
     Task<long> CountSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct, long? maxHeight = null);
     Task<Dictionary<string,double>> GetDiscardedDifficultyAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct, long? maxHeight = null);
-    Task<(double? Pool,double? Finder)> GetRoundEffortAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner, DateTime start, DateTime end, CancellationToken ct, long? maxHeight = null);
+    Task<(double? Pool,double? Finder)> GetRoundEffortAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner, DateTime start, DateTime end, CancellationToken ct, long? maxHeight = null, long? previousHeight = null);
     Task<long> CountSharesBeforeInclusiveAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct);
     Task DeleteSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct, long? maxHeight = null);
     Task DeleteSharesBeforeInclusiveAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct);

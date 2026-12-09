@@ -2,6 +2,15 @@
 
 ## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
 
+For pooled LTC/DOGE, the sender now commits a candidate reservation to the
+shared database before submission, so a separate payout writer can see an
+unresolved round even before sender journal recovery. See the [merged round
+cutover and clock requirements](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+CryptoNote, Conceal and Ethereum still allocate configured recipient percentages
+from the gross reward, but fund their fixed transaction-fee reserve only up to
+the remaining reward. Any fee shortfall is the operator's expense; it does not
+reduce already-booked balances or block their payout.
+
 **Before upgrading a PPLNSBF pool:** if your config specifies only a factor and you want to
 keep paying no finder bonus, set `blockFinderPercentage: 0` explicitly. Omitting it now
 allocates 5% to the finder. Both PPLNS schemes default to factor 2 (also for `{}`) and

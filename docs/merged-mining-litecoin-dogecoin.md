@@ -368,6 +368,19 @@ lost or replayed**. Otherwise preserve both histories and reconcile offline.
 Conflicting height and timestamp order also holds rewards: inspect both block
 IDs and active-chain evidence. Only a genuine orphan classification removes
 that candidate from the ordering check; a reminder is not permission to pay.
+If both blocks are valid, the hold has no automatic release. Keep pooled payouts
+paused and preserve the original sender journals, winning shares and chain
+evidence for offline reconciliation. Require NTP on every sender; use a maximum
+pairwise skew of one second (within 500 ms of a common UTC reference on each
+host). Monitor the offset and stop pooled intake if synchronization is lost or
+that limit is exceeded. Even smaller offsets can invert closely spaced wins.
+
+Before submitting a PROP or PPLNS candidate or publishing its winning share,
+the sender commits its reservation to the shared payout database. Without that
+commit it will not submit that pooled candidate. An outstanding reservation
+keeps later rounds waiting even when only the sender has the submission
+outcome in its local journal. Restore the original journal; do not remove the
+reservation because a node has not yet returned the proof.
 If the journal is irrecoverable, leave payouts for that pool stopped and escalate
 to the pool operator responsible for funds and the maintainer for a documented
 reconciliation decision. There is no automatic bypass. Do not invent a UUID,
@@ -390,7 +403,7 @@ the old release at this point. The database runbook is the sole copy-paste migra
 also covers source-build paths, backup validation, activation ordering, and rollback boundaries.
 
 The accounting migration is required for any pooled merged participant, including
-PPS, PROP, PPLNS or PPLNSBF. A complete v0.3.0 accounting schema needs only the
+PPS, PROP or PPLNS. A complete v0.3.0 accounting schema needs only the
 standalone `add_pps_arithmetic_version.sql` for RC.1, even when retaining version 0.
 First satisfy the [standalone ownership precondition](pps-arithmetic-migration.md#standalone-ownership-precondition);
 older grant-only deployments need explicit ownership reconciliation.

@@ -2,6 +2,7 @@ using System.Data;
 using AutoMapper;
 using Dapper;
 using Miningcore.Blockchain.Bitcoin;
+using Miningcore.Blockchain.Bitcoin.MergedMining;
 using Miningcore.Blockchain.Beam;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Repositories;
@@ -598,10 +599,13 @@ public class BlockRepository : IBlockRepository
         // under the commit gate so a conflicting arrival rolls back the allocation.
         if(block.RewardHeightLimit is {} height)
         {
-            var conflict = await con.QueryFirstOrDefaultAsync<long?>($@"SELECT id FROM blocks
+            const string candidates = $@"SELECT id FROM blocks
                 WHERE poolid=@PoolId AND type IN {MergedRoundTypes}
-                AND status IN ('pending','quarantined','confirmed')
-                AND ((blockheight<@height AND created>@Created) OR (blockheight>@height AND created<@Created))
+                AND status IN ('pending','quarantined','confirmed')";
+            var conflict = await con.QueryFirstOrDefaultAsync<long?>($@"
+                ({candidates} AND created>@Created AND blockheight<@height LIMIT 1)
+                UNION ALL
+                ({candidates} AND blockheight>@height AND created<@Created LIMIT 1)
                 LIMIT 1", new {block.PoolId,height,block.Created}, tx);
             if(conflict.HasValue)
                 return new SharedRoundHold(conflict.Value,false,false,false) { HeightConflict=true };
@@ -669,6 +673,56 @@ public class BlockRepository : IBlockRepository
         Block block, bool recoveryFenced, CancellationToken ct)
     {
         var mapped = mapper.Map<Entities.Block>(block);
+        var rejected = block.IsMergedReward && block.TransactionConfirmationData?.StartsWith(
+            AuxPowBlockConfirmation.RejectionPrefix,StringComparison.Ordinal) == true;
+        if(rejected && !block.WinningAccountingId.HasValue)
+            throw new InvalidDataException("Rejected merged candidate lacks a winning proof reference");
+
+        if(block.IsMergedReward && block.WinningAccountingId.HasValue &&
+            !AuxPowBlockConfirmation.IsReservation(block.TransactionConfirmationData))
+        {
+            if(tx == null)
+            {
+                using var local = con.BeginTransaction();
+                var insertedHere = await InsertCoreAsync(con,local,block,recoveryFenced,ct);
+                local.Commit();
+                return insertedHere;
+            }
+
+            // The sender and journal importer complete the same pending row. Once a
+            // classifier has advanced it, replay must not recreate or rewind it.
+            var previous = await con.QuerySingleOrDefaultAsync<Entities.Block>(new CommandDefinition(
+                @"SELECT id,status,type,transactionconfirmationdata FROM blocks
+                  WHERE poolid=@PoolId AND blockheight=@BlockHeight AND winningaccountingid=@WinningAccountingId
+                    AND hash=@Hash AND miner=@Miner AND created=@Created FOR UPDATE",mapped,tx,cancellationToken:ct));
+            if(previous != null)
+            {
+                if(rejected)
+                {
+                    if(previous.Status == "orphaned") return false;
+                    if(previous.Status != "pending" || previous.Type != mapped.Type ||
+                        !AuxPowBlockConfirmation.IsReservation(previous.TransactionConfirmationData) ||
+                        block.TransactionConfirmationData != AuxPowBlockConfirmation.RejectionPrefix + previous.TransactionConfirmationData)
+                        throw new InvalidDataException("Rejected merged candidate does not match pending reservation");
+                    await con.ExecuteAsync(new CommandDefinition("UPDATE blocks SET status='orphaned',reward=0 WHERE id=@Id",
+                        new {previous.Id},tx,cancellationToken:ct));
+                    return false; // Not a block-found notification.
+                }
+                if(previous.Status != "pending" || !AuxPowBlockConfirmation.IsReservation(previous.TransactionConfirmationData))
+                    return false;
+                var auxiliary = previous.Type == "auxpow-claim";
+                if(auxiliary != (block.Type is "auxpow" or "auxpow-claim") ||
+                    (previous.Type == block.Type && previous.TransactionConfirmationData !=
+                        AuxPowBlockConfirmation.ReservationPrefix + block.TransactionConfirmationData))
+                    throw new InvalidDataException("Merged candidate outcome conflicts with its reservation");
+                await con.ExecuteAsync(new CommandDefinition(@"UPDATE blocks SET type=@Type,
+                    transactionconfirmationdata=@TransactionConfirmationData,reward=@Reward WHERE id=@Id",
+                    new {previous.Id,mapped.Type,mapped.TransactionConfirmationData,mapped.Reward},tx,cancellationToken:ct));
+                return true;
+            }
+            if(rejected)
+                throw new InvalidDataException("Rejected merged candidate reservation is missing");
+        }
 
         if(((block.Type == BeamConstants.UncertainBlockType && BeamDeferredCredit.IsPending(block.TransactionConfirmationData)) ||
             BeamDeferredCredit.IsAccepted(block.TransactionConfirmationData)) &&
@@ -1106,7 +1160,7 @@ public class BlockRepository : IBlockRepository
     public async Task<Block> GetBlockBeforeAsync(IDbConnection con, string poolId, BlockStatus[] status, DateTime before,
         IDbTransaction tx = null, CancellationToken ct = default)
     {
-        var query = $@"SELECT created FROM blocks WHERE poolid = @poolid AND status = ANY(@status) AND created < @before
+        var query = $@"SELECT created,blockheight,type FROM blocks WHERE poolid = @poolid AND status = ANY(@status) AND created < @before
             AND {PublicBlockTypesFilter}
             ORDER BY created DESC FETCH NEXT 1 ROWS ONLY";
 

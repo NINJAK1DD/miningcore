@@ -217,14 +217,21 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 string claimedParentBlock = null;
                 var definitiveMisses = 0;
                 var claimMissKind = AuxPowBlockConfirmation.ClaimMissKind.Absence;
+                var marker = block.TransactionConfirmationData;
+                var reserved = AuxPowBlockConfirmation.IsReservation(marker);
+                if(reserved)
+                {
+                    deferredWalletBlocks.Add(block);
+                    marker = marker[AuxPowBlockConfirmation.ReservationPrefix.Length..];
+                }
                 var isAcceptedMarker = AuxPowBlockConfirmation.TryGetPendingBlockHash(
-                    block.TransactionConfirmationData, out blockHash, out definitiveMisses);
+                    marker, out blockHash, out definitiveMisses);
                 var isAuxPowClaim = !isAcceptedMarker && AuxPowBlockConfirmation.TryGetClaim(
-                    block.TransactionConfirmationData, out blockHash, out claimedParentBlock,
+                    marker, out blockHash, out claimedParentBlock,
                     out definitiveMisses, out claimMissKind);
                 var isParentUncertain = !isAcceptedMarker && !isAuxPowClaim &&
                     AuxPowBlockConfirmation.TryGetParentUncertain(
-                        block.TransactionConfirmationData, out blockHash, out definitiveMisses);
+                        marker, out blockHash, out definitiveMisses);
 
                 if(!isAcceptedMarker && !isAuxPowClaim && !isParentUncertain)
                     continue;
@@ -251,6 +258,14 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     if(!isAuxPowClaim && !isParentUncertain)
                         block.NotifyBlockUnlockedOnUpdate = true;
 
+                    continue;
+                }
+
+                if(reserved && (!blockIsActive || (isAuxPowClaim && string.IsNullOrEmpty(response.Response?.AuxPow?.ParentBlock))))
+                {
+                    ResetCustodialNotificationFlags(block);
+                    DeferCustodialEvidence(block, "merged-submission-outcome-unverified");
+                    result.Add(block);
                     continue;
                 }
 

@@ -91,10 +91,12 @@ public partial class MergedMiningManagerReorgTests
     }
 
     [Theory]
-    [InlineData(PayoutScheme.PPLNSBF)]
-    [InlineData(PayoutScheme.PPBS)]
+    [InlineData(PayoutScheme.PPLNSBF,false)]
+    [InlineData(PayoutScheme.PPLNSBF,true)]
+    [InlineData(PayoutScheme.PPBS,false)]
+    [InlineData(PayoutScheme.PPBS,true)]
     public void Configure_RejectsUnreviewedMergedMiningPayoutSchemes(
-        PayoutScheme scheme)
+        PayoutScheme scheme,bool onAuxiliary)
     {
         var builder = new ContainerBuilder();
         builder.RegisterInstance(new JsonSerializerSettings());
@@ -102,8 +104,8 @@ public partial class MergedMiningManagerReorgTests
         var manager = new TestManager(container, Substitute.For<IMasterClock>(),
             new MessageBus(), Substitute.For<IExtraNonceProvider>(),
             Substitute.For<IBlockCandidateRecorder>());
-        var (parent, _, cluster) = CreateConfig();
-        parent.PaymentProcessing.PayoutScheme = scheme;
+        var (parent, auxiliary, cluster) = CreateConfig();
+        (onAuxiliary ? auxiliary : parent).PaymentProcessing.PayoutScheme = scheme;
 
         var error = Assert.Throws<PoolStartupException>(() =>
             manager.Configure(parent, cluster));
@@ -1977,7 +1979,7 @@ public partial class MergedMiningManagerReorgTests
     // Let the PostgreSQL settlement test insert the next height's work while
     // submitauxblock is outstanding, then return the actual recorded candidate.
     internal static async Task<Share> RecordDelayedAuxiliaryAsync(DateTime proofTime,
-        bool uncertain, Func<Task> duringSubmit)
+        bool uncertain, Func<Task> duringSubmit, Func<Share[],Task> reserve = null)
     {
         var hash = new string('a',64);
         var header = new string('b',160);
@@ -1999,6 +2001,9 @@ public partial class MergedMiningManagerReorgTests
         using var container=builder.Build();
         var recorder=Substitute.For<IBlockCandidateRecorder>();
         Share captured=null;
+        if(reserve != null)
+            recorder.ReserveMergedCandidatesAsync(Arg.Any<Share[]>(),Arg.Any<CancellationToken>())
+                .Returns(c=>reserve(c.Arg<Share[]>()));
         recorder.PersistBlockCandidateAsync(Arg.Any<Share>()).Returns(c=>{
             captured=c.Arg<Share>(); return Task.CompletedTask;
         });
@@ -2022,6 +2027,15 @@ public partial class MergedMiningManagerReorgTests
         Assert.Equal(Guid.ParseExact(share.PairedShare.AccountingId,"N"),captured.WinningAccountingId);
         Assert.Null(captured.AccountingId);
         return captured;
+    }
+
+    [Fact]
+    public async Task PooledReservationUnavailable_DoesNotSubmitToAuxiliaryDaemon()
+    {
+        var submitted=false;
+        await Assert.ThrowsAsync<IOException>(()=>RecordDelayedAuxiliaryAsync(DateTime.UtcNow,false,
+            ()=>{submitted=true;return Task.CompletedTask;},_=>throw new IOException("writer unavailable")));
+        Assert.False(submitted);
     }
 
     private sealed class SequenceJsonRpcServer : IAsyncDisposable

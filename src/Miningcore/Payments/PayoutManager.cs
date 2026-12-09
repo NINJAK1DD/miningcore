@@ -1,5 +1,6 @@
 using Miningcore.Rpc;
 using System.Collections.Concurrent;
+using Miningcore.Blockchain.Bitcoin.MergedMining;
 using System.Data;
 using System.Diagnostics;
 using System.IO;
@@ -793,6 +794,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted) &&
                 poolConfig.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
             {
+                if(AuxPowBlockConfirmation.IsReservation(persisted.TransactionConfirmationData))
+                    return false; // Reconcile the submission before a maturity pass can spend this round.
                 var hold = await blockRepo.GetSharedRoundHoldAsync(con, tx, persisted);
                 if(hold is { AlreadySettled: true })
                 {
@@ -1290,7 +1293,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             [BlockStatus.Confirmed, BlockStatus.Orphaned, BlockStatus.Pending, BlockStatus.Quarantined],
             block.Created, tx, ct);
         var from = previous?.Created ?? DateTime.MinValue;
-        var effort = await shareRepo.GetRoundEffortAsync(writer, tx, config.Id, block.Miner, from, block.Created, ct, block.RewardHeightLimit);
+        var effort = await shareRepo.GetRoundEffortAsync(writer, tx, config.Id, block.Miner, from, block.Created, ct,
+            block.RewardHeightLimit, block.IsMergedReward ? previous?.RewardHeightLimit : null);
         if(block.IsMergedReward)
         {
             // A pending marker may already contain an unbounded estimate from a
