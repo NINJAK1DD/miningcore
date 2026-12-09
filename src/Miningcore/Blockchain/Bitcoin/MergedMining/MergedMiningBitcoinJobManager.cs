@@ -139,7 +139,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
                 ready = false;
                 if(prior?.Ready != false)
                 {
-                    RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"MergedMining.LedgerProbe",failure:ex);
+                    RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"MergedMiningBitcoinJobManager.MergedIntakeReadyAsync",failure:ex);
                     ReportLedgerPause();
                 }
             }
@@ -157,7 +157,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
         logger.Warn(message);
         try { messageBus.SendMessage(new AdminNotification("Merged mining intake paused",message,
             AdminNotificationImportance.FinancialOrSecurity,poolConfig.Id)); }
-        catch(Exception ex) { RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"MergedMining.LedgerAlert",failure:ex); }
+        catch(Exception ex) { RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"MergedMiningBitcoinJobManager.ReportLedgerPause",failure:ex); }
     }
 
     private bool MergedMiningEnabled => mergedMiningConfig?.Enabled == true;
