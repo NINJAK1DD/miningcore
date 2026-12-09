@@ -37,7 +37,19 @@ writer, preserve a database backup, and compare the candidate proofs and daemon
 and wallet evidence with recorder journals, share timestamps and posted balance
 changes for both rows. Do not change timestamps or order by row ID to force a
 payout. Escalate unresolved attribution for manual reconciliation. Long-lived
-holds also notify; reminders are limited to one per pool per 15 minutes.
+holds also notify: deferrals name the oldest blocking round, with reminders limited
+to one per pool and reason per 15 minutes. A candidate tied with an already settled
+round raises a financial alert at quarantine even if a reminder was just sent.
+If a quarantined candidate's tied peer later orphans with final chain evidence,
+keep the hold and reconcile the surviving candidate's share and payment history;
+the orphan alone is not authority to replay a payout.
+
+A positive distributable PROP reward without eligible work stays pending: neither
+fees nor miner credits post until eligible shares arrive. Check the recorder and
+relay journal before retrying; do not fabricate shares or manually confirm the row.
+New auxiliary candidates and uncertain claims use the winning proof's validation
+time, not the daemon reply time, as their pooled reward cutoff. This does not
+rewrite historical candidates or change SOLO finder selection.
 
 New databases include the two round-history lookup indexes. On existing pooled
 deployments with long block histories, run `add_shared_round_indexes.sql` from

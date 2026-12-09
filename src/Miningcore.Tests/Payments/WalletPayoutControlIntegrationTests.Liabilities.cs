@@ -362,7 +362,8 @@ public partial class WalletPayoutControlIntegrationTests
         var blocks=new BlockRepository(mapper);
         var balances=new BalanceRepository(mapper);
         var notices=Substitute.For<IMessageBus>();
-        var writer=new PayoutManager(services,one,blocks,shares,balances,config,notices,Substitute.For<IPayoutManagerLease>(),new ProcessStatus());
+        var writer=new PayoutManager(services,one,blocks,shares,balances,config,notices,Substitute.For<IPayoutManagerLease>(),new ProcessStatus())
+            { BeamHoldClock=new ManualTimeProvider() };
         await CheckExactSettlementAsync(db,one,writer,pool,shares,blocks,balances);
         await CheckRoundOrderAsync(db,one,writer,pool,shares,blocks,balances,notices);
         foreach(var (mode,n,network,factor,bonus,amount) in new[]{
@@ -436,14 +437,14 @@ public partial class WalletPayoutControlIntegrationTests
         var third=new[]{16.666666666667m,16.666666666667m,16.666666666666m};
         foreach(var mode in new[]{PayoutScheme.PPLNS,PayoutScheme.PPLNSBF,PayoutScheme.PROP,PayoutScheme.SOLO})
         foreach(var test in mode switch {
-            PayoutScheme.PROP => new[]{"third","uneven","split-first","split-last","below-half","half","above-half"}, PayoutScheme.SOLO => new[]{"solo"},
+            PayoutScheme.PROP => new[]{"third","uneven","split-first","split-last","below-half","half","above-half","delayed-work"}, PayoutScheme.SOLO => new[]{"solo"},
             _ => new[]{"third","tiny-two","tiny-four","fees","partial"}})
         {
             var id=$"exact-{mode}-{test}";
-            var gross=test switch {"fees"=>50.00000001m,"third" or "uneven"=>50m,"split-first" or "split-last"=>10_000m,
+            var gross=test switch {"fees"=>50.00000001m,"third" or "uneven" or "delayed-work"=>50m,"split-first" or "split-last"=>10_000m,
                 "below-half"=>1.0000000000004m,"half"=>1.0000000000005m,"above-half"=>1.0000000000006m,_=>1m};
             var expected=test switch {
-                "third"=>third, "uneven"=>new[]{12.5m,37.5m}, "fees"=>new[]{49.99500001m},
+                "third"=>third, "uneven"=>new[]{12.5m,37.5m}, "fees"=>new[]{49.99500001m}, "delayed-work"=>new[]{45m},
                 "split-first" or "split-last"=>new[]{5000m,5000m},
                 "tiny-two"=>new[]{0.504870979341m,0.495129020659m},
                 "tiny-four"=>new[]{0.252435489671m,0.252435489671m,0.252435489670m,0.242693530988m},
@@ -451,7 +452,8 @@ public partial class WalletPayoutControlIntegrationTests
             var factor=test.StartsWith("tiny")?1e-28m:test=="partial"?2m:1m;
             var bonus=test=="partial" && mode==PayoutScheme.PPLNSBF?25:0;
             var cfg=new PoolConfig {Id=id,Template=prototype.Template,Address="pool",
-                RewardRecipients=test=="fees"?[new(){Address="fee1",Percentage=0.005m},new(){Address="fee2",Percentage=0.005m}]:[],
+                RewardRecipients=test=="fees"?[new(){Address="fee1",Percentage=0.005m},new(){Address="fee2",Percentage=0.005m}]:
+                    test=="delayed-work"?[new(){Address="fee",Percentage=10m}]:[],
                 PaymentProcessing=new(){Enabled=true,PayoutScheme=mode,PayoutSchemeConfig=JObject.FromObject(new {factor,blockFinderPercentage=bonus})}};
             var feeHandler=new PayoutHandlerBaseTests.TestPayoutHandler(cf,AutoMapperFactory.CreateMapper(),shares,blocks,balances,
                 Substitute.For<IPaymentRepository>(),new StandardClock(),new MessageBus());
@@ -470,7 +472,8 @@ public partial class WalletPayoutControlIntegrationTests
                 await Share("m0",test=="split-first"?1:5,3);
                 for(var i=2;i<=4;i++) await Share("m1",i);
             }
-            else for(var i=0;i<expected.Length;i++) await Share("m"+i,i+1,test=="uneven" && i==1?3:1);
+            else if(test!="delayed-work")
+                for(var i=0;i<expected.Length;i++) await Share("m"+i,i+1,test=="uneven" && i==1?3:1);
             if(mode is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF && test!="partial") await Share("outside",100);
             if(test=="solo")
             {
@@ -486,6 +489,14 @@ public partial class WalletPayoutControlIntegrationTests
             IPayoutScheme scheme=mode switch {PayoutScheme.PROP=>new PROPPaymentScheme(cf,shares,blocks,balances),
                 PayoutScheme.SOLO=>new SOLOPaymentScheme(shares,balances), PayoutScheme.PPLNSBF=>new PPLNSBFPaymentScheme(cf,shares,blocks,balances),
                 _=>new PPLNSPaymentScheme(cf,shares,blocks,balances)};
+            if(test=="delayed-work")
+            {
+                await manager.RunBlockUpdateTransactionAsync(cfg,winner,(c,t)=>manager.ApplyConfirmedBlockAsync(c,t,live,winner,handler,scheme,default));
+                Assert.Equal(("pending",0L,0L),await db.Admin.QuerySingleAsync<(string,long,long)>(@"SELECT status,
+                    (SELECT count(*) FROM balances WHERE poolid=@id),(SELECT count(*) FROM balance_changes WHERE poolid=@id)
+                    FROM blocks WHERE poolid=@id",new{id}));
+                await Share("m0",1);
+            }
             for(var pass=0;pass<2;pass++)
                 await manager.RunBlockUpdateTransactionAsync(cfg,winner,(c,t)=>manager.ApplyConfirmedBlockAsync(c,t,live,winner,handler,scheme,default));
             var rows=(await db.Admin.QueryAsync<(string Address,decimal Amount)>("SELECT address,amount FROM balances WHERE poolid=@id ORDER BY address",new{id})).ToArray();
@@ -553,6 +564,7 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Equal(100m,await db.Admin.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balance_changes WHERE poolid=@id",new{id}));
             if(mode==PayoutScheme.PROP)
                 await CheckConcurrentRoundAsync(db,cf,manager,cfg,pool,handler,scheme,blocks,notices);
+            await CheckAuxiliaryCutoffAsync(db,manager,cfg,pool,handler,scheme,blocks);
             if(mode!=PayoutScheme.PPLNS) continue;
 
             // A long, partial window; independently compute earned units in SQL at
@@ -586,7 +598,7 @@ public partial class WalletPayoutControlIntegrationTests
         Block Candidate(int height,int minute) => new() {PoolId=id,BlockHeight=(ulong)height,Created=t.AddMinutes(minute),
             Miner=height==1?"alice":"bob",NetworkDifficulty=1,Status=BlockStatus.Pending,Reward=50,TransactionConfirmationData=height.ToString()};
         Task AddShare(Block b,IDbTransaction tx=null)=>db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
-            VALUES(@PoolId,@Miner,'',1,1,1,@Created)",b,tx);
+            VALUES(@PoolId,@Miner,'',@height,1,1,@Created)",new{b.PoolId,b.Miner,height=checked((long)b.BlockHeight),b.Created},tx);
         var b=Candidate(2,2);
         Assert.True(await blocks.InsertAsync(db.Admin,null,b));
         await AddShare(b);
@@ -633,8 +645,9 @@ public partial class WalletPayoutControlIntegrationTests
             "SELECT status FROM blocks WHERE poolid=@id ORDER BY blockheight",new{id})).ToArray());
         Assert.Equal((3L,0L,0L),await db.Admin.QuerySingleAsync<(long,long,long)>(@"SELECT (SELECT count(*) FROM shares WHERE poolid=@id),
             (SELECT count(*) FROM balances WHERE poolid=@id),(SELECT count(*) FROM balance_changes WHERE poolid=@id)",new{id}));
-        var alert=Assert.Single(notices.ReceivedCalls().Select(call=>call.GetArguments()[0]).OfType<AdminNotification>()
-            .Where(n=>n.PoolId==id && n.Subject=="Shared reward allocation held"));
+        AdminNotification[] Alerts(string reason)=>notices.ReceivedCalls().Select(call=>call.GetArguments()[0]).OfType<AdminNotification>()
+            .Where(n=>n.PoolId==id && n.Subject=="Shared reward allocation held" && n.Message.Contains(reason)).ToArray();
+        var alert=Assert.Single(Alerts("ambiguous equal timestamps"));
         Assert.Contains("ambiguous equal timestamps",alert.Message);
         foreach(var row in await db.Admin.QueryAsync<long>("SELECT id FROM blocks WHERE poolid=@id AND status='quarantined'",new{id}))
             Assert.Contains(row.ToString(),alert.Message);
@@ -649,6 +662,83 @@ public partial class WalletPayoutControlIntegrationTests
             output.WriteLine(plan);
             Assert.Contains("idx_blocks_round_settled",plan);
             Assert.Contains("idx_blocks_round_unresolved",plan);
+        }
+
+        id=cfg.Id="persistent-root";
+        var clock=Assert.IsType<ManualTimeProvider>(manager.BeamHoldClock);
+        ulong pending=1;
+        handler.ClassifyBlocksAsync(pool,Arg.Any<Block[]>(),default).Returns(args=>{
+            var rows=args.Arg<Block[]>();
+            foreach(var row in rows.Where(row=>row.BlockHeight!=pending)) row.Status=BlockStatus.Confirmed;
+            return Task.FromResult(rows);
+        });
+        async Task Record(int height,int minute)
+        {
+            var row=Candidate(height,minute);
+            Assert.True(await blocks.InsertAsync(db.Admin,null,row));
+            await AddShare(row);
+        }
+        Task Cycle()=>manager.UpdatePoolBalancesAsync(pool,cfg,handler,scheme,default);
+        for(var i=1;i<=3;i++) await Record(i,i);
+        await Cycle();
+        clock.AdvanceMonotonic(TimeSpan.FromMinutes(14));
+        await Cycle();
+        Assert.Empty(Alerts("persistent unresolved round"));
+        clock.AdvanceMonotonic(TimeSpan.FromMinutes(1));
+        await Cycle(); await Cycle();
+        var ids=(await db.Admin.QueryAsync<long>("SELECT id FROM blocks WHERE poolid=@id ORDER BY blockheight",new{id})).ToArray();
+        Assert.Contains($"rows {ids[1]} and {ids[0]}:",Assert.Single(Alerts("persistent unresolved round")).Message);
+        pending=0; await Cycle();
+        Assert.Equal(3,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@id AND status='confirmed'",new{id}));
+
+        pending=4;
+        for(var i=4;i<=6;i++) await Record(i,i);
+        clock.AdvanceMonotonic(TimeSpan.FromMinutes(20));
+        await Cycle(); Assert.Single(Alerts("persistent unresolved round"));
+        clock.AdvanceMonotonic(TimeSpan.FromMinutes(15)); await Cycle();
+        Assert.Equal(2,Alerts("persistent unresolved round").Length);
+        // A late candidate tied with an already paid row needs its own immediate
+        // notice, even after the persistent reminder and without a handler callback.
+        await Record(7,3); await Cycle(); await Cycle();
+        var late=await db.Admin.QuerySingleAsync<(long Id,string Status)>(
+            "SELECT id,status FROM blocks WHERE poolid=@id AND blockheight=7",new{id});
+        Assert.Equal("quarantined",late.Status);
+        Assert.Contains($"rows {late.Id} and {ids[2]}:",Assert.Single(Alerts("equal timestamp with settled round")).Message);
+        foreach(var table in new[]{"balances","balance_changes"})
+            Assert.Equal(150m,await db.Admin.ExecuteScalarAsync<decimal>($"SELECT sum(amount) FROM {table} WHERE poolid=@id",new{id}));
+
+    }
+
+    private static async Task CheckAuxiliaryCutoffAsync(Database db,PayoutManager manager,PoolConfig cfg,
+        IMiningPool pool,IPayoutHandler handler,IPayoutScheme scheme,IBlockRepository blocks)
+    {
+        var prop=cfg.PaymentProcessing.PayoutScheme==PayoutScheme.PROP;
+        var time=new DateTime(2026,1,1,0,0,0,DateTimeKind.Utc);
+        foreach(var uncertain in new[]{false,true})
+        {
+            var id=cfg.Id=$"aux-boundary-{cfg.PaymentProcessing.PayoutScheme}-{uncertain}";
+            Task Share(string miner,int height,DateTime created)=>db.Admin.ExecuteAsync(@"INSERT INTO shares
+                (poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created) VALUES(@id,@miner,'',@height,1,1,@created)",
+                new{id,miner,height,created});
+            await Share("alice",100,time);
+            var marker=await Blockchain.Bitcoin.MergedMining.MergedMiningManagerReorgTests.RecordDelayedAuxiliaryAsync(
+                time,uncertain,()=>Share("bob",101,time.AddMinutes(1)));
+            var alice=new Block { PoolId=id, Miner=marker.Miner, BlockHeight=(ulong)marker.BlockHeight, NetworkDifficulty=marker.NetworkDifficulty,
+                Reward=50,Status=BlockStatus.Pending,Type=marker.BlockType,Hash=marker.BlockHash,Created=marker.Created,
+                TransactionConfirmationData=marker.TransactionConfirmationData };
+            Assert.True(await blocks.InsertAsync(db.Admin,null,alice));
+            var row=await db.Admin.QuerySingleAsync<Block>("SELECT * FROM blocks WHERE poolid=@id",new{id});
+            row.CustodialClassificationIdentity=CustodialBlockIdentity.Capture(row);
+            row.Type="auxpow"; row.Status=BlockStatus.Confirmed; row.TransactionConfirmationData="coinbase-txid";
+            for(var pass=0;pass<2;pass++)
+                await manager.RunBlockUpdateTransactionAsync(cfg,row,(c,tx)=>manager.ApplyConfirmedBlockAsync(c,tx,pool,row,handler,scheme,default));
+            Assert.Equal(("auxpow","confirmed"),await db.Admin.QuerySingleAsync<(string,string)>(
+                "SELECT type,status FROM blocks WHERE poolid=@id",new{id}));
+            foreach(var table in new[]{"balances","balance_changes"})
+                Assert.Equal(new[]{("alice",50m)},(await db.Admin.QueryAsync<(string,decimal)>(
+                    $"SELECT address,amount FROM {table} WHERE poolid=@id",new{id})).ToArray());
+            Assert.Equal(prop?new[]{"bob"}:new[]{"alice","bob"},(await db.Admin.QueryAsync<string>(
+                "SELECT miner FROM shares WHERE poolid=@id ORDER BY created",new{id})).ToArray());
         }
     }
 

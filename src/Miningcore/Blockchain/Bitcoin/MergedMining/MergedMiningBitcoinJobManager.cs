@@ -1241,7 +1241,9 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
                 ? AuxPowBlockConfirmation.CreateClaim(template.Hash, result.ParentHeaderHex)
                 : AuxPowBlockConfirmation.CreatePending(template.Hash),
             SessionId = context.SessionId,
-            Created = clock.Now,
+            // Both the accepted marker and an uncertain claim close the round
+            // at proof validation, not when the auxiliary daemon replies.
+            Created = result.Share.Created,
         };
 
         await blockCandidateRecorder.PersistBlockCandidateAsync(auxiliaryShare);

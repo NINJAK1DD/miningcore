@@ -714,7 +714,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 block.Status = BlockStatus.Quarantined;
                 block.NotifyBlockUnlockedOnUpdate = false;
                 block.NotifyBlockConfirmationProgressOnUpdate = false;
-                return await blockRepo.UpdateBlockAsync(con, tx, block);
+                var quarantined = await blockRepo.UpdateBlockAsync(con, tx, block);
+                if(quarantined)
+                    sharedHold = await blockRepo.GetSharedRoundHoldAsync(con, tx, persisted);
+                return quarantined;
             }
 
             var blake2bCustodial = poolConfig.Template is BitcoinBlake2bTemplate &&
@@ -749,6 +752,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 block.NotifyBlockConfirmationProgressOnUpdate = false;
                 block.NotifyBlockUnlockedOnUpdate = false;
                 allocationHeld = await blockRepo.UpdateBlockAsync(con, tx, block);
+                if(allocationHeld)
+                    sharedHold = await blockRepo.GetSharedRoundHoldAsync(con, tx, persisted);
                 return allocationHeld;
             }
 
@@ -795,6 +800,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     persisted.Status = BlockStatus.Quarantined;
                     block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
                     allocationHeld = await blockRepo.UpdateBlockAsync(con, tx, persisted);
+                    if(allocationHeld)
+                        sharedHold = hold;
                     return allocationHeld;
                 }
                 if(hold != null)
@@ -820,6 +827,12 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         });
         bool updated;
         try { updated = await UpdateAsync(); }
+        catch(PaymentSchemes.MissingPropWorkException)
+        {
+            ReportSharedHold(poolConfig.Id, block, "missing PROP work",
+                $"row {block.Id}", BeamHoldClock.GetTimestamp());
+            return;
+        }
         catch(SharedRoundChangedException)
         {
             logger.Info(() => $"[{poolConfig.Id}] Candidate intake overlapped settlement of row {block.Id}; rolled back and will reclassify");
@@ -831,24 +844,24 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             return;
         }
 
+        if(updated && block.Status is BlockStatus.Confirmed or BlockStatus.Orphaned &&
+            observedRoundHolds.TryGetValue(poolConfig.Id, out var previousRoot) && previousRoot.Id == block.Id)
+            observedRoundHolds.TryRemove(new KeyValuePair<string,(long,long)>(poolConfig.Id,previousRoot));
+
         if(sharedHold != null)
         {
             var now = BeamHoldClock.GetTimestamp();
-            var first = observedRoundHolds.AddOrUpdate(poolConfig.Id,(sharedHold.Id,now),
-                (_,old)=>old.Id==sharedHold.Id ? old : (sharedHold.Id,now));
-            if(sharedHold.EqualTime || sharedHold.Quarantined || BeamHoldClock.GetElapsedTime(first.Since,now)>=TimeSpan.FromMinutes(15))
+            var reason = sharedHold.AlreadySettled ? (sharedHold.EqualTime ? "equal timestamp with settled round" : "later round already settled") :
+                sharedHold.EqualTime ? "ambiguous equal timestamps" : sharedHold.Quarantined ? "quarantined round" : "persistent unresolved round";
+            var notify = sharedHold.AlreadySettled || sharedHold.EqualTime || sharedHold.Quarantined;
+            if(!notify)
             {
-                var key = (poolConfig.Id,"shared-round");
-                if(beamHoldNotices.TryAdd(key,now) || (beamHoldNotices.TryGetValue(key,out var last) &&
-                    BeamHoldClock.GetElapsedTime(last,now)>=TimeSpan.FromMinutes(15) && beamHoldNotices.TryUpdate(key,now,last)))
-                {
-                    var reason = sharedHold.EqualTime ? "ambiguous equal timestamps" : sharedHold.Quarantined ? "quarantined round" : "persistent unresolved round";
-                    var detail = $"[{poolConfig.Id}] Reward held for rows {block.Id} and {sharedHold.Id}: {reason}. Reconcile block evidence, share history and balance changes before intervening.";
-                    logger.Warn(detail);
-                    TryNotifyPostCommit(poolConfig.Id,block,"shared-round-hold",()=>messageBus.SendMessage(
-                        new AdminNotification("Shared reward allocation held",detail,AdminNotificationImportance.FinancialOrSecurity,poolConfig.Id)));
-                }
+                var first = observedRoundHolds.AddOrUpdate(poolConfig.Id,(sharedHold.Id,now),
+                    (_,old)=>old.Id==sharedHold.Id ? old : (sharedHold.Id,now));
+                notify = BeamHoldClock.GetElapsedTime(first.Since,now)>=TimeSpan.FromMinutes(15);
             }
+            if(notify)
+                ReportSharedHold(poolConfig.Id,block,reason,$"rows {block.Id} and {sharedHold.Id}",now,sharedHold.AlreadySettled);
         }
         if(beamHold?.Reason == "node-rejected")
         {
@@ -1041,6 +1054,20 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
 
         await scheme.UpdateBalancesAsync(con, tx, pool, handler, block, blockReward, ct);
         return true;
+    }
+
+    private void ReportSharedHold(string poolId, Block block, string reason, string rows, long now, bool terminal = false)
+    {
+        var key = (poolId,"shared-round:" + reason);
+        if(!terminal && !beamHoldNotices.TryAdd(key,now) &&
+            !(beamHoldNotices.TryGetValue(key,out var last) && BeamHoldClock.GetElapsedTime(last,now)>=TimeSpan.FromMinutes(15)
+                && beamHoldNotices.TryUpdate(key,now,last)))
+            return;
+
+        var detail = $"[{poolId}] Reward held for {rows}: {reason}. Reconcile block evidence, share history and balance changes before intervening.";
+        logger.Warn(detail);
+        TryNotifyPostCommit(poolId,block,"shared-round-hold",()=>messageBus.SendMessage(
+            new AdminNotification("Shared reward allocation held",detail,AdminNotificationImportance.FinancialOrSecurity,poolId)));
     }
 
     private static void TryNotifyPostCommit(string poolId, Block block, string notification,

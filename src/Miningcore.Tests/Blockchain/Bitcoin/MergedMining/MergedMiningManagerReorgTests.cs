@@ -1970,6 +1970,54 @@ public partial class MergedMiningManagerReorgTests
         }
     }
 
+    // Let the PostgreSQL settlement test insert the next height's work while
+    // submitauxblock is outstanding, then return the actual recorded candidate.
+    internal static async Task<Share> RecordDelayedAuxiliaryAsync(DateTime proofTime,
+        bool uncertain, Func<Task> duringSubmit)
+    {
+        var hash = new string('a',64);
+        var header = new string('b',160);
+        var lookup = new JObject { ["hash"]=hash, ["confirmations"]=1,
+            ["auxpow"]=new JObject { ["parentblock"]=header } };
+        await using var rpc = new SequenceJsonRpcServer(new JObject { ["result"]=true },
+            uncertain ? SequenceJsonRpcServer.RpcError(-5,"unavailable") : new JObject { ["result"]=lookup });
+        var clock=Substitute.For<IMasterClock>();
+        clock.Now.Returns(proofTime);
+        rpc.BeforeReply = async method => {
+            if(method=="submitauxblock")
+            {
+                await duringSubmit();
+                clock.Now.Returns(proofTime.AddMinutes(2));
+            }
+        };
+        var builder=new ContainerBuilder();
+        builder.RegisterInstance(new JsonSerializerSettings());
+        using var container=builder.Build();
+        var recorder=Substitute.For<IBlockCandidateRecorder>();
+        Share captured=null;
+        recorder.PersistBlockCandidateAsync(Arg.Any<Share>()).Returns(c=>{
+            captured=c.Arg<Share>(); return Task.CompletedTask;
+        });
+        var manager=new TestManager(container,clock,new MessageBus(),Substitute.For<IExtraNonceProvider>(),recorder);
+        var (parent,aux,cluster)=CreateConfig(rpc.Port);
+        aux.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        manager.Configure(parent,cluster);
+        var template=new AuxBlockTemplate { Height=100,Hash=hash,CoinbaseValue=5_000_000_000L };
+        var job=TestJob.Create(new BlockTemplate(),template,"proof-time");
+        manager.ProcessMergedShareHandler=()=>new MergedMiningShareResult {
+            Share=new Share { Difficulty=1,ShareDifficulty=1,NetworkDifficulty=1 },
+            AuxiliaryDifficulty=1, AuxiliaryBlockTemplate=template,AuxPowHex="00",ParentHeaderHex=header };
+        var worker=new StratumConnection(new NullLogger(LogManager.LogFactory),new RecyclableMemoryStreamManager(),clock,"proof-time",false);
+        var context=new MergedMiningBitcoinWorkerContext {Miner="parent-miner",AuxiliaryMiner="alice",Worker="rig"};
+        context.AddJob(job,4);
+        worker.SetContext(context);
+        var share=await manager.SubmitShareAsync(worker,new object[]{"parent-miner.rig",job.JobId,"00","00000000","00000000"},default);
+        Assert.Equal(proofTime,share.PairedShare.Created);
+        Assert.Equal(uncertain?"auxpow-claim":"auxpow",captured.BlockType);
+        Assert.Equal(share.PairedShare.Created,captured.Created);
+        return captured;
+    }
+
     private sealed class SequenceJsonRpcServer : IAsyncDisposable
     {
         public SequenceJsonRpcServer(params JObject[] responses)
@@ -1987,6 +2035,7 @@ public partial class MergedMiningManagerReorgTests
         private readonly Task serverTask;
 
         public int Port { get; }
+        internal Func<string,Task> BeforeReply { get; set; }
 
         public static JObject Success(AuxBlockTemplate template) => new()
         {
@@ -2025,7 +2074,7 @@ public partial class MergedMiningManagerReorgTests
             }
         }
 
-        private static async Task RespondAsync(TcpClient client, JObject response,
+        private async Task RespondAsync(TcpClient client, JObject response,
             CancellationToken ct)
         {
             var stream = client.GetStream();
@@ -2062,6 +2111,8 @@ public partial class MergedMiningManagerReorgTests
             var requestJson = Encoding.UTF8.GetString(completeRequest,
                 headerEnd + 4, contentLength);
             var request = JObject.Parse(requestJson);
+            if(BeforeReply != null)
+                await BeforeReply((string) request["method"]);
             response["jsonrpc"] = "2.0";
             response["id"] = request["id"]?.DeepClone();
             var body = Encoding.UTF8.GetBytes(response.ToString(Formatting.None));

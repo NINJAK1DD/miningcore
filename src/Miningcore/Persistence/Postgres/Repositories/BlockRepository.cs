@@ -580,12 +580,15 @@ public class BlockRepository : IBlockRepository
     // through the writer, including merged rewards but not direct coinbases.
     internal const string SharedRoundQuery = @"SELECT id, status='confirmed' AS AlreadySettled,
             created=@Created AS EqualTime, status='quarantined' AS Quarantined FROM (
-            (SELECT id,status,created FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+            (SELECT id,status,created,0 AS priority FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
                 AND status='confirmed' AND created>=@Created ORDER BY created,id LIMIT 1)
             UNION ALL
-            (SELECT id,status,created FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
-                AND status IN ('pending','quarantined') AND created<=@Created ORDER BY created DESC,id DESC LIMIT 1)
-            ) candidates ORDER BY (status='confirmed') DESC LIMIT 1";
+            (SELECT id,status,created,1 AS priority FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+                AND status IN ('pending','quarantined') AND created=@Created ORDER BY id LIMIT 1)
+            UNION ALL
+            (SELECT id,status,created,2 AS priority FROM blocks WHERE poolid=@PoolId AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+                AND status IN ('pending','quarantined') AND created<@Created ORDER BY created,id LIMIT 1)
+            ) candidates ORDER BY priority LIMIT 1";
     public Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block) =>
         con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,new {block.PoolId, block.Id, block.Created}, tx);
 

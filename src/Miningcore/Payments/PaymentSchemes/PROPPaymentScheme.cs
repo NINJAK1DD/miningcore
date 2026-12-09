@@ -9,6 +9,8 @@ using Contract = Miningcore.Contracts.Contract;
 
 namespace Miningcore.Payments.PaymentSchemes;
 
+internal sealed class MissingPropWorkException : Exception { }
+
 /// <summary>
 /// PROP payout scheme implementation
 /// </summary>
@@ -114,6 +116,11 @@ public class PROPPaymentScheme : IPayoutScheme
 
             done = page.Length <= 0;
         }
+
+        // A block-only candidate can reach the ledger before its relayed share.
+        // Abort the enclosing confirmation (including any recipient credits).
+        if(blockReward > 0 && !shareCutOffDate.HasValue)
+            throw new MissingPropWorkException();
 
         scores.Allocate(blockReward, 0m, null, rewards);
 
