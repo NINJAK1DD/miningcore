@@ -527,12 +527,21 @@ public class BitcoinBlake2bMaturityRegtestTests : TestBase
                 }).ToArray(), CancellationToken.None);
             var handler = await NewHandler();
             var manager = NewManager();
-            // Simulate the old processor settling B while omitting A from its
-            // pending-only load, using the actual scheme and transaction path.
             await handler.ClassifyBlocksAsync(pool, new[] { later }, CancellationToken.None);
             Assert.Equal(BlockStatus.Confirmed, later.Status);
-            await manager.RunBlockUpdateTransactionAsync(config, later, (con, tx) =>
-                manager.ApplyConfirmedBlockAsync(con, tx, pool, later, handler, scheme, CancellationToken.None));
+            if(status == BlockStatus.Pending)
+            {
+                // Omitting A from the classifier result can no longer consume its work.
+                await manager.RunBlockUpdateTransactionAsync(config, later, (con, tx) =>
+                    manager.ApplyConfirmedBlockAsync(con, tx, pool, later, handler, scheme, CancellationToken.None));
+                Assert.Equal(2, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM shares"));
+                Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes"));
+                Assert.Equal("pending", await db.Observer.ExecuteScalarAsync<string>("SELECT status FROM blocks WHERE id=@Id",later));
+            }
+            // Seed the already-paid historical ledger without going through the
+            // modern admission check. Use the actual reward, fee and pruning transaction.
+            Assert.True(await db.Factory.RunTx((con,tx) =>
+                manager.ApplyConfirmedBlockAsync(con,tx,pool,later,handler,scheme,CancellationToken.None)));
             Assert.Equal(0, await db.Observer.ExecuteScalarAsync<int>(
                 "SELECT count(*) FROM shares WHERE poolid=@PoolId AND created<=@Created", older));
             var credited = await db.Observer.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances");
