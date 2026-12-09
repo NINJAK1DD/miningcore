@@ -24,6 +24,26 @@ For PROP, PPLNS and PPLNSBF, a later custodial reward waits while an earlier
 round is pending or quarantined. If a later round already settled, the older
 reward is held for reconciliation: inspect the block history, shares and posted
 balance changes before intervening. Do not mark the row confirmed to bypass the hold.
+Upgrade all candidate recorders (including relay receivers and recovery tools)
+and the payout writer together, with writes stopped. At financial commit, the
+writer checks for overlapping intake again; a retry rolls back the block update,
+fees, miner credits and pruning together. Do not insert blocks with ad hoc SQL
+while a payout writer is running.
+
+Equal recorded timestamps do not prove which round earned a share. A confirmed
+classification meeting an unresolved equal-time candidate is quarantined, not
+paid. The financial alert identifies both database row IDs. Stop the payout
+writer, preserve a database backup, and compare the candidate proofs and daemon
+and wallet evidence with recorder journals, share timestamps and posted balance
+changes for both rows. Do not change timestamps or order by row ID to force a
+payout. Escalate unresolved attribution for manual reconciliation. Long-lived
+holds also notify; reminders are limited to one per pool per 15 minutes.
+
+New databases include the two round-history lookup indexes. On existing pooled
+deployments with long block histories, run `add_shared_round_indexes.sql` from
+the release migrations as the table owner during a stopped-writer maintenance
+window (`psql -X -v ON_ERROR_STOP=1 -d <pool_database> -f <path-to-script>`).
+These indexes improve lookup cost; they are not required for correctness.
 
 Before upgrading a local payout owner or a Beam mining-only node, verify its PostgreSQL connection path.
 A TCP proxy with a Unix-socket backend cannot identify the server for recovery.

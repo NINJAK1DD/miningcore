@@ -38,7 +38,14 @@ internal sealed class WorkGroups
     }
 
     private readonly Dictionary<BigInteger,BigInteger> sums = new();
-    internal void Add(Ratio value) => sums[value.D] = sums.GetValueOrDefault(value.D) + value.N;
+    internal BigInteger Lower { get; private set; }
+    internal BigInteger Upper { get; private set; }
+    internal void Add(Ratio value, BigInteger floor, int error)
+    {
+        Lower += floor;
+        Upper += floor + error;
+        sums[value.D] = sums.GetValueOrDefault(value.D) + value.N;
+    }
     internal Ratio Exact()
     {
         var terms = sums.Select(x => Ratio.Reduced(x.Value,x.Key)).ToArray();

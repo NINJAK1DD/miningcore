@@ -552,12 +552,15 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
     internal TimeProvider BeamHoldClock { get; init; } = TimeProvider.System;
 
     private sealed class BeamAdmissionChangedException : Exception { }
+    private sealed class SharedRoundChangedException : Exception { }
+    private readonly ConcurrentDictionary<string,(long Id,long Since)> observedRoundHolds = new();
 
     internal async Task RunBlockUpdateTransactionAsync(PoolConfig poolConfig, Block block,
         Func<IDbConnection, IDbTransaction, Task<bool>> action, Action<Block> notifyAllocationHold = null)
     {
         var allocationHeld = false;
         BeamSettlementBlocker beamHold = null;
+        SharedRoundHold sharedHold = null;
         Task<bool> UpdateAsync() => cf.RunTx(async (con, tx) =>
         {
             if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
@@ -796,20 +799,57 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 }
                 if(hold != null)
                 {
+                    sharedHold = hold;
+                    if(hold.EqualTime)
+                    {
+                        // IDs cannot establish ownership of tied work. Each
+                        // independently classified candidate retains its evidence.
+                        persisted.Status = BlockStatus.Quarantined;
+                        block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
+                        return await blockRepo.UpdateBlockAsync(con, tx, persisted);
+                    }
                     logger.Info(() => $"[{poolConfig.Id}] Deferring reward for row {block.Id}: earlier or equal-time row {hold.Id} is unresolved");
                     return false;
                 }
+                var allocated = await Allocate();
+                if(allocated && await blockRepo.SharedRoundChangedAtCommitAsync(con,tx,persisted))
+                    throw new SharedRoundChangedException();
+                return allocated;
             }
             return await Allocate();
         });
         bool updated;
         try { updated = await UpdateAsync(); }
+        catch(SharedRoundChangedException)
+        {
+            logger.Info(() => $"[{poolConfig.Id}] Candidate intake overlapped settlement of row {block.Id}; rolled back and will reclassify");
+            return;
+        }
         catch(BeamAdmissionChangedException)
         {
             logger.Info(() => $"Beam pool {poolConfig.Id}: receipt intake changed during settlement; allocation rolled back for reclassification");
             return;
         }
 
+        if(sharedHold != null)
+        {
+            var now = BeamHoldClock.GetTimestamp();
+            var first = observedRoundHolds.AddOrUpdate(poolConfig.Id,(sharedHold.Id,now),
+                (_,old)=>old.Id==sharedHold.Id ? old : (sharedHold.Id,now));
+            if(sharedHold.EqualTime || sharedHold.Quarantined || BeamHoldClock.GetElapsedTime(first.Since,now)>=TimeSpan.FromMinutes(15))
+            {
+                var key = (poolConfig.Id,"shared-round");
+                if(beamHoldNotices.TryAdd(key,now) || (beamHoldNotices.TryGetValue(key,out var last) &&
+                    BeamHoldClock.GetElapsedTime(last,now)>=TimeSpan.FromMinutes(15) && beamHoldNotices.TryUpdate(key,now,last)))
+                {
+                    var reason = sharedHold.EqualTime ? "ambiguous equal timestamps" : sharedHold.Quarantined ? "quarantined round" : "persistent unresolved round";
+                    var detail = $"[{poolConfig.Id}] Reward held for rows {block.Id} and {sharedHold.Id}: {reason}. Reconcile block evidence, share history and balance changes before intervening.";
+                    logger.Warn(detail);
+                    TryNotifyPostCommit(poolConfig.Id,block,"shared-round-hold",()=>messageBus.SendMessage(
+                        new AdminNotification("Shared reward allocation held",detail,AdminNotificationImportance.FinancialOrSecurity,poolConfig.Id)));
+                }
+            }
+        }
         if(beamHold?.Reason == "node-rejected")
         {
             if(updated)

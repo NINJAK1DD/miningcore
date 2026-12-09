@@ -48,8 +48,8 @@ internal sealed class WindowAllocation(decimal? window = null)
             }
         }
         if(!work.TryGetValue(miner,out var group)) work[miner] = group = new();
-        group.Add(last.Weight);
-        total.Add(last.Weight);
+        group.Add(last.Weight,last.Lower,last.Error);
+        total.Add(last.Weight,last.Lower,last.Error);
         return false;
     }
 
@@ -57,36 +57,82 @@ internal sealed class WindowAllocation(decimal? window = null)
     {
         if(window is <= 0 || reward < 0 || bonus is < 0 or > 100)
             throw new InvalidDataException("Invalid window allocation");
-        var earned = total.Exact();
-        var limit = window.HasValue ? Ratio.Reduced(capacity,Precision) : earned;
-        if(limit.N.IsZero) return; // PROP, no shares.
+        if(total.Upper.IsZero && !window.HasValue) return;
         var budget = Scaled(reward) / Subunits;
-        var finderUnits = Ratio.Reduced(budget * Scaled(bonus),100 * Scale);
-        var minerRate = (new Ratio(budget,1) - finderUnits) / limit;
-        var amounts = work.ToDictionary(x => x.Key,x => x.Value.Exact() * minerRate,StringComparer.Ordinal);
-        void AddAmount(string address,Ratio amount) => amounts[address] =
-            amounts.TryGetValue(address,out var previous) ? previous + amount : amount;
-        if(closer != null) AddAmount(closer,(limit-earned) * minerRate);
-        if(finderUnits.N > 0) AddAmount(finder,finderUnits);
+        var hundred = 100 * Scale;
+        var finderNumerator = budget * Scaled(bonus);
+        var minerNumerator = budget * hundred - finderNumerator;
+        var earned = new Lazy<Ratio>(total.Exact);
+        var limit = new Lazy<Ratio>(() => window.HasValue ? Ratio.Reduced(capacity,Precision) : earned.Value);
+        var limitLow = window.HasValue ? capacity : total.Lower;
+        var limitHigh = window.HasValue ? capacity : total.Upper;
+        var unit = BigInteger.One << 96; // subunits of one ledger unit, for comparisons only
 
-        var bookable = closer != null || !window.HasValue ? new Ratio(budget,1) : earned * minerRate + finderUnits;
-        var target = bookable.N / bookable.D;
-        var floors = BigInteger.Zero;
-        var parts = amounts.Select(x => {
-            var units = BigInteger.DivRem(x.Value.N,x.Value.D,out var remainder);
-            floors += units;
-            // An exact comparison is needed only within the same sort bucket.
-            return (Address:x.Key,Units:units,Bucket:(ulong)((remainder << 64)/x.Value.D),Remainder:new Ratio(remainder,x.Value.D));
-        }).ToArray();
-        var extras = checked((int)(target - floors));
+        // Compute outward bounds before dividing. Pay from the exact rational
+        // only if the bounds cannot prove the same floor or winning remainder.
+        Part Measure(string address, BigInteger low, BigInteger high, bool getsFinder, Func<Ratio> exactWork)
+        {
+            var fee = getsFinder ? finderNumerator : BigInteger.Zero;
+            var exact = new Lazy<Ratio>(() => (exactWork() / limit.Value * new Ratio(minerNumerator,1)
+                + new Ratio(fee,1)) / new Ratio(hundred,1));
+            var lo = ((low * minerNumerator + fee * limitHigh) * unit) / (hundred * limitHigh);
+            var hi = limitLow.IsZero ? budget * unit :
+                ((high * minerNumerator + fee * limitLow) * unit + hundred * limitLow-1) / (hundred * limitLow);
+            var floor = lo / unit;
+            if(floor != hi / unit) floor = exact.Value.N / exact.Value.D;
+            return new Part(address,floor,BigInteger.Max(0,lo-floor*unit),BigInteger.Min(unit,hi-floor*unit),
+                new Lazy<Ratio>(()=>exact.Value-new Ratio(floor,1)));
+        }
+
+        if(closer != null) work.TryAdd(closer,new WorkGroups());
+        if(finderNumerator > 0) work.TryAdd(finder,new WorkGroups());
+        var parts = work.Select(pair => {
+            var group = pair.Value;
+            if(pair.Key != closer)
+                return Measure(pair.Key,group.Lower,group.Upper,pair.Key==finder,group.Exact);
+            // The closer receives the entire residual after all OTHER miners.
+            return Measure(pair.Key,BigInteger.Max(0,capacity-(total.Upper-group.Upper)),
+                capacity-(total.Lower-group.Lower),pair.Key==finder,()=>group.Exact()+(limit.Value-earned.Value));
+        }).OrderByDescending(p=>p.Low).ToArray();
+        var target = closer != null || !window.HasValue ? budget :
+            Measure(null,total.Lower,total.Upper,true,()=>earned.Value).Floor;
+        var extras = checked((int)(target - parts.Aggregate(BigInteger.Zero,(sum,p)=>sum+p.Floor)));
         if(target > budget || extras < 0 || extras > parts.Length)
             throw new InvalidDataException("Invalid earned reward for allocation");
-        foreach(var part in parts.OrderByDescending(x=>x.Bucket).ThenByDescending(x=>x.Remainder).ThenBy(x=>x.Address,StringComparer.Ordinal))
+
+        void Credit(Part p,bool extra)
         {
-            var units = part.Units + (extras-- > 0 ? 1 : 0);
-            if(!units.IsZero) credits.Add(part.Address,FromUnits(units));
+            var units = p.Floor + (extra ? 1 : 0);
+            if(!units.IsZero) credits.Add(p.Address,FromUnits(units));
+        }
+        if(extras == 0 || extras == parts.Length)
+        {
+            foreach(var p in parts) Credit(p,extras!=0);
+            return;
+        }
+        // The true kth largest remainder lies between the kth lower and
+        // kth upper bound. Only overlapping intervals can change the split.
+        var lowerCut = parts[extras-1].Low;
+        var upperCut = parts.Select(p=>p.High).OrderDescending().ElementAt(extras-1);
+        var tied = new List<Part>();
+        foreach(var p in parts)
+        {
+            if(p.Low > upperCut) { Credit(p,true); extras--; }
+            else if(p.High < lowerCut) Credit(p,false);
+            else tied.Add(p);
+        }
+        if(extras == 0 || extras == tied.Count)
+        {
+            foreach(var p in tied) Credit(p,extras!=0);
+        }
+        else
+        {
+            foreach(var p in tied.OrderByDescending(p=>p.Remainder.Value).ThenBy(p=>p.Address,StringComparer.Ordinal))
+                Credit(p,extras-- > 0);
         }
     }
+
+    private sealed record Part(string Address,BigInteger Floor,BigInteger Low,BigInteger High,Lazy<Ratio> Remainder);
 
     internal static decimal Fee(decimal gross, decimal percentage) =>
         FromUnits(Scaled(gross) * Scaled(percentage) / (Subunits * 100 * Scale));

@@ -5,7 +5,7 @@ using Miningcore.Blockchain.Bitcoin;
 namespace Miningcore.Persistence.Repositories;
 
 public sealed record BeamSettlementBlocker(long Id, long Height, string Reason);
-public sealed record SharedRoundHold(long Id, bool AlreadySettled);
+public sealed record SharedRoundHold(long Id, bool AlreadySettled, bool EqualTime, bool Quarantined);
 
 public interface IBlockRepository
 {
@@ -17,6 +17,7 @@ public interface IBlockRepository
     Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id);
     Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block);
+    Task<bool> SharedRoundChangedAtCommitAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId);
     Task RecordBeamAllocationAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task LockBeamProofRowsAsync(IDbConnection con, IDbTransaction tx, Block block);

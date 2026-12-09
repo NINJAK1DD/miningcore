@@ -578,12 +578,29 @@ public class BlockRepository : IBlockRepository
     // Shares are selected by pool and timestamp, not height, miner, or type.
     // Classifications may be absent from this cycle. Consult persisted history
     // through the writer, including merged rewards but not direct coinbases.
+    internal const string SharedRoundQuery = @"SELECT id, status='confirmed' AS AlreadySettled,
+            created=@Created AS EqualTime, status='quarantined' AS Quarantined FROM (
+            (SELECT id,status,created FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+                AND status='confirmed' AND created>=@Created ORDER BY created,id LIMIT 1)
+            UNION ALL
+            (SELECT id,status,created FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+                AND status IN ('pending','quarantined') AND created<=@Created ORDER BY created DESC,id DESC LIMIT 1)
+            ) candidates ORDER BY (status='confirmed') DESC LIMIT 1";
     public Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block) =>
-        con.QuerySingleOrDefaultAsync<SharedRoundHold>(@"SELECT id, status='confirmed' AS AlreadySettled
-            FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
-              AND ((status='confirmed' AND created>=@Created)
-                OR (status IN ('pending','quarantined') AND created<=@Created))
-            ORDER BY (status='confirmed') DESC, created, id LIMIT 1", new {block.PoolId, block.Id, block.Created}, tx);
+        con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,new {block.PoolId, block.Id, block.Created}, tx);
+
+    // Independent of the Beam locks. Recorders share the gate, including
+    // autocommit inserts; the financial writer takes it only to seal COMMIT.
+    private const string RoundGate = "1111834963,pg_catalog.hashtext(@poolid)";
+    public async Task<bool> SharedRoundChangedAtCommitAsync(IDbConnection con, IDbTransaction tx, Block block)
+    {
+        ArgumentNullException.ThrowIfNull(tx);
+        if(!await con.ExecuteScalarAsync<bool>("SELECT pg_catalog.pg_try_advisory_xact_lock("+RoundGate+")",new {poolid=block.PoolId},tx))
+            return true;
+        // Separate READ COMMITTED statement: see candidates that committed before
+        // acquisition, not the snapshot taken at the start of the lock statement.
+        return await GetSharedRoundHoldAsync(con,tx,block) != null;
+    }
 
     internal const int MaximumPublicPageSize = 100;
     internal const string PublicBlockTypesFilter =
@@ -639,8 +656,9 @@ public class BlockRepository : IBlockRepository
         const string legacyQuery =
             @"INSERT INTO blocks(poolid, blockheight, networkdifficulty, status, type, transactionconfirmationdata,
                 miner, reward, effort, minereffort, confirmationprogress, source, hash, created)
-            VALUES(@poolid, @blockheight, @networkdifficulty, @status, @type, @transactionconfirmationdata,
-                @miner, @reward, @effort, @minereffort, @confirmationprogress, @source, @hash, @created)";
+            SELECT @poolid, @blockheight, @networkdifficulty, @status, @type, @transactionconfirmationdata,
+                @miner, @reward, @effort, @minereffort, @confirmationprogress, @source, @hash, @created
+            FROM pg_catalog.pg_advisory_xact_lock_shared("+RoundGate+") WHERE true";
         const string directQuery =
             @"INSERT INTO blocks(poolid, blockheight, networkdifficulty, status, type, transactionconfirmationdata,
                 miner, reward, effort, minereffort, confirmationprogress, source, hash, created,
