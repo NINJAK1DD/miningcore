@@ -11,6 +11,26 @@ namespace Miningcore.Tests.Payments;
 public class WindowAllocationLoadTests(ITestOutputHelper output)
 {
     [Fact]
+    public void PerBlockRetargets_DoNotRescaleTheWindowForEveryShare()
+    {
+        var addresses = Enumerable.Range(0,500).Select(i=>$"miner-{i}").ToArray();
+        var window = new WindowAllocation(1);
+        var credits = new Dictionary<string,decimal>();
+        var start=GC.GetAllocatedBytesForCurrentThread();
+        var timer=Stopwatch.StartNew();
+        for(var i=0;i<200_000;i++)
+            if(window.Add(addresses[i%500],1+i%50,1_000_000_000_000d+i/40))
+                Assert.Fail("Window should still be partial");
+        window.Allocate(10_000m,0m,addresses[0],credits);
+        var bytes=GC.GetAllocatedBytesForCurrentThread()-start;
+        output.WriteLine($"200,000 shares / 5,000 retargets / 500 miners: {timer.ElapsedMilliseconds} ms; {bytes} allocated bytes");
+        Assert.Equal(500,credits.Count);
+        Assert.InRange(credits.Values.Sum(),0.0509999997m,0.051m);
+        Assert.InRange(bytes,1,1_073_741_824L);
+        Assert.True(timer.Elapsed < TimeSpan.FromMinutes(1), "Allocator exceeded its one-minute regression budget");
+    }
+
+    [Fact]
     public void LargePartialWindow_ConservesEarnedUnits()
     {
         var addresses = Enumerable.Range(0, 5000).Select(i => $"miner-{i}").ToArray();

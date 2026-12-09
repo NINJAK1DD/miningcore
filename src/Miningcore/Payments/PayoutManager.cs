@@ -780,6 +780,26 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 return false;
             }
 
+            if(block.Status == BlockStatus.Confirmed && poolConfig.Template is not BeamCoinTemplate &&
+                !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted) &&
+                poolConfig.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
+            {
+                var hold = await blockRepo.GetSharedRoundHoldAsync(con, tx, persisted);
+                if(hold == "later-settled")
+                {
+                    // The later round may have consumed this one's work. Keep
+                    // original evidence, do not pay fees, and never reconstruct it.
+                    persisted.Status = BlockStatus.Quarantined;
+                    block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
+                    allocationHeld = await blockRepo.UpdateBlockAsync(con, tx, persisted);
+                    return allocationHeld;
+                }
+                if(hold != null)
+                {
+                    logger.Info(() => $"[{poolConfig.Id}] Deferring reward for row {block.Id}: an earlier or equal-time round is unresolved");
+                    return false;
+                }
+            }
             return await Allocate();
         });
         bool updated;
@@ -817,7 +837,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         }
         if(updated && allocationHeld)
         {
-            logger.Warn(() => $"Bitcoin BLAKE2b block {block.BlockHeight}: quarantined for historical share and wallet audit before PROP/PPLNS allocation");
+            logger.Warn(() => $"[{poolConfig.Id}] Block {block.BlockHeight}: quarantined for historical share and wallet audit before pooled allocation");
             TryNotifyPostCommit(poolConfig.Id, block, "allocation-hold",
                 () => notifyAllocationHold?.Invoke(block));
         }
@@ -961,6 +981,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         // A guarded transition (notably auxpow-claim promotion) must win before
         // any reward side effects are applied. Everything remains in this transaction,
         // so a later balance failure rolls the block transition back too.
+        // Book the same gross in the block row and every downstream allocation.
+        // Truncate rather than granting an atom the chain did not pay.
+        if(!BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block))
+            block.Reward = decimal.Round(block.Reward, 12, MidpointRounding.ToZero);
         if(!await blockRepo.UpdateBlockAsync(con, tx, block))
             return false;
 

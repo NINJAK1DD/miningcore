@@ -575,6 +575,16 @@ public class BlockRepository : IBlockRepository
               AND (type IS NULL OR type = 'block') AND created >= @created AND id <> @id)";
         return con.ExecuteScalarAsync<bool>(query, new { poolId, created, id }, tx);
     }
+    // Shares are selected by pool and timestamp, not height, miner, or type.
+    // Classifications may be absent from this cycle. Consult persisted history
+    // through the writer, including merged rewards but not direct coinbases.
+    public Task<string> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block) =>
+        con.ExecuteScalarAsync<string>(@"SELECT CASE WHEN status='confirmed' THEN 'later-settled' ELSE 'earlier-unresolved' END
+            FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+              AND ((status='confirmed' AND created>=@Created)
+                OR (status IN ('pending','quarantined') AND created<=@Created))
+            ORDER BY (status='confirmed') DESC, created, id LIMIT 1", new {block.PoolId, block.Id, block.Created}, tx);
+
     internal const int MaximumPublicPageSize = 100;
     internal const string PublicBlockTypesFilter =
         "(type IS NULL OR type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain', 'beam-submission-uncertain'))";

@@ -39,7 +39,7 @@ namespace Miningcore.Tests.Payments;
 
 public partial class WalletPayoutControlIntegrationTests
 {
-    private static async Task CheckLiabilityLedgerAsync()
+    private async Task CheckLiabilityLedgerAsync()
     {
         await using var db=await Database.Create();
         await db.SetPaused(false);
@@ -218,7 +218,7 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches"));
     }
 
-    private static async Task CheckQueuedLedgerRecoveryAsync(Database db, PgConnectionFactory factory, PayoutManager manager)
+    private async Task CheckQueuedLedgerRecoveryAsync(Database db, PgConnectionFactory factory, PayoutManager manager)
     {
         var config=CapacityConfig();
         var pps=config.Pools[0];
@@ -363,6 +363,7 @@ public partial class WalletPayoutControlIntegrationTests
         var balances=new BalanceRepository(mapper);
         var writer=new PayoutManager(services,one,blocks,shares,balances,config,new MessageBus(),Substitute.For<IPayoutManagerLease>(),new ProcessStatus());
         await CheckExactSettlementAsync(db,one,writer,pool,shares,blocks,balances);
+        await CheckRoundOrderAsync(db,one,writer,pool,shares,blocks,balances);
         foreach(var (mode,n,network,factor,bonus,amount) in new[]{
             (PayoutScheme.PPLNSBF,60,20,3m,5,50m), (PayoutScheme.PPLNSBF,3,1,3m,0,50m),
             (PayoutScheme.PPLNS,1,1,1e-28m,0,0.1m), (PayoutScheme.PPLNSBF,1,1,1e-28m,0,0.1m)})
@@ -434,13 +435,15 @@ public partial class WalletPayoutControlIntegrationTests
         var third=new[]{16.666666666667m,16.666666666667m,16.666666666666m};
         foreach(var mode in new[]{PayoutScheme.PPLNS,PayoutScheme.PPLNSBF,PayoutScheme.PROP,PayoutScheme.SOLO})
         foreach(var test in mode switch {
-            PayoutScheme.PROP => new[]{"third","uneven"}, PayoutScheme.SOLO => new[]{"solo"},
+            PayoutScheme.PROP => new[]{"third","uneven","split-first","split-last","below-half","half","above-half"}, PayoutScheme.SOLO => new[]{"solo"},
             _ => new[]{"third","tiny-two","tiny-four","fees","partial"}})
         {
             var id=$"exact-{mode}-{test}";
-            var gross=test=="fees"?50.00000001m:test=="third" || test=="uneven"?50m:1m;
+            var gross=test switch {"fees"=>50.00000001m,"third" or "uneven"=>50m,"split-first" or "split-last"=>10_000m,
+                "below-half"=>1.0000000000004m,"half"=>1.0000000000005m,"above-half"=>1.0000000000006m,_=>1m};
             var expected=test switch {
                 "third"=>third, "uneven"=>new[]{12.5m,37.5m}, "fees"=>new[]{49.99500001m},
+                "split-first" or "split-last"=>new[]{5000m,5000m},
                 "tiny-two"=>new[]{0.504870979341m,0.495129020659m},
                 "tiny-four"=>new[]{0.252435489671m,0.252435489671m,0.252435489670m,0.242693530988m},
                 "partial"=>new[]{mode==PayoutScheme.PPLNSBF?0.375m:0.5m}, _=>new[]{1m}};
@@ -458,10 +461,15 @@ public partial class WalletPayoutControlIntegrationTests
                 feeHandler.UpdateBlockRewardBalancesAsync(c.ArgAt<IDbConnection>(0),c.ArgAt<IDbTransaction>(1),c.ArgAt<IMiningPool>(2),c.ArgAt<Block>(3),default));
             var live=Substitute.For<IMiningPool>(); live.Config.Returns(cfg);
             var now=DateTime.UtcNow;
-            var net=test=="tiny-two"?Math.ScaleB(1,94):test=="tiny-four"?Math.ScaleB(1,95):test=="third"?3d:1d;
+            var net=test=="tiny-two"?Math.ScaleB(1,94):test=="tiny-four"?Math.ScaleB(1,95):test=="third" || test.StartsWith("split-")?3d:1d;
             Task Share(string miner,int age,double diff=1)=>db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
                 VALUES(@id,@miner,'',8,@diff,@net,@created)",new{id,miner,diff,net,created=now.AddSeconds(-age)});
-            for(var i=0;i<expected.Length;i++) await Share("m"+i,i+1,test=="uneven" && i==1?3:1);
+            if(test.StartsWith("split-"))
+            {
+                await Share("m0",test=="split-first"?1:5,3);
+                for(var i=2;i<=4;i++) await Share("m1",i);
+            }
+            else for(var i=0;i<expected.Length;i++) await Share("m"+i,i+1,test=="uneven" && i==1?3:1);
             if(mode is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF && test!="partial") await Share("outside",100);
             if(test=="solo")
             {
@@ -473,6 +481,7 @@ public partial class WalletPayoutControlIntegrationTests
                 VALUES(@id,8,1,'pending',@miner,@gross,'8',@now)",new{id,miner=test=="solo"?"m0":"finder",gross,now});
             var winner=await db.Admin.QuerySingleAsync<Block>("SELECT * FROM blocks WHERE poolid=@id AND blockheight=8",new{id});
             winner.Status=BlockStatus.Confirmed;
+            winner.Reward=gross; // Native precision from classification, not the already rounded SQL row.
             IPayoutScheme scheme=mode switch {PayoutScheme.PROP=>new PROPPaymentScheme(cf,shares,blocks,balances),
                 PayoutScheme.SOLO=>new SOLOPaymentScheme(shares,balances), PayoutScheme.PPLNSBF=>new PPLNSBFPaymentScheme(cf,shares,blocks,balances),
                 _=>new PPLNSPaymentScheme(cf,shares,blocks,balances)};
@@ -481,7 +490,9 @@ public partial class WalletPayoutControlIntegrationTests
             var rows=(await db.Admin.QueryAsync<(string Address,decimal Amount)>("SELECT address,amount FROM balances WHERE poolid=@id ORDER BY address",new{id})).ToArray();
             Assert.Equal(rows,(await db.Admin.QueryAsync<(string,decimal)>("SELECT address,amount FROM balance_changes WHERE poolid=@id ORDER BY address",new{id})).ToArray());
             Assert.Equal(expected,rows.Where(r=>r.Address.StartsWith("m")).Select(r=>r.Amount));
-            Assert.Equal(test=="partial"?expected.Sum()+bonus/100m:gross,rows.Sum(r=>r.Amount));
+            var booked=decimal.Round(gross,12,MidpointRounding.ToZero);
+            Assert.Equal(booked,await db.Admin.ExecuteScalarAsync<decimal>("SELECT reward FROM blocks WHERE poolid=@id AND blockheight=8 AND status='confirmed'",new{id}));
+            Assert.Equal(test=="partial"?expected.Sum()+bonus/100m:booked,rows.Sum(r=>r.Amount));
             if(test=="fees") Assert.Equal(new[]{0.0025m,0.0025m},rows.Where(r=>r.Address.StartsWith("fee")).Select(r=>r.Amount));
             if(bonus>0) Assert.Contains(("finder",0.25m),rows);
             if(mode is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
@@ -489,6 +500,77 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id AND miner='outside'",new{id}));
             if(test=="solo") Assert.Equal(new[]{-100,1}.Select(i=>now.AddSeconds(i).Ticks/10),
                 (await db.Admin.QueryAsync<DateTime>("SELECT created FROM shares WHERE poolid=@id ORDER BY created",new{id})).Select(d=>d.Ticks/10));
+        }
+    }
+
+    private async Task CheckRoundOrderAsync(Database db,IConnectionFactory cf,PayoutManager manager,PoolConfig prototype,
+        IShareRepository shares,IBlockRepository blocks,IBalanceRepository balances)
+    {
+        foreach(var mode in new[]{PayoutScheme.PROP,PayoutScheme.PPLNS,PayoutScheme.PPLNSBF})
+        {
+            var id="ordered-"+mode;
+            var cfg=new PoolConfig {Id=id,Template=prototype.Template,RewardRecipients=[],
+                PaymentProcessing=new(){Enabled=true,PayoutScheme=mode,PayoutSchemeConfig=JObject.FromObject(new {factor=1,blockFinderPercentage=0})}};
+            var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(cfg);
+            var handler=Substitute.For<IPayoutHandler>();
+            var cycle=0;
+            handler.ClassifyBlocksAsync(pool,Arg.Any<Block[]>(),default).Returns(args=>{
+                var candidates=args.Arg<Block[]>();
+                foreach(var b in candidates.Where(b=>cycle>1 || b.BlockHeight!=1)) b.Status=BlockStatus.Confirmed;
+                return Task.FromResult(candidates);
+            });
+            handler.AdjustShareDifficulty(Arg.Any<double>()).Returns(c=>c.Arg<double>());
+            handler.UpdateBlockRewardBalancesAsync(default,default,default,default,default).ReturnsForAnyArgs(c=>c.Arg<Block>().Reward);
+            IPayoutScheme scheme=mode switch {PayoutScheme.PROP=>new PROPPaymentScheme(cf,shares,blocks,balances),
+                PayoutScheme.PPLNSBF=>new PPLNSBFPaymentScheme(cf,shares,blocks,balances), _=>new PPLNSPaymentScheme(cf,shares,blocks,balances)};
+            await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+                VALUES(@id,'alice','',1,1,1,now()-interval '4 minutes'),(@id,'bob','',2,1,1,now()-interval '2 minutes');
+                INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,miner,reward,transactionconfirmationdata,created)
+                VALUES(@id,1,1,'pending','alice',50,'1',now()-interval '3 minutes'),(@id,2,1,'pending','bob',50,'2',now()-interval '1 minute')",new{id});
+            for(cycle=1;cycle<=3;cycle++)
+            {
+                await manager.UpdatePoolBalancesAsync(pool,cfg,handler,scheme,default);
+                var states=(await db.Admin.QueryAsync<string>("SELECT status FROM blocks WHERE poolid=@id ORDER BY blockheight",new{id})).ToArray();
+                var rows=(await db.Admin.QueryAsync<(string,decimal)>("SELECT address,amount FROM balances WHERE poolid=@id ORDER BY address",new{id})).ToArray();
+                Assert.Equal(rows,(await db.Admin.QueryAsync<(string,decimal)>("SELECT address,amount FROM balance_changes WHERE poolid=@id ORDER BY address",new{id})).ToArray());
+                if(cycle==1)
+                {
+                    Assert.Equal(new[]{"pending","pending"},states); Assert.Empty(rows);
+                    Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id",new{id}));
+                }
+                else
+                {
+                    Assert.Equal(new[]{"confirmed","confirmed"},states);
+                    Assert.Equal(new[]{("alice",50m),("bob",50m)},rows);
+                }
+            }
+            // An older row imported after settlement cannot use the remaining history.
+            await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,miner,reward,transactionconfirmationdata,created)
+                VALUES(@id,0,1,'pending','late',50,'0',now()-interval '8 minutes')",new{id});
+            await manager.UpdatePoolBalancesAsync(pool,cfg,handler,scheme,default);
+            Assert.Equal("quarantined",await db.Admin.ExecuteScalarAsync<string>("SELECT status FROM blocks WHERE poolid=@id AND blockheight=0",new{id}));
+            Assert.Equal(100m,await db.Admin.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balance_changes WHERE poolid=@id",new{id}));
+            if(mode!=PayoutScheme.PPLNS) continue;
+
+            // A long, partial window; independently compute earned units in SQL at
+            // higher precision than the ledger. Isolate it from the historical
+            // quarantine above. Time includes the writer COMMIT.
+            var loadId=id+"-load";
+            cfg.Id=loadId;
+            await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+                SELECT @loadId,'load-'||(i%500),'',3,1+i%50,1000000000000::bigint+i/40,now()-i*interval '1 microsecond' FROM generate_series(0,163839) i;
+                INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,miner,reward,transactionconfirmationdata,created)
+                VALUES(@loadId,3,1,'pending','load',10000,'load',now()+interval '1 second')",new{loadId});
+            var expected=await db.Admin.ExecuteScalarAsync<decimal>(@"SELECT trunc(10000*sum(difficulty::numeric(40,24)/networkdifficulty::numeric),12)
+                FROM shares WHERE poolid=@loadId",new{loadId});
+            using var process=Process.GetCurrentProcess();
+            var allocated=GC.GetTotalAllocatedBytes(true);
+            var watch=Stopwatch.StartNew();
+            await manager.UpdatePoolBalancesAsync(pool,cfg,handler,scheme,default);
+            watch.Stop(); process.Refresh();
+            output.WriteLine($"Retarget settlement (163840 shares, 4096 network difficulties, 500 miners): {watch.ElapsedMilliseconds} ms; " +
+                $"{GC.GetTotalAllocatedBytes(true)-allocated} process allocated bytes; {process.PeakWorkingSet64} bytes process lifetime peak RSS");
+            Assert.Equal(expected,await db.Admin.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balance_changes WHERE poolid=@loadId",new{loadId}));
         }
     }
 

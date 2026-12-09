@@ -16,6 +16,14 @@ fractional shares smaller than the configured window. PROP also splits whole led
 units by largest remainder. External reward-recipient fees are rounded down to
 12 decimal places before deduction; residual fee fractions remain in the miners'
 budget. Custodial SOLO cleanup retains newer work and work needed by unresolved rounds.
+PROP gives equivalent work equal weight regardless of how miners split it between
+shares. Network difficulty changes are grouped rather than rescaling all prior work.
+Custodial confirmation truncates the classified gross reward once to 12 decimal
+places before recording the block and dividing that same amount among recipients.
+For PROP, PPLNS and PPLNSBF, a later custodial reward waits while an earlier
+round is pending or quarantined. If a later round already settled, the older
+reward is held for reconciliation: inspect the block history, shares and posted
+balance changes before intervening. Do not mark the row confirmed to bypass the hold.
 
 Before upgrading a local payout owner or a Beam mining-only node, verify its PostgreSQL connection path.
 A TCP proxy with a Unix-socket backend cannot identify the server for recovery.

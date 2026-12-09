@@ -75,7 +75,7 @@ public class PROPPaymentScheme : IPayoutScheme
         var pageSize = 100000;
         var currentPage = 0;
         DateTime? shareCutOffDate = null;
-        var scores = new ProportionalRewardWeights();
+        var scores = new WindowAllocation();
 
         await shareRepo.OpenPropRewardCursorAsync(con, tx, cursor, poolConfig.Id, block.Created, ct);
         while(!done)
@@ -115,9 +115,9 @@ public class PROPPaymentScheme : IPayoutScheme
             done = page.Length <= 0;
         }
 
-        scores.Allocate(blockReward, rewards);
+        scores.Allocate(blockReward, 0m, null, rewards);
 
-        logger.Info(() => $"Balance-calculation for pool {poolConfig.Id}, block {block.BlockHeight} completed with normalized work {scores.Total:0.####}");
+        logger.Info(() => $"Calculated PROP balances for pool {poolConfig.Id}, block {block.BlockHeight}, across {shares.Count} miners");
 
         return shareCutOffDate;
     }

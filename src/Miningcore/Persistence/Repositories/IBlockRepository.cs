@@ -15,6 +15,7 @@ public interface IBlockRepository
     Task<Block> GetBlockByIdForUpdateAsync(IDbConnection con, IDbTransaction tx, long id);
     Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id);
+    Task<string> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId);
     Task RecordBeamAllocationAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task LockBeamProofRowsAsync(IDbConnection con, IDbTransaction tx, Block block);
