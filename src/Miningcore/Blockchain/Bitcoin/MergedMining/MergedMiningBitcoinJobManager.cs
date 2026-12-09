@@ -1395,7 +1395,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
     internal static AuxiliaryBlockLookupResult ClassifyAuxiliaryBlockLookup(
         string blockHash, string parentHeaderHex, RpcResponse<DaemonBlock> response)
     {
-        if(response?.Error != null || response.Response == null ||
+        if(response?.Response == null || response.Error != null ||
             !string.Equals(response.Response.Hash, blockHash, StringComparison.OrdinalIgnoreCase))
             return AuxiliaryBlockLookupResult.Unavailable;
 
@@ -1420,7 +1420,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
     {
         coinbaseTransaction = null;
 
-        if(response?.Error != null || response.Response == null ||
+        if(response?.Response == null || response.Error != null ||
             !string.Equals(response.Response.Hash, blockHash, StringComparison.OrdinalIgnoreCase))
             return ParentBlockLookupResult.Unavailable;
 

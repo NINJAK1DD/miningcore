@@ -183,6 +183,7 @@ internal static class ConfigurationDiagnosticProjection
         {
             // This identifies a relay with a financial writer database.
             [typeof(ShareRelayConfig)] = Fields<ShareRelayConfig>(nameof(ShareRelayConfig.PersistBeamCandidates)),
+            [typeof(PostgresConfig)] = Fields<PostgresConfig>(nameof(PostgresConfig.MergedMiningLedger)),
             [typeof(PoolConfig)] = Fields<PoolConfig>(nameof(PoolConfig.Extra), nameof(PoolConfig.Template)),
             [typeof(DaemonEndpointConfig)] = Fields<DaemonEndpointConfig>(nameof(DaemonEndpointConfig.Extra)),
             [typeof(PoolPaymentProcessingConfig)] = Fields<PoolPaymentProcessingConfig>(

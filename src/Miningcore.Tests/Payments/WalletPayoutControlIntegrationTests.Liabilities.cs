@@ -692,6 +692,13 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal("coinbase-txid",reservation.TransactionConfirmationData);
         await manager.RunBlockUpdateTransactionAsync(cfg,reservation,(c,t)=>blocks.UpdateBlockAsync(c,t,reservation));
         Assert.True(File.Exists(await sender.Recorder.RecoverSharesAsync(config.ShareRecoveryFile)));
+        // The first pass resolves the reservation; only the second pass verifies
+        // the wallet reward. Do not substitute the journal amount for maturity.
+        await classifyGood([reservation]);
+        Assert.Equal(BlockStatus.Confirmed,reservation.Status);
+        Assert.Equal(50m,reservation.Reward);
+        await manager.RunBlockUpdateTransactionAsync(cfg,reservation,
+            (c,t)=>manager.ApplyConfirmedBlockAsync(c,t,pool,reservation,handler,scheme,default));
         await Cycle(); await Cycle();
         var retry=Path.Combine(Path.GetDirectoryName(config.ShareRecoveryFile)!,"retry.json");
         // A later journal contains repeated deliveries of the same block-only outcome.
@@ -807,7 +814,7 @@ public partial class WalletPayoutControlIntegrationTests
         handler.ClassifyBlocksAsync(pool,Arg.Any<Block[]>(),default).Returns(async c=>{
             var rows=c.Arg<Block[]>();
             foreach(var b in rows)
-                if(b.BlockHeight==101) b.Status=BlockStatus.Confirmed;
+                if(b.BlockHeight is 101 or 103) b.Status=BlockStatus.Confirmed;
                 else if(mature) await classify([b]);
             return rows;
         });
@@ -854,11 +861,6 @@ public partial class WalletPayoutControlIntegrationTests
             INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created,accountingid,accountingrole,rewardbasissatoshis)
             VALUES(@id,'bob','',103,1,1,@t,@w,@role,5000000000)",new{id,t=later.Created,w=later.WinningAccountingId,role=parentPps?3:2});
         Assert.True(await blocks.InsertAsync(db.Admin,null,later));
-        handler.ClassifyBlocksAsync(pool,Arg.Any<Block[]>(),default).Returns(c=>{
-            var pending=c.Arg<Block[]>();
-            foreach(var next in pending) next.Status=BlockStatus.Confirmed;
-            return Task.FromResult(pending);
-        });
         await Cycle(); await Cycle();
         Assert.Equal(50m,await db.Admin.QuerySingleAsync<decimal>("SELECT amount FROM balance_changes WHERE poolid=@id",new{id}));
     }

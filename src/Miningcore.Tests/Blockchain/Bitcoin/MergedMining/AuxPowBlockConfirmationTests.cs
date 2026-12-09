@@ -275,6 +275,11 @@ public class AuxPowBlockConfirmationTests
     [Fact]
     public void AuxiliaryBlockLookup_PersistsClaimWhenProofIsUnavailable()
     {
+        Assert.Equal(AuxiliaryBlockLookupResult.Unavailable,
+            MergedMiningBitcoinJobManager.ClassifyAuxiliaryBlockLookup("doge-block",new string('a',160),null));
+        Assert.Equal(ParentBlockLookupResult.Unavailable,
+            MergedMiningBitcoinJobManager.ClassifyParentBlockLookup("ltc-block",null,out var coinbase));
+        Assert.Null(coinbase);
         Assert.Equal(AuxiliaryBlockLookupResult.MissingProof,
             MergedMiningBitcoinJobManager.ClassifyAuxiliaryBlockLookup("doge-block",
                 new string('a',160), new RpcResponse<Block>(new Block
