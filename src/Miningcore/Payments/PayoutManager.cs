@@ -790,6 +790,23 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 return false;
             }
 
+            if(block.Status == BlockStatus.Orphaned && persisted.WinningAccountingId.HasValue &&
+                persisted.Type is "auxpow" or "merged-parent")
+            {
+                block.Status = BlockStatus.Quarantined;
+                block.Reward = persisted.Reward;
+                block.TransactionConfirmationData = AuxPowBlockConfirmation.Conflict(persisted.Status.ToString(),
+                    persisted.TransactionConfirmationData,"classifier:orphaned");
+                block.NotifyBlockFoundOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = block.NotifyBlockUnlockedOnUpdate = false;
+                missingWinner = "accepted merged proof subsequently classified orphaned; reconcile intervening allocations";
+                return await blockRepo.UpdateBlockAsync(con,tx,block);
+            }
+            if(block.Status==BlockStatus.Quarantined && persisted.IsMergedReward &&
+                block.TransactionConfirmationData?.StartsWith("merged-conflict:",StringComparison.Ordinal)==true)
+            {
+                missingWinner="conflicting active merged proof; reconcile intervening allocations";
+                return await blockRepo.UpdateBlockAsync(con,tx,block);
+            }
             if(block.Status == BlockStatus.Confirmed && poolConfig.Template is not BeamCoinTemplate &&
                 !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted) &&
                 poolConfig.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)

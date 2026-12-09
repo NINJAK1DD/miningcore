@@ -112,8 +112,13 @@ public partial class MergedMiningPayoutRegtestTests
                     ModuleInitializer.Container.Resolve<JsonSerializerSettings>(), shares, blocks, cluster, bus);
                 var committedCandidates = new List<Share>();
                 var candidateRecorder = Substitute.For<IBlockCandidateRecorder>();
-                candidateRecorder.ReserveMergedCandidatesAsync(Arg.Any<Share[]>(),Arg.Any<CancellationToken>())
-                    .Returns(call=>recorder.ReserveMergedCandidatesAsync(call.Arg<Share[]>(),call.Arg<CancellationToken>()));
+                candidateRecorder.ReserveMergedCandidatesAsync(Arg.Any<Share[]>(),Arg.Any<Share>(),Arg.Any<CancellationToken>())
+                    .Returns(call=>{
+                        var envelope=call.Arg<Share>();
+                        envelope.IpAddress ??= "127.0.0.1";
+                        if(envelope.PairedShare != null) envelope.PairedShare.IpAddress=envelope.IpAddress;
+                        return recorder.ReserveMergedCandidatesAsync(call.Arg<Share[]>(),envelope,call.Arg<CancellationToken>());
+                    });
                 candidateRecorder.PersistBlockCandidateAsync(Arg.Any<Share>()).Returns(async call =>
                 {
                     var share = call.Arg<Share>();

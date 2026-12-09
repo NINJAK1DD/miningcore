@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Data;
 using System.Diagnostics;
 using System.IO;
@@ -608,6 +609,8 @@ public partial class WalletPayoutControlIntegrationTests
             {
                 await CheckMergedOrderAsync(db,cf,manager,cfg,pool,handler,scheme,blocks);
                 await CheckRemoteMergedJournalAsync(db,manager,cfg,pool,handler,scheme,blocks);
+                foreach(var parentPps in new[]{true,false})
+                    await CheckLostMergedAdmissionAsync(db,manager,cfg.Template,scheme,blocks,parentPps);
                 await CheckConcurrentRoundAsync(db,cf,manager,cfg,pool,handler,scheme,blocks,notices);
             }
             await CheckAuxiliaryCutoffAsync(db,cf,manager,cfg,pool,scheme,blocks,shares,balances);
@@ -640,17 +643,21 @@ public partial class WalletPayoutControlIntegrationTests
         IMiningPool pool,IPayoutHandler handler,IPayoutScheme scheme,IBlockRepository blocks)
     {
         var id=cfg.Id="remote-prop-reservation";
-        var time=new DateTime(2026,1,1,0,0,0,DateTimeKind.Utc);
+        var time=DateTime.UtcNow.AddMinutes(-5);
         var config=CapacityConfig();
-        config.Pools=[cfg];
+        config.Pools=[cfg,new PoolConfig { Id="ltc-solo", Template=cfg.Template, PaymentProcessing=new(){PayoutScheme=PayoutScheme.SOLO} }];
         await using var sender=new AccountingLab(db,config);
+        Miningcore.Blockchain.Share winning=null;
         var accepted=await Blockchain.Bitcoin.MergedMining.MergedMiningManagerReorgTests.RecordDelayedAuxiliaryAsync(
             time,false,async ()=>{
                 Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>(
                     "SELECT count(*) FROM blocks WHERE poolid=@id AND status='pending' AND transactionconfirmationdata LIKE 'merged-intake:%'",new{id}));
-            },async rows=>{
+            },async (rows,envelope)=>{
                 Assert.Single(rows).PoolId=id;
-                await sender.Recorder.ReserveMergedCandidatesAsync(rows,default);
+                envelope.PairedShare.PoolId=id;
+                envelope.IpAddress=envelope.PairedShare.IpAddress="127.0.0.1";
+                winning=envelope;
+                await sender.Recorder.ReserveMergedCandidatesAsync(rows,envelope,default);
             });
         accepted.PoolId=id;
         accepted.BlockReward=50;
@@ -659,8 +666,8 @@ public partial class WalletPayoutControlIntegrationTests
         var later=new Block {PoolId=id,Miner="bob",Type="auxpow",BlockHeight=101,Hash=new string('c',64),
             Created=time.AddSeconds(1),Reward=50,Status=BlockStatus.Pending,NetworkDifficulty=1,
             TransactionConfirmationData="coinbase",WinningAccountingId=Guid.NewGuid()};
-        foreach(var (miner,height,created,win) in new[]{("alice",100,time,accepted.WinningAccountingId),
-            ("bob",101,later.Created,later.WinningAccountingId)})
+        // No relay frame for Alice. Only the envelope in the admission transaction exists.
+        foreach(var (miner,height,created,win) in new[]{("bob",101,later.Created,later.WinningAccountingId)})
             await db.Admin.ExecuteAsync(@"INSERT INTO share_accounting_groups VALUES(@win,2,repeat('A',64),@created);
                 INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created,accountingid,accountingrole,rewardbasissatoshis)
                 VALUES(@id,@miner,'',@height,1,1,@created,@win,3,5000000000)",new{id,miner,height,created,win});
@@ -688,14 +695,125 @@ public partial class WalletPayoutControlIntegrationTests
         rejected.TransactionConfirmationData=AuxPowBlockConfirmation.ReservationPrefix +
             AuxPowBlockConfirmation.CreateParentUncertain(rejected.BlockHash);
         // A failure on the second insert must not expose a partial pair.
-        await Assert.ThrowsAsync<InvalidDataException>(()=>sender.Recorder.ReserveMergedCandidatesAsync([rejected,rejected],default));
+        var retryShare=winning.SnapshotForBeamReceipt();
+        retryShare.PoolId=id; retryShare.Miner=rejected.Miner; retryShare.BlockHeight=rejected.BlockHeight;
+        retryShare.Created=rejected.Created; retryShare.PairedShare=null; retryShare.AccountingRole=Miningcore.Blockchain.ShareAccountingRole.Single;
+        retryShare.AccountingId=rejected.WinningAccountingId.Value.ToString("N");
+        await Assert.ThrowsAsync<InvalidDataException>(()=>sender.Recorder.ReserveMergedCandidatesAsync([rejected,rejected],retryShare,default));
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@id AND blockheight=102",new{id}));
-        await sender.Recorder.ReserveMergedCandidatesAsync([rejected],default);
+        await sender.Recorder.ReserveMergedCandidatesAsync([rejected],retryShare,default);
         rejected.TransactionConfirmationData=AuxPowBlockConfirmation.RejectionPrefix+rejected.TransactionConfirmationData;
         await sender.Recorder.PersistBlockCandidateAsync(rejected);
         await sender.Recorder.PersistBlockCandidateAsync(rejected);
         Assert.Equal(("orphaned",0m),await db.Admin.QuerySingleAsync<(string,decimal)>(
             "SELECT status,reward FROM blocks WHERE poolid=@id AND blockheight=102",new{id}));
+    }
+
+    private static async Task CheckLostMergedAdmissionAsync(Database db,PayoutManager manager,CoinTemplate template,
+        IPayoutScheme scheme,IBlockRepository blocks,bool parentPps)
+    {
+        var config=CapacityConfig();
+        PoolConfig Side(string side,bool pps)=>new(){Id=$"crash-{parentPps}-{side}",Template=template,
+            PaymentProcessing=new(){Enabled=true,PayoutScheme=pps?PayoutScheme.PPS:PayoutScheme.PROP},RewardRecipients=[]};
+        var parent=Side("parent",parentPps);
+        var aux=Side("aux",!parentPps);
+        config.Pools=[parent,aux];
+        var pooled=parentPps?aux:parent;
+        var pps=parentPps?parent:aux;
+        var finder=parentPps?"alice":"parent-miner";
+        var time=DateTime.UtcNow.AddMinutes(-10);
+        var header=string.Concat(Enumerable.Repeat(Guid.NewGuid().ToString("N"),5));
+        var alerts=new List<AdminNotification>();
+        Guid win=default;
+        Miningcore.Blockchain.Share row=null;
+        var daemonCalls=0;
+        using(var cancel=new CancellationTokenSource())
+        {
+            await using var sender=new AccountingLab(db,config);
+            async Task Attempt(bool rollback)
+            {
+                await Blockchain.Bitcoin.MergedMining.MergedMiningManagerReorgTests.RecordDelayedAuxiliaryAsync(time,false,
+                    ()=>{daemonCalls++;return Task.CompletedTask;},async (rows,envelope)=>{
+                        row=Assert.Single(rows);
+                        row.PoolId=pooled.Id;
+                        envelope.PoolId=parent.Id; envelope.PairedShare.PoolId=aux.Id;
+                        envelope.IpAddress=envelope.PairedShare.IpAddress="127.0.0.1";
+                        win=row.WinningAccountingId.Value;
+                        await sender.Recorder.ReserveMergedCandidatesAsync(rollback?[row,row]:rows,envelope,cancel.Token);
+                        throw new IOException("sender lost commit acknowledgement"); // No dispatch or outcome journal.
+                    },header,parent.PaymentProcessing.PayoutScheme,alerts.Add);
+            }
+            await Assert.ThrowsAsync<InvalidDataException>(()=>Attempt(true));
+            foreach(var table in new[]{"share_accounting_groups","pps_share_credits"})
+                Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>($"SELECT count(*) FROM {table} WHERE accountingid=@win",new{win}));
+            Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM balances WHERE poolid=@id",new{id=pps.Id}));
+            await Assert.ThrowsAsync<IOException>(()=>Attempt(false));
+            // Same proof submitted again cannot create another share, liability, or reservation.
+            await Assert.ThrowsAnyAsync<InvalidDataException>(()=>Attempt(false));
+            Assert.Equal(0,daemonCalls);
+            Assert.Equal(6,alerts.Count(n=>n.Importance==AdminNotificationImportance.FinancialOrSecurity &&
+                n.Subject=="Merged candidate not submitted" && n.Message.Contains("height 100")));
+        }
+        Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM share_accounting_groups WHERE accountingid=@win",new{win}));
+        Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE accountingid=@win",new{win}));
+        Assert.Equal(50m,await db.Admin.QuerySingleAsync<decimal>("SELECT creditedamount FROM pps_share_credits WHERE accountingid=@win",new{win}));
+        var id=pooled.Id;
+        var later=new Block {PoolId=id,Type=parentPps?"auxpow":"merged-parent",BlockHeight=101,Hash=new string('e',64),
+            Miner="bob",Reward=50,Created=time.AddMinutes(1),NetworkDifficulty=1,Status=BlockStatus.Pending,
+            TransactionConfirmationData="coinbase",WinningAccountingId=Guid.NewGuid()};
+        await db.Admin.ExecuteAsync(@"INSERT INTO share_accounting_groups VALUES(@w,2,repeat('A',64),@t);
+            INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created,accountingid,accountingrole,rewardbasissatoshis)
+            VALUES(@id,'bob','',101,1,1,@t,@w,@role,5000000000)",new{id,t=later.Created,w=later.WinningAccountingId,role=parentPps?3:2});
+        Assert.True(await blocks.InsertAsync(db.Admin,null,later));
+        var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(pooled);
+        var handler=Substitute.For<IPayoutHandler>();
+        handler.AdjustShareDifficulty(Arg.Any<double>()).Returns(c=>c.Arg<double>());
+        handler.UpdateBlockRewardBalancesAsync(default,default,default,default,default).ReturnsForAnyArgs(c=>c.Arg<Block>().Reward);
+        var mature=false;
+        var classify=await new BitcoinPayoutHandlerTests().ReplacementClassifierAsync(new string('f',64));
+        handler.ClassifyBlocksAsync(pool,Arg.Any<Block[]>(),default).Returns(async c=>{
+            var rows=c.Arg<Block[]>();
+            foreach(var b in rows)
+                if(b.BlockHeight==101) b.Status=BlockStatus.Confirmed;
+                else if(mature) await classify([b]);
+            return rows;
+        });
+        Task Cycle()=>manager.UpdatePoolBalancesAsync(pool,pooled,handler,scheme,default);
+        await Cycle();
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM balances WHERE poolid=@id",new{id}));
+        mature=true;
+        await Cycle(); await Cycle();
+        foreach(var table in new[]{"balances","balance_changes"})
+        {
+            Assert.Equal(new[]{("bob",25m),(finder,25m)}.OrderBy(x=>x.Item1),
+                await db.Admin.QueryAsync<(string,decimal)>($"SELECT address,amount FROM {table} WHERE poolid=@id ORDER BY address",new{id}));
+            Assert.Equal(50m,await db.Admin.QuerySingleAsync<decimal>($"SELECT amount FROM {table} WHERE poolid=@id",new{id=pps.Id}));
+        }
+        // After the later payout, contrary sender evidence must not revive the orphan.
+        await using var restarted=new AccountingLab(db,config);
+        row.BlockType=later.Type;
+        row.TransactionConfirmationData=parentPps?AuxPowBlockConfirmation.CreatePending(row.BlockHash):"coinbase";
+        var journal=Newtonsoft.Json.JsonConvert.SerializeObject(row);
+        await File.WriteAllLinesAsync(config.ShareRecoveryFile,[journal,journal]);
+        await restarted.Recorder.RecoverSharesAsync(config.ShareRecoveryFile);
+        await Cycle();
+        var held=await db.Admin.QuerySingleAsync<string>("SELECT transactionconfirmationdata FROM blocks WHERE poolid=@id AND blockheight=100 AND status='quarantined'",new{id});
+        Assert.Contains("replaced-by:",held); Assert.Contains(row.TransactionConfirmationData,held);
+        Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@id",new{id}));
+
+        // Reverse the observations: positive sender outcome first, later orphan
+        // classification. Never convert either arrival order into fresh credit.
+        row.BlockHeight=102; row.Created=later.Created.AddSeconds(1); row.BlockHash=new string('9',64);
+        row.WinningAccountingId=Guid.NewGuid();
+        row.TransactionConfirmationData=parentPps?AuxPowBlockConfirmation.CreatePending(row.BlockHash):"another-coinbase";
+        await restarted.Recorder.PersistBlockCandidateAsync(row);
+        var classified=await db.Admin.QuerySingleAsync<Block>("SELECT * FROM blocks WHERE poolid=@id AND blockheight=102",new{id});
+        classified.Status=BlockStatus.Orphaned;
+        await manager.RunBlockUpdateTransactionAsync(pooled,classified,(_,_)=>throw new InvalidOperationException("conflict reached allocation"));
+        await restarted.Recorder.PersistBlockCandidateAsync(row);
+        var reverse=await db.Admin.QuerySingleAsync<string>("SELECT transactionconfirmationdata FROM blocks WHERE poolid=@id AND blockheight=102 AND status='quarantined'",new{id});
+        Assert.Contains("classifier:orphaned",reverse); Assert.Contains(row.TransactionConfirmationData,reverse);
+        Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@id",new{id}));
     }
 
     private static async Task CheckMergedOrderAsync(Database db,IConnectionFactory cf,PayoutManager manager,PoolConfig cfg,
@@ -838,6 +956,17 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Contains("idx_blocks_round_unresolved",plan);
         }
 
+        const string history="merged-effort-history";
+        await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+            SELECT @history,'finder','',i,1,1,@t+i*interval '1 second' FROM generate_series(1,50000)i;
+            ANALYZE shares",new{history,t});
+        var effortArgs=new{poolId=history,miner="finder",start=t.AddSeconds(49995),end=t.AddSeconds(50000),previousHeight=49990,maxHeight=50000};
+        var effortPlan=string.Join("\n",await db.Admin.QueryAsync<string>("EXPLAIN (ANALYZE, BUFFERS) "+ShareRepository.MergedEffortQuery,effortArgs));
+        output.WriteLine(effortPlan);
+        Assert.Contains("idx_shares_pool_height_created",effortPlan);
+        Assert.DoesNotContain("Seq Scan on shares",effortPlan);
+        Assert.Equal((10d,10d),await db.Admin.QuerySingleAsync<(double,double)>(ShareRepository.MergedEffortQuery,effortArgs));
+
         id=cfg.Id="persistent-root";
         var clock=Assert.IsType<ManualTimeProvider>(manager.BeamHoldClock);
         ulong pending=1;
@@ -896,13 +1025,14 @@ public partial class WalletPayoutControlIntegrationTests
                 (poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created) VALUES(@id,@miner,'',@height,1,1,@created)",
                 new{id,miner,height,created});
             await Share("bob",100,time.AddMinutes(-2));
+            var header=string.Concat(Enumerable.Repeat(Guid.NewGuid().ToString("N"),5));
             var marker=await Blockchain.Bitcoin.MergedMining.MergedMiningManagerReorgTests.RecordDelayedAuxiliaryAsync(
                 time,uncertain,async ()=>
                 {
                     await Share("next",101,time.AddMinutes(-1)); // Earlier timestamp: must survive pruning.
                     await Share("ahead",101,time); // Sorts before Alice in an equal-time PPLNS window.
                     await Share("alice",101,time.AddSeconds(-1)); // Same finder, wrong height.
-                });
+                },header:header);
             var alice=new Block { PoolId=id, Miner=marker.Miner, BlockHeight=(ulong)marker.BlockHeight, NetworkDifficulty=marker.NetworkDifficulty,
                 Reward=50,Status=BlockStatus.Pending,Type=marker.BlockType,Hash=marker.BlockHash,Created=legacy?time.AddMinutes(2):marker.Created,
                 WinningAccountingId=legacy?null:marker.WinningAccountingId,
@@ -913,7 +1043,7 @@ public partial class WalletPayoutControlIntegrationTests
                 Substitute.For<IPaymentRepository>(),new StandardClock(),new MessageBus());
             fee.Configure(cfg);
             var handler=Substitute.For<IPayoutHandler>();
-            var classify=await new BitcoinPayoutHandlerTests().MatureAuxClassifierAsync(marker.BlockHash,new string('b',160));
+            var classify=await new BitcoinPayoutHandlerTests().MatureAuxClassifierAsync(marker.BlockHash,header);
             handler.ClassifyBlocksAsync(pool,Arg.Any<Block[]>(),default).Returns(c=>classify(c.Arg<Block[]>()));
             handler.AdjustBlockEffort(Arg.Any<double>()).Returns(c=>c.Arg<double>());
             handler.AdjustShareDifficulty(Arg.Any<double>()).Returns(c=>c.Arg<double>());

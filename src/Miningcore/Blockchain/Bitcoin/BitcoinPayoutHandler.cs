@@ -264,6 +264,17 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 if(reserved && (!blockIsActive || (isAuxPowClaim && string.IsNullOrEmpty(response.Response?.AuxPow?.ParentBlock))))
                 {
                     ResetCustodialNotificationFlags(block);
+                    // A sender may have died before issuing its RPC. A lookup miss
+                    // alone proves nothing; require a different, mature active block
+                    // at precisely the reserved height before advancing the round.
+                    if(response.Error?.Code == -5 && await MatureReplacementAsync(block,blockHash,ct) is {} replacement)
+                    {
+                        block.Status = BlockStatus.Orphaned;
+                        block.Reward = 0;
+                        block.TransactionConfirmationData += ":replaced-by:" + replacement;
+                        result.Add(block);
+                        continue;
+                    }
                     DeferCustodialEvidence(block, "merged-submission-outcome-unverified");
                     result.Add(block);
                     continue;
@@ -639,6 +650,23 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             return;
         }
 
+        if(block.Type=="auxpow" && block.WinningAccountingId is {Version:8} expected)
+        {
+            var header=response.Response.AuxPow?.ParentBlock;
+            if(!Stratum.ProofHex.IsExact(header,160))
+            {
+                DeferCustodialEvidence(block,"active-block-parent-proof-missing");
+                return;
+            }
+            if(AuxPowBlockConfirmation.WinningProofId(header)!=expected)
+            {
+                block.Status=BlockStatus.Quarantined;
+                block.TransactionConfirmationData=AuxPowBlockConfirmation.Conflict("accepted",
+                    block.TransactionConfirmationData,"different-active-parent:"+header);
+                ResetCustodialNotificationFlags(block);
+                return;
+            }
+        }
         ClearUnavailableActiveBlockGrace(block);
         block.Status = BlockStatus.Confirmed;
         block.ConfirmationProgress = 1;
@@ -1179,6 +1207,26 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             "auxpow"));
     }
 
+    protected virtual Task<RpcResponse<string>> GetCanonicalHashAsync(ulong height, CancellationToken ct) =>
+        rpcClient.ExecuteAsync<string>(logger, "getblockhash", ct, new object[] {height});
+
+    private async Task<string> MatureReplacementAsync(Block reservation, string proof, CancellationToken ct)
+    {
+        if(!Stratum.ProofHex.IsExact(proof,64) || !string.Equals(proof,reservation.Hash,StringComparison.OrdinalIgnoreCase) ||
+            minConfirmations <= 0) return null;
+        try
+        {
+            var canonical = await GetCanonicalHashAsync(reservation.BlockHeight,ct);
+            RethrowUnexpectedRpcFailure(canonical?.Error,ct);
+            if(canonical?.Error != null || !Stratum.ProofHex.IsExact(canonical?.Response,64) ||
+                string.Equals(proof,canonical.Response,StringComparison.OrdinalIgnoreCase)) return null;
+            var competing = await GetCustodialBlockAsync(canonical.Response,ct);
+            return IsActiveBlock(competing,canonical.Response) && competing.Response.Height == reservation.BlockHeight &&
+                competing.Response.Confirmations >= minConfirmations ? canonical.Response : null;
+        }
+        catch(Exception ex) when(IsRecoverableCustodialRpcFailure(ex,ct)) { return null; }
+    }
+
     private async Task<BlockActivity> GetBlockActivityAsync(string blockHash, CancellationToken ct)
     {
         var response = await GetCustodialBlockAsync(blockHash, ct);
@@ -1303,7 +1351,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
 
     private static bool IsExpectedBlock(RpcResponse<DaemonBlock> response, string blockHash)
     {
-        return response?.Error == null && string.Equals(response.Response?.Hash, blockHash,
+        return response?.Response != null && response.Error == null && string.Equals(response.Response.Hash, blockHash,
             StringComparison.OrdinalIgnoreCase);
     }
 

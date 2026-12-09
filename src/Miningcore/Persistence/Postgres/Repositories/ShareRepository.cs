@@ -1383,11 +1383,16 @@ public class ShareRepository : IShareRepository
             $"SELECT miner,sum(difficulty) FROM shares WHERE poolid=@poolId AND created<@before {HeightFilter(maxHeight)} GROUP BY miner",
             new {poolId,before,maxHeight},tx,cancellationToken:ct))).ToDictionary(x=>x.Miner,x=>x.Difficulty);
 
+    internal const string MergedEffortQuery = @"SELECT sum(weight),sum(weight) FILTER (WHERE miner=@miner) FROM
+        (SELECT miner,difficulty/networkdifficulty AS weight FROM shares WHERE poolid=@poolId AND
+            created>@start AND created<=@end AND blockheight<=@maxHeight
+         UNION ALL SELECT miner,difficulty/networkdifficulty FROM shares WHERE poolid=@poolId AND
+            blockheight>@previousHeight AND blockheight<=@maxHeight AND created<=@start AND created<=@end) eligible";
+
     public Task<(double? Pool,double? Finder)> GetRoundEffortAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner, DateTime start, DateTime end, CancellationToken ct, long? maxHeight = null, long? previousHeight = null) =>
-        con.QuerySingleAsync<(double?,double?)>(new CommandDefinition(
+        con.QuerySingleAsync<(double?,double?)>(new CommandDefinition(previousHeight.HasValue && maxHeight.HasValue ? MergedEffortQuery :
             @"SELECT sum(difficulty/networkdifficulty), sum(difficulty/networkdifficulty) FILTER (WHERE miner=@miner)
-              FROM shares WHERE poolid=@poolId AND created<=@end AND " +
-              (previousHeight.HasValue ? "(created>@start OR blockheight>@previousHeight) " : "created>@start ") + HeightFilter(maxHeight),
+              FROM shares WHERE poolid=@poolId AND created<=@end AND created>@start " + HeightFilter(maxHeight),
             new {poolId,miner,start,end,maxHeight,previousHeight},tx,cancellationToken:ct));
 
     public Task<double?> GetAccumulatedShareDifficultyBetweenAsync(IDbConnection con, string poolId, DateTime start, DateTime end, CancellationToken ct)

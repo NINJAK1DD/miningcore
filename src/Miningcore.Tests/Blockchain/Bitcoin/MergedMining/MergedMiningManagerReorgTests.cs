@@ -444,7 +444,7 @@ public partial class MergedMiningManagerReorgTests
     }
 
     [Fact]
-    public async Task CandidatePersistence_SurvivesPpsEvidenceConstructionFailure()
+    public async Task PpsCandidate_RefusesSubmissionWhenEvidenceConstructionFails()
     {
         var builder = new ContainerBuilder();
         builder.RegisterInstance(new JsonSerializerSettings());
@@ -476,18 +476,6 @@ public partial class MergedMiningManagerReorgTests
             Share = candidate,
             ParentBlockHex = "parent-block",
         };
-        manager.SubmitCandidatePathsHandler = async _ =>
-        {
-            await recorder.PersistBlockCandidateAsync(new Share
-            {
-                PoolId = parent.Id,
-                BlockHash = candidate.BlockHash,
-                BlockType = "merged-parent",
-                BlockOnly = true,
-                IsBlockCandidate = true,
-            });
-            return new[] { true };
-        };
         var worker = new StratumConnection(new NullLogger(LogManager.LogFactory),
             new RecyclableMemoryStreamManager(), clock, "pps-evidence-failure",
             false);
@@ -513,9 +501,8 @@ public partial class MergedMiningManagerReorgTests
         Assert.Contains("exceeds the supported decimal accounting range",
             error.Message);
 
-        await recorder.Received(1).PersistBlockCandidateAsync(
-            Arg.Is<Share>(x => x.BlockOnly && x.IsBlockCandidate &&
-                x.BlockHash == candidate.BlockHash));
+        Assert.Equal(0,manager.ParentSubmissionCalls);
+        await recorder.DidNotReceive().PersistBlockCandidateAsync(Arg.Any<Share>());
     }
 
     [Fact]
@@ -1807,6 +1794,7 @@ public partial class MergedMiningManagerReorgTests
         public Func<MergedMiningShareResult> ProcessMergedShareHandler { get; set; }
         public Func<CancellationToken, Task<bool[]>> SubmitCandidatePathsHandler { get; set; }
         public Exception ParentSubmissionException { get; set; }
+        public int ParentSubmissionCalls { get; private set; }
         // The lifecycle fixture toggles this from the test thread while the Rx
         // scheduler reads it; a field is required because properties cannot be volatile.
         public volatile bool ParentUnavailable;
@@ -1874,6 +1862,7 @@ public partial class MergedMiningManagerReorgTests
         protected override Task<SubmitResult> SubmitParentBlockWithReconciliationAsync(
             Share share, string blockHex, CancellationToken ct)
         {
+            ParentSubmissionCalls++;
             if(ParentSubmissionException != null)
                 return Task.FromException<SubmitResult>(ParentSubmissionException);
 
@@ -1979,10 +1968,11 @@ public partial class MergedMiningManagerReorgTests
     // Let the PostgreSQL settlement test insert the next height's work while
     // submitauxblock is outstanding, then return the actual recorded candidate.
     internal static async Task<Share> RecordDelayedAuxiliaryAsync(DateTime proofTime,
-        bool uncertain, Func<Task> duringSubmit, Func<Share[],Task> reserve = null)
+        bool uncertain, Func<Task> duringSubmit, Func<Share[],Share,Task> reserve = null,
+        string header=null, PayoutScheme? dualPps=null, Action<AdminNotification> observe=null)
     {
         var hash = new string('a',64);
-        var header = new string('b',160);
+        header ??= new string('b',160);
         var lookup = new JObject { ["hash"]=hash, ["confirmations"]=1,
             ["auxpow"]=new JObject { ["parentblock"]=header } };
         await using var rpc = new SequenceJsonRpcServer(new JObject { ["result"]=true },
@@ -2002,25 +1992,35 @@ public partial class MergedMiningManagerReorgTests
         var recorder=Substitute.For<IBlockCandidateRecorder>();
         Share captured=null;
         if(reserve != null)
-            recorder.ReserveMergedCandidatesAsync(Arg.Any<Share[]>(),Arg.Any<CancellationToken>())
-                .Returns(c=>reserve(c.Arg<Share[]>()));
+            recorder.ReserveMergedCandidatesAsync(Arg.Any<Share[]>(),Arg.Any<Share>(),Arg.Any<CancellationToken>())
+                .Returns(c=>reserve(c.Arg<Share[]>(),c.Arg<Share>()));
         recorder.PersistBlockCandidateAsync(Arg.Any<Share>()).Returns(c=>{
             captured=c.Arg<Share>(); return Task.CompletedTask;
         });
-        var manager=new TestManager(container,clock,new MessageBus(),Substitute.For<IExtraNonceProvider>(),recorder);
+        var bus=new MessageBus();
+        using var alerts=bus.Listen<AdminNotification>().Subscribe(n=>observe?.Invoke(n));
+        var manager=new TestManager(container,clock,bus,Substitute.For<IExtraNonceProvider>(),recorder);
         var (parent,aux,cluster)=CreateConfig(rpc.Port);
         aux.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        if(dualPps.HasValue)
+        {
+            parent.PaymentProcessing.PayoutScheme=dualPps.Value;
+            aux.PaymentProcessing.PayoutScheme=dualPps==PayoutScheme.PPS?PayoutScheme.PROP:PayoutScheme.PPS;
+        }
         manager.Configure(parent,cluster);
         var template=new AuxBlockTemplate { Height=100,Hash=hash,CoinbaseValue=5_000_000_000L };
-        var job=TestJob.Create(new BlockTemplate(),template,"proof-time");
+        var job=TestJob.Create(new BlockTemplate {CoinbaseValue=5_000_000_000L},template,"proof-time");
         manager.ProcessMergedShareHandler=()=>new MergedMiningShareResult {
-            Share=new Share { Difficulty=1,ShareDifficulty=1,NetworkDifficulty=1 },
+            Share=new Share { Difficulty=1,ShareDifficulty=1,ActualDifficulty=1,NetworkDifficulty=1,
+                IsBlockCandidate=dualPps.HasValue, BlockHeight=100,BlockHash=new string('d',64) },
             AuxiliaryDifficulty=1, AuxiliaryBlockTemplate=template,AuxPowHex="00",ParentHeaderHex=header };
         var worker=new StratumConnection(new NullLogger(LogManager.LogFactory),new RecyclableMemoryStreamManager(),clock,"proof-time",false);
         var context=new MergedMiningBitcoinWorkerContext {Miner="parent-miner",AuxiliaryMiner="alice",Worker="rig"};
         context.AddJob(job,4);
         worker.SetContext(context);
-        var share=await manager.SubmitShareAsync(worker,new object[]{"parent-miner.rig",job.JobId,"00","00000000","00000000"},default);
+        Share share;
+        try { share=await manager.SubmitShareAsync(worker,new object[]{"parent-miner.rig",job.JobId,"00","00000000","00000000"},default); }
+        catch when(dualPps.HasValue) { Assert.Equal(0,manager.ParentSubmissionCalls); throw; }
         Assert.Equal(proofTime,share.PairedShare.Created);
         Assert.Equal(uncertain?"auxpow-claim":"auxpow",captured.BlockType);
         Assert.Equal(share.PairedShare.Created,captured.Created);
@@ -2034,7 +2034,7 @@ public partial class MergedMiningManagerReorgTests
     {
         var submitted=false;
         await Assert.ThrowsAsync<IOException>(()=>RecordDelayedAuxiliaryAsync(DateTime.UtcNow,false,
-            ()=>{submitted=true;return Task.CompletedTask;},_=>throw new IOException("writer unavailable")));
+            ()=>{submitted=true;return Task.CompletedTask;},(_,_)=>throw new IOException("writer unavailable")));
         Assert.False(submitted);
     }
 

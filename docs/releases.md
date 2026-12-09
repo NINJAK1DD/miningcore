@@ -3,8 +3,11 @@
 ## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
 
 For pooled LTC/DOGE, the sender now commits a candidate reservation to the
-shared database before submission, so a separate payout writer can see an
-unresolved round even before sender journal recovery. See the [merged round
+shared database together with its accounting projections and any PPS credit
+before submission. Loss of a relay frame or sender restart cannot separate
+the winning share from its reservation. An unconfirmed database admission can
+forfeit the pooled block, including on a PPS side; a financial alert identifies
+the find. Conflicting observations hold rather than reopen the round. See the [merged round
 cutover and clock requirements](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
 CryptoNote, Conceal and Ethereum still allocate configured recipient percentages
 from the gross reward, but fund their fixed transaction-fee reserve only up to
@@ -73,8 +76,9 @@ include the column. This migration is not required for SOLO/SOLO. It does not
 guess which ordinary share won a legacy round. See the [merged round cutover
 and hold procedure](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
 
-New databases include the two round-history lookup indexes. On existing pooled
-deployments with long block histories, run `add_shared_round_indexes.sql` from
+New databases include the round-history indexes and a pool/height/time share
+index for skewed effort lookups. On existing pooled deployments with long share
+or block histories, run (or rerun) `add_shared_round_indexes.sql` from
 the release migrations as the table owner during a stopped-writer maintenance
 window (`psql -X -v ON_ERROR_STOP=1 -d <pool_database> -f <path-to-script>`).
 These indexes improve lookup cost; they are not required for correctness.

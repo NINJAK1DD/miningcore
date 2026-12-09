@@ -332,18 +332,31 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 context, ct);
     }
 
-    public Task ReserveMergedCandidatesAsync(Share[] reservations, CancellationToken ct) =>
-        cf.RunTx(async (con,tx) =>
+    public async Task ReserveMergedCandidatesAsync(Share[] reservations, Share accounting, CancellationToken ct)
+    {
+        var events=await cf.RunTx(async (con,tx) =>
         {
-            await PinIntakeAsync(con,tx,ct);
+            ArgumentNullException.ThrowIfNull(accounting);
+            var winner = ShareAccounting.ParseCanonicalId(accounting.AccountingId);
+            if(accounting.IsBlockCandidate || accounting.BlockOnly || reservations.Any(s=>s.WinningAccountingId!=winner))
+                throw new InvalidDataException("Merged candidate and statistical accounting identity differ");
+            // Same financial transaction: neither a sender crash nor a lost relay frame
+            // can expose a round without its original projections and PPS liability.
+            var admitted=await PersistSharesBatchAsync(con,tx,[accounting],ct);
+            if(admitted.Accounting.Single().Outcome != ShareAccountingInsertResult.Inserted)
+                throw new InvalidDataException("Merged proof accounting already exists; refusing a second submission");
             foreach(var share in reservations)
             {
                 var row=mapper.Map<Block>(share);
                 row.Status=BlockStatus.Pending;
-                if(!row.WinningAccountingId.HasValue || !await blockRepo.InsertAsync(con,tx,row,ct))
+                if(!await blockRepo.LockWinningShareAsync(con,tx,row) || !await blockRepo.InsertAsync(con,tx,row,ct))
                     throw new InvalidDataException("Merged candidate reservation was not inserted; refusing submission");
             }
+            return admitted.Accounting;
         },ct:ct,classifyCommitOutcome:true);
+        try { PublishAccountingTelemetry(events); }
+        catch(Exception ex) { RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"ShareRecorder.MergedAdmissionTelemetry",failure:ex); }
+    }
 
     public Task PersistBlockCandidateAsync(Share share)
     {
@@ -866,7 +879,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             if(!inserted)
                 continue;
 
-            if(IsUncertainBlockType(blockEntity.Type) ||
+            if((IsUncertainBlockType(blockEntity.Type) && blockEntity.Status != BlockStatus.Quarantined) ||
                BitcoinDirectSubmission.RequiresReplay(
                    blockEntity.DirectSubmissionState))
                 continue;
@@ -907,6 +920,13 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         {
             try
             {
+                if(block.IsMergedReward && block.Status == BlockStatus.Quarantined)
+                {
+                    messageBus.SendMessage(new AdminNotification("Merged reward evidence conflicts",
+                        $"Pool {poolId}, row {block.Id}, height {block.BlockHeight}: accepted and orphan/rejection evidence disagree. Keep the financial hold and reconcile chain proof and intervening allocations.",
+                        AdminNotificationImportance.FinancialOrSecurity,poolId));
+                    continue;
+                }
                 if(pools.TryGetValue(poolId, out var poolConfig) &&
                     poolConfig.Template != null)
                     messageBus.NotifyBlockFound(poolId, block, poolConfig.Template);

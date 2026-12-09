@@ -2252,6 +2252,34 @@ public partial class BitcoinPayoutHandlerTests : TestBase
             block.TransactionConfirmationData);
     }
 
+    internal async Task<Func<PersistedBlock[],Task<PersistedBlock[]>>> ReplacementClassifierAsync(string replacement,
+        uint height=100, int depth=1000)
+    {
+        var fixture=await CreateFixtureAsync();
+        fixture.Handler.CanonicalHash=replacement;
+        fixture.Handler.CanonicalBlock=new DaemonBlock {Hash=replacement,Height=height,Confirmations=depth};
+        fixture.Handler.BlockResponse=new RpcResponse<DaemonBlock>(null,new JsonRpcError(-5,"Block not found",null));
+        return rows=>fixture.Handler.ClassifyBlocksAsync(fixture.Pool,rows,default);
+    }
+
+    [Theory]
+    [InlineData(101,1000,false)]
+    [InlineData(100,1,false)]
+    [InlineData(100,-1,false)]
+    [InlineData(100,1000,true)]
+    public async Task MatureCompetingBlock_RequiresExactHeightAndDepth(int height,int depth,bool replaced)
+    {
+        var winner=new string('a',64);
+        var other=new string('c',64);
+        var marker=AuxPowBlockConfirmation.ReservationPrefix+AuxPowBlockConfirmation.CreateClaim(winner,new string('d',160));
+        var block=PendingBlock(marker);
+        block.Hash=winner; block.BlockHeight=100;
+        var classify=await ReplacementClassifierAsync(other,(uint)height,depth);
+        Assert.Same(block,Assert.Single(await classify([block])));
+        Assert.Equal(replaced?BlockStatus.Orphaned:BlockStatus.Pending,block.Status);
+        Assert.Equal(replaced?marker+":replaced-by:"+other:marker,block.TransactionConfirmationData);
+    }
+
     [Fact]
     public async Task Classification_SubsequentImmatureResponse_PreservesRewardAndUpdatesProgress()
     {
@@ -2837,6 +2865,21 @@ public partial class BitcoinPayoutHandlerTests : TestBase
         return rows=>fixture.Handler.ClassifyBlocksAsync(fixture.Pool,rows,CancellationToken.None);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MatureAuxReward_VerifiesOriginalParentHeader(bool matches)
+    {
+        var hash=new string('a',64);
+        var header=new string('b',160);
+        var classify=await MatureAuxClassifierAsync(hash,matches?header:new string('c',160));
+        var block=PendingBlock("coinbase-txid");
+        block.Hash=hash; block.BlockHeight=100; block.Type="auxpow";
+        block.WinningAccountingId=AuxPowBlockConfirmation.WinningProofId(header);
+        await classify([block]);
+        Assert.Equal(matches?BlockStatus.Confirmed:BlockStatus.Quarantined,block.Status);
+    }
+
     private static RpcResponse<JToken>[] SuccessTransaction(string category, decimal amount,
         int confirmations)
     {
@@ -2919,10 +2962,16 @@ public partial class BitcoinPayoutHandlerTests : TestBase
             logger = value;
         }
 
+        public string CanonicalHash { get; set; }
+        public DaemonBlock CanonicalBlock { get; set; }
+        protected override Task<RpcResponse<string>> GetCanonicalHashAsync(ulong height,CancellationToken ct) =>
+            UseDaemonRpc ? base.GetCanonicalHashAsync(height,ct) : Task.FromResult(new RpcResponse<string>(CanonicalHash));
+
         protected override Task<RpcResponse<DaemonBlock>> GetBlockAsync(string blockHash,
             CancellationToken ct)
         {
             BlockCalls++;
+            if(CanonicalHash != null && blockHash==CanonicalHash) return Task.FromResult(new RpcResponse<DaemonBlock>(CanonicalBlock));
             if(BlockLookupOverride != null)
                 return BlockLookupOverride(ct);
             if(UseDaemonRpc)

@@ -4,6 +4,17 @@ internal static class AuxPowBlockConfirmation
 {
     internal const string ReservationPrefix = "merged-intake:";
     internal const string RejectionPrefix = "merged-rejected:";
+    // UUIDv8 distinguishes a commitment to an exact 80-byte parent header from
+    // legacy random v4 accounting IDs. Byte order is the RFC wire order.
+    internal static Guid WinningProofId(string header)
+    {
+        var digest=System.Security.Cryptography.SHA256.HashData(Convert.FromHexString(header));
+        digest[6]=(byte)((digest[6]&15)|0x80);
+        digest[8]=(byte)((digest[8]&63)|0x80);
+        return new Guid(digest.AsSpan(0,16),bigEndian:true);
+    }
+    internal static string Conflict(string previousStatus,string previousEvidence,string outcome) =>
+        "merged-conflict:" + Newtonsoft.Json.JsonConvert.SerializeObject(new {previousStatus, previousEvidence, outcome});
     internal static bool IsReservation(string marker) => marker?.StartsWith(ReservationPrefix, StringComparison.Ordinal) == true;
     private const string PendingPrefix = "auxpow-block:";
     private const string ClaimPrefix = "auxpow-claim:";

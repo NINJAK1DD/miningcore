@@ -375,13 +375,28 @@ pairwise skew of one second (within 500 ms of a common UTC reference on each
 host). Monitor the offset and stop pooled intake if synchronization is lost or
 that limit is exceeded. Even smaller offsets can invert closely spaced wins.
 
-Before submitting a PROP or PPLNS candidate or publishing its winning share,
-the sender commits its reservation to the shared payout database. Without that
-commit it will not submit that pooled candidate. An outstanding reservation
-keeps later rounds waiting even when only the sender has the submission
-outcome in its local journal. Restore the original journal; do not remove the
-reservation because a node has not yet returned the proof.
-If the journal is irrecoverable, leave payouts for that pool stopped and escalate
+Before submission the sender commits the complete winning accounting group,
+any PPS liability and the PROP/PPLNS reservation(s) together. The relay is
+not the only copy. A retry or late frame cannot pay for the same proof again.
+If admission fails, neither a PPS side nor a shared-reward side submits.
+The financial alert names the pool, height and hash. A database outage can
+therefore forfeit a found block. The ten-second admission ceiling bounds
+waiting; even a successful wait adds latency. Keep the sender's verified
+database path close and monitor timeouts. SOLO/SOLO does not use this gate.
+
+After sender loss an outcome journal might not exist. Keep the reservation:
+the payout writer can reconcile the recorded hash, height and (for DOGE) parent
+header independently. If the original hash is unknown, it requires a different
+active block at the exact same height, checked by hash and at the configured
+maturity depth, to orphan the reservation. Absence, time elapsed, an immature
+replacement or an active DOGE block without parent proof is not sufficient.
+This recovers accounting; it does not rebroadcast an unsubmitted block. If an
+outcome journal exists, use normal recovery. Conflicting acceptance and orphan
+observations quarantine the round, without reversing balances or paying again.
+Keep payouts paused, compare the exact proofs on synchronized nodes, then audit
+all later allocations and wallet history before any manual reconciliation.
+If neither verified chain evidence nor an intact journal resolves the hold,
+leave payouts for that pool stopped and escalate
 to the pool operator responsible for funds and the maintainer for a documented
 reconciliation decision. There is no automatic bypass. Do not invent a UUID,
 alter timestamps, delete evidence or mark a row paid to unblock later rounds.
@@ -480,10 +495,12 @@ before balance resets commit.
 ### Ordinary shares and block candidates
 
 ZeroMQ PUB/SUB is not an acknowledged durable queue. A disconnect can lose an entire in-flight
-accounting envelope, but cannot commit only one projection. Merged-mining candidates do not share
-that window: the submitting manager waits for PostgreSQL block persistence before returning.
+ordinary accounting envelope, but cannot commit only one projection. For a pooled winning proof,
+both projections and any PPS liability are already in the shared ledger before submission;
+later relay delivery is an accounting replay. For new DOGE wins the accounting UUID also
+commits to the exact parent header, which the payout writer verifies again at maturity.
 
-A recognised retryable database failure uses the write-through recovery journal and can continue
+After admission, a recognised retryable database failure persisting the submission outcome uses the write-through recovery journal and can continue
 once the candidate is safe. An unexpected database or application failure also attempts the journal,
 then stops the cluster because the accounting pipeline is no longer trusted. If both targets fail,
 Miningcore marks the shared process failed, stops sibling pools and exits non-zero.

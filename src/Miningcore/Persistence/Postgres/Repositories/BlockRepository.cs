@@ -691,12 +691,28 @@ public class BlockRepository : IBlockRepository
 
             // The sender and journal importer complete the same pending row. Once a
             // classifier has advanced it, replay must not recreate or rewind it.
+            await con.ExecuteAsync(new CommandDefinition("SELECT pg_catalog.pg_advisory_xact_lock_shared("+RoundGate+")",
+                mapped,tx,cancellationToken:ct));
             var previous = await con.QuerySingleOrDefaultAsync<Entities.Block>(new CommandDefinition(
                 @"SELECT id,status,type,transactionconfirmationdata FROM blocks
                   WHERE poolid=@PoolId AND blockheight=@BlockHeight AND winningaccountingid=@WinningAccountingId
                     AND hash=@Hash AND miner=@Miner AND created=@Created FOR UPDATE",mapped,tx,cancellationToken:ct));
             if(previous != null)
             {
+                var accepted = block.Type is "auxpow" or "merged-parent";
+                if((accepted && previous.Status == "orphaned") ||
+                    (rejected && previous.Status is "pending" or "confirmed" && previous.Type is "auxpow" or "merged-parent"))
+                {
+                    // Keep both observations, including whether funds had already been
+                    // booked. Never reopen a paid round or consume any further shares.
+                    var evidence = AuxPowBlockConfirmation.Conflict(previous.Status,previous.TransactionConfirmationData,block.TransactionConfirmationData);
+                    await con.ExecuteAsync(new CommandDefinition(@"UPDATE blocks SET status='quarantined',
+                        transactionconfirmationdata=@evidence WHERE id=@Id",new{previous.Id,evidence},tx,cancellationToken:ct));
+                    block.Status=BlockStatus.Quarantined;
+                    block.Id=previous.Id;
+                    return true;
+                }
+                if(previous.Status=="quarantined") return false;
                 if(rejected)
                 {
                     if(previous.Status == "orphaned") return false;
@@ -704,8 +720,9 @@ public class BlockRepository : IBlockRepository
                         !AuxPowBlockConfirmation.IsReservation(previous.TransactionConfirmationData) ||
                         block.TransactionConfirmationData != AuxPowBlockConfirmation.RejectionPrefix + previous.TransactionConfirmationData)
                         throw new InvalidDataException("Rejected merged candidate does not match pending reservation");
-                    await con.ExecuteAsync(new CommandDefinition("UPDATE blocks SET status='orphaned',reward=0 WHERE id=@Id",
-                        new {previous.Id},tx,cancellationToken:ct));
+                    await con.ExecuteAsync(new CommandDefinition(@"UPDATE blocks SET status='orphaned',reward=0,
+                        transactionconfirmationdata=@TransactionConfirmationData WHERE id=@Id",
+                        new {previous.Id,block.TransactionConfirmationData},tx,cancellationToken:ct));
                     return false; // Not a block-found notification.
                 }
                 if(previous.Status != "pending" || !AuxPowBlockConfirmation.IsReservation(previous.TransactionConfirmationData))
@@ -964,6 +981,8 @@ public class BlockRepository : IBlockRepository
     public async Task<Block[]> GetPendingBlocksForPoolAsync(IDbConnection con, string poolId)
     {
         var query = $@"SELECT {BlockMetadataColumns},
+            CASE WHEN type IN {MergedRoundTypes}
+                THEN (to_jsonb(blocks)->>'winningaccountingid')::uuid END AS winningaccountingid,
             CASE
                 WHEN type = 'bitcoin-coinbase-direct'
                   AND settlementmode = 'coinbase-direct'

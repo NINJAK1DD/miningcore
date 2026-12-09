@@ -291,6 +291,7 @@ BEGIN
     END IF;
 END $$;
 CREATE INDEX IDX_SHARES_POOL_CREATED ON shares(poolid, created);
+CREATE INDEX idx_shares_pool_height_created ON shares(poolid, blockheight, created);
 CREATE INDEX IDX_SHARES_POOL_MINER_DIFFICULTY on shares(poolid, miner, difficulty);
 CREATE INDEX IDX_SHARES_POOL_MINER_SHAREDIFFICULTY on shares(poolid, miner, sharedifficulty);
 CREATE INDEX IDX_SHARES_POOL_MINER_WORKER_SHAREDIFFICULTY on shares(poolid, miner, worker, sharedifficulty);
