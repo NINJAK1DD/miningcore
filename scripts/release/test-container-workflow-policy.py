@@ -320,7 +320,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                         if 'test-apphost-discovery-fixtures.py' in step.get('run', ''))
         self.assertNotIn('if', fixtures)
         self.assertNotIn('continue-on-error', fixtures)
-        self.assertIn('run-managed-dependency-smoke',
+        self.assertIn('"$publish_dir/scripts/release/check-runtime.sh" "$publish_dir" "$(command -v dotnet)"',
                       (ROOT / 'scripts/release/test-ubuntu-source-build.sh').read_text())
 
     def require_source_validation(self, steps, *additional):

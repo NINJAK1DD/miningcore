@@ -67,10 +67,7 @@ mkdir -p "$package_root" "$package_root/examples" "$package_root/migrations" \
 cp -a "$publish_dir/." "$package_root/"
 # Build against this publish. Ship only the probe assembly and its reviewed
 # binding expectations; the operator runs it with Miningcore's own manifests.
-python3 "$repository_root/scripts/release/run-managed-dependency-smoke.py" "$publish_dir" --prepare "$work_dir/probe"
-install -m 0644 "$work_dir/probe/Miningcore.ManagedDependencySmoke.dll" "$package_root/"
-install -m 0644 "$work_dir/probe/pkcs-binding.txt" "$package_root/scripts/release/"
-cp "$repository_root/scripts/release/check-runtime.sh" "$package_root/scripts/release/"
+python3 "$repository_root/scripts/release/run-managed-dependency-smoke.py" "$package_root" --install
 cp "$repository_root/README.md" "$repository_root/LICENSE" \
     "$repository_root/config.example.json" "$package_root/"
 cp "$repository_root/examples/README.md" "$repository_root"/examples/*.json \

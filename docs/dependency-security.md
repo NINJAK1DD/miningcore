@@ -364,10 +364,19 @@ Environment=DOTNET_ROOT=/opt/dotnet-miningcore
 
 Schedule a maintenance window. Confirm the release comes from the approved commit and verify its
 published checksums. Before stopping the service, preserve its complete tested release,
-unit/drop-ins and configuration, and rehearse rollback with a supported patched runtime. Run the
-packaged `./scripts/release/check-runtime.sh . "$DOTNET_HOST"` from the staged archive directory
-as the service user, with `DOTNET_HOST` set to the absolute host path from `ExecStart`. The archive
-supplies the compiled probe and uses the staged application's own manifests. Inspect `systemctl cat miningcore`
+unit/drop-ins and configuration, and rehearse rollback with a supported patched runtime.
+Both Linux archives and the Ubuntu source-build scripts supply the compiled probe. Change into
+the extracted archive or the source build's publish directory. Stage it where the service user
+can traverse every parent directory, read the files and execute the runner. An administrator's
+private home directory usually prevents that access. Set `DOTNET_HOST` to the absolute dotnet
+executable from the effective `ExecStart`. From an administrator shell, run:
+
+```sh
+sudo -u miningcore ./scripts/release/check-runtime.sh . "$DOTNET_HOST"
+```
+
+Use the configured service account if its name differs. Require the check to pass with the
+staged application's manifests before stopping the pool. Inspect `systemctl cat miningcore`
 and the service account's effective `DOTNET_ROOT`, `DOTNET_ROOT_X64` and roll-forward settings
 privately (environment files may contain secrets). Shell runtime inventories alone do not prove
 service selection. Stop Miningcore cleanly before replacing files, reload the unit with

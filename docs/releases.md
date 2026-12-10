@@ -14,11 +14,14 @@ under that host. If APT still falls short, defer deployment or follow the
 [verified private runtime and systemctl edit procedure](dependency-security.md#deployment-when-distribution-packages-lag).
 
 From the extracted release directory, set `DOTNET_HOST` to the absolute dotnet path in the
-effective service unit. Run this as the service user before replacing the running installation:
+effective service unit. Use a staging path the service user can traverse and read. From its shell run:
 
 ```sh
 ./scripts/release/check-runtime.sh . "$DOTNET_HOST"
 ```
+
+From an administrator shell, use `sudo -u miningcore ./scripts/release/check-runtime.sh . "$DOTNET_HOST"`
+with your configured service account.
 
 Update existing units to `RestartPreventExitStatus=74 78 150` and run `sudo systemctl daemon-reload`.
 Exit 150 means the Linux .NET host could not load a required framework.

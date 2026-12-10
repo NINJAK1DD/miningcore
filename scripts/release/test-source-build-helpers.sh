@@ -439,6 +439,17 @@ for helper in "${helpers[@]}"; do
     "$sandbox/scripts/release/verify-ubuntu-dotnet-sdk.sh"
   cp "$repository_root/src/Miningcore/RuntimeDependencyPolicy.props" \
     "$sandbox/src/Miningcore/RuntimeDependencyPolicy.props"
+  # This harness stubs publish. The source-build jobs execute the real installed probe.
+  cat > "$sandbox/scripts/release/run-managed-dependency-smoke.py" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+if len(sys.argv) != 3 or sys.argv[2] != "--install":
+    sys.exit("Expected the operator preflight installation after publish")
+with Path(os.environ["MININGCORE_HELPER_TEST_TRACE"]).open("a") as trace:
+    print("install preflight", sys.argv[1], file=trace)
+PY
 
   bash -n "$sandbox/$helper"
 
@@ -465,6 +476,9 @@ for helper in "${helpers[@]}"; do
     echo "$helper did not reach the expected dotnet publish boundary" >&2
     cat "$trace" >&2
     exit 1
+  fi
+  if [[ $helper == build-ubuntu-* ]]; then
+    grep -Fxq "install preflight $publish_dir" "$trace"
   fi
 
   if grep -Eq -- '--(tl|terminalLogger)(:|[[:space:]]|$)' "$trace" ||

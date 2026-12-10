@@ -787,6 +787,8 @@ jobs:
           path: dist
       - name: Select serviced SDK for the restore control
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/archive-check-dotnet
         with:
           dotnet-version: ${{ env.CI_DOTNET_SDK }}
       - name: Check both archives and the solution SDK guard
@@ -805,6 +807,7 @@ jobs:
             tar -xzf "${archives[0]}" --strip-components=1 -C "$stage"
             bash scripts/release/test-archive-runtime.sh "$stage" "$RUNNER_TEMP/notes.md" "$previous"
             if [[ "$ubuntu" == '26.04' ]]; then
+              bash scripts/release/test-probe-reproducibility.sh "$stage"
               python3 scripts/release/test-december-upgrade.py "$stage" "$previous"
             fi
           done

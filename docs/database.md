@@ -812,7 +812,8 @@ Standalone recovery requires the same patched runtime as the service: .NET and A
 the selected host only has 10.0.15, it reports a missing framework and exits **150** before
 Miningcore starts. If Miningcore starts and its managed dependency guard rejects the installation,
 recovery exits **78** before connecting to PostgreSQL. The packaged service suppresses retries
-for both statuses. Repair the service host, run the published dependency smoke, then retry with
+for both statuses. Repair the service host, run the [preflight from the staged archive or Ubuntu
+source build](dependency-security.md#deployment-when-distribution-packages-lag), then retry with
 that same host. The read-only share-recovery verification command can warn and continue only
 when the .NET host can start it.
 
