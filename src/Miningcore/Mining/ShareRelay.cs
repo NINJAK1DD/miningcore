@@ -92,6 +92,19 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
         catch { shutdown.Cancel(); throw; }
     }
 
+    internal (Share Snapshot, WireFormat Format) PrepareEnvelope(Share share)
+    {
+        var snapshot=share.CreateRelaySnapshot(clusterConfig.ClusterName);
+        if(mergedTopics.Contains(snapshot.PoolId) || share.RequiresMergedLedger)
+        {
+            snapshot.RelayLedger=clusterConfig.Persistence?.Postgres?.MergedMiningLedger;
+            if(!Stratum.ProofHex.IsExact(snapshot.RelayLedger,64))
+                throw new InvalidDataException("A pooled merged relay needs the approved payout ledger");
+            return (snapshot,WireFormat.LedgerBound); // Older receivers must not silently ignore the binding.
+        }
+        return (snapshot,string.IsNullOrEmpty(snapshot.AccountingId) ? WireFormat.ProtocolBuffers : WireFormat.ProtocolBuffersAccounting);
+    }
+
     private void Enqueue(Share share)
     {
         if(share.BeamOriginReceipt) return; // Local recorder and payout writer share the authoritative database.
@@ -104,15 +117,7 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
             {
                 if(Volatile.Read(ref failed) != 0)
                     throw new IOException("Share relay admission is closed");
-                var snapshot = share.CreateRelaySnapshot(clusterConfig.ClusterName);
-                var format=string.IsNullOrEmpty(snapshot.AccountingId) ? WireFormat.ProtocolBuffers : WireFormat.ProtocolBuffersAccounting;
-                if(mergedTopics.Contains(snapshot.PoolId))
-                {
-                    snapshot.RelayLedger=clusterConfig.Persistence?.Postgres?.MergedMiningLedger;
-                    if(!Stratum.ProofHex.IsExact(snapshot.RelayLedger,64))
-                        throw new InvalidDataException("A pooled merged relay needs the approved payout ledger");
-                    format=WireFormat.LedgerBound; // Older receivers must not silently ignore the binding.
-                }
+                var (snapshot,format)=PrepareEnvelope(share);
                 using var stream = new LimitedPayloadStream();
                 Serializer.Serialize(stream, snapshot);
                 var frame = new Frame(snapshot.PoolId,(int)format,stream.ToArray());

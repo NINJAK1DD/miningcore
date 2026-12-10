@@ -775,6 +775,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             }
 
             var statisticalShare = CreateStatisticalShare(share);
+            statisticalShare.RequiresMergedLedger=usesPairedAccounting;
             if(hasCandidate)
             {
                 if(share.IsBlockCandidate && RequiresWinningShare(poolConfig))

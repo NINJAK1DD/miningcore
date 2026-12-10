@@ -392,20 +392,9 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
-        if(wireFormat==ShareRelay.WireFormat.LedgerBound)
+        if(!BindRelayOrigin(share,topic,wireFormat,mergedTopics.Contains(topic),clusterConfig.Persistence?.Postgres?.MergedMiningLedger))
         {
-            if(!Stratum.ProofHex.IsExact(share.RelayLedger,64) ||
-                !string.Equals(share.RelayLedger,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,StringComparison.Ordinal) ||
-                !string.Equals(share.PoolId,topic,StringComparison.Ordinal))
-            {
-                logger.Error("Merged relay receipt does not identify this approved payout ledger; not admitted");
-                return;
-            }
-            share.RecoveryOriginLedger="merged:"+share.RelayLedger;
-        }
-        else if(share.RelayLedger!=null || mergedTopics.Contains(topic))
-        {
-            logger.Error("Pooled merged relay receipt lacks its required ledger-bound frame; not admitted");
+            logger.Error("Merged relay receipt does not identify this approved payout ledger; not admitted");
             return;
         }
 
@@ -499,6 +488,15 @@ public class ShareReceiver : BackgroundService
 
         else
             logger.Info(() => $"External {(!string.IsNullOrEmpty(share.Source) ? $"[{share.Source.ToUpper()}] " : string.Empty)}share accepted: D={Math.Round(share.Difficulty, 4)}");
+    }
+
+    internal static bool BindRelayOrigin(Share share,string topic,ShareRelay.WireFormat format,bool requiresBinding,string approved)
+    {
+        if(format!=ShareRelay.WireFormat.LedgerBound) return !requiresBinding && share.RelayLedger==null;
+        if(!Stratum.ProofHex.IsExact(share.RelayLedger,64) || share.RelayLedger!=approved || share.PoolId!=topic)
+            return false;
+        share.RecoveryOriginLedger="merged:"+share.RelayLedger;
+        return true;
     }
 
     internal static bool IsShareTelemetryEligible(Share share)

@@ -744,6 +744,7 @@ public partial class WalletPayoutControlIntegrationTests
             PaymentProcessing=new(){Enabled=true,PayoutScheme=pps?PayoutScheme.PPS:PayoutScheme.PROP},RewardRecipients=[]};
         var parent=Side("parent",parentPps);
         var aux=Side("aux",!parentPps);
+        parent.Extra=new Dictionary<string,object> { ["mergedMining"]=new Dictionary<string,object> { ["enabled"]=true, ["auxPoolId"]=aux.Id } };
         config.Pools=[parent,aux];
         await ApproveMergedSenderAsync(db,config);
         var pooled=parentPps?aux:parent;
@@ -889,6 +890,26 @@ public partial class WalletPayoutControlIntegrationTests
             await using(var other=await Database.Create())
             {
                 var otherApproval=await WalletLedger.InspectMergedApprovalAsync(other.Factory,default);
+                var remote=CapacityConfig();
+                remote.Pools=[parent,aux];
+                await ApproveMergedSenderAsync(other,remote);
+                using var publisher=new ShareRelay(config,new MessageBus());
+                var (envelope,format)=publisher.PrepareEnvelope(ordinary);
+                Assert.Equal(ShareRelay.WireFormat.LedgerBound,format);
+                using var payload=new MemoryStream();
+                ProtoBuf.Serializer.Serialize(payload,envelope);
+                payload.Position=0;
+                var delivered=ProtoBuf.Serializer.Deserialize<Miningcore.Blockchain.Share>(payload);
+                Assert.Equal(config.Persistence.Postgres.MergedMiningLedger,delivered.RelayLedger);
+                Assert.False(ShareReceiver.BindRelayOrigin(delivered,parent.Id,format,true,otherApproval));
+                Assert.Null(delivered.RecoveryOriginLedger);
+                Assert.False(ShareReceiver.BindRelayOrigin(delivered,parent.Id,ShareRelay.WireFormat.ProtocolBuffersAccounting,true,
+                    config.Persistence.Postgres.MergedMiningLedger));
+                Assert.True(ShareReceiver.BindRelayOrigin(delivered,parent.Id,format,true,config.Persistence.Postgres.MergedMiningLedger));
+                ShareReceiver.NormalizeCreatedTimestamp(delivered,ordinary.Created);
+                ShareReceiver.NormalizeCreatedTimestamp(delivered.PairedShare,ordinary.Created);
+                await using(var wrong=new AccountingLab(other,remote))
+                    await Assert.ThrowsAsync<LedgerVerificationException>(()=>wrong.Recorder.PersistSharesCoreAsync([delivered]));
                 await ImportWithRecoveryCli(other,config,parent,false,splitFile,otherApproval,"different merged payout ledger");
                 Assert.Equal(bytes,await File.ReadAllBytesAsync(splitFile));
                 Assert.Equal(0L,await other.Admin.QuerySingleAsync<long>(@"SELECT

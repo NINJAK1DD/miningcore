@@ -586,7 +586,7 @@ def main(app, pg):
                     (SELECT count(*) FROM pps_share_credits WHERE accountingid='{single["accountingId"]}'),
                     (SELECT amount FROM balances WHERE poolid='ltc-solo' AND address='ltc-only'),
                     (SELECT count(*) FROM balance_changes WHERE address='ltc-only')"""
-                if journal.exists() or sql(src,"-c",check) != "1|1|8.000000000000|1" and not re.fullmatch(r"1\|1\|8(?:\.0+)?\|1", sql(src,"-c",check)):
+                if journal.exists() or not re.fullmatch(r"1\|1\|8(?:\.0+)?\|1", sql(src,"-c",check)):
                     raise RuntimeError("Original did not book exactly one parent-only PPS share and balance")
             # A SOLO-only deployment need not have the optional accounting tables.
             sql(src, "-c", "ALTER TABLE pps_share_credits RENAME TO parked_pps_share_credits")
