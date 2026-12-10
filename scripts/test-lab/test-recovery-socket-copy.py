@@ -509,7 +509,7 @@ def main(app, pg):
             aid = uuid4().hex
             parent = dict(poolId="ltc-solo", miner="ltc-miner", worker="rig-1", userAgent="miner/1.0",
                           ipAddress="192.0.2.1", source="direct", sessionId="session-1",
-                          created=datetime.now(timezone.utc).isoformat(), difficulty=16, actualDifficulty=18,
+                          created=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), difficulty=16, actualDifficulty=18,
                           shareDifficulty=16, networkDifficulty=100, blockHeight=200, rewardBasisSatoshis=5000000000,
                           ppsCalculatedAmount=8, accountingId=aid, accountingRole=2)
             parent["pairedShare"] = dict(parent, poolId="doge-solo", miner="doge-miner", difficulty=2000,

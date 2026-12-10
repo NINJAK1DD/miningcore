@@ -2464,7 +2464,11 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     if(observedOrigins != requiredOrigins)
                     {
                         if(existingMarker==null && journalOrigins.HasMergedSource && !inspectNewMerged)
-                            throw new InvalidDataException("Journal belongs to a different merged payout ledger. Restore the original profile or verify lineage before explicit --rebind-recovery-ledger inspect; source retained");
+                        {
+                            const string wrongSource="Journal belongs to a different merged payout ledger. Restore the original profile or verify lineage before explicit --rebind-recovery-ledger inspect; source retained";
+                            logger.Warn(wrongSource);
+                            throw new InvalidDataException(wrongSource);
+                        }
                         if(existingMarker == null)
                         {
                             marker=importState.Begin(fileHash,validatedCount,reservedArchiveFilename,configuredTail?.Sequence,
