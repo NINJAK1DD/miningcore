@@ -1471,7 +1471,9 @@ public class ZmqPubSubEndpointConfig
 public class ShareRelayEndpointConfig
 {
     public string Url { get; set; }
+    [DefaultValue(16)]
     public int RecoveryMaxOrigins { get; set; } = 16;
+    [DefaultValue(64)]
     public int RecoveryMaxMiB { get; set; } = 64;
 
     /// <summary>

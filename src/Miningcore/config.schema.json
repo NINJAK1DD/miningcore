@@ -1049,10 +1049,12 @@
       ],
       "properties": {
         "recoveryMaxMiB": {
-          "type": "integer"
+          "type": "integer",
+          "default": 64
         },
         "recoveryMaxOrigins": {
-          "type": "integer"
+          "type": "integer",
+          "default": 16
         },
         "sharedEncryptionKey": {
           "type": [

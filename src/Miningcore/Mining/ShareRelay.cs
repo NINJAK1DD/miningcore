@@ -143,7 +143,7 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
     internal (Share Snapshot, WireFormat Format) PrepareEnvelope(Share share)
     {
         var snapshot=share.CreateRelaySnapshot(clusterConfig.ClusterName);
-        if(mergedTopics.Contains(snapshot.PoolId) || share.RequiresMergedLedger)
+        if(mergedTopics.Contains(snapshot.PoolId) || mergedTopics.Contains(snapshot.PairedShare?.PoolId) || share.RequiresMergedLedger)
         {
             snapshot.RelayLedger=clusterConfig.Persistence?.Postgres?.MergedMiningLedger;
             if(ledgerFactory is {RequiresWalletBinding:true})

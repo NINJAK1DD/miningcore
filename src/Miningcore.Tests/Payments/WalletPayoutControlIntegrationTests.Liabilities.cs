@@ -31,6 +31,7 @@ using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Postgres.Repositories;
 using Miningcore.Tests.Blockchain.Pearl;
 using Miningcore.Time;
+using ShareAccountingRole = Miningcore.Blockchain.ShareAccountingRole;
 using Miningcore.Tests.Blockchain.Bitcoin;
 using Miningcore.Tests.Persistence.Postgres;
 using Npgsql;
@@ -740,7 +741,7 @@ public partial class WalletPayoutControlIntegrationTests
         IPayoutScheme scheme,IBlockRepository blocks,bool parentPps,bool ambiguous=false,bool replaced=false,bool stranded=false)
     {
         var config=CapacityConfig();
-        PoolConfig Side(string side,bool pps)=>new(){Id=$"crash-{parentPps}-{ambiguous}-{replaced}-{stranded}-{side}",Template=template,
+        PoolConfig Side(string side,bool pps)=>new(){Id=$"crash-{parentPps}-{ambiguous}-{replaced}-{stranded}-{side}",Enabled=true,Template=template,
             PaymentProcessing=new(){Enabled=true,PayoutScheme=pps?PayoutScheme.PPS:PayoutScheme.PROP},RewardRecipients=[]};
         var parent=Side("parent",parentPps);
         var aux=Side("aux",!parentPps);
@@ -1111,7 +1112,9 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(2,delivered.Count);
         foreach(var receipt in delivered) await remote.Recorder.PersistSharesCoreAsync([receipt]);
         var limited=RelayUrl();
-        dst.ShareRelays=[..dst.ShareRelays,new(){Url=limited,RecoveryMaxOrigins=1,RecoveryMaxMiB=1}];
+        var byteLimited=limited+"/bytes";
+        dst.ShareRelays=[..dst.ShareRelays,new(){Url=limited,RecoveryMaxOrigins=1,RecoveryMaxMiB=1},
+            new(){Url=byteLimited,RecoveryMaxOrigins=16,RecoveryMaxMiB=1}];
         using(var quotaRx=new ShareReceiver(dst,new StandardClock(),remote.Bus,TimeSpan.FromSeconds(1),
             TimeSpan.FromSeconds(2),remote.Recorder,b.Factory))
         {
@@ -1122,6 +1125,16 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.False(File.Exists(ShareRecorder.RefusedRelayJournalPath(local,limited,cOrigin)));
             Assert.Equal(retainedBytes,File.ReadAllBytes(retained));
             Assert.True(remote.Recorder.RelayPaused(limited));
+            await Deliver(proof,aOrigin,quotaRx,byteLimited);
+            var capped=ShareRecorder.RefusedRelayJournalPath(local,byteLimited,aOrigin);
+            var original=File.ReadAllBytes(capped);
+            // Archived evidence in this endpoint's inbox still consumes the disk budget.
+            using(var archive=File.Create(Path.Combine(Path.GetDirectoryName(capped)!,"retained.archive")))
+                archive.SetLength(1024*1024-original.Length);
+            await Deliver(proof,aOrigin,quotaRx,byteLimited);
+            Assert.True(remote.Recorder.RelayPaused(byteLimited));
+            Assert.Equal(original,File.ReadAllBytes(capped));
+            Assert.Equal(2,notices.Count(n=>n.Subject=="Merged relay admission paused"));
             using var restarted=new ShareReceiver(dst,new StandardClock(),remote.Bus,TimeSpan.FromSeconds(1),
                 TimeSpan.FromSeconds(2),remote.Recorder,b.Factory);
             await Deliver(localReceipt,bOrigin,restarted,limited);

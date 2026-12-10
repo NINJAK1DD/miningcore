@@ -1083,7 +1083,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     }
 
     private bool DisputedLiveRoute(Share s) =>
-        (s.IsRelayed && s.RelayLedger!=null || pooledMergedSides.Contains(s.PoolId) &&
+        (s.IsRelayed && s.RelayLedger!=null || pooledMergedSides.Contains(s.PairedShare?.PoolId) || pooledMergedSides.Contains(s.PoolId) &&
          (s.AccountingId!=null || s.BlockType is "merged-parent" or "merged-parent-uncertain" or "auxpow" or "auxpow-claim")) &&
         !mergedRoutes.Accepts(s);
 
@@ -1103,6 +1103,9 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         throw new InvalidDataException("Invalid relay journal origin");
 
     private readonly SemaphoreSlim refusedWriteGate=new(1,1);
+    // At most one hot append tail per configured endpoint. Switching origin revalidates the
+    // physical file and terminal anchor; ordinary bursts need not reread the entire journal.
+    private readonly Dictionary<string,(string Path,RecoveryJournalWriteState Tail)> refusedTails=new(StringComparer.Ordinal);
     internal bool RelayPaused(string endpoint) => File.Exists(Path.Combine(RelayInbox(recoveryFilename,endpoint),"admission.paused"));
 
     internal async Task<(bool Stored,int Slots,long Bytes)> PreserveRefusedRelayAsync(ShareRelayEndpointConfig endpoint,IList<Share> batch)
@@ -1115,9 +1118,6 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             if(!share.IsRelayed || share.RelayLedger!=first.RelayLedger || share.RelayRouteDisputed!=first.RelayRouteDisputed ||
                 share.RecoveryOriginLedger!="merged:"+share.RelayLedger)
                 throw new InvalidDataException("Refused relay receipt lacks its original ledger stamp");
-            foreach(var p in ShareAccounting.ValidateAndFlatten(share,pools))
-                if(!string.IsNullOrEmpty(p.AccountingId))
-                    ShareAccounting.CreatePpsCredit(new PoolConfig {Id=p.PoolId},p,true);
             share.RefusedRelayReceipt=true;
         }
         await refusedWriteGate.WaitAsync();
@@ -1155,8 +1155,10 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             }
             var stateDir=ShareRecoveryFatalState.ResolveStateDirectory(clusterConfig);
             var terminal=new ShareRecoveryTerminalState(path,stateDir);
+            if(!refusedTails.TryGetValue(endpoint.Url,out var hot) || hot.Path!=path)
+                refusedTails[endpoint.Url]=hot=(path,new RecoveryJournalWriteState());
             await AppendJournalBatchAsync(batch,path,ownership,new ShareRecoveryImportState(path,stateDir),terminal,
-                new RecoveryJournalWriteState(),terminal.Write,acquire:true);
+                hot.Tail,terminal.Write,acquire:true);
             return (true,slots,bytes);
         }
         catch(Exception ex)

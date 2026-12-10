@@ -74,7 +74,8 @@ internal static class ConfigurationDiagnosticProjection
                 nameof(ClusterMemoryConfig.RmsmMaximumFreeSmallPoolBytes),
                 nameof(ClusterMemoryConfig.RmsmMaximumFreeLargePoolBytes)),
             [typeof(ShareRelayConfig)] = Fields<ShareRelayConfig>(nameof(ShareRelayConfig.Connect)),
-            [typeof(ShareRelayEndpointConfig)] = Fields<ShareRelayEndpointConfig>(),
+            [typeof(ShareRelayEndpointConfig)] = Fields<ShareRelayEndpointConfig>(
+                nameof(ShareRelayEndpointConfig.RecoveryMaxOrigins), nameof(ShareRelayEndpointConfig.RecoveryMaxMiB)),
             [typeof(PoolConfig)] = Fields<PoolConfig>(
                 nameof(PoolConfig.Enabled), nameof(PoolConfig.Ports), nameof(PoolConfig.Daemons),
                 nameof(PoolConfig.PaymentProcessing), nameof(PoolConfig.Banning), nameof(PoolConfig.RewardRecipients),

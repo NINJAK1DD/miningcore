@@ -127,6 +127,8 @@ public class ShareReceiver : BackgroundService
 
         if(clusterConfig.ShareRelays != null)
         {
+            foreach(var endpoint in paused.Keys)
+                NotifyPaused(endpoint,"Retained pause marker found at startup",null);
             if(clusterConfig.ShareRelays.Length>0 && mergedTopics.Count!=0)
                 await ShareRelay.VerifyBindingBeforeStartAsync(clusterConfig,connectionFactory,ct);
             // .NET 10 runs BackgroundService.ExecuteAsync entirely on a background thread.
@@ -348,13 +350,19 @@ public class ShareReceiver : BackgroundService
             if(!usage.Stored)
             {
                 paused.TryAdd(url,0);
-                var text=$"Relay inbox {Path.GetFileName(ShareRecorder.RelayInbox(clusterConfig.ShareRecoveryFile??"shares",url))}: {usage.Slots} retained slots, {usage.Bytes} bytes. Endpoint admission paused; new frames not retained. Stop this sender and reconcile the inbox.";
-                logger.Error(text);
-                messageBus.SendMessage(new AdminNotification("Merged relay admission paused",text,AdminNotificationImportance.FinancialOrSecurity,batch[0].PoolId));
+                NotifyPaused(url,$"{usage.Slots} retained slots, {usage.Bytes} bytes",batch[0].PoolId);
             }
             else foreach(var topic in batch.Select(x=>x.PoolId).Distinct()) ReportLedgerRefusal(topic,true,disputed);
         }
         pending.Clear();
+    }
+
+    private void NotifyPaused(string endpoint,string detail,string topic)
+    {
+        var inbox=ShareRecorder.RelayInbox(ShareRecoveryFatalState.ResolveRecoveryFilename(clusterConfig),endpoint);
+        var text=$"Relay inbox {Path.GetFileName(inbox)}: {detail}. Endpoint admission paused; new frames not retained. Stop this sender and reconcile the inbox.";
+        logger.Error(text);
+        messageBus.SendMessage(new AdminNotification("Merged relay admission paused",text,AdminNotificationImportance.FinancialOrSecurity,topic));
     }
 
     private async Task DecodeFrameAsync(string url,ZMessage msg,List<(string Url,Share Receipt)> pending)
@@ -522,7 +530,8 @@ public class ShareReceiver : BackgroundService
         }
 
         var routeConflict=wireFormat==ShareRelay.WireFormat.LedgerBound && !routes.Accepts(share);
-        if(routeConflict || !BindRelayOrigin(share,topic,wireFormat,mergedTopics.Contains(topic),clusterConfig.Persistence?.Postgres?.MergedMiningLedger))
+        if(routeConflict || !BindRelayOrigin(share,topic,wireFormat,mergedTopics.Contains(topic) ||
+            mergedTopics.Contains(share.PairedShare?.PoolId),clusterConfig.Persistence?.Postgres?.MergedMiningLedger))
         {
             // Never promote untrusted private fields, anonymous work or a mismatched topic to
             // financial evidence. A valid bound envelope keeps the sender's identity on disk.
@@ -530,6 +539,10 @@ public class ShareReceiver : BackgroundService
                 accountingPools[topic].Template is not BeamCoinTemplate && endpoints.ContainsKey(url))
             {
                 NormalizeCreatedTimestamp(share,clock.Now);
+                // Reject malformed liabilities individually, before batching with valid evidence.
+                foreach(var p in ShareAccounting.ValidateAndFlatten(share,accountingPools))
+                    if(!string.IsNullOrEmpty(p.AccountingId))
+                        ShareAccounting.CreatePpsCredit(new PoolConfig {Id=p.PoolId},p,true);
                 share.RecoveryOriginLedger="merged:"+share.RelayLedger;
                 share.RelayRouteDisputed=routeConflict;
                 pending.Add((url,share));
