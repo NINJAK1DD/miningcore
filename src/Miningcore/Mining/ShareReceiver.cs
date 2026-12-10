@@ -29,8 +29,8 @@ public class ShareReceiver : BackgroundService
     public ShareReceiver(
         ClusterConfig clusterConfig,
         IMasterClock clock,
-        IMessageBus messageBus) : this(clusterConfig, clock, messageBus,
-        TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(60))
+        IMessageBus messageBus, ShareRecorder recorder=null, Persistence.IConnectionFactory connectionFactory=null) : this(clusterConfig, clock, messageBus,
+        TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(60),recorder,connectionFactory)
     {
     }
 
@@ -39,12 +39,14 @@ public class ShareReceiver : BackgroundService
         IMasterClock clock,
         IMessageBus messageBus,
         TimeSpan receiveTimeout,
-        TimeSpan reconnectTimeout)
+        TimeSpan reconnectTimeout, ShareRecorder recorder=null, Persistence.IConnectionFactory connectionFactory=null)
     {
         Contract.RequiresNonNull(clock);
         Contract.RequiresNonNull(messageBus);
 
         this.clusterConfig = clusterConfig;
+        this.recorder=recorder;
+        this.connectionFactory=connectionFactory;
         mergedTopics=ShareRelay.GetPooledMergedTopics(clusterConfig);
         this.clock = clock;
         this.messageBus = messageBus;
@@ -59,6 +61,9 @@ public class ShareReceiver : BackgroundService
     private readonly IMessageBus messageBus;
     private readonly ClusterConfig clusterConfig;
     private readonly HashSet<string> mergedTopics;
+    private readonly ShareRecorder recorder;
+    private readonly Persistence.IConnectionFactory connectionFactory;
+    private readonly ConcurrentDictionary<string,long> refusalAlerts=new(StringComparer.Ordinal);
     private readonly IReadOnlyDictionary<string, PoolConfig> accountingPools;
     private readonly TimeSpan receiveTimeout;
     private readonly TimeSpan reconnectTimeout;
@@ -108,6 +113,8 @@ public class ShareReceiver : BackgroundService
 
         if(clusterConfig.ShareRelays != null)
         {
+            if(clusterConfig.ShareRelays.Length>0 && mergedTopics.Count!=0)
+                await ShareRelay.VerifyBindingBeforeStartAsync(clusterConfig,connectionFactory,ct);
             // .NET 10 runs BackgroundService.ExecuteAsync entirely on a background thread.
             // Subscribe before StartAsync returns so pool-online notifications cannot be lost
             // while the socket and message-processing loops are being scheduled.
@@ -290,7 +297,7 @@ public class ShareReceiver : BackgroundService
 
                 using(msg)
                 {
-                    ProcessMessage(url, msg);
+                    await ProcessMessageAsync(url, msg);
                 }
             }
 
@@ -301,7 +308,7 @@ public class ShareReceiver : BackgroundService
         }
     }
 
-    internal void ProcessMessage(string url, ZMessage msg)
+    internal async Task ProcessMessageAsync(string url, ZMessage msg)
     {
         if(msg.Count != 3 || msg[1].Length != sizeof(uint))
             throw new InvalidDataException("Invalid share relay frame count or flags");
@@ -392,12 +399,6 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
-        if(!BindRelayOrigin(share,topic,wireFormat,mergedTopics.Contains(topic),clusterConfig.Persistence?.Postgres?.MergedMiningLedger))
-        {
-            logger.Error("Merged relay receipt does not identify this approved payout ledger; not admitted");
-            return;
-        }
-
         if(wireFormat == ShareRelay.WireFormat.ProtocolBuffersAccounting ||
             wireFormat==ShareRelay.WireFormat.LedgerBound && !string.IsNullOrEmpty(share.AccountingId))
         {
@@ -441,6 +442,24 @@ public class ShareReceiver : BackgroundService
         {
             logger.Error(() =>
                 $"Accounting share from {url}/{topic} used a legacy wire format");
+            return;
+        }
+
+        if(!BindRelayOrigin(share,topic,wireFormat,mergedTopics.Contains(topic),clusterConfig.Persistence?.Postgres?.MergedMiningLedger))
+        {
+            // Never promote untrusted private fields, anonymous work or a mismatched topic to
+            // financial evidence. A valid bound envelope keeps the sender's identity on disk.
+            if(wireFormat==ShareRelay.WireFormat.LedgerBound && share.PoolId==topic &&
+                Stratum.ProofHex.IsExact(share.RelayLedger,64) && (!string.IsNullOrEmpty(share.AccountingId) ||
+                    share.BlockOnly && share.IsBlockCandidate && share.BlockType is ("auxpow" or "auxpow-claim" or "merged-parent" or "merged-parent-uncertain")) &&
+                accountingPools[topic].Template is not BeamCoinTemplate)
+            {
+                NormalizeCreatedTimestamp(share,clock.Now);
+                share.RecoveryOriginLedger="merged:"+share.RelayLedger;
+                await recorder.PreserveRefusedRelayAsync(share);
+                ReportLedgerRefusal(topic,true);
+            }
+            else ReportLedgerRefusal(topic,false);
             return;
         }
 
@@ -488,6 +507,20 @@ public class ShareReceiver : BackgroundService
 
         else
             logger.Info(() => $"External {(!string.IsNullOrEmpty(share.Source) ? $"[{share.Source.ToUpper()}] " : string.Empty)}share accepted: D={Math.Round(share.Difficulty, 4)}");
+    }
+
+    private void ReportLedgerRefusal(string topic,bool retained)
+    {
+        var now=Environment.TickCount64;
+        if(!refusalAlerts.TryAdd(topic,now))
+        {
+            var prior=refusalAlerts[topic];
+            if(now-prior<TimeSpan.FromMinutes(5).TotalMilliseconds || !refusalAlerts.TryUpdate(topic,now,prior)) return;
+        }
+        var text=retained ? "Receipt retained in the recovery journal under the sender's ledger identity; no credit posted." :
+            "Unbound or invalid relay frame was not admitted; verify sender format and approval.";
+        logger.Error(()=> $"[{topic}] Merged relay ledger mismatch. {text}");
+        messageBus.SendMessage(new AdminNotification("Merged relay accounting held",text,AdminNotificationImportance.FinancialOrSecurity,topic));
     }
 
     internal static bool BindRelayOrigin(Share share,string topic,ShareRelay.WireFormat format,bool requiresBinding,string approved)

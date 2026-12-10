@@ -610,6 +610,16 @@ public class BlockRepository : IBlockRepository
         MergedOrderProbe+"blockheight>@height AND created<@Created ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
         MergedOrderProbe+"blockheight=@height AND id<>@Id AND "+PaidMerged+" ORDER BY id LIMIT 1) ORDER BY AlreadySettled DESC,id LIMIT 1";
 
+    public async Task<long?> GetAllocatedMergedHeightAsync(IDbConnection con,IDbTransaction tx,Block block,bool seal)
+    {
+        ArgumentNullException.ThrowIfNull(tx);
+        if(seal && !await con.ExecuteScalarAsync<bool>("SELECT pg_catalog.pg_try_advisory_xact_lock("+RoundGate+")",new {poolid=block.PoolId},tx))
+            return block.Id; // Concurrent writer: roll back, then classify again with a fresh snapshot.
+        return await con.QueryFirstOrDefaultAsync<long?>("SELECT id FROM blocks WHERE poolid=@PoolId AND blockheight=@height AND id<>@Id "+
+            "AND type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND "+PaidMerged+" ORDER BY id LIMIT 1",
+            new{block.PoolId,block.Id,height=checked((long)block.BlockHeight)},tx);
+    }
+
     public async Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block)
     {
         // Sender time bounds the share cursor, but cannot reverse chain order.
@@ -670,7 +680,8 @@ public class BlockRepository : IBlockRepository
             return true;
         // Separate READ COMMITTED statement: see candidates that committed before
         // acquisition, not the snapshot taken at the start of the lock statement.
-        return await GetSharedRoundHoldAsync(con,tx,block) != null;
+        return block.IsMergedReward && await GetAllocatedMergedHeightAsync(con,tx,block,false)!=null ||
+            await GetSharedRoundHoldAsync(con,tx,block) != null;
     }
 
     internal const int MaximumPublicPageSize = 100;

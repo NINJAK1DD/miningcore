@@ -2987,10 +2987,11 @@ public class Program : ProcessStatusBackgroundService
             .SelectMany(x=>new[] { x.Parent, config.Pools.FirstOrDefault(p=>
                 string.Equals(p.Id,x.Merged.AuxPoolId,StringComparison.OrdinalIgnoreCase)) })
             .OfType<PoolConfig>().ToArray();
-        if(cf is PgConnectionFactory { RequiresWalletBinding:false } &&
+        if(cf is PgConnectionFactory pg && (!pg.RequiresWalletBinding || config.ShareRelay!=null || config.ShareRelays?.Length>0) &&
             mergedSides.Any(p=>p.PaymentProcessing?.PayoutScheme!=PayoutScheme.SOLO))
-            await PgConnectionFactory.ForBeamReservation(cf).RunTx((c,t)=>WalletLedger.PinMergedApprovalAsync(c,t,
-                config.Persistence?.Postgres?.MergedMiningLedger,WalletLedger.Scope.AccountedIntake,ct),ct:ct);
+            await pg.MergedPreflight().RunTx((c,t)=>WalletLedger.PinMergedApprovalAsync(c,t,
+                config.Persistence?.Postgres?.MergedMiningLedger,mergedSides.Any(p=>p.PaymentProcessing?.PayoutScheme==PayoutScheme.PPS)
+                    ? WalletLedger.Scope.Pps : WalletLedger.Scope.AccountedIntake,ct),ct:ct);
         var sharedPools=mergedSides.Where(MergedMiningBitcoinJobManager.RequiresWinningShare).Select(p=>p.Id).Distinct().ToArray();
         if(sharedPools.Length != 0)
         {

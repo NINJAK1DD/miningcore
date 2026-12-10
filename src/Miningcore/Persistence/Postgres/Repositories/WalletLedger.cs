@@ -141,9 +141,9 @@ internal static class WalletLedger
             { BeamWalletId=Id(BeamWallet), MergedWalletId=Id(MergedWallet), JournalOrigin = await ShareRepository.CaptureJournalOriginAsync(con,tx,ct) };
     }
 
-    private static string MergedApproval(Snapshot snapshot)
+    internal static string MergedApproval(Snapshot snapshot)
     {
-        if(snapshot.JournalOrigin==null || snapshot.Intake==null)
+        if(snapshot?.JournalOrigin==null || snapshot.Intake==null)
             throw new LedgerVerificationException("Cannot identify the merged payout ledger and its intake tables");
         // Legacy SOLO-only installations need not have the optional accounting
         // tables. Keep their block-only approval distinct from a pooled approval.
@@ -162,7 +162,7 @@ internal static class WalletLedger
     internal static async Task PinMergedApprovalAsync(IDbConnection con,IDbTransaction tx,string approved,Scope scope,CancellationToken ct)
     {
         if(string.IsNullOrEmpty(approved))
-            throw new LedgerVerificationException("No approved merged mining ledger. Pooled intake and legacy recovery (including unstamped single PPS shares and SOLO block-only outcomes) require persistence.postgres.mergedMiningLedger from --inspect-merged-ledger on the verified payout database");
+            throw new LedgerVerificationException("No approved merged mining ledger. Pooled intake and legacy recovery (including unstamped single accounting shares and SOLO block-only outcomes) require persistence.postgres.mergedMiningLedger from --inspect-merged-ledger on the verified payout database");
         var snapshot=await CaptureAsync(con,tx,ct);
         if(scope!=Scope.Intake && (snapshot.AccountedIntake==null || snapshot.Reward==null))
             throw new LedgerVerificationException("Block-only ledger approval cannot authorize pooled merged intake");

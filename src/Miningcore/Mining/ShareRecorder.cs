@@ -349,8 +349,12 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 context, ct);
     }
 
-    public Task VerifyMergedIntakeAsync(bool pps, CancellationToken ct) =>
-        VerifyMergedLedgerAsync(pps ? WalletLedger.Scope.Pps : WalletLedger.Scope.AccountedIntake,ct);
+    public Task VerifyMergedIntakeAsync(bool pps, CancellationToken ct)
+    {
+        if(clusterConfig.ShareRelay!=null && cf is Persistence.Postgres.PgConnectionFactory {RequiresWalletBinding:true} owner)
+            owner.ApprovedRelayOrigin(clusterConfig.Persistence?.Postgres?.MergedMiningLedger);
+        return VerifyMergedLedgerAsync(pps ? WalletLedger.Scope.Pps : WalletLedger.Scope.AccountedIntake,ct);
+    }
 
     private Task VerifyMergedLedgerAsync(WalletLedger.Scope scope,CancellationToken ct) =>
         cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: false } ?
@@ -368,7 +372,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             (Guid.TryParse(s.AccountingId,out var id) && id.Version == 8) ||
             s.PairedShare != null || s.AccountingRole is ShareAccountingRole.Parent or ShareAccountingRole.Auxiliary ||
             (recovery && (configured || (s.RecoveryOriginLedger==null &&
-                s.AccountingRole==ShareAccountingRole.Single && s.PpsCalculatedAmount.HasValue)))))
+                s.AccountingRole==ShareAccountingRole.Single)))))
             return true;
         // Offline recovery intentionally strips pool payment settings. A configured
         // approval still governs legacy PPS block-only outcomes without a winning ID.
@@ -835,7 +839,11 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 shares.Any(s => !s.BlockOnly && !string.IsNullOrEmpty(s.AccountingId)) ? WalletLedger.Scope.AccountedIntake :
                 WalletLedger.Scope.Intake;
             if(financial.RequiresWalletBinding)
+            {
                 await financial.PinWalletLedgerAsync(con, tx, ct, scope);
+                if(clusterConfig.ShareRelay!=null && (mergedAdmission || shares.Any(s=>RequiresMergedApproval(s,false))))
+                    financial.ApprovedRelayOrigin(clusterConfig.Persistence?.Postgres?.MergedMiningLedger);
+            }
             foreach(var origin in shares.Where(s=>s.IsRelayed && s.RelayLedger!=null).Select(s=>s.RelayLedger).Distinct())
                 await WalletLedger.PinMergedApprovalAsync(con,tx,origin,scope,ct);
             if(!financial.RequiresWalletBinding && (mergedAdmission || shares.Any(s => RequiresMergedApproval(s, allowMissingPpsConfiguration))))
@@ -1064,6 +1072,22 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 new AggregateException(causes));
 
             throw failure;
+        }
+    }
+
+    internal async Task PreserveRefusedRelayAsync(Share share)
+    {
+        // This is a foreign receipt, not local intake. Validate its immutable
+        // evidence without interpreting it using this deployment's payout scheme.
+        foreach(var p in ShareAccounting.ValidateAndFlatten(share,pools))
+            if(!string.IsNullOrEmpty(p.AccountingId))
+                ShareAccounting.CreatePpsCredit(new PoolConfig {Id=p.PoolId},p,true);
+        try { await WriteRecoveryJournalAsync([share]); }
+        catch(Exception ex)
+        {
+            await recoveryFailureHandler.StopClusterAsync([share],recoveryFilename,
+                new LedgerVerificationException("Merged relay ledger mismatch"),ex);
+            throw;
         }
     }
 

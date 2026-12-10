@@ -158,7 +158,13 @@ public partial class ShareRecorder
             coalesce(status='pending' AND winningaccountingid=@WinningAccountingId AND hash=@BlockHash AND miner=@Miner AND created=@Created,false)
             FROM blocks WHERE poolid=@PoolId AND blockheight=@height LIMIT 2 FOR SHARE",
             new{s.PoolId,height=checked((long)s.BlockHeight),s.WinningAccountingId,s.BlockHash,s.Miner,s.Created},tx)).ToArray();
-        if(matches.Length==0) return false;
+        if(matches.Length==0)
+        {
+            if(RecoveryJournalOrigins.IsMerged(s.RecoveryOriginLedger) &&
+                !AuxPowBlockConfirmation.IsReservation(s.TransactionConfirmationData))
+                throw new InvalidDataException("Required merged reservation is absent; refusing rebind");
+            return false;
+        }
         if(matches is not [{ Exact:true }]) throw new InvalidDataException("Merged outcome conflicts with existing block; refusing rebind");
         var (type,marker,_)=matches[0];
         var aux=type=="auxpow-claim";

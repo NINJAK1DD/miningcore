@@ -871,8 +871,8 @@ Miningcore -c config.json -rs /path/to/shares.json --rebind-recovery-ledger CONF
 Miningcore -c config.json -rs /path/to/shares.json
 ```
 
-An unstamped single PPS receipt can also be the Litecoin side of a merged payout.
-Even for a direct PPS pool, recover such receipts only after independently checking the
+An unstamped single accounting receipt can be the Litecoin side of a merged payout, even
+when it carries share weight but no PPS amount. Recover such receipts only after independently checking the
 original payout database and supplying its [merged ledger fingerprint](merged-mining-litecoin-dogecoin.md).
 Inspection does not create or change the marker. Confirmation binds the source, phase, old and new
 ledger and manifest evidence; it records a durable `.rebind-*` audit alongside the marker
@@ -882,6 +882,7 @@ IDs. For a Beam outcome note, an already materialized block and share are expect
 only when the exact original inbox record, proof, attribution and credit agree.
 For a merged outcome, the matching pending reservation and its original winning share
 may already exist. Competing rows, other existing credits or blocks at the candidate's height require manual reconciliation;
+if a stamped outcome refers to a winning proof, a missing prerequisite reservation or winning share also blocks rebind;
 do not remove a row to clear this check. Once the marker records a durable archive,
 the archive itself is required: a source-only restore cannot authorise retirement.
 An import already recorded as committed requires its matching manifest; if inspection

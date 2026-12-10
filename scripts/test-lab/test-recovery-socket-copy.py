@@ -134,7 +134,7 @@ def main(app, pg):
         def write_config(sock, approval=None):
             cfg.write_text(json.dumps({"pools": [{"id": name, "coin": coin, "daemons": [], "ports": {}}
                                                  for name, coin in (("test", "bitcoin"), ("beam-journal", "beam"),
-                                                                    ("ltc-solo", "litecoin"), ("doge-solo", "dogecoin"))],
+                                                                    ("ltc-solo", "litecoin"), ("doge-solo", "dogecoin"), ("prop-recovery","litecoin"))],
                 "shareRecoveryFile": str(work / "active.txt"), "shareRecoveryStateDirectory": str(work / "state"),
                 "persistence": {"postgres": {"host": str(sock), "port": int(port), "database": "postgres",
                                             "user": "miningcore", "password": password,
@@ -360,7 +360,7 @@ def main(app, pg):
                                "host all all 127.0.0.1/32 reject\n" + hba.read_text())
             with server(original, src, tcp=True):
                 sql(src, "-c", "ALTER TABLE shares ADD CONSTRAINT pause_tcp CHECK(miner <> 'tcp-miner')")
-                diagnostic = recover("127.0.0.1", False)
+                diagnostic = recover("127.0.0.1", False, approval=merged_approval("127.0.0.1"))
                 pending_markers = [p for p in (work / "state").rglob("*") if p.is_file()
                            and p.read_bytes().startswith(b"miningcore-share-recovery-import-v8\n")]
                 if len(pending_markers) != 1:
@@ -395,7 +395,7 @@ def main(app, pg):
                 recover("127.0.0.1", True, "--rebind-recovery-ledger", token)
                 if not journal.exists() or sql(src, "-c", counts) != "1|1":
                     raise RuntimeError("Rebind alone must never import or retire")
-                recover("127.0.0.1", True)
+                recover("127.0.0.1", True, approval=merged_approval("127.0.0.1"))
                 expected_rows = 1 + len(source.splitlines())
                 if marker.exists() or journal.exists() or sql(src, "-c", counts) != f"{expected_rows}|2":
                     raise RuntimeError("Reconciled uncommitted journal failed to import exactly once")
@@ -522,6 +522,12 @@ def main(app, pg):
             def marker_state():
                 return {p.name: p.read_bytes() for p in markers.glob("*") if p.is_file()}
             prior = marker_state()
+            journal.write_text(json.dumps(dict(outcome, blockHeight=43))+"\n")
+            absent = journal.read_bytes()
+            diagnostic = recover(src, False, "--rebind-recovery-ledger", "inspect", approval=approval)
+            if ("confirmation=" in diagnostic or marker_state()!=prior or journal.read_bytes()!=absent or
+                sql(src,"-c","SELECT count(*) FROM share_recovery_imports WHERE filename='reserved-outcome.txt'")!="0"):
+                raise RuntimeError("Missing reservation produced a rebind or changed the evidence")
             journal.write_text(json.dumps(dict(outcome, miner="other"))+"\n")
             recover(src, False, "--rebind-recovery-ledger", "inspect", approval=approval)
             journal.write_text(json.dumps(outcome)+"\n")
@@ -588,6 +594,26 @@ def main(app, pg):
                     (SELECT count(*) FROM balance_changes WHERE address='ltc-only')"""
                 if journal.exists() or not re.fullmatch(r"1\|1\|8(?:\.0+)?\|1", sql(src,"-c",check)):
                     raise RuntimeError("Original did not book exactly one parent-only PPS share and balance")
+            journal = work / "parent-only-round.txt"
+            workshare = dict(single,poolId="prop-recovery",miner="prop-miner",accountingId=uuid4().hex)
+            del workshare["ppsCalculatedAmount"]
+            content = (json.dumps(workshare)+"\n").encode()
+            journal.write_bytes(content)
+            for fingerprint in (None,approval):
+                recover(dst,False,approval=fingerprint)
+                if journal.read_bytes()!=content or financial_state(dst)!=before:
+                    raise RuntimeError("Unbound parent-only round work changed the copy or retired the source")
+            for _ in range(2):
+                journal.write_bytes(content)
+                recover(src,True,approval=approval)
+            if sql(src,"-c",f"SELECT count(*),sum(difficulty) FROM shares WHERE accountingid='{workshare['accountingId']}'")!="1|16":
+                raise RuntimeError("Original did not recover exactly the parent miner's work")
+            sql(src,"-c","""INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+                VALUES('prop-recovery','second','',200,48,100,now())""")
+            subprocess.run(["dotnet",host,"settle-recovered-prop",src],env=dict(app_env,MININGCORE_SOCKET_TEST_PORT=port),check=True,timeout=60)
+            if sql(src,"-c","""SELECT count(*)=2 AND bool_and((address,amount) IN (('prop-miner',25),('second',75)))
+                FROM balance_changes WHERE poolid='prop-recovery'""")!="t":
+                raise RuntimeError("Recovered parent-only round did not pay the expected 25/75 split")
             # A SOLO-only deployment need not have the optional accounting tables.
             sql(src, "-c", "ALTER TABLE pps_share_credits RENAME TO parked_pps_share_credits")
             write_config(src)

@@ -978,6 +978,127 @@ public partial class WalletPayoutControlIntegrationTests
         config.Persistence.Postgres.MergedMiningLedger=await WalletLedger.InspectMergedApprovalAsync(db.Factory,default);
     }
 
+    private static async Task CheckOwnerRelayLedgerAsync()
+    {
+        await using var a=await Database.Create();
+        await using var b=await Database.Create();
+        var owner=new PgConnectionFactory(a.ConnectionString,false,true);
+        await using var lease=new PostgresPayoutManagerLease(owner);
+        Assert.True(await lease.TryAcquireAsync(default));
+        ClusterConfig Config()
+        {
+            var cfg=CapacityConfig();
+            var p=cfg.Pools[0];
+            p.Extra=new Dictionary<string,object>{["mergedMining"]=new {enabled=true,auxPoolId="optional-doge"}};
+            cfg.Pools=[p,new PoolConfig {Id="optional-doge",Enabled=true,PaymentProcessing=new(){PayoutScheme=PayoutScheme.SOLO}}];
+            return cfg;
+        }
+        var src=Config(); var dst=Config();
+        var url=RelayUrl();
+        src.ShareRelay=new(){PublishUrl=url,SharedEncryptionKey=RelayTestKey};
+        dst.ShareRelays=[new(){Url=url,SharedEncryptionKey=RelayTestKey}];
+        await ApproveMergedSenderAsync(b,dst);
+        var bOrigin=dst.Persistence.Postgres.MergedMiningLedger;
+        await ApproveMergedSenderAsync(b,src);
+        await using var sender=new AccountingLab(a,src,recorderFactory:owner);
+        using var relay=new ShareRelay(src,sender.Bus,sender.Coordinator,owner);
+        var proof=PpsShare(src.Pools[0]); proof.PreserveCreated=true;
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>relay.StartAsync(default));
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>sender.Recorder.VerifyMergedIntakeAsync(true,default));
+        Assert.Throws<LedgerVerificationException>(()=>relay.PrepareEnvelope(proof));
+        Assert.Equal(0,relay.AcceptedCount);
+        await ApproveMergedSenderAsync(a,src);
+        var aOrigin=src.Persistence.Postgres.MergedMiningLedger;
+        await using var remote=new AccountingLab(b,dst);
+        using var receiver=new ShareReceiver(dst,new StandardClock(),remote.Bus,TimeSpan.FromMilliseconds(50),
+            TimeSpan.FromSeconds(15),remote.Recorder,b.Factory);
+        dst.Persistence.Postgres.MergedMiningLedger=null;
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>receiver.StartAsync(default));
+        dst.Persistence.Postgres.MergedMiningLedger=aOrigin;
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>receiver.StartAsync(default));
+        dst.Persistence.Postgres.MergedMiningLedger=bOrigin;
+        var notices=new ConcurrentQueue<AdminNotification>();
+        using var sub=remote.Bus.Listen<AdminNotification>().Subscribe(notices.Enqueue);
+        await receiver.StartAsync(default);
+        var live=Substitute.For<IMiningPool>(); live.Config.Returns(dst.Pools[0]);
+        remote.Bus.SendMessage(new PoolStatusNotification{Pool=live,Status=PoolStatus.Online});
+        await Until(()=>Task.FromResult(receiver.AttachedPoolCount==1),10);
+        await relay.StartAsync(default);
+        try
+        {
+            await sender.Recorder.PersistSharesCoreAsync([proof]);
+            await Until(async ()=>{
+                sender.Bus.SendMessage(proof);
+                await Task.Delay(100);
+                return notices.Any();
+            },15);
+            sender.Bus.SendMessage(proof);
+        }
+        finally { await relay.StopAsync(default); await receiver.StopAsync(default); }
+        Assert.Equal(AdminNotificationImportance.FinancialOrSecurity,Assert.Single(notices.Where(n=>n.Subject=="Merged relay accounting held")).Importance);
+        Assert.Contains("merged:"+aOrigin,await File.ReadAllTextAsync(dst.ShareRecoveryFile));
+        Assert.Equal(0L,await b.Admin.ExecuteScalarAsync<long>(@"SELECT (SELECT count(*) FROM shares)+(SELECT count(*) FROM balances)+
+            (SELECT count(*) FROM pps_share_credits)+(SELECT count(*) FROM share_recovery_imports)"));
+        var detached=Path.Combine(Path.GetDirectoryName(src.ShareRecoveryFile)!,"foreign-held.txt");
+        File.Copy(dst.ShareRecoveryFile,detached);
+        await ImportWithRecoveryCli(a,src,src.Pools[0],true,detached,aOrigin);
+        await sender.Recorder.PersistSharesCoreAsync([proof]);
+        Assert.Equal((1L,1L,proof.PpsCalculatedAmount.Value),await a.Admin.QuerySingleAsync<(long,long,decimal)>(@"SELECT
+            (SELECT count(*) FROM pps_share_credits),(SELECT count(*) FROM balance_changes),(SELECT sum(amount) FROM balances)"));
+    }
+
+    private static async Task CheckSoloMergedReplacementAsync()
+    {
+        await using var db=await Database.Create();
+        await db.SetPaused(false);
+        await using var lease=new PostgresPayoutManagerLease(db.Factory);
+        Assert.True(await lease.TryAcquireAsync(default));
+        using var services=new ContainerBuilder().Build();
+        var mapper=AutoMapperFactory.CreateMapper();
+        var blocks=new BlockRepository(mapper);
+        var shares=new ShareRepository(mapper);
+        var balances=new BalanceRepository(mapper);
+        var cluster=CapacityConfig();
+        var writer=new PayoutManager(services,db.Factory,blocks,shares,balances,cluster,new MessageBus(),lease,new ProcessStatus());
+        foreach(var aux in new[]{true,false})
+        foreach(var paid in new[]{true,false})
+        {
+            var cfg=cluster.Pools[0];
+            cfg.Id=$"solo-{aux}-{paid}"; cfg.Template=ModuleInitializer.CoinTemplates[aux?"dogecoin":"litecoin"];
+            cfg.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
+            var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(cfg);
+            var handler=Substitute.For<IPayoutHandler>();
+            var fees=0;
+            handler.UpdateBlockRewardBalancesAsync(default,default,default,default,default).ReturnsForAnyArgs(async c=>{
+                await balances.AddAmountAsync(c.Arg<IDbConnection>(),c.Arg<IDbTransaction>(),cfg.Id,"fee",5,"fixture fee");
+                fees++;
+                return 45m;
+            });
+            for(var i=0;i<2;i++)
+            {
+                var b=new Block {PoolId=cfg.Id,BlockHeight=100,Type=aux?"auxpow":"merged-parent",Hash=new string(i==0?'a':'b',64),
+                    Miner=i==0?"alice":"bob",Reward=50,Created=DateTime.UtcNow.AddSeconds(i),Status=BlockStatus.Pending,
+                    TransactionConfirmationData="coinbase-"+i,NetworkDifficulty=1};
+                Assert.True(await blocks.InsertAsync(db.Admin,null,b));
+                b=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Admin,cfg.Id));
+                b.Status=i==0 && !paid ? BlockStatus.Orphaned : BlockStatus.Confirmed;
+                await writer.RunBlockUpdateTransactionAsync(cfg,b,(c,t)=>b.Status==BlockStatus.Orphaned ?
+                    blocks.UpdateBlockAsync(c,t,b) : writer.ApplyConfirmedBlockAsync(c,t,pool,b,handler,new SOLOPaymentScheme(shares,balances),default));
+            }
+            Assert.Equal(1,fees);
+            Assert.Equal(new[]{(paid?"alice":"bob",45m),("fee",5m)},await db.Admin.QueryAsync<(string,decimal)>(
+                "SELECT address,amount FROM balance_changes WHERE poolid=@Id ORDER BY address",cfg));
+            Assert.Equal(paid?new[]{"confirmed","quarantined"}:new[]{"orphaned","confirmed"},await db.Admin.QueryAsync<string>(
+                "SELECT status FROM blocks WHERE poolid=@Id ORDER BY id",cfg));
+            if(paid)
+            {
+                await writer.PayoutPoolBalancesAsync(pool,cfg,handler,default);
+                await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
+                Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches"));
+            }
+        }
+    }
+
     private static async Task CheckMergedWalletConflictAsync(bool lateOnly=false,bool inverted=false,bool sameHeight=false)
     {
         await using var db=await Database.Create();
@@ -1411,6 +1532,7 @@ public partial class WalletPayoutControlIntegrationTests
         config.Pools=[pool];
         foreach(var accounted in new[]{false,true})
         {
+            if(accounted) await ApproveMergedSenderAsync(db,config);
             await using var lab=new AccountingLab(db,config);
             var share=PpsShare(pool);
             share.IsBlockCandidate=!accounted;

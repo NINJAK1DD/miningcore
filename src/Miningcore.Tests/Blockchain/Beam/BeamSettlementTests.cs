@@ -427,7 +427,7 @@ public class BeamSettlementTests
                 using var msg=new ZeroMQ.ZMessage {new ZeroMQ.ZFrame(pool.Id),new ZeroMQ.ZFrame((uint)ShareRelay.WireFormat.Json),
                     new ZeroMQ.ZFrame(Newtonsoft.Json.JsonConvert.SerializeObject(sample))};
                 foreach(var frame in msg) frame.Position=0; // socket delivery starts frames at offset zero
-                receiver.ProcessMessage("fixture",msg);
+                await receiver.ProcessMessageAsync("fixture",msg);
             }
             Assert.Equal("valid",Assert.Single(seen).Miner);
             var mapper=AutoMapperFactory.CreateMapper();

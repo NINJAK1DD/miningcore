@@ -137,7 +137,7 @@ internal static class PayoutTopologyNode
         }
     }
 
-    private sealed class ConfiguredPool(PoolConfig config) : IMiningPool
+    internal sealed class ConfiguredPool(PoolConfig config) : IMiningPool
     {
         public PoolConfig Config => config;
         public PoolStats PoolStats { get; } = new();

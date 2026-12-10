@@ -20,6 +20,22 @@ internal static class SocketLedgerProbe
     private static int BackendPort => int.Parse(Environment.GetEnvironmentVariable("MININGCORE_SOCKET_TEST_PORT")
         ?? throw new InvalidOperationException("Missing physical-copy fixture port"),System.Globalization.CultureInfo.InvariantCulture);
     private static string SocketFile => $".s.PGSQL.{BackendPort}";
+    internal static async Task<int> SettleRecoveredPropAsync(string original)
+    {
+        var cf=new PgConnectionFactory(new NpgsqlConnectionStringBuilder {Host=original,Port=BackendPort,
+            Database="postgres",Username="miningcore"}.ConnectionString,true);
+        var mapper=AutoMapperFactory.CreateMapper();
+        var shares=new ShareRepository(mapper); var blocks=new BlockRepository(mapper); var balances=new BalanceRepository(mapper);
+        var cfg=new PoolConfig {Id="prop-recovery",Template=new BitcoinTemplate {Symbol="LTC"}};
+        using var con=await cf.OpenConnectionAsync();
+        using var tx=con.BeginTransaction();
+        var scheme=new Miningcore.Payments.PaymentSchemes.PROPPaymentScheme(cf,shares,blocks,balances);
+        await scheme.UpdateBalancesAsync(con,tx,new PayoutTopologyNode.ConfiguredPool(cfg),
+            new WalletProbe(cf,mapper,shares,blocks,balances,new MessageBus(),cfg),
+            new Block {PoolId=cfg.Id,BlockHeight=200,Type="merged-parent",Created=DateTime.UtcNow.AddSeconds(1)}, 100m,default);
+        tx.Commit();
+        return 0;
+    }
     internal static async Task<int> BeamJournalCopyAsync(string original,string copy,string path)
     {
         static PgConnectionFactory Factory(string host)=>new(new NpgsqlConnectionStringBuilder {

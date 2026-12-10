@@ -25,17 +25,19 @@ public interface IShareRelayQueueMetricsProvider
 public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMetricsProvider
 {
     public ShareRelay(ClusterConfig clusterConfig, IMessageBus messageBus,
-        IMiningFailStopCoordinator failStopCoordinator = null)
+        IMiningFailStopCoordinator failStopCoordinator = null, Persistence.IConnectionFactory connectionFactory=null)
     {
         this.clusterConfig = clusterConfig ?? throw new ArgumentNullException(nameof(clusterConfig));
         this.messageBus = messageBus ?? throw new ArgumentNullException(nameof(messageBus));
         this.failStopCoordinator = failStopCoordinator;
         mergedTopics=GetPooledMergedTopics(clusterConfig);
+        ledgerFactory=Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(connectionFactory) as Persistence.Postgres.PgConnectionFactory;
     }
 
     private readonly IMessageBus messageBus;
     private readonly ClusterConfig clusterConfig;
     private readonly HashSet<string> mergedTopics;
+    private readonly Persistence.Postgres.PgConnectionFactory ledgerFactory;
 
     internal static HashSet<string> GetPooledMergedTopics(ClusterConfig config)
     {
@@ -79,6 +81,8 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
     public async Task StartAsync(CancellationToken ct)
     {
         ShareRelaySecurity.Validate(clusterConfig, message => logger.Warn(message));
+        if(mergedTopics.Count!=0)
+            await VerifyBindingBeforeStartAsync(clusterConfig,ledgerFactory,ct);
         queue = Channel.CreateBounded<Frame>(new BoundedChannelOptions(QueueCapacity)
         { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -92,12 +96,24 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
         catch { shutdown.Cancel(); throw; }
     }
 
+    internal static Task VerifyBindingBeforeStartAsync(ClusterConfig config,Persistence.IConnectionFactory factory,CancellationToken ct)
+    {
+        if(factory is not Persistence.Postgres.PgConnectionFactory pg)
+            throw new PoolStartupException("A pooled merged relay requires a verified PostgreSQL payout ledger");
+        var scope=config.Pools.Any(p=>p.PaymentProcessing?.PayoutScheme==PayoutScheme.PPS)
+            ? Persistence.Postgres.Repositories.WalletLedger.Scope.Pps : Persistence.Postgres.Repositories.WalletLedger.Scope.AccountedIntake;
+        return pg.MergedPreflight().RunTx((c,t)=>Persistence.Postgres.Repositories.WalletLedger.PinMergedApprovalAsync(c,t,
+            config.Persistence?.Postgres?.MergedMiningLedger,scope,ct),ct:ct);
+    }
+
     internal (Share Snapshot, WireFormat Format) PrepareEnvelope(Share share)
     {
         var snapshot=share.CreateRelaySnapshot(clusterConfig.ClusterName);
         if(mergedTopics.Contains(snapshot.PoolId) || share.RequiresMergedLedger)
         {
             snapshot.RelayLedger=clusterConfig.Persistence?.Postgres?.MergedMiningLedger;
+            if(ledgerFactory is {RequiresWalletBinding:true})
+                snapshot.RelayLedger=ledgerFactory.ApprovedRelayOrigin(snapshot.RelayLedger);
             if(!Stratum.ProofHex.IsExact(snapshot.RelayLedger,64))
                 throw new InvalidDataException("A pooled merged relay needs the approved payout ledger");
             return (snapshot,WireFormat.LedgerBound); // Older receivers must not silently ignore the binding.

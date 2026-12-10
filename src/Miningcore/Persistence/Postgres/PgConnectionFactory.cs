@@ -141,6 +141,17 @@ public class PgConnectionFactory : IConnectionFactory, ICancellableConnectionFac
 
     internal bool RequiresWalletBinding => localPayout || Volatile.Read(ref leaseRequired);
     internal bool IsLocalPayoutProcessor => localPayout;
+    internal string ApprovedRelayOrigin(string configured)
+    {
+        var actual=Repositories.WalletLedger.MergedApproval(Volatile.Read(ref witness)?.WalletLedger);
+        if(!string.Equals(configured,actual,StringComparison.Ordinal))
+            throw new Repositories.LedgerVerificationException("Merged relay approval does not match the active payout lease");
+        return actual;
+    }
+
+    // Startup runs before the payout lease exists. Verify the independently supplied
+    // fingerprint using a socket-aware connection; admission later requires the live lease.
+    internal PgConnectionFactory MergedPreflight() => new(connectionString,true);
     internal Task PinWalletLedgerAsync(IDbConnection con, IDbTransaction tx, CancellationToken ct,
         Repositories.WalletLedger.Scope scope=Repositories.WalletLedger.Scope.Wallet) =>
         Repositories.WalletLedger.PinAsync(con,tx,Volatile.Read(ref witness)?.WalletLedger,scope,ct);

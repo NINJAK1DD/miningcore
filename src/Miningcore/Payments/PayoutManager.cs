@@ -798,6 +798,18 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 missingWinner="conflicting active merged proof; reconcile intervening allocations";
                 return await blockRepo.UpdateBlockAsync(con,tx,block);
             }
+            var mergedAllocation=block.Status==BlockStatus.Confirmed && persisted.IsMergedReward &&
+                !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
+            if(mergedAllocation && await blockRepo.GetAllocatedMergedHeightAsync(con,tx,persisted,false) is {} paid)
+            {
+                persisted.Status=BlockStatus.Quarantined;
+                persisted.TransactionConfirmationData=AuxPowBlockConfirmation.Conflict("late-winner",
+                    persisted.TransactionConfirmationData,$"allocated-height-row:{paid}");
+                block.NotifyBlockFoundOnUpdate=block.NotifyBlockUnlockedOnUpdate=block.NotifyBlockConfirmationProgressOnUpdate=false;
+                allocationHeld=await blockRepo.UpdateBlockAsync(con,tx,persisted);
+                if(allocationHeld) missingWinner=$"merged height already allocated to row {paid}; reconcile before wallet payout";
+                return allocationHeld;
+            }
             if(block.Status == BlockStatus.Confirmed && poolConfig.Template is not BeamCoinTemplate &&
                 !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted) &&
                 poolConfig.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
@@ -844,7 +856,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     throw new SharedRoundChangedException();
                 return allocated;
             }
-            return await Allocate();
+            var applied=await Allocate();
+            if(applied && mergedAllocation && await blockRepo.GetAllocatedMergedHeightAsync(con,tx,persisted,true)!=null)
+                throw new SharedRoundChangedException();
+            return applied;
         });
         bool updated;
         try { updated = await UpdateAsync(); }
