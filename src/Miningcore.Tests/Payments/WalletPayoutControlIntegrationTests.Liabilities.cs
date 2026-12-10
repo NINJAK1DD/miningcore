@@ -609,6 +609,7 @@ public partial class WalletPayoutControlIntegrationTests
             {
                 await CheckMergedOrderAsync(db,cf,manager,cfg,pool,handler,scheme,blocks);
                 await CheckRemoteMergedJournalAsync(db,manager,cfg,pool,handler,scheme,blocks);
+                await CheckKnownSoloOutcomeJournalAsync(db);
                 foreach(var parentPps in new[]{true,false})
                 {
                     await CheckLostMergedAdmissionAsync(db,manager,cfg.Template,scheme,blocks,parentPps);
@@ -880,22 +881,22 @@ public partial class WalletPayoutControlIntegrationTests
             // PPS liability on the approved ledger, including after redelivery.
             await using var healthy=new AccountingLab(db,config);
             await healthy.Recorder.WriteRecoveryJournalAsync([ordinary]);
-            var journal=Path.Combine(Path.GetDirectoryName(config.ShareRecoveryFile)!,"split-sender-copy.txt");
-            File.Copy(config.ShareRecoveryFile,journal);
-            var bytes=await File.ReadAllBytesAsync(journal);
-            Assert.Contains("merged:"+config.Persistence.Postgres.MergedMiningLedger,await File.ReadAllTextAsync(journal));
+            var splitFile=Path.Combine(Path.GetDirectoryName(config.ShareRecoveryFile)!,"split-sender-copy.txt");
+            File.Copy(config.ShareRecoveryFile,splitFile);
+            var bytes=await File.ReadAllBytesAsync(splitFile);
+            Assert.Contains("merged:"+config.Persistence.Postgres.MergedMiningLedger,await File.ReadAllTextAsync(splitFile));
             await using(var other=await Database.Create())
             {
                 var otherApproval=await WalletLedger.InspectMergedApprovalAsync(other.Factory,default);
-                await ImportWithRecoveryCli(other,config,parent,false,journal,otherApproval,"different merged payout ledger");
-                Assert.Equal(bytes,await File.ReadAllBytesAsync(journal));
+                await ImportWithRecoveryCli(other,config,parent,false,splitFile,otherApproval,"different merged payout ledger");
+                Assert.Equal(bytes,await File.ReadAllBytesAsync(splitFile));
                 Assert.Equal(0L,await other.Admin.QuerySingleAsync<long>(@"SELECT
                     (SELECT count(*) FROM shares)+(SELECT count(*) FROM share_accounting_groups)+(SELECT count(*) FROM balances)+
                     (SELECT count(*) FROM balance_changes)+(SELECT count(*) FROM pps_share_credits)+(SELECT count(*) FROM pps_credit_remainders)+
                     (SELECT count(*) FROM share_recovery_imports)"));
             }
-            await ImportWithRecoveryCli(db,config,parent,true,journal,config.Persistence.Postgres.MergedMiningLedger);
-            Assert.False(File.Exists(journal));
+            await ImportWithRecoveryCli(db,config,parent,true,splitFile,config.Persistence.Postgres.MergedMiningLedger);
+            Assert.False(File.Exists(splitFile));
             await healthy.Recorder.PersistSharesCoreAsync([ordinary]);
             Assert.Equal((1L,2L,1L),await db.Admin.QuerySingleAsync<(long,long,long)>(@"SELECT
                 (SELECT count(*) FROM share_accounting_groups WHERE accountingid=@a),
@@ -1603,6 +1604,29 @@ public partial class WalletPayoutControlIntegrationTests
             await Task.Delay(Timeout.Infinite,ct);
             throw new InvalidOperationException();
         }
+    }
+
+    private static async Task CheckKnownSoloOutcomeJournalAsync(Database db)
+    {
+        var cluster=CapacityConfig();
+        var parent=cluster.Pools.Single();
+        parent.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
+        var aux=new PoolConfig { Id="solo-journal-doge", Enabled=true, Coin="dogecoin",
+            PaymentProcessing=new(){Enabled=true,PayoutScheme=PayoutScheme.SOLO} };
+        parent.Extra=new Dictionary<string,object> { ["mergedMining"]=new Dictionary<string,object> { ["enabled"]=true, ["auxPoolId"]=aux.Id } };
+        cluster.Pools=[parent,aux];
+        await using var lab=new AccountingLab(db,cluster);
+        var outcome=new Miningcore.Blockchain.Share {PoolId=aux.Id,Miner="solo-journal-finder",BlockHeight=93,
+            BlockType="auxpow",BlockHash=new string('a',64),BlockOnly=true,IsBlockCandidate=true,NetworkDifficulty=1,
+            TransactionConfirmationData="coinbase",Created=DateTime.UtcNow};
+        await lab.Recorder.WriteRecoveryJournalAsync([outcome]);
+        Assert.False(outcome.SoloMergedOutcome); // Only the private journal snapshot carries this assertion.
+        Assert.Contains("SoloMergedOutcome",await File.ReadAllTextAsync(cluster.ShareRecoveryFile),StringComparison.OrdinalIgnoreCase);
+        var detached=Path.Combine(Path.GetDirectoryName(cluster.ShareRecoveryFile)!,"solo-block.txt");
+        File.Copy(cluster.ShareRecoveryFile,detached);
+        await ImportWithRecoveryCli(db,cluster,aux,journal:detached);
+        Assert.False(File.Exists(detached));
+        Assert.Equal(1,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@id AND blockheight=93",new{id=aux.Id}));
     }
 
     private static async Task ImportWithRecoveryCli(Database db, ClusterConfig cluster, PoolConfig pool,bool expectSuccess=true,

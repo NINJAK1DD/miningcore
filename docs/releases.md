@@ -23,6 +23,11 @@ An ambiguous daemon reply or malformed DOGE header cannot by itself release a po
 A verified mature replacement closes the orphaned round without a wallet lookup.
 Conflicting height and time order cannot bypass a paid-round hold. A paused
 sender withholds new Stratum assignments and notifies the operator on recovery.
+If a pause interrupts a difficulty change after the miner receives it, the miner
+reconnects without an invalid-share penalty. Offline recovery now recognises
+legacy paired PPS liabilities even without a winning ID. New split-sender
+journals identify their originating payout ledger; an explicitly marked
+SOLO/SOLO block-only outcome does not need pooled approval.
 CryptoNote, Conceal and Ethereum still allocate configured recipient percentages
 from the gross reward, but fund their fixed transaction-fee reserve only up to
 the remaining reward. Any fee shortfall is the operator's expense; it does not
