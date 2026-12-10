@@ -1099,20 +1099,6 @@ public partial class WalletPayoutControlIntegrationTests
         var files=new[]{local,shardA,shardC}.SelectMany(p=>new[]{p,
             new ShareRecoveryTerminalState(p,dst.ShareRecoveryStateDirectory).Filename}).ToArray();
         var before=files.ToDictionary(p=>p,File.ReadAllBytes);
-        var fail=Substitute.For<IShareRecoveryFailureHandler>();
-        var map=AutoMapperFactory.CreateMapper();
-        using(var interrupted=new ShareRecorder(b.Factory,map,new(),new ShareRepository(map),new BlockRepository(map),dst,remote.Bus,fail,remote.Coordinator))
-        using(var stopRx=new ShareReceiver(dst,new StandardClock(),remote.Bus,TimeSpan.FromSeconds(1),
-            TimeSpan.FromSeconds(2),interrupted,b.Factory))
-        {
-            var flush=interrupted.RecoveryJournalFlush;
-            var calls=0;
-            interrupted.RecoveryJournalFlush=stream=>++calls==1 ? Task.FromException(new IOException("interrupted flush")) : flush(stream);
-            await Assert.ThrowsAsync<IOException>(()=>Deliver(proof,aOrigin,stopRx));
-            await fail.Received(1).StopClusterAsync(Arg.Any<IReadOnlyCollection<Miningcore.Blockchain.Share>>(),shardA,
-                Arg.Any<Exception>(),Arg.Any<Exception>());
-        }
-        foreach(var path in files) Assert.Equal(before[path],File.ReadAllBytes(path));
         var interval=(long)TimeSpan.FromMinutes(5).TotalMilliseconds;
         Interlocked.Exchange(ref ticks,interval-1);
         await Deliver(proof,aOrigin);
@@ -1165,6 +1151,27 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Equal(4,delivered.Count);
             await remote.Recorder.PersistSharesCoreAsync([delivered[^1]]);
         }
+        // A second process touching the file changes its physical identity witness even
+        // when an interrupted append restores all bytes. Do not reuse the old hot writer.
+        var fail=Substitute.For<IShareRecoveryFailureHandler>();
+        var map=AutoMapperFactory.CreateMapper();
+        ShareRecorder FreshRecorder()=>new(b.Factory,map,new(),new ShareRepository(map),new BlockRepository(map),dst,remote.Bus,fail,remote.Coordinator);
+        var beforeFailure=files.ToDictionary(p=>p,File.ReadAllBytes);
+        using(var interrupted=FreshRecorder())
+        using(var stopRx=new ShareReceiver(dst,new StandardClock(),remote.Bus,TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(2),interrupted,b.Factory))
+        {
+            var flush=interrupted.RecoveryJournalFlush;
+            var calls=0;
+            interrupted.RecoveryJournalFlush=stream=>++calls==1 ? Task.FromException(new IOException("interrupted flush")) : flush(stream);
+            await Assert.ThrowsAsync<IOException>(()=>Deliver(proof,aOrigin,stopRx));
+            await fail.Received(1).StopClusterAsync(Arg.Any<IReadOnlyCollection<Miningcore.Blockchain.Share>>(),shardA,
+                Arg.Any<Exception>(),Arg.Any<Exception>());
+        }
+        foreach(var path in files) Assert.Equal(beforeFailure[path],File.ReadAllBytes(path));
+        using(var cold=FreshRecorder())
+        using(var restarted=new ShareReceiver(dst,new StandardClock(),remote.Bus,TimeSpan.FromSeconds(1),TimeSpan.FromSeconds(2),cold,b.Factory))
+            await Deliver(proof,aOrigin,restarted);
         var full=File.ReadAllBytes(shardC);
         var cAnchor=new ShareRecoveryTerminalState(shardC,dst.ShareRecoveryStateDirectory).Filename;
         var savedAnchor=File.ReadAllBytes(cAnchor);
