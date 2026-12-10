@@ -2,6 +2,7 @@ using System.Reactive.Linq;
 using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
 using Miningcore.Blockchain;
+using Miningcore.Blockchain.Bitcoin.Configuration;
 using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.Messaging;
@@ -29,10 +30,26 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
         this.clusterConfig = clusterConfig ?? throw new ArgumentNullException(nameof(clusterConfig));
         this.messageBus = messageBus ?? throw new ArgumentNullException(nameof(messageBus));
         this.failStopCoordinator = failStopCoordinator;
+        mergedTopics=GetPooledMergedTopics(clusterConfig);
     }
 
     private readonly IMessageBus messageBus;
     private readonly ClusterConfig clusterConfig;
+    private readonly HashSet<string> mergedTopics;
+
+    internal static HashSet<string> GetPooledMergedTopics(ClusterConfig config)
+    {
+        var result=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var parent in config.Pools ?? [])
+        {
+            if(MergedMiningConfigLoader.GetNormalizedConfig(parent) is not { Enabled:true } pair) continue;
+            var aux=config.Pools.FirstOrDefault(p=>string.Equals(p.Id,pair.AuxPoolId,StringComparison.OrdinalIgnoreCase));
+            if(aux?.PaymentProcessing?.PayoutScheme==PayoutScheme.SOLO && parent.PaymentProcessing?.PayoutScheme==PayoutScheme.SOLO) continue;
+            result.Add(parent.Id);
+            result.Add(pair.AuxPoolId);
+        }
+        return result;
+    }
     private readonly IMiningFailStopCoordinator failStopCoordinator;
     private readonly CancellationTokenSource shutdown = new();
     private readonly object gate = new();
@@ -56,7 +73,7 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
     private static readonly ILogger logger = LogManager.GetCurrentClassLogger();
 
     [Flags]
-    public enum WireFormat { Json = 1, ProtocolBuffers = 2, ProtocolBuffersAccounting = 3 }
+    public enum WireFormat { Json = 1, ProtocolBuffers = 2, ProtocolBuffersAccounting = 3, LedgerBound = 4 }
     public const int WireFormatMask = 0xF;
 
     public async Task StartAsync(CancellationToken ct)
@@ -88,10 +105,17 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
                 if(Volatile.Read(ref failed) != 0)
                     throw new IOException("Share relay admission is closed");
                 var snapshot = share.CreateRelaySnapshot(clusterConfig.ClusterName);
+                var format=string.IsNullOrEmpty(snapshot.AccountingId) ? WireFormat.ProtocolBuffers : WireFormat.ProtocolBuffersAccounting;
+                if(mergedTopics.Contains(snapshot.PoolId))
+                {
+                    snapshot.RelayLedger=clusterConfig.Persistence?.Postgres?.MergedMiningLedger;
+                    if(!Stratum.ProofHex.IsExact(snapshot.RelayLedger,64))
+                        throw new InvalidDataException("A pooled merged relay needs the approved payout ledger");
+                    format=WireFormat.LedgerBound; // Older receivers must not silently ignore the binding.
+                }
                 using var stream = new LimitedPayloadStream();
                 Serializer.Serialize(stream, snapshot);
-                var frame = new Frame(snapshot.PoolId, (int) (string.IsNullOrEmpty(snapshot.AccountingId)
-                    ? WireFormat.ProtocolBuffers : WireFormat.ProtocolBuffersAccounting), stream.ToArray());
+                var frame = new Frame(snapshot.PoolId,(int)format,stream.ToArray());
                 if(queuedBytes + frame.Payload.Length <= ByteCapacity && queue.Writer.TryWrite(frame))
                 {
                     queuedBytes += frame.Payload.Length;

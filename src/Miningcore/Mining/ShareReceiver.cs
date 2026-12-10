@@ -45,6 +45,7 @@ public class ShareReceiver : BackgroundService
         Contract.RequiresNonNull(messageBus);
 
         this.clusterConfig = clusterConfig;
+        mergedTopics=ShareRelay.GetPooledMergedTopics(clusterConfig);
         this.clock = clock;
         this.messageBus = messageBus;
         accountingPools = (clusterConfig.Pools ?? Array.Empty<PoolConfig>())
@@ -57,6 +58,7 @@ public class ShareReceiver : BackgroundService
     private readonly IMasterClock clock;
     private readonly IMessageBus messageBus;
     private readonly ClusterConfig clusterConfig;
+    private readonly HashSet<string> mergedTopics;
     private readonly IReadOnlyDictionary<string, PoolConfig> accountingPools;
     private readonly TimeSpan receiveTimeout;
     private readonly TimeSpan reconnectTimeout;
@@ -356,6 +358,7 @@ public class ShareReceiver : BackgroundService
                 break;
 
             case ShareRelay.WireFormat.ProtocolBuffersAccounting:
+            case ShareRelay.WireFormat.LedgerBound:
                 using(var stream = new MemoryStream(data))
                 {
                     share = Serializer.Deserialize<Share>(stream);
@@ -383,13 +386,31 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
-        if(share.BeamJournalOutcome.HasValue)
+        if(share.BeamJournalOutcome.HasValue || share.RecoveryOriginLedger!=null || share.RequiresMergedLedger || share.SoloMergedOutcome)
         {
             logger.Warn("Refusing private recovery metadata on a share relay");
             return;
         }
 
-        if(wireFormat == ShareRelay.WireFormat.ProtocolBuffersAccounting)
+        if(wireFormat==ShareRelay.WireFormat.LedgerBound)
+        {
+            if(!Stratum.ProofHex.IsExact(share.RelayLedger,64) ||
+                !string.Equals(share.RelayLedger,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,StringComparison.Ordinal) ||
+                !string.Equals(share.PoolId,topic,StringComparison.Ordinal))
+            {
+                logger.Error("Merged relay receipt does not identify this approved payout ledger; not admitted");
+                return;
+            }
+            share.RecoveryOriginLedger="merged:"+share.RelayLedger;
+        }
+        else if(share.RelayLedger!=null || mergedTopics.Contains(topic))
+        {
+            logger.Error("Pooled merged relay receipt lacks its required ledger-bound frame; not admitted");
+            return;
+        }
+
+        if(wireFormat == ShareRelay.WireFormat.ProtocolBuffersAccounting ||
+            wireFormat==ShareRelay.WireFormat.LedgerBound && !string.IsNullOrEmpty(share.AccountingId))
         {
             if(!string.Equals(share.PoolId, topic, StringComparison.Ordinal) ||
                string.IsNullOrEmpty(share.AccountingId))

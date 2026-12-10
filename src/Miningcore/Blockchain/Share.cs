@@ -146,6 +146,10 @@ public class Share
     [ProtoMember(34)]
     public Guid? WinningAccountingId { get; set; }
 
+    // Transport envelope, not part of the proof or its accounting digest.
+    [ProtoMember(35), Newtonsoft.Json.JsonIgnore]
+    internal string RelayLedger { get; set; }
+
     /// <summary>
     /// The block record was emitted independently as a block-only message. The original share is
     /// still persisted for statistics, but must not create a duplicate block row.

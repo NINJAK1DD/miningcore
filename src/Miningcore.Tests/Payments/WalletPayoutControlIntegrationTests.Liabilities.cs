@@ -862,7 +862,8 @@ public partial class WalletPayoutControlIntegrationTests
                     Assert.Equal(2,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@id AND status='pending'",new{id}));
                 }
                 var canonical=new string('f',64);
-                classify=await new BitcoinPayoutHandlerTests().ReplacementClassifierAsync(canonical);
+                classify=await new BitcoinPayoutHandlerTests().ReplacementClassifierAsync(canonical,original:stranded && parentPps ?
+                    new Miningcore.Blockchain.Bitcoin.DaemonResponses.Block { Hash=row.BlockHash,Height=100,Confirmations=-1 } : null);
                 await Cycle(); await Cycle(); await Cycle();
                 // Fresh database read, not the classifier's mutated in-memory row.
                 using var reloaded=await db.AdminFactory.OpenConnectionAsync();
@@ -956,7 +957,7 @@ public partial class WalletPayoutControlIntegrationTests
         config.Persistence.Postgres.MergedMiningLedger=await WalletLedger.InspectMergedApprovalAsync(db.Factory,default);
     }
 
-    private static async Task CheckMergedWalletConflictAsync(bool lateOnly=false,bool inverted=false)
+    private static async Task CheckMergedWalletConflictAsync(bool lateOnly=false,bool inverted=false,bool sameHeight=false)
     {
         await using var db=await Database.Create();
         await db.SetPaused(false);
@@ -1010,7 +1011,7 @@ public partial class WalletPayoutControlIntegrationTests
             }
         }
         cfg.Id="doge-conflict";
-        var older=new Block {PoolId=cfg.Id,Miner="finder",BlockHeight=100,Type="auxpow",Hash=new string('b',64),
+        var older=new Block {PoolId=cfg.Id,Miner="finder",BlockHeight=sameHeight?101UL:100UL,Type="auxpow",Hash=new string('b',64),
             Reward=50,Created=at.AddSeconds(inverted?1:-1),Status=BlockStatus.Pending,WinningAccountingId=Guid.NewGuid(),
             TransactionConfirmationData="older",NetworkDifficulty=1};
         Assert.True(await blocks.InsertAsync(db.Admin,null,older));
@@ -1019,7 +1020,7 @@ public partial class WalletPayoutControlIntegrationTests
         older=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Admin,cfg.Id));
         await db.Admin.ExecuteAsync(@"INSERT INTO share_accounting_groups VALUES(@w,2,repeat('A',64),@t);
             INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created,accountingid,accountingrole,rewardbasissatoshis)
-            VALUES(@id,'finder','',100,1,1,@t,@w,3,5000000000)",new{id=cfg.Id,t=older.Created,w=older.WinningAccountingId});
+            VALUES(@id,'finder','',@height,1,1,@t,@w,3,5000000000)",new{id=cfg.Id,t=older.Created,w=older.WinningAccountingId,height=(long)older.BlockHeight});
         using(var tx=db.Admin.BeginTransaction())
         {
             Assert.True(await blocks.LockWinningShareAsync(db.Admin,tx,older));
@@ -1039,7 +1040,7 @@ public partial class WalletPayoutControlIntegrationTests
             (SELECT amount FROM balances WHERE poolid=@PoolId)",older));
         if(lateOnly)
         {
-            Assert.Equal("confirmed",await db.Admin.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@id AND blockheight=101",new{id=cfg.Id}));
+            Assert.Equal("confirmed",await db.Admin.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@id AND hash=@hash",new{id=cfg.Id,hash=paid.Hash}));
             Assert.Contains("older",await db.Admin.QuerySingleAsync<string>("SELECT transactionconfirmationdata FROM blocks WHERE id=@Id",older));
             await writer.PayoutPoolBalancesAsync(pool,cfg,handler,default);
             await settlementOwner.DisposeAsync();
@@ -1196,21 +1197,23 @@ public partial class WalletPayoutControlIntegrationTests
         }
 
         const string inverted="merged-inversion-plan";
-        var probe=new {PoolId=inverted,Created=t.AddSeconds(20001),height=20001};
+        var probe=new {PoolId=inverted,Created=t.AddSeconds(100001),height=100001,Id=0L};
         await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,miner,status,type,blockheight,networkdifficulty,created,transactionconfirmationdata)
-            SELECT @inverted,'finder','confirmed','auxpow',i,1,@t+i*interval '1 second',i::text FROM generate_series(1,20000)i;
+            SELECT @inverted,'finder','confirmed','auxpow',i,1,@t+i*interval '1 second',i::text FROM generate_series(1,100000)i;
             ANALYZE blocks",new{inverted,t});
         foreach(var mixed in new[]{false,true})
         {
             if(mixed)
                 await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,miner,status,type,blockheight,networkdifficulty,created,transactionconfirmationdata)
-                    VALUES(@inverted,'first','pending','auxpow',19999,1,@t+interval '1 day','x'),(@inverted,'paid','confirmed','auxpow',20003,1,@t,'y')",new{inverted,t});
+                    VALUES(@inverted,'first','pending','auxpow',99999,1,@t+interval '2 days','x'),(@inverted,'paid','confirmed','auxpow',100003,1,@t,'y')",new{inverted,t});
             var plan=string.Join("\n",await db.Admin.QueryAsync<string>("EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.MergedOrderQuery,probe));
             output.WriteLine(plan);
             var hit=await db.Admin.QuerySingleOrDefaultAsync<SharedRoundHold>(BlockRepository.MergedOrderQuery,probe);
             Assert.Equal(mixed,hit?.AlreadySettled==true);
             if(!mixed) Assert.Null(hit);
-            Assert.Contains("Buffers:",plan);
+            var buffers=System.Text.RegularExpressions.Regex.Match(plan,@"Buffers: shared hit=(\d+)(?: read=(\d+))?");
+            Assert.True(buffers.Success && buffers.Groups.Cast<System.Text.RegularExpressions.Group>().Skip(1)
+                .Where(g=>g.Success).Sum(g=>int.Parse(g.Value))<256,plan);
         }
         const string history="merged-effort-history";
         await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)

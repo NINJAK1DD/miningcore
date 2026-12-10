@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Dapper;
 using Miningcore.Extensions;
+using Miningcore.Blockchain.Bitcoin.MergedMining;
 
 namespace Miningcore.Mining;
 
@@ -16,7 +17,7 @@ public partial class ShareRecorder
     // physical backup copies the catalog: only the operator can attest lineage.
     private async Task<string> RebindRecoveryLedgerAsync(string filename,bool configured,
         IShareRecoveryPathOwnership ownership,ShareRecoveryImportState state,
-        ShareRecoveryImportState.ImportMarker marker,string approval)
+        ShareRecoveryImportState.ImportMarker marker,string approval,bool fresh=false)
     {
         if(marker?.Ledger == null || !(marker.Ledger.StartsWith("shares:",StringComparison.Ordinal) ||
             marker.Ledger.StartsWith("beam:",StringComparison.Ordinal)))
@@ -84,6 +85,10 @@ public partial class ShareRecorder
                     {
                         if(!s.BeamJournalOutcome.HasValue)
                         {
+                            if(s.BlockOnly && s.IsBlockCandidate && s.WinningAccountingId.HasValue &&
+                                s.BlockType is ("auxpow" or "auxpow-claim" or "merged-parent" or "merged-parent-uncertain") &&
+                                await HasExactMergedReservationAsync(con,tx,s))
+                                continue; // An outcome advances this existing row; it does not recreate its share.
                             ordinary.Add(s);
                             continue;
                         }
@@ -136,8 +141,42 @@ public partial class ShareRecorder
         if(!string.Equals(token,approval,StringComparison.Ordinal))
             throw new InvalidDataException("Rebind confirmation does not match the inspected evidence");
         ownership.EnsureJournalPathIsExclusive();
+        if(fresh)
+        {
+            if(state.TryRead()!=null) throw new InvalidDataException("Recovery marker changed since inspection");
+            marker=state.Begin(marker.FileHash,marker.RecordCount,marker.ArchiveFilename,marker.TerminalSequence,
+                marker.TerminalDigest,marker.TerminalAnchorRequired,marker.Ledger,marker.Origins);
+        }
         state.Rebind(marker,result.Ledger,evidence,token,result.Origins);
         Console.WriteLine("Recovery ledger rebind recorded. No shares imported or retired. Resume with ordinary -rs.");
         return filename;
+    }
+
+    private static async Task<bool> HasExactMergedReservationAsync(System.Data.IDbConnection con,System.Data.IDbTransaction tx,Blockchain.Share s)
+    {
+        var matches=(await con.QueryAsync<(string Type,string Marker,bool Exact)>(@"SELECT type,transactionconfirmationdata,
+            coalesce(status='pending' AND winningaccountingid=@WinningAccountingId AND hash=@BlockHash AND miner=@Miner AND created=@Created,false)
+            FROM blocks WHERE poolid=@PoolId AND blockheight=@height LIMIT 2 FOR SHARE",
+            new{s.PoolId,height=checked((long)s.BlockHeight),s.WinningAccountingId,s.BlockHash,s.Miner,s.Created},tx)).ToArray();
+        if(matches.Length==0) return false;
+        if(matches is not [{ Exact:true }]) throw new InvalidDataException("Merged outcome conflicts with existing block; refusing rebind");
+        var (type,marker,_)=matches[0];
+        var aux=type=="auxpow-claim";
+        var payload=AuxPowBlockConfirmation.IsReservation(marker) ? marker[AuxPowBlockConfirmation.ReservationPrefix.Length..] : null;
+        string hash=null;
+        var valid=aux ? AuxPowBlockConfirmation.TryGetClaim(payload,out hash,out var header,out _) &&
+            Stratum.ProofHex.IsExact(header,160) && AuxPowBlockConfirmation.WinningProofId(header)==s.WinningAccountingId :
+            type=="merged-parent-uncertain" && AuxPowBlockConfirmation.TryGetParentUncertain(payload,out hash,out _);
+        if(!valid || !Stratum.ProofHex.IsExact(s.BlockHash,64) || !string.Equals(hash,s.BlockHash,StringComparison.OrdinalIgnoreCase) ||
+            !(s.BlockType==type && (s.TransactionConfirmationData==payload ||
+                s.TransactionConfirmationData==AuxPowBlockConfirmation.RejectionPrefix+marker) ||
+              aux && s.BlockType=="auxpow" && AuxPowBlockConfirmation.TryGetPendingBlockHash(s.TransactionConfirmationData,out var accepted) &&
+                string.Equals(accepted,s.BlockHash,StringComparison.OrdinalIgnoreCase) ||
+              !aux && s.BlockType=="merged-parent" && Stratum.ProofHex.IsExact(s.TransactionConfirmationData,64)) ||
+            !await con.ExecuteScalarAsync<bool>(@"SELECT count(*)=1 FROM shares WHERE poolid=@PoolId AND miner=@Miner AND
+                blockheight=@height AND created=@Created AND accountingid=@WinningAccountingId AND accountingrole=ANY(@roles)",
+                new{s.PoolId,s.Miner,height=checked((long)s.BlockHeight),s.Created,s.WinningAccountingId,roles=aux?new[]{3}:new[]{1,2}},tx))
+            throw new InvalidDataException("Merged outcome lacks its exact pending reservation and winning share; refusing rebind");
+        return true;
     }
 }

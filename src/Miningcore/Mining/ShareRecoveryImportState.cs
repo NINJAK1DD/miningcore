@@ -69,7 +69,7 @@ internal sealed class ShareRecoveryImportState
 
     public ImportMarker Begin(string fileHash, int recordCount,
         string archiveFilename, long? terminalSequence = null,
-        string terminalDigest = null, bool terminalAnchorRequired = false, string ledger = null, string origins = null)
+        string terminalDigest = null, bool terminalAnchorRequired = false, string ledger = null, string origins = null,bool preview=false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fileHash);
         if(ledger != null && !ValidLedger(ledger))
@@ -83,6 +83,7 @@ internal sealed class ShareRecoveryImportState
         var existing = TryRead();
         if(existing != null)
         {
+            if(preview) throw new InvalidDataException("A recovery marker appeared during inspection; retry");
             if(!string.Equals(existing.FileHash, fileHash,
                    StringComparison.OrdinalIgnoreCase) ||
                existing.RecordCount != recordCount || existing.Ledger != ledger || existing.Origins != origins)
@@ -99,6 +100,7 @@ internal sealed class ShareRecoveryImportState
             fileHash.ToUpperInvariant(), recordCount,
             Path.GetFullPath(archiveFilename), terminalSequence,
             terminalDigest?.ToUpperInvariant(), terminalAnchorRequired, ledger, Origins:origins);
+        if(preview) return marker;
         try
         {
             Write(marker, false);

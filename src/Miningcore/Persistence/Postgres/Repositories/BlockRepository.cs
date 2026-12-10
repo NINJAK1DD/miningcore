@@ -601,8 +601,14 @@ public class BlockRepository : IBlockRepository
          starts_with(coalesce(transactionconfirmationdata,''),'merged-conflict:{""previousStatus"":""confirmed"",')))) AS AlreadySettled,
         false AS EqualTime, status='quarantined' AS Quarantined
         FROM blocks WHERE poolid=@PoolId AND type IN "+MergedRoundTypes+@" AND status IN ('pending','quarantined','confirmed') AND ";
-    internal const string MergedOrderQuery="("+MergedOrderProbe+"created>@Created AND blockheight<@height ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
-        MergedOrderProbe+"blockheight>@height AND created<@Created ORDER BY AlreadySettled DESC,id LIMIT 1) ORDER BY AlreadySettled DESC,id LIMIT 1";
+    // Keep the settled and unresolved time ranges separate so each can use its
+    // partial index even when there are years of earlier blocks in this pool.
+    private const string TimeInversion="type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND created>@Created AND blockheight<@height ";
+    private const string PaidMerged="(status='confirmed' OR (status='quarantined' AND (starts_with(transactionconfirmationdata,'merged-conflict:allocated:') OR starts_with(transactionconfirmationdata,'merged-conflict:{\"previousStatus\":\"confirmed\",'))))";
+    internal const string MergedOrderQuery="("+MergedOrderProbe+TimeInversion+"AND status='confirmed' ORDER BY created,id LIMIT 1) UNION ALL ("+
+        MergedOrderProbe+TimeInversion+"AND status IN ('pending','quarantined') ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
+        MergedOrderProbe+"blockheight>@height AND created<@Created ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
+        MergedOrderProbe+"blockheight=@height AND id<>@Id AND "+PaidMerged+" ORDER BY id LIMIT 1) ORDER BY AlreadySettled DESC,id LIMIT 1";
 
     public async Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block)
     {
@@ -611,7 +617,7 @@ public class BlockRepository : IBlockRepository
         // under the commit gate so a conflicting arrival rolls back the allocation.
         if(block.RewardHeightLimit is {} height)
         {
-            var conflict = await con.QuerySingleOrDefaultAsync<SharedRoundHold>(MergedOrderQuery,new {block.PoolId,height,block.Created}, tx);
+            var conflict = await con.QuerySingleOrDefaultAsync<SharedRoundHold>(MergedOrderQuery,new {block.PoolId,height,block.Created,block.Id}, tx);
             if(conflict != null)
             {
                 if(!conflict.AlreadySettled && await con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,
@@ -650,7 +656,7 @@ public class BlockRepository : IBlockRepository
             SELECT FROM blocks paid WHERE paid.poolid=q.poolid AND paid.id<>q.id
               AND paid.type IS DISTINCT FROM 'bitcoin-coinbase-direct'
               AND paid.status='confirmed' AND (paid.created>=q.created OR
-                  (paid.type IN "+MergedRoundTypes+@" AND paid.blockheight>q.blockheight)))))";
+                  (paid.type IN "+MergedRoundTypes+@" AND paid.blockheight>=q.blockheight)))))";
     private static Task FenceMergedConflictAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(tx);

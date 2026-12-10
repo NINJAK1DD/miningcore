@@ -430,6 +430,15 @@ def main(app, pg):
             row = dict(json.loads(evidence), miner="before-restart", recoveryOriginLedger=origin)
             journal.write_text(json.dumps(row) + "\n")
             before_restart = merged_approval(src)
+            winner = uuid4().hex
+            reservation_hash = "e"*64
+            created = "2026-01-02T00:00:00Z"
+            sql(src, "-c", f"""INSERT INTO share_accounting_groups VALUES('{winner}',1,repeat('A',64),'{created}');
+                INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created,accountingid,accountingrole,rewardbasissatoshis)
+                VALUES('ltc-solo','reserved','',42,1,1,'{created}','{winner}',1,5000000000);
+                INSERT INTO blocks(poolid,miner,status,type,blockheight,networkdifficulty,created,transactionconfirmationdata,hash,winningaccountingid)
+                VALUES('ltc-solo','reserved','pending','merged-parent-uncertain',42,1,'{created}',
+                'merged-intake:parent-uncertain:{reservation_hash}:0','{reservation_hash}','{winner}')""")
         with server(original, src), server(copy, dst):
             new_origin = origin_on_original()
             if new_origin == origin:
@@ -505,6 +514,29 @@ def main(app, pg):
             if journal.exists() or sql(src, "-c", "SELECT count(*) FROM blocks WHERE miner='merged-restart'") != "1":
                 raise RuntimeError("Reconciled sender journal did not recover exactly once")
 
+            journal = work / "reserved-outcome.txt"
+            outcome = dict(restart_block, poolId="ltc-solo", miner="reserved", created=created, blockHeight=42,
+                           blockType="merged-parent", blockHash=reservation_hash, winningAccountingId=winner,
+                           transactionConfirmationData="f"*64)
+            markers = work / "state" / "share-recovery-import"
+            def marker_state():
+                return {p.name: p.read_bytes() for p in markers.glob("*") if p.is_file()}
+            prior = marker_state()
+            journal.write_text(json.dumps(dict(outcome, miner="other"))+"\n")
+            recover(src, False, "--rebind-recovery-ledger", "inspect", approval=approval)
+            journal.write_text(json.dumps(outcome)+"\n")
+            content = journal.read_bytes()
+            token = inspect(src, approval)
+            recover(src, False, "--rebind-recovery-ledger", "0"*64, approval=approval)
+            if marker_state() != prior or journal.read_bytes() != content or inspect(src, approval) != token:
+                raise RuntimeError("Read-only inspection or refused token changed the import state")
+            recover(src, True, "--rebind-recovery-ledger", token, approval=approval)
+            recover(src, True, approval=approval)
+            if sql(src, "-c", f"""SELECT (SELECT count(*) FROM shares WHERE accountingid='{winner}'),
+                (SELECT count(*) FROM blocks WHERE blockheight=42 AND type='merged-parent' AND winningaccountingid='{winner}'),
+                (SELECT count(*) FROM share_recovery_imports WHERE filename='reserved-outcome.txt')""") != "1|1|1":
+                raise RuntimeError("Recovered outcome did not advance just its original reservation")
+
             journal = work / "legacy-paired-pps.txt"
             aid = uuid4().hex
             parent = dict(poolId="ltc-solo", miner="ltc-miner", worker="rig-1", userAgent="miner/1.0",
@@ -538,6 +570,24 @@ def main(app, pg):
                 if journal.exists() or sql(src, "-c", check) != "1|2|2|2|2":
                     raise RuntimeError("Original did not book exactly one legacy pair with its exact PPS amounts")
             print("PASS: legacy paired PPS recovery refuses copy, preserves evidence and restores both exact balances once")
+            journal = work / "legacy-parent-only-pps.txt"
+            single = dict(parent, miner="ltc-only", accountingRole=1, accountingId=uuid4().hex)
+            del single["pairedShare"]
+            content = (json.dumps(single)+"\n").encode()
+            journal.write_bytes(content)
+            for fingerprint in (None, approval):
+                recover(dst, False, approval=fingerprint)
+                if journal.read_bytes()!=content or financial_state(dst)!=before:
+                    raise RuntimeError("Parent-only PPS refusal changed evidence or credited the copy")
+            for _ in range(2):
+                journal.write_bytes(content)
+                recover(src, True, approval=approval)
+                check = f"""SELECT (SELECT count(*) FROM shares WHERE accountingid='{single["accountingId"]}'),
+                    (SELECT count(*) FROM pps_share_credits WHERE accountingid='{single["accountingId"]}'),
+                    (SELECT amount FROM balances WHERE poolid='ltc-solo' AND address='ltc-only'),
+                    (SELECT count(*) FROM balance_changes WHERE address='ltc-only')"""
+                if journal.exists() or sql(src,"-c",check) != "1|1|8.000000000000|1" and not re.fullmatch(r"1\|1\|8(?:\.0+)?\|1", sql(src,"-c",check)):
+                    raise RuntimeError("Original did not book exactly one parent-only PPS share and balance")
             # A SOLO-only deployment need not have the optional accounting tables.
             sql(src, "-c", "ALTER TABLE pps_share_credits RENAME TO parked_pps_share_credits")
             write_config(src)

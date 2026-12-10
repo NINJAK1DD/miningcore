@@ -239,8 +239,10 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                          block.Type=="auxpow-claim" && AuxPowBlockConfirmation.TryGetClaim(original,out blockHash,out claimedParentBlock,out _) &&
                             Stratum.ProofHex.IsExact(claimedParentBlock,160) ||
                          block.Type=="auxpow" && AuxPowBlockConfirmation.TryGetPendingBlockHash(original,out blockHash));
-                    if(valid && string.Equals(blockHash,block.Hash,StringComparison.OrdinalIgnoreCase) &&
-                        (await GetCustodialBlockAsync(blockHash,ct))?.Error?.Code==-5 &&
+                    var originalBlock=valid && string.Equals(blockHash,block.Hash,StringComparison.OrdinalIgnoreCase)
+                        ? await GetCustodialBlockAsync(blockHash,ct) : null;
+                    if((originalBlock?.Error?.Code==-5 || IsExpectedBlock(originalBlock,blockHash) &&
+                        originalBlock.Response.Height==block.BlockHeight && originalBlock.Response.Confirmations<0) &&
                         string.Equals(await MatureReplacementAsync(block,blockHash,ct),replacement,StringComparison.OrdinalIgnoreCase))
                     {
                         block.Status=BlockStatus.Orphaned;

@@ -436,7 +436,7 @@ runtime role and search path. It prints a fingerprint and does not start service
 ./Miningcore -c /etc/miningcore/config.json --inspect-merged-ledger
 ```
 
-Set `persistence.postgres.mergedMiningLedger` on each mining-only sender and
+Set `persistence.postgres.mergedMiningLedger` on each mining-only sender, pooled merged relay receiver and
 offline importer to that exact value. Compare against the payout host; never
 approve a new value merely because the sender reports a mismatch. Both hosts
 must identify the same server endpoint, database, schema, tables and share
@@ -457,7 +457,7 @@ A routine notification reports recovery when the same approval verifies. The ser
 deliberately part of the approval: a restarted physical copy can retain catalog IDs.
 Ordinary merged work, including PPS credits, is checked again in the recording
 transaction. Supply the reviewed fingerprint to offline recovery for legacy
-paired PPS shares, even without a winning UUID, and for an
+paired PPS shares, unstamped single PPS shares (a Litecoin miner need not supply a DOGE address), and for an
 old journal containing only a PPS-side block with no winning-share ID.
 An unmarked legacy block-only record does not establish whether the pair was
 SOLO/SOLO or PPS. To import genuine SOLO records with `-rs`, use the same
@@ -469,7 +469,11 @@ no pooled approval. New pooled split-sender records identify the originating
 ledger: another deployment's valid approval cannot import them. After a
 legitimate restart, independently verify lineage and outstanding obligations on
 the original payout database before using the documented
-`--rebind-recovery-ledger inspect` procedure. Never rebind to make a copy pass.
+`--rebind-recovery-ledger inspect` procedure. Inspection does not create an import marker.
+An exact pending reservation and its winning share can survive restart; conflicting or allocated
+rows must be reconciled separately. Never rebind to make a copy pass.
+Upgrade relay receivers before resuming pooled senders: ledger-bound frames cannot be processed
+by an old receiver, and legacy frames cannot authorize accounting on a configured pooled merged topic.
 If an old SOLO claim contains a malformed stored header, preserve it for manual
 reconciliation; do not manufacture a replacement proof to clear the hold.
 

@@ -367,7 +367,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         if(accounted && (pooledMergedSides.Contains(s.PoolId) ||
             (Guid.TryParse(s.AccountingId,out var id) && id.Version == 8) ||
             s.PairedShare != null || s.AccountingRole is ShareAccountingRole.Parent or ShareAccountingRole.Auxiliary ||
-            (configured && recovery)))
+            (recovery && (configured || (s.RecoveryOriginLedger==null &&
+                s.AccountingRole==ShareAccountingRole.Single && s.PpsCalculatedAmount.HasValue)))))
             return true;
         // Offline recovery intentionally strips pool payment settings. A configured
         // approval still governs legacy PPS block-only outcomes without a winning ID.
@@ -835,7 +836,9 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 WalletLedger.Scope.Intake;
             if(financial.RequiresWalletBinding)
                 await financial.PinWalletLedgerAsync(con, tx, ct, scope);
-            else if(mergedAdmission || shares.Any(s => RequiresMergedApproval(s, allowMissingPpsConfiguration)))
+            foreach(var origin in shares.Where(s=>s.IsRelayed && s.RelayLedger!=null).Select(s=>s.RelayLedger).Distinct())
+                await WalletLedger.PinMergedApprovalAsync(con,tx,origin,scope,ct);
+            if(!financial.RequiresWalletBinding && (mergedAdmission || shares.Any(s => RequiresMergedApproval(s, allowMissingPpsConfiguration))))
                 await WalletLedger.PinMergedApprovalAsync(con,tx,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,scope,ct);
         }
 
@@ -1925,7 +1928,12 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     share=share.SnapshotForBeamReceipt();
                     share.SoloMergedOutcome=true;
                 }
-                if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial && !IsBeamEnvelope(share))
+                if(share.IsRelayed && share.RelayLedger!=null)
+                {
+                    share=share.SnapshotForBeamReceipt();
+                    share.RecoveryOriginLedger="merged:"+share.RelayLedger;
+                }
+                else if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial && !IsBeamEnvelope(share))
                 {
                     share = share.SnapshotForBeamReceipt();
                     share.RecoveryOriginLedger = financial.JournalStamp(RecoveryJournalOrigins.FinancialScope(share));
@@ -2269,7 +2277,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             var existingMarker = importState.TryRead();
             // A new split-sender journal carries a source fingerprint but no
             // pending marker. Ordinary refusal on B must leave it importable on A.
-            var inspectNewMerged = existingMarker==null && rebind=="inspect";
+            var inspectNewMerged = existingMarker==null && rebind!=null;
             if(rebind != null && !inspectNewMerged)
                 return await RebindRecoveryLedgerAsync(filename,configuredSource,operationOwnership,importState,existingMarker,rebind);
             string importLedger = null;
@@ -2473,9 +2481,9 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                         {
                             marker=importState.Begin(fileHash,validatedCount,reservedArchiveFilename,configuredTail?.Sequence,
                                 configuredTail?.FrameDigest,configuredSource && configuredTail?.IsChainedFormat==true,
-                                (needsBeam ? journalOrigins.FirstBeamLedger : journalOrigins.FirstLedger) ?? destination,requiredOrigins);
+                                (needsBeam ? journalOrigins.FirstBeamLedger : journalOrigins.FirstLedger) ?? destination,requiredOrigins,preview:inspectNewMerged);
                             if(inspectNewMerged)
-                                return await RebindRecoveryLedgerAsync(filename,configuredSource,operationOwnership,importState,marker,rebind);
+                                return await RebindRecoveryLedgerAsync(filename,configuredSource,operationOwnership,importState,marker,rebind,fresh:true);
                         }
                         const string mismatch = "Recovery destination differs from the recorder's payout ledger; retain the journal and marker, restore the original destination or explicitly reconcile before import";
                         logger.Warn(mismatch);

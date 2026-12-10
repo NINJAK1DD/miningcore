@@ -2253,12 +2253,13 @@ public partial class BitcoinPayoutHandlerTests : TestBase
     }
 
     internal async Task<Func<PersistedBlock[],Task<PersistedBlock[]>>> ReplacementClassifierAsync(string replacement,
-        uint height=100, int depth=1000)
+        uint height=100, int depth=1000, DaemonBlock original=null)
     {
         var fixture=await CreateFixtureAsync();
         fixture.Handler.CanonicalHash=replacement;
         fixture.Handler.CanonicalBlock=new DaemonBlock {Hash=replacement,Height=height,Confirmations=depth};
-        fixture.Handler.BlockResponse=new RpcResponse<DaemonBlock>(null,new JsonRpcError(-5,"Block not found",null));
+        fixture.Handler.BlockResponse=original==null ? new RpcResponse<DaemonBlock>(null,new JsonRpcError(-5,"Block not found",null))
+            : new RpcResponse<DaemonBlock>(original);
         return async rows=>{
             var before=fixture.Handler.TransactionCalls;
             var result=await fixture.Handler.ClassifyBlocksAsync(fixture.Pool,rows,default);
