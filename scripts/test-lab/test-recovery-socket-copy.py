@@ -132,10 +132,11 @@ def main(app, pg):
                                            *args], text=True, env=admin_env, input=input).strip()
 
         def write_config(sock, approval=None):
-            cfg.write_text(json.dumps({"pools": [{"id": name, "coin": coin, "daemons": [], "ports": {}}
-                                                 for name, coin in (("test", "bitcoin"), ("beam-journal", "beam"),
-                                                                    ("ltc-solo", "litecoin"), ("doge-solo", "dogecoin"), ("prop-recovery","litecoin"),
-                                                                    ("pearl-recovery","pearl"))],
+            pools = [("test", "bitcoin"), ("beam-journal", "beam"), ("ltc-solo", "litecoin"),
+                     ("doge-solo", "dogecoin"), ("prop-recovery","litecoin")]
+            if journal.name == "pearl-single.txt":  # Offline attribution only; other commands use live-schema profiles.
+                pools.append(("pearl-recovery","pearl"))
+            cfg.write_text(json.dumps({"pools": [{"id": name, "coin": coin, "daemons": [], "ports": {}} for name, coin in pools],
                 "shareRecoveryFile": str(work / "active.txt"), "shareRecoveryStateDirectory": str(work / "state"),
                 "persistence": {"postgres": {"host": str(sock), "port": int(port), "database": "postgres",
                                             "user": "miningcore", "password": password,
@@ -640,6 +641,7 @@ def main(app, pg):
                 recover(src,True)  # Known non-merged coin: no foreign approval required.
             if sql(src,"-c",f"SELECT count(*) FROM shares WHERE accountingid='{pearl['accountingId']}'")!="1":
                 raise RuntimeError("Legacy Pearl Single receipt did not recover exactly once")
+            journal = work / "solo-schema.txt"
             sql(src, "-c", "ALTER TABLE pps_share_credits RENAME TO parked_pps_share_credits")
             write_config(src)
             output = subprocess.check_output(["dotnet", str(app), "-c", str(cfg), "--inspect-merged-ledger"],
