@@ -1747,7 +1747,7 @@ public class Program : ProcessStatusBackgroundService
                     using(var documentReader = document.CreateReader())
                     using(var validatingReader = new JSchemaValidatingReader(documentReader)
                     {
-                        Schema = LoadSchema(quiet)
+                        Schema = LoadSchema(quiet,skipApiListenerSettings)
                     })
                     {
                         return serializer.Deserialize<ClusterConfig>(
@@ -2134,7 +2134,7 @@ public class Program : ProcessStatusBackgroundService
     private sealed class ConfigurationSchemaException(Exception innerException)
         : Exception("Unable to load the bundled configuration schema.", innerException);
 
-    private static JSchema LoadSchema(bool quiet)
+    private static JSchema LoadSchema(bool quiet,bool recovery)
     {
         var basePath = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
         var path = Path.Combine(basePath, "config.schema.json");
@@ -2142,7 +2142,18 @@ public class Program : ProcessStatusBackgroundService
         try
         {
             using var reader = new JsonTextReader(new StreamReader(File.OpenRead(path)));
-            return JSchema.Load(reader);
+            if(!recovery) return JSchema.Load(reader);
+            // Offline import has already projected each pool to its identity and empty
+            // service collections. Validate those fields using the installed schema,
+            // without requiring live coin-specific services (e.g. Pearl's proof worker).
+            var schema=JObject.Load(reader);
+            var fields=new[]{"id","coin","ports","daemons"};
+            var properties=(JObject)schema["definitions"]["PoolConfig"]["properties"];
+            schema["definitions"]["PoolConfig"]=new JObject {
+                ["type"]="object",["required"]=new JArray(fields),["additionalProperties"]=false,
+                ["properties"]=new JObject(fields.Select(name=>new JProperty(name,properties[name].DeepClone()))) };
+            using var projected=schema.CreateReader();
+            return JSchema.Load(projected);
         }
         catch(Exception ex) when(quiet && ex is IOException or UnauthorizedAccessException or JsonException or JSchemaException)
         {

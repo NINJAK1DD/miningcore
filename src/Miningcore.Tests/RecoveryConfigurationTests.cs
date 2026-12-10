@@ -21,6 +21,19 @@ namespace Miningcore.Tests;
 
 public class RecoveryConfigurationTests
 {
+    [Fact]
+    public void OfflinePearlRecoveryPreservesCoinWithoutRequiringLiveProofWorker()
+    {
+        var doc=CreateRecoveryDocument();
+        doc["pools"][0]["coin"]="pearl";
+        var file=WriteTemporaryConfig(doc);
+        try
+        {
+            Assert.Equal("pearl",Assert.Single(Program.ReadAndValidateConfig(file,true).Pools).Coin);
+            Assert.Throws<PoolStartupException>(()=>Program.ReadConfig(file,false));
+        }
+        finally { File.Delete(file); }
+    }
     private const string MissingPoolPaymentProcessingMessage =
         "Pool 'recovery-pool': paymentProcessing configuration missing; " +
         "retain the required pool accounting configuration and use cluster paymentProcessing.paused=true for a recovery pause";
