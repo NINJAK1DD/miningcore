@@ -213,7 +213,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             foreach(var block in page)
             {
                 block.CustodialClassificationIdentity = CustodialBlockIdentity.Capture(block);
-                string blockHash;
+                string blockHash=null;
                 string claimedParentBlock = null;
                 var definitiveMisses = 0;
                 var claimMissKind = AuxPowBlockConfirmation.ClaimMissKind.Absence;
@@ -223,6 +223,32 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 {
                     deferredWalletBlocks.Add(block);
                     marker = marker[AuxPowBlockConfirmation.ReservationPrefix.Length..];
+                }
+                const string replacedBy=":replaced-by:";
+                var suffix=marker?.IndexOf(replacedBy,StringComparison.Ordinal) ?? -1;
+                if(block.IsMergedReward && suffix>=0)
+                {
+                    // An intermediate release could persist a terminal marker as
+                    // pending. It is never a wallet txid or proof on its own.
+                    deferredWalletBlocks.Add(block);
+                    var original=marker[..suffix];
+                    var replacement=marker[(suffix+replacedBy.Length)..];
+                    ResetCustodialNotificationFlags(block);
+                    var valid=block.WinningAccountingId.HasValue && Stratum.ProofHex.IsExact(replacement,64) &&
+                        (block.Type=="merged-parent-uncertain" && AuxPowBlockConfirmation.TryGetParentUncertain(original,out blockHash,out _) ||
+                         block.Type=="auxpow-claim" && AuxPowBlockConfirmation.TryGetClaim(original,out blockHash,out claimedParentBlock,out _) &&
+                            Stratum.ProofHex.IsExact(claimedParentBlock,160) ||
+                         block.Type=="auxpow" && AuxPowBlockConfirmation.TryGetPendingBlockHash(original,out blockHash));
+                    if(valid && string.Equals(blockHash,block.Hash,StringComparison.OrdinalIgnoreCase) &&
+                        (await GetCustodialBlockAsync(blockHash,ct))?.Error?.Code==-5 &&
+                        string.Equals(await MatureReplacementAsync(block,blockHash,ct),replacement,StringComparison.OrdinalIgnoreCase))
+                    {
+                        block.Status=BlockStatus.Orphaned;
+                        block.Reward=0;
+                    }
+                    else DeferCustodialEvidence(block,"merged-replacement-unverified");
+                    result.Add(block);
+                    continue;
                 }
                 var isAcceptedMarker = AuxPowBlockConfirmation.TryGetPendingBlockHash(
                     marker, out blockHash, out definitiveMisses);

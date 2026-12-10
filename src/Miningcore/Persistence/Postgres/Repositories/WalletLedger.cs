@@ -154,12 +154,15 @@ internal static class WalletLedger
     }
 
     internal static Task<string> InspectMergedApprovalAsync(IConnectionFactory cf,CancellationToken ct) =>
-        PgConnectionFactory.ForBeamReservation(cf).RunTx(async (c,t)=>MergedApproval(await CaptureAsync(c,t,ct)),ct:ct);
+        PgConnectionFactory.ForBeamReservation(cf).RunTx((c,t)=>MergedApprovalAsync(c,t,ct),ct:ct);
+
+    internal static async Task<string> MergedApprovalAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct) =>
+        MergedApproval(await CaptureAsync(con,tx,ct));
 
     internal static async Task PinMergedApprovalAsync(IDbConnection con,IDbTransaction tx,string approved,Scope scope,CancellationToken ct)
     {
         if(string.IsNullOrEmpty(approved))
-            throw new LedgerVerificationException("No approved merged mining ledger. Set persistence.postgres.mergedMiningLedger from the verified payout database before starting pooled merged intake");
+            throw new LedgerVerificationException("No approved merged mining ledger. Pooled intake and legacy merged recovery (including SOLO block-only outcomes) require persistence.postgres.mergedMiningLedger from --inspect-merged-ledger on the verified payout database");
         var snapshot=await CaptureAsync(con,tx,ct);
         if(scope!=Scope.Intake && (snapshot.AccountedIntake==null || snapshot.Reward==null))
             throw new LedgerVerificationException("Block-only ledger approval cannot authorize pooled merged intake");

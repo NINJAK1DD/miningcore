@@ -31,6 +31,7 @@ public partial class MergedMiningManagerReorgTests
     {
         var (parent,aux,cluster)=CreateConfig();
         aux.PaymentProcessing.PayoutScheme=PayoutScheme.PPS;
+        parent.Extra["maxActiveJobs"]=1;
         parent.Template=new LoginTemplate { Symbol="LTC",Name="Litecoin",Family=CoinFamily.Bitcoin };
         var builder=new ContainerBuilder();
         builder.RegisterInstance(new JsonSerializerSettings());
@@ -68,6 +69,30 @@ public partial class MergedMiningManagerReorgTests
         var job=worker.GetJob((string)notification["params"][0]);
         Assert.NotNull(job);
         Assert.Equal(worker.Difficulty,worker.ValidateShareDifficulty(worker.Difficulty,false,job));
+
+        Assert.Equal(1,manager.maxActiveJobs);
+        var bans=wire.EnableInvalidShareBanning();
+        var between=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls=0;
+        wire.BeforeMergedReadiness=async ()=>{
+            if(++calls==2) { between.SetResult(); await resume.Task; }
+        };
+        var retarget=wire.UpdateVarDiffAsync(4);
+        try
+        {
+            await between.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("mining.set_difficulty",(string)(await wire.ReadAsync())["method"]);
+            Assert.Same(job,worker.GetJob(job.JobId));
+            ready=false;
+            timer.AdvanceMonotonic(TimeSpan.FromSeconds(6));
+        }
+        finally { resume.TrySetResult(); }
+        await retarget;
+        await wire.AssertNoMoreMessagesAsync();
+        Assert.Equal(0,worker.Stats.InvalidShares);
+        Assert.Empty(bans.ReceivedCalls());
+        Assert.Empty(worker.validJobs);
     }
 
     [Theory]

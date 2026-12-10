@@ -614,6 +614,7 @@ public partial class WalletPayoutControlIntegrationTests
                     await CheckLostMergedAdmissionAsync(db,manager,cfg.Template,scheme,blocks,parentPps);
                     await CheckLostMergedAdmissionAsync(db,manager,cfg.Template,scheme,blocks,parentPps,ambiguous:true);
                     await CheckLostMergedAdmissionAsync(db,manager,cfg.Template,scheme,blocks,parentPps,ambiguous:true,replaced:true);
+                    await CheckLostMergedAdmissionAsync(db,manager,cfg.Template,scheme,blocks,parentPps,ambiguous:true,replaced:true,stranded:true);
                 }
                 await CheckConcurrentRoundAsync(db,cf,manager,cfg,pool,handler,scheme,blocks,notices);
             }
@@ -735,10 +736,10 @@ public partial class WalletPayoutControlIntegrationTests
     }
 
     private static async Task CheckLostMergedAdmissionAsync(Database db,PayoutManager manager,CoinTemplate template,
-        IPayoutScheme scheme,IBlockRepository blocks,bool parentPps,bool ambiguous=false,bool replaced=false)
+        IPayoutScheme scheme,IBlockRepository blocks,bool parentPps,bool ambiguous=false,bool replaced=false,bool stranded=false)
     {
         var config=CapacityConfig();
-        PoolConfig Side(string side,bool pps)=>new(){Id=$"crash-{parentPps}-{ambiguous}-{replaced}-{side}",Template=template,
+        PoolConfig Side(string side,bool pps)=>new(){Id=$"crash-{parentPps}-{ambiguous}-{replaced}-{stranded}-{side}",Template=template,
             PaymentProcessing=new(){Enabled=true,PayoutScheme=pps?PayoutScheme.PPS:PayoutScheme.PROP},RewardRecipients=[]};
         var parent=Side("parent",parentPps);
         var aux=Side("aux",!parentPps);
@@ -829,6 +830,9 @@ public partial class WalletPayoutControlIntegrationTests
             await using var outcome=new AccountingLab(db,config);
             row.TransactionConfirmationData=row.TransactionConfirmationData[AuxPowBlockConfirmation.ReservationPrefix.Length..];
             await outcome.Recorder.PersistBlockCandidateAsync(row);
+            if(stranded)
+                Assert.Equal(1,await db.Admin.ExecuteAsync(@"UPDATE blocks SET transactionconfirmationdata=transactionconfirmationdata||':replaced-by:'||repeat('f',64)
+                    WHERE poolid=@id AND blockheight=100 AND status='pending' AND winningaccountingid IS NOT NULL",new{id}));
             // A lagging daemon knows neither the winner nor a mature replacement.
             classify=await new BitcoinPayoutHandlerTests().ReplacementClassifierAsync(new string('f',64),depth:1);
             mature=true;
@@ -850,6 +854,12 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Equal(0,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@id",new{id}));
             if(replaced)
             {
+                if(stranded)
+                {
+                    classify=await new BitcoinPayoutHandlerTests().ReplacementClassifierAsync(new string('e',64));
+                    await Cycle();
+                    Assert.Equal(2,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@id AND status='pending'",new{id}));
+                }
                 var canonical=new string('f',64);
                 classify=await new BitcoinPayoutHandlerTests().ReplacementClassifierAsync(canonical);
                 await Cycle(); await Cycle(); await Cycle();
@@ -869,7 +879,23 @@ public partial class WalletPayoutControlIntegrationTests
             // Same ordinary work rejected on the copy: two projections and one
             // PPS liability on the approved ledger, including after redelivery.
             await using var healthy=new AccountingLab(db,config);
-            await healthy.Recorder.PersistSharesCoreAsync([ordinary]);
+            await healthy.Recorder.WriteRecoveryJournalAsync([ordinary]);
+            var journal=Path.Combine(Path.GetDirectoryName(config.ShareRecoveryFile)!,"split-sender-copy.txt");
+            File.Copy(config.ShareRecoveryFile,journal);
+            var bytes=await File.ReadAllBytesAsync(journal);
+            Assert.Contains("merged:"+config.Persistence.Postgres.MergedMiningLedger,await File.ReadAllTextAsync(journal));
+            await using(var other=await Database.Create())
+            {
+                var otherApproval=await WalletLedger.InspectMergedApprovalAsync(other.Factory,default);
+                await ImportWithRecoveryCli(other,config,parent,false,journal,otherApproval,"different merged payout ledger");
+                Assert.Equal(bytes,await File.ReadAllBytesAsync(journal));
+                Assert.Equal(0L,await other.Admin.QuerySingleAsync<long>(@"SELECT
+                    (SELECT count(*) FROM shares)+(SELECT count(*) FROM share_accounting_groups)+(SELECT count(*) FROM balances)+
+                    (SELECT count(*) FROM balance_changes)+(SELECT count(*) FROM pps_share_credits)+(SELECT count(*) FROM pps_credit_remainders)+
+                    (SELECT count(*) FROM share_recovery_imports)"));
+            }
+            await ImportWithRecoveryCli(db,config,parent,true,journal,config.Persistence.Postgres.MergedMiningLedger);
+            Assert.False(File.Exists(journal));
             await healthy.Recorder.PersistSharesCoreAsync([ordinary]);
             Assert.Equal((1L,2L,1L),await db.Admin.QuerySingleAsync<(long,long,long)>(@"SELECT
                 (SELECT count(*) FROM share_accounting_groups WHERE accountingid=@a),
@@ -1168,6 +1194,23 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Contains("idx_blocks_round_unresolved",plan);
         }
 
+        const string inverted="merged-inversion-plan";
+        var probe=new {PoolId=inverted,Created=t.AddSeconds(20001),height=20001};
+        await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,miner,status,type,blockheight,networkdifficulty,created,transactionconfirmationdata)
+            SELECT @inverted,'finder','confirmed','auxpow',i,1,@t+i*interval '1 second',i::text FROM generate_series(1,20000)i;
+            ANALYZE blocks",new{inverted,t});
+        foreach(var mixed in new[]{false,true})
+        {
+            if(mixed)
+                await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,miner,status,type,blockheight,networkdifficulty,created,transactionconfirmationdata)
+                    VALUES(@inverted,'first','pending','auxpow',19999,1,@t+interval '1 day','x'),(@inverted,'paid','confirmed','auxpow',20003,1,@t,'y')",new{inverted,t});
+            var plan=string.Join("\n",await db.Admin.QueryAsync<string>("EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.MergedOrderQuery,probe));
+            output.WriteLine(plan);
+            var hit=await db.Admin.QuerySingleOrDefaultAsync<SharedRoundHold>(BlockRepository.MergedOrderQuery,probe);
+            Assert.Equal(mixed,hit?.AlreadySettled==true);
+            if(!mixed) Assert.Null(hit);
+            Assert.Contains("Buffers:",plan);
+        }
         const string history="merged-effort-history";
         await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
             SELECT @history,'finder','',i,1,1,@t+i*interval '1 second' FROM generate_series(1,50000)i;
@@ -1562,24 +1605,26 @@ public partial class WalletPayoutControlIntegrationTests
         }
     }
 
-    private static async Task ImportWithRecoveryCli(Database db, ClusterConfig cluster, PoolConfig pool,bool expectSuccess=true)
+    private static async Task ImportWithRecoveryCli(Database db, ClusterConfig cluster, PoolConfig pool,bool expectSuccess=true,
+        string journal=null,string approval=null,string error="recorder's payout ledger")
     {
         var pg = new NpgsqlConnectionStringBuilder(db.ConnectionString);
         var directory = Path.GetDirectoryName(cluster.ShareRecoveryFile)!;
         var file = Path.Combine(directory,"import.json");
-        var cfg = new { pools=new[]{new {id=pool.Id,coin=pool.Coin}}, shareRecoveryFile=cluster.ShareRecoveryFile,
+        var cfg = new { pools=(journal==null ? new[]{pool} : cluster.Pools).Select(p=>new{id=p.Id,coin=p.Coin??"litecoin"}), shareRecoveryFile=cluster.ShareRecoveryFile,
             shareRecoveryStateDirectory=cluster.ShareRecoveryStateDirectory, persistence=new { postgres=new {
-                host=pg.Host,port=pg.Port,database=pg.Database,user=pg.Username,password=pg.Password } } };
+                host=pg.Host,port=pg.Port,database=pg.Database,user=pg.Username,password=pg.Password,mergedMiningLedger=approval } } };
         var options=new FileStreamOptions { Mode=FileMode.CreateNew, Access=FileAccess.Write, Share=FileShare.None };
         if(!OperatingSystem.IsWindows()) options.UnixCreateMode=UnixFileMode.UserRead | UnixFileMode.UserWrite;
         try
         {
             await using(var stream=new FileStream(file,options))
-                await System.Text.Json.JsonSerializer.SerializeAsync(stream,cfg);
+                await System.Text.Json.JsonSerializer.SerializeAsync(stream,cfg,new System.Text.Json.JsonSerializerOptions
+                    {DefaultIgnoreCondition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull});
             var start=new ProcessStartInfo("dotnet") {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
             foreach(var arg in new[]{"exec","--runtimeconfig",Path.Combine(AppContext.BaseDirectory,"Miningcore.Tests.runtimeconfig.json"),
                 "--depsfile",Path.Combine(AppContext.BaseDirectory,"Miningcore.Tests.deps.json"),
-                Path.Combine(AppContext.BaseDirectory,"Miningcore.dll"),"-c",file,"-rs",cluster.ShareRecoveryFile})
+                Path.Combine(AppContext.BaseDirectory,"Miningcore.dll"),"-c",file,"-rs",journal??cluster.ShareRecoveryFile})
                 start.ArgumentList.Add(arg);
             using var child=Process.Start(start)!;
             var stdout=child.StandardOutput.ReadToEndAsync();
@@ -1588,7 +1633,7 @@ public partial class WalletPayoutControlIntegrationTests
             finally { if(!child.HasExited) { child.Kill(true); await child.WaitForExitAsync(); } }
             var output=((await stdout)+(await stderr)).Replace(pg.Password,"[redacted]");
             Assert.True((child.ExitCode==0)==expectSuccess,output);
-            if(!expectSuccess) Assert.Contains("recorder's payout ledger",output);
+            if(!expectSuccess) Assert.Contains(error,output);
         }
         finally { File.Delete(file); }
     }

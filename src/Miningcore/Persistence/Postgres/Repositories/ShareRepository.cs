@@ -606,6 +606,7 @@ public class ShareRepository : IShareRepository
             " END FROM pg_catalog.pg_class WHERE oid='shares'::regclass",transaction:tx);
 
     public Task<string> GetRecoveryFinancialRelationsAsync(IDbConnection con,IDbTransaction tx,char scope) =>
+        scope=='m' ? WalletLedger.MergedApprovalAsync(con,tx,default) :
         scope=='b' ? WalletLedger.BeamReservationRelationsAsync(con,tx,true) :
             WalletLedger.JournalRelationsAsync(con,tx,Mining.RecoveryJournalOrigins.WalletScope(scope));
 

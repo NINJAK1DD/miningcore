@@ -161,11 +161,12 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         {
             var pair = MergedMiningConfigLoader.GetNormalizedConfig(parent);
             if(pair?.Enabled == true && pools.Values.FirstOrDefault(p =>
-                    string.Equals(p.Id,pair.AuxPoolId,StringComparison.OrdinalIgnoreCase)) is {} aux &&
-                (aux.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO || parent.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO))
+                    string.Equals(p.Id,pair.AuxPoolId,StringComparison.OrdinalIgnoreCase)) is {} aux)
             {
-                pooledMergedSides.Add(parent.Id);
-                pooledMergedSides.Add(aux.Id);
+                var sides = aux.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO && parent.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO ?
+                    soloMergedSides : pooledMergedSides;
+                sides.Add(parent.Id);
+                sides.Add(aux.Id);
             }
         }
 
@@ -196,6 +197,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     private readonly IMasterClock clock;
     private readonly Dictionary<string, PoolConfig> pools;
     private readonly HashSet<string> pooledMergedSides = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> soloMergedSides = new(StringComparer.OrdinalIgnoreCase);
     private readonly IMapper mapper;
 
     private IAsyncPolicy faultPolicy;
@@ -359,19 +361,26 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
 
     private bool RequiresMergedApproval(Share s, bool recovery)
     {
-        if(s.RequiresMergedLedger) return true;
+        if(s.RequiresMergedLedger || RecoveryJournalOrigins.IsMerged(s.RecoveryOriginLedger)) return true;
         var configured = !string.IsNullOrEmpty(clusterConfig.Persistence?.Postgres?.MergedMiningLedger);
         var accounted = !s.BlockOnly && !string.IsNullOrEmpty(s.AccountingId);
         if(accounted && (pooledMergedSides.Contains(s.PoolId) ||
             (Guid.TryParse(s.AccountingId,out var id) && id.Version == 8) ||
-            (configured && (recovery || s.PairedShare != null || s.AccountingRole is ShareAccountingRole.Parent or ShareAccountingRole.Auxiliary))))
+            s.PairedShare != null || s.AccountingRole is ShareAccountingRole.Parent or ShareAccountingRole.Auxiliary ||
+            (configured && recovery)))
             return true;
         // Offline recovery intentionally strips pool payment settings. A configured
         // approval still governs legacy PPS block-only outcomes without a winning ID.
         return s.BlockOnly && s.BlockType is ("auxpow" or "auxpow-claim" or "merged-parent" or "merged-parent-uncertain") &&
             (s.WinningAccountingId.HasValue || pooledMergedSides.Contains(s.PoolId) ||
-             pools.GetValueOrDefault(s.PoolId)?.PaymentProcessing?.PayoutScheme == PayoutScheme.PPS || recovery);
+             pools.GetValueOrDefault(s.PoolId)?.PaymentProcessing?.PayoutScheme == PayoutScheme.PPS ||
+             (recovery && !(s.SoloMergedOutcome && IsPlainMergedOutcome(s))));
     }
+
+    private static bool IsPlainMergedOutcome(Share s) => s.IsBlockCandidate && s.BlockOnly &&
+        s.BlockType is ("auxpow" or "auxpow-claim" or "merged-parent" or "merged-parent-uncertain") &&
+        !s.WinningAccountingId.HasValue && s.AccountingId==null && s.PairedShare==null &&
+        s.AccountingRole==ShareAccountingRole.None && s.PpsCalculatedAmount==null && !s.RequiresMergedLedger;
 
     public async Task ReserveMergedCandidatesAsync(Share[] reservations, Share accounting, CancellationToken ct)
     {
@@ -1911,6 +1920,11 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         var shareRecords = shares
             .Select(share =>
             {
+                if(IsPlainMergedOutcome(share) && soloMergedSides.Contains(share.PoolId) && !pooledMergedSides.Contains(share.PoolId))
+                {
+                    share=share.SnapshotForBeamReceipt();
+                    share.SoloMergedOutcome=true;
+                }
                 if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial && !IsBeamEnvelope(share))
                 {
                     share = share.SnapshotForBeamReceipt();
@@ -1920,6 +1934,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 {
                     share = share.SnapshotForBeamReceipt();
                     share.RequiresMergedLedger = true;
+                    var approved=clusterConfig.Persistence?.Postgres?.MergedMiningLedger;
+                    share.RecoveryOriginLedger=Stratum.ProofHex.IsExact(approved,64) ? "merged:"+approved : "unverified";
                 }
                 var record = JsonConvert.SerializeObject(share,
                     jsonSerializerSettings);
@@ -2251,7 +2267,10 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     ShareRecoveryFatalState.ResolveStateDirectory(clusterConfig));
 
             var existingMarker = importState.TryRead();
-            if(rebind != null)
+            // A new split-sender journal carries a source fingerprint but no
+            // pending marker. Ordinary refusal on B must leave it importable on A.
+            var inspectNewMerged = existingMarker==null && rebind=="inspect";
+            if(rebind != null && !inspectNewMerged)
                 return await RebindRecoveryLedgerAsync(filename,configuredSource,operationOwnership,importState,existingMarker,rebind);
             string importLedger = null;
             if(existingMarker != null)
@@ -2359,6 +2378,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     return Task.CompletedTask;
                 }, !pendingImportAlreadyCommitted);
                 fileHash = validationHash.GetHash();
+                if(inspectNewMerged && !journalOrigins.HasMergedSource)
+                    throw new InvalidDataException("A scoped import marker is required; preserve the evidence");
                 if(mergedApprovalRequired)
                     await VerifyMergedLedgerAsync(MergedRecoveryScope(obligations),CancellationToken.None);
                 operationOwnership.EnsureJournalPathIsExclusive();
@@ -2442,14 +2463,21 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                         throw new InvalidDataException("Recovery destination changed; preserve source and marker");
                     if(observedOrigins != requiredOrigins)
                     {
+                        if(existingMarker==null && journalOrigins.HasMergedSource && !inspectNewMerged)
+                            throw new InvalidDataException("Journal belongs to a different merged payout ledger. Restore the original profile or verify lineage before explicit --rebind-recovery-ledger inspect; source retained");
                         if(existingMarker == null)
-                            importState.Begin(fileHash,validatedCount,reservedArchiveFilename,configuredTail?.Sequence,
+                        {
+                            marker=importState.Begin(fileHash,validatedCount,reservedArchiveFilename,configuredTail?.Sequence,
                                 configuredTail?.FrameDigest,configuredSource && configuredTail?.IsChainedFormat==true,
                                 (needsBeam ? journalOrigins.FirstBeamLedger : journalOrigins.FirstLedger) ?? destination,requiredOrigins);
+                            if(inspectNewMerged)
+                                return await RebindRecoveryLedgerAsync(filename,configuredSource,operationOwnership,importState,marker,rebind);
+                        }
                         const string mismatch = "Recovery destination differs from the recorder's payout ledger; retain the journal and marker, restore the original destination or explicitly reconcile before import";
                         logger.Warn(mismatch);
                         throw new InvalidDataException(mismatch);
                     }
+                    if(inspectNewMerged) throw new InvalidDataException("Already bound to this live ledger; use ordinary -rs");
                     importLedger = destination;
                     // Publish an independent pending marker before the database transaction.
                     // A crash after commit can then be identified through its manifest without

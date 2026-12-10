@@ -1362,6 +1362,7 @@ public class BitcoinPool : PoolBase
 
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
+        BitcoinWorkerContext publishing=null;
         try
         {
             // VarDiff calculated a proposal against the then-current chain. A new
@@ -1377,10 +1378,19 @@ public class BitcoinPool : PoolBase
 
             // Validate and build the assignment before emitting either message.
             // A construction failure must not publish half a VarDiff update.
+            if(manager is MergedMiningBitcoinJobManager)
+            {
+                publishing=connection.ContextAs<BitcoinWorkerContext>();
+                publishing.BeginMergedRetarget();
+            }
             var minerJobParams = CreateWorkerJob(connection, false, source);
             await NotifyAssignedDifficultyAsync(connection);
-            if(await CanIssueWorkAsync(ct))
-                await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+            if(!await CanIssueWorkAsync(ct))
+            {
+                CloseRequestPublicationFailure(connection,new MergedIntakePausedException(),reportFailure:false);
+                return;
+            }
+            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
         }
         catch(OperationCanceledException ex) when(ex is StratumConnectionClosedException or BitcoinJobRegistryClosedException)
         {
@@ -1396,6 +1406,7 @@ public class BitcoinPool : PoolBase
                 !(ex is OperationCanceledException && ct.IsCancellationRequested));
             throw;
         }
+        finally { publishing?.EndMergedRetarget(manager.maxActiveJobs); }
     }
 
     #endregion // Overrides

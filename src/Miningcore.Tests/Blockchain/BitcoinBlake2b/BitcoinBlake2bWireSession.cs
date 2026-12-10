@@ -54,6 +54,7 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
     internal CanonicalPool Canonical => (CanonicalPool) pool;
     internal Miningcore.Banning.IBanManager EnableInvalidShareBanning() => pool.EnableInvalidShareBanning();
     internal int JobsCreated => pool.JobsCreated;
+    internal Func<Task> BeforeMergedReadiness { set => ((MergedPool)pool).BeforeReadiness=value; }
     internal void SetLogger(NLog.ILogger value) => pool.SetLogger(value);
     internal Func<Miningcore.Mining.WorkerContextBase, Task<double?>> NicehashLookup
     {
@@ -588,6 +589,12 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
     // dispatcher and actual worker context, without starting auxiliary daemons.
     internal sealed class MergedPool : MergedMiningBitcoinPool, IWirePool
     {
+        internal Func<Task> BeforeReadiness;
+        protected override async ValueTask<bool> CanIssueWorkAsync(CancellationToken ct)
+        {
+            if(BeforeReadiness!=null) await BeforeReadiness();
+            return await base.CanIssueWorkAsync(ct);
+        }
         internal MergedMiningBitcoinWorkerContext OnlyWorker =>
             connections.Values.Single().ContextAs<MergedMiningBitcoinWorkerContext>();
         internal Func<WorkerContextBase, Task<double?>> NicehashLookup;
@@ -627,8 +634,11 @@ internal sealed class BitcoinBlake2bWireSession : IAsyncDisposable
         public object CreateJob(StratumConnection connection) => CreateWorkerJob(connection, false);
         public void ClosePublicationFailure(StratumConnection connection, Exception error) =>
             CloseRequestPublicationFailure(connection, error);
-        public Miningcore.Banning.IBanManager EnableInvalidShareBanning() =>
-            throw new NotSupportedException();
+        public Miningcore.Banning.IBanManager EnableInvalidShareBanning()
+        {
+            clusterConfig.Banning = new ClusterBanningConfig { BanOnInvalidShares = true };
+            return banManager = Substitute.For<Miningcore.Banning.IBanManager>();
+        }
         public Task Reject(StratumConnection connection, StratumException error, CancellationToken ct) =>
             OnRequestErrorAsync(connection, new JsonRpcRequest { Id = 1 }, error, false, ct);
     }

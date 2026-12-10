@@ -223,6 +223,20 @@ public class BitcoinWorkerContext : WorkerContextBase
     // so the last insertion is not necessarily the last assignment.
     internal BitcoinJob LastAssignedJob { get; private set; }
 
+    // The assignment gate serializes producers, but submissions may read jobs
+    // while the two VarDiff messages are in flight. Keep one prior slot until
+    // the replacement is published, or terminal cleanup closes the registry.
+    private bool publishingMergedRetarget;
+    internal void BeginMergedRetarget() { lock(this) publishingMergedRetarget=true; }
+    internal void EndMergedRetarget(int limit)
+    {
+        lock(this)
+        {
+            publishingMergedRetarget=false;
+            while(validJobs.Count>limit) validJobs.Dequeue();
+        }
+    }
+
     /// <summary>Registers non-direct work and returns its wire clean flag relative to the last job issued to this miner.</summary>
     public bool AddJobAndGetCleanFlag(BitcoinJob job, int maxActiveJobs, bool forceClean)
     {
@@ -290,7 +304,7 @@ public class BitcoinWorkerContext : WorkerContextBase
         if(!validJobs.Contains(job))
             validJobs.Enqueue(job);
 
-        while(validJobs.Count > maxActiveJobs)
+        while(validJobs.Count > (long)maxActiveJobs + (publishingMergedRetarget ? 1 : 0))
             validJobs.Dequeue();
         LastAssignedJob = job;
     }

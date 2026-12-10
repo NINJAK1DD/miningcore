@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager, ExitStack
+from uuid import uuid4
 
 
 @contextmanager
@@ -132,7 +133,8 @@ def main(app, pg):
 
         def write_config(sock, approval=None):
             cfg.write_text(json.dumps({"pools": [{"id": name, "coin": coin, "daemons": [], "ports": {}}
-                                                 for name, coin in (("test", "bitcoin"), ("beam-journal", "beam"))],
+                                                 for name, coin in (("test", "bitcoin"), ("beam-journal", "beam"),
+                                                                    ("ltc-solo", "litecoin"), ("doge-solo", "dogecoin"))],
                 "shareRecoveryFile": str(work / "active.txt"), "shareRecoveryStateDirectory": str(work / "state"),
                 "persistence": {"postgres": {"host": str(sock), "port": int(port), "database": "postgres",
                                             "user": "miningcore", "password": password,
@@ -146,9 +148,16 @@ def main(app, pg):
                 raise RuntimeError((p.stdout + p.stderr).replace(password, "[redacted]"))
             return (p.stdout + p.stderr).replace(password, "[redacted]")
 
-        def inspect(sock):
-            output = recover(sock, True, "--rebind-recovery-ledger", "inspect")
+        def inspect(sock, approval=None):
+            output = recover(sock, True, "--rebind-recovery-ledger", "inspect", approval=approval)
             return re.search(r"confirmation=([A-F0-9]{64})", output)[1]
+
+        def merged_approval(sock):
+            write_config(sock)
+            output = subprocess.check_output(["dotnet", str(app), "-c", str(cfg), "--inspect-merged-ledger"],
+                                             cwd=root, text=True, timeout=30)
+            fingerprint, = re.findall(r"(?m)^[0-9a-f]{64}$", output)
+            return fingerprint
 
         with server(original, src):
             sql(src, "-f", "-", input=f"CREATE ROLE miningcore LOGIN PASSWORD '{password}'; GRANT CREATE ON SCHEMA public TO miningcore;")
@@ -420,6 +429,7 @@ def main(app, pg):
             journal = work / "mixed-restart.txt"
             row = dict(json.loads(evidence), miner="before-restart", recoveryOriginLedger=origin)
             journal.write_text(json.dumps(row) + "\n")
+            before_restart = merged_approval(src)
         with server(original, src), server(copy, dst):
             new_origin = origin_on_original()
             if new_origin == origin:
@@ -482,6 +492,52 @@ def main(app, pg):
                 if journal.exists() or sql(src, "-c", count) != "1":
                     raise RuntimeError("Approved PPS outcome was not recovered exactly once")
             print("PASS: -rs refuses PPS-side merged outcomes on the copy and recovers on the approved ledger")
+            journal = work / "sender-restart.txt"
+            restart_block = dict(block, miner="merged-restart", blockHash="d"*64, blockHeight=41,
+                                 requiresMergedLedger=True, recoveryOriginLedger="merged:"+before_restart)
+            content = (json.dumps(restart_block)+"\n").encode()
+            journal.write_bytes(content)
+            recover(src, False, approval=approval)
+            if journal.read_bytes() != content:
+                raise RuntimeError("Restart refusal changed the sender journal")
+            recover(src, True, "--rebind-recovery-ledger", inspect(src, approval), approval=approval)
+            recover(src, True, approval=approval)
+            if journal.exists() or sql(src, "-c", "SELECT count(*) FROM blocks WHERE miner='merged-restart'") != "1":
+                raise RuntimeError("Reconciled sender journal did not recover exactly once")
+
+            journal = work / "legacy-paired-pps.txt"
+            aid = uuid4().hex
+            parent = dict(poolId="ltc-solo", miner="ltc-miner", worker="rig-1", userAgent="miner/1.0",
+                          ipAddress="192.0.2.1", source="direct", sessionId="session-1",
+                          created=datetime.now(timezone.utc).isoformat(), difficulty=16, actualDifficulty=18,
+                          shareDifficulty=16, networkDifficulty=100, blockHeight=200, rewardBasisSatoshis=5000000000,
+                          ppsCalculatedAmount=8, accountingId=aid, accountingRole=2)
+            parent["pairedShare"] = dict(parent, poolId="doge-solo", miner="doge-miner", difficulty=2000,
+                                         actualDifficulty=2250, networkDifficulty=10000, blockHeight=300,
+                                         rewardBasisSatoshis=1000000000000000, ppsCalculatedAmount=2000000, accountingRole=3)
+            content = (json.dumps(parent)+"\n").encode()
+            def financial_state(sock):
+                return tuple(sql(sock, "-c", f"SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY to_jsonb(r))::text,'[]') FROM {table} r")
+                             for table in ("shares", "share_accounting_groups", "pps_share_credits", "balances",
+                                           "balance_changes", "pps_credit_remainders", "share_recovery_imports"))
+            before = financial_state(dst)
+            journal.write_bytes(content)
+            for fingerprint in (None, approval):
+                recover(dst, False, approval=fingerprint)
+                if journal.read_bytes() != content or financial_state(dst) != before:
+                    raise RuntimeError("Legacy PPS refusal changed the source or a financial table on the copy")
+            for _ in range(2):
+                journal.write_bytes(content)
+                recover(src, True, approval=approval)
+                check = f"""SELECT (SELECT count(*) FROM share_accounting_groups WHERE accountingid='{aid}'),
+                    (SELECT count(*) FROM shares WHERE accountingid='{aid}'),
+                    (SELECT count(*) FROM pps_share_credits WHERE accountingid='{aid}'),
+                    (SELECT count(*) FROM balances WHERE (poolid,address,amount) IN
+                     (('ltc-solo','ltc-miner',8),('doge-solo','doge-miner',2000000))),
+                    (SELECT count(*) FROM balance_changes WHERE poolid IN ('ltc-solo','doge-solo'))"""
+                if journal.exists() or sql(src, "-c", check) != "1|2|2|2|2":
+                    raise RuntimeError("Original did not book exactly one legacy pair with its exact PPS amounts")
+            print("PASS: legacy paired PPS recovery refuses copy, preserves evidence and restores both exact balances once")
             # A SOLO-only deployment need not have the optional accounting tables.
             sql(src, "-c", "ALTER TABLE pps_share_credits RENAME TO parked_pps_share_credits")
             write_config(src)
@@ -496,6 +552,11 @@ def main(app, pg):
             recover(src, True, approval=solo_approval)
             if journal.exists() or sql(src, "-c", "SELECT count(*) FROM blocks WHERE miner='solo-finder'") != "1":
                 raise RuntimeError("Legacy SOLO outcome not recovered on its approved ledger")
+            block.update(miner="new-solo-finder", blockHash="b"*64, blockHeight=10, soloMergedOutcome=True)
+            journal.write_text(json.dumps(block) + "\n")
+            recover(src, True)
+            if journal.exists() or sql(src, "-c", "SELECT count(*) FROM blocks WHERE miner='new-solo-finder'") != "1":
+                raise RuntimeError("Known SOLO/SOLO outcome required pooled approval")
     print("PASS: redirected socket, same-path copy, legacy socket markers and restart refused; original v6 retired once")
     print("PASS: witnessed Beam intake and API status; rerouted TCP selection and post-send debit refused")
     print("PASS: copied balances never reached the wallet; original payment and debit persisted only on the lease ledger")

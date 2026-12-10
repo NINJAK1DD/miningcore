@@ -56,6 +56,9 @@ public partial class ShareRecorder
             legacyScopes.Add(obligations.Required);
         var result=await cf.RunTx(async (con,tx) =>
         {
+            if(sourceOrigins.HasMergedSource)
+                await Persistence.Postgres.Repositories.WalletLedger.PinMergedApprovalAsync(con,tx,
+                    clusterConfig.Persistence?.Postgres?.MergedMiningLedger,MergedRecoveryScope(obligations),default);
             var ledger=await shareRepo.GetRecoveryLedgerAsync(con,beam,default);
             await shareRepo.PinRecoveryLedgerAsync(con,tx,default,ledger);
             var origins=await RecoveryJournalOrigins.DestinationAsync(shareRepo,con,tx,priorOrigins,legacyScopes);

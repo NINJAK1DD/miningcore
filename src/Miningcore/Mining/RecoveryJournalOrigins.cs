@@ -21,11 +21,13 @@ internal sealed class RecoveryJournalOrigins
     {
         var fields = value?.Split(':');
         return fields is {Length:2} && fields[0].Length > 0 &&
-            string.Concat("abilpr".Where(fields[0].Contains)) == fields[0] &&
+            string.Concat("abilmpr".Where(fields[0].Contains)) == fields[0] &&
             Stratum.ProofHex.IsExact(fields[1],64);
     }
 
-    private static char Scope(string stamp) => stamp.StartsWith("beam:",StringComparison.Ordinal) ? 'b' :
+    internal static bool IsMerged(string stamp) => stamp?.StartsWith("merged:",StringComparison.Ordinal)==true;
+    internal bool HasMergedSource => stamps.Any(IsMerged);
+    private static char Scope(string stamp) => IsMerged(stamp) ? 'm' : stamp.StartsWith("beam:",StringComparison.Ordinal) ? 'b' :
         stamp.Contains('|') ? stamp.Split('|')[1][0] : 'l';
     private static string Bind(SortedSet<string> values) =>
         string.Concat(values.Select(Scope).Distinct().Order()) + ":" + Hash(string.Join("\n",values));
@@ -33,6 +35,12 @@ internal sealed class RecoveryJournalOrigins
     internal void Add(string stamp)
     {
         if(stamp == null) return;
+        if(IsMerged(stamp))
+        {
+            if(!Stratum.ProofHex.IsExact(stamp[7..],64)) throw new InvalidDataException("Malformed merged ledger origin");
+            stamps.Add(stamp);
+            return;
+        }
         // Historical sentinel: never matches a live digest; requires explicit reconciliation.
         if(stamp != "unverified")
         {
@@ -67,9 +75,11 @@ internal sealed class RecoveryJournalOrigins
     {
         internal char Required { get; private set; }
         internal bool Beam { get; set; }
+        internal bool MergedSource { get; private set; }
 
         internal void Observe(Blockchain.Share record)
         {
+            MergedSource |= IsMerged(record.RecoveryOriginLedger);
             if(ShareAccounting.HasPpsLiability(record)) Required = 'p';
             else if(Required != 'p' && !record.BlockOnly && !string.IsNullOrEmpty(record.AccountingId)) Required = 'a';
             else if(Required == default && record.IsBlockCandidate && !record.BlockRecordEmitted) Required = 'i';
@@ -82,7 +92,7 @@ internal sealed class RecoveryJournalOrigins
             'i' => scopes.Any(c => c is 'p' or 'a' or 'i' or 'b'),
             _ => true
         };
-        internal bool Covered(string scopes) => (!Beam || scopes.Contains('b')) && FinancialCovered(scopes);
+        internal bool Covered(string scopes) => (!Beam || scopes.Contains('b')) && (!MergedSource || scopes.Contains('m')) && FinancialCovered(scopes);
     }
 
     internal async Task<string> BindForImportAsync(IShareRepository shares, IDbConnection con, Obligations needed)
@@ -123,7 +133,9 @@ internal sealed class RecoveryJournalOrigins
         var scopes = binding == null ? "" : binding[..binding.IndexOf(':')];
         foreach(var scope in scopes.Concat(additionalScopes ?? []).Distinct().Order())
         {
-            if(scope=='r')
+            if(scope=='m')
+                values.Add("merged:"+await shares.GetRecoveryFinancialRelationsAsync(con,tx,'m'));
+            else if(scope=='r')
             {
                 if(await shares.GetRecoveryPartitionRouteAsync(con,tx) is not {} route) return null;
                 values.Add(Stamp(root,'r',route));

@@ -36,6 +36,8 @@ public class Share
     // Private journal obligation only; never inferred from an import destination.
     [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
     internal bool RequiresMergedLedger { get; set; }
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    internal bool SoloMergedOutcome { get; set; }
     internal Share SnapshotForBeamReceipt() => (Share) MemberwiseClone();
 
     internal Share CreateRelaySnapshot(string source)

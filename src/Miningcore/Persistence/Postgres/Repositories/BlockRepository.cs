@@ -596,6 +596,13 @@ public class BlockRepository : IBlockRepository
                 AND status IN ('pending','quarantined') AND created<@Created ORDER BY created,id LIMIT 1)
             ) candidates ORDER BY priority LIMIT 1";
     private const string MergedRoundTypes = "('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain')";
+    private const string MergedOrderProbe=@"SELECT id, (status='confirmed' OR (status='quarantined' AND
+        (starts_with(coalesce(transactionconfirmationdata,''),'merged-conflict:allocated:') OR
+         starts_with(coalesce(transactionconfirmationdata,''),'merged-conflict:{""previousStatus"":""confirmed"",')))) AS AlreadySettled,
+        false AS EqualTime, status='quarantined' AS Quarantined
+        FROM blocks WHERE poolid=@PoolId AND type IN "+MergedRoundTypes+@" AND status IN ('pending','quarantined','confirmed') AND ";
+    internal const string MergedOrderQuery="("+MergedOrderProbe+"created>@Created AND blockheight<@height ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
+        MergedOrderProbe+"blockheight>@height AND created<@Created ORDER BY AlreadySettled DESC,id LIMIT 1) ORDER BY AlreadySettled DESC,id LIMIT 1";
 
     public async Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block)
     {
@@ -604,15 +611,7 @@ public class BlockRepository : IBlockRepository
         // under the commit gate so a conflicting arrival rolls back the allocation.
         if(block.RewardHeightLimit is {} height)
         {
-            var conflict = await con.QuerySingleOrDefaultAsync<SharedRoundHold>($@"
-                SELECT id, (status='confirmed' OR (status='quarantined' AND
-                    (starts_with(coalesce(transactionconfirmationdata,''),'merged-conflict:allocated:') OR
-                     starts_with(coalesce(transactionconfirmationdata,''),'merged-conflict:{{""previousStatus"":""confirmed"",')))) AS AlreadySettled,
-                    false AS EqualTime, status='quarantined' AS Quarantined
-                FROM blocks WHERE poolid=@PoolId AND type IN {MergedRoundTypes}
-                    AND status IN ('pending','quarantined','confirmed') AND
-                    ((created>@Created AND blockheight<@height) OR (created<@Created AND blockheight>@height))
-                ORDER BY AlreadySettled DESC,id LIMIT 1", new {block.PoolId,height,block.Created}, tx);
+            var conflict = await con.QuerySingleOrDefaultAsync<SharedRoundHold>(MergedOrderQuery,new {block.PoolId,height,block.Created}, tx);
             if(conflict != null)
             {
                 if(!conflict.AlreadySettled && await con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,

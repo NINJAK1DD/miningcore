@@ -408,16 +408,19 @@ all later allocations and wallet history before any manual reconciliation.
 This hold also applies when an older winner is first discovered after a later
 round has paid, even if sender clock skew reverses their timestamp order. Its
 quarantine records the original evidence and the settled row ID. Before upgrading
-from an intermediate build, inspect existing merged quarantines on the payout database:
+from an intermediate build, inspect merged quarantines and pending replacement evidence on the payout database:
 
 ```sql
 SELECT poolid, id, blockheight, created, type FROM blocks
-WHERE status = 'quarantined'
+WHERE (status = 'quarantined' OR
+       (status = 'pending' AND position(':replaced-by:' in transactionconfirmationdata) > 0))
   AND type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain');
 ```
 
 An unaffected SOLO/SOLO pool should have none. Investigate returned rows;
-do not clear them to re-enable payouts.
+do not clear them to re-enable payouts. A pending replacement is rechecked against the
+original candidate and the mature active block at that height. Missing, mismatched or
+immature evidence leaves it pending; the stored marker is not a wallet transaction ID.
 If neither verified chain evidence nor an intact journal resolves the hold,
 leave payouts for that pool stopped and escalate
 to the pool operator responsible for funds and the maintainer for a documented
@@ -448,16 +451,25 @@ Pooled senders probe the approved ledger on refresh, when issuing a job and on c
 (five-second cache). A failed check pauses the pair and raises a financial alert.
 Submissions refused for this reason do not count as invalid shares or toward a
 miner ban. No new job is sent to subscribing or retargeted miners during a pause.
+If the miner already received a difficulty change without its matching job, it
+must reconnect; this is not an invalid share.
 A routine notification reports recovery when the same approval verifies. The server start time is
 deliberately part of the approval: a restarted physical copy can retain catalog IDs.
 Ordinary merged work, including PPS credits, is checked again in the recording
-transaction. Supply the reviewed fingerprint to offline recovery even for an
+transaction. Supply the reviewed fingerprint to offline recovery for legacy
+paired PPS shares, even without a winning UUID, and for an
 old journal containing only a PPS-side block with no winning-share ID.
 An unmarked legacy block-only record does not establish whether the pair was
 SOLO/SOLO or PPS. To import genuine SOLO records with `-rs`, use the same
 inspection procedure on the known original database and supply its fingerprint
 in the recovery configuration. A SOLO-only schema without the optional pooled
 accounting tables can authorize block-only recovery, not pooled mining.
+New private journals explicitly identifying a pure SOLO/SOLO block outcome need
+no pooled approval. New pooled split-sender records identify the originating
+ledger: another deployment's valid approval cannot import them. After a
+legitimate restart, independently verify lineage and outstanding obligations on
+the original payout database before using the documented
+`--rebind-recovery-ledger inspect` procedure. Never rebind to make a copy pass.
 If an old SOLO claim contains a malformed stored header, preserve it for manual
 reconciliation; do not manufacture a replacement proof to clear the hold.
 

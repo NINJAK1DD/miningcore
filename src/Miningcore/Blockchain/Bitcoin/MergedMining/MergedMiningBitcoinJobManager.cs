@@ -686,6 +686,8 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
         if(string.IsNullOrEmpty(workerValue))
             throw new StratumException(StratumError.Other, "missing or invalid workername");
 
+        if(!await MergedIntakeReadyAsync(ct))
+            throw new MergedIntakePausedException();
         MergedMiningBitcoinJob job;
         lock(context)
         {
@@ -695,8 +697,6 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
         if(job == null)
             throw new StratumException(StratumError.JobNotFound, "job not found");
 
-        if(!await MergedIntakeReadyAsync(ct))
-            throw new MergedIntakePausedException();
         using var candidatePreparation = BeginCandidatePreparation();
         var result = ProcessMergedShare(job, worker, extraNonce2, nTime, nonce, versionBits);
         context.MarkProofAccepted();
