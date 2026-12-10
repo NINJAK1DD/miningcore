@@ -1020,9 +1020,7 @@ public partial class WalletPayoutControlIntegrationTests
         var notices=new ConcurrentQueue<AdminNotification>();
         using var sub=remote.Bus.Listen<AdminNotification>().Subscribe(notices.Enqueue);
         await receiver.StartAsync(default);
-        var live=Substitute.For<IMiningPool>(); live.Config.Returns(dst.Pools[0]);
-        remote.Bus.SendMessage(new PoolStatusNotification{Pool=live,Status=PoolStatus.Online});
-        await Until(()=>Task.FromResult(receiver.AttachedPoolCount==1),10);
+        Assert.Equal(0,receiver.AttachedPoolCount); // A frame may precede the pool-online event.
         await relay.StartAsync(default);
         try
         {

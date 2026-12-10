@@ -160,7 +160,7 @@ public partial class ShareRecorder
             new{s.PoolId,height=checked((long)s.BlockHeight),s.WinningAccountingId,s.BlockHash,s.Miner,s.Created},tx)).ToArray();
         if(matches.Length==0)
         {
-            if(RecoveryJournalOrigins.IsMerged(s.RecoveryOriginLedger) &&
+            if(s.RecoveryOriginLedger!=null &&
                 !AuxPowBlockConfirmation.IsReservation(s.TransactionConfirmationData))
                 throw new InvalidDataException("Required merged reservation is absent; refusing rebind");
             return false;

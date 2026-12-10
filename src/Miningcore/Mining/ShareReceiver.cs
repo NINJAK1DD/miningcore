@@ -317,13 +317,6 @@ public class ShareReceiver : BackgroundService
         var flags = msg[1].ReadUInt32();
         var data = msg[2].Read();
 
-        // validate
-        if(string.IsNullOrEmpty(topic) || !pools.TryGetValue(topic, out var poolContext))
-        {
-            logger.Warn(() => $"Received share for pool '{topic}' which is not known locally. Ignoring ...");
-            return;
-        }
-
         if(data?.Length == 0)
         {
             logger.Warn(() => $"Received empty data from {url}/{topic}. Ignoring ...");
@@ -336,6 +329,15 @@ public class ShareReceiver : BackgroundService
 
         // deserialize
         var wireFormat = (ShareRelay.WireFormat) (flags & ShareRelay.WireFormatMask);
+
+        // A commissioned accounting route is valid before its pool-online notification.
+        // Only a fully validated bound envelope may use this path; never admit unknown topics.
+        if(string.IsNullOrEmpty(topic) || !pools.TryGetValue(topic,out var poolContext) &&
+            !(wireFormat==ShareRelay.WireFormat.LedgerBound && mergedTopics.Contains(topic) && accountingPools.ContainsKey(topic)))
+        {
+            logger.Warn(() => $"Received share for pool '{topic}' which is not known locally. Ignoring ...");
+            return;
+        }
 
         Share share = null;
 

@@ -522,12 +522,14 @@ def main(app, pg):
             def marker_state():
                 return {p.name: p.read_bytes() for p in markers.glob("*") if p.is_file()}
             prior = marker_state()
-            journal.write_text(json.dumps(dict(outcome, blockHeight=43))+"\n")
-            absent = journal.read_bytes()
-            diagnostic = recover(src, False, "--rebind-recovery-ledger", "inspect", approval=approval)
-            if ("confirmation=" in diagnostic or marker_state()!=prior or journal.read_bytes()!=absent or
-                sql(src,"-c","SELECT count(*) FROM share_recovery_imports WHERE filename='reserved-outcome.txt'")!="0"):
-                raise RuntimeError("Missing reservation produced a rebind or changed the evidence")
+            for stamp in ("merged:"+before_restart, origin):  # Split sender or local lease owner.
+                journal.write_text(json.dumps(dict(outcome, blockHeight=43, recoveryOriginLedger=stamp))+"\n")
+                absent = journal.read_bytes()
+                diagnostic = recover(src, False, "--rebind-recovery-ledger", "inspect", approval=approval)
+                if ("Required merged reservation is absent" not in diagnostic or "confirmation=" in diagnostic or
+                    marker_state()!=prior or journal.read_bytes()!=absent or
+                    sql(src,"-c","SELECT count(*) FROM share_recovery_imports WHERE filename='reserved-outcome.txt'")!="0"):
+                    raise RuntimeError("Missing reservation produced a rebind or changed the evidence: "+diagnostic)
             journal.write_text(json.dumps(dict(outcome, miner="other"))+"\n")
             recover(src, False, "--rebind-recovery-ledger", "inspect", approval=approval)
             journal.write_text(json.dumps(outcome)+"\n")
