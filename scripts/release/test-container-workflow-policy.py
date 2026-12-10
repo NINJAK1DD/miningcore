@@ -287,44 +287,26 @@ class WorkflowPolicyTests(unittest.TestCase):
                 serviced_image('FROM mcr.microsoft.com/dotnet/aspnet:10.0.15-resolute' + suffix,
                                'aspnet', '10.0.15')
 
-    def test_canonical_source_lanes_select_packaged_host_and_keep_runtime_validation(self):
+    def test_required_source_lanes_enforce_private_sdk_and_canonical_catchup(self):
         workflow = yaml.load((ROOT / '.github/workflows/dotnet.yml').read_text(), Loader=yaml.BaseLoader)
-        job = next(job for job in workflow['jobs'].values()
-                   if job.get('name') == 'Build Ubuntu ${{ matrix.ubuntu }} source')
-        steps = job['steps']
-        self.assertEqual(['24.04', '26.04'], job['strategy']['matrix']['ubuntu'])
+        job = workflow['jobs']['build-ubuntu-source']
+        self.assertEqual('Build Ubuntu ${{ matrix.ubuntu }} source', job['name'])
         self.assertEqual('ubuntu-${{ matrix.ubuntu }}', job['runs-on'])
+        self.assertEqual(['24.04', '26.04'], job['strategy']['matrix']['ubuntu'])
         self.assertNotIn('if', job)
         self.assertNotIn('continue-on-error', job)
-        self.assertEqual('/usr/lib/dotnet', job['env']['DOTNET_ROOT'])
-        self.assertEqual('/usr/lib/dotnet', job['env']['DOTNET_ROOT_X64'])
-        self.assertFalse(any('actions/setup-dotnet@' in step.get('uses', '') for step in steps))
-        self.assertFalse(any('check-canonical-servicing.sh' in step.get('run', '') for step in steps))
-        build = next(step for step in steps if step['name'] == 'Build with Canonical SDK and dependencies')
-        self.assertIn('unset MININGCORE_PRIVATE_DOTNET_ROOT DOTNET_HOST_PATH DOTNET_ROLL_FORWARD', build['run'])
-        self.assertIn('export PATH="/usr/bin:$PATH"', build['run'])
-        self.assertIn('echo "/usr/bin" >> "$GITHUB_PATH"', build['run'])
-        self.assertIn('./build-ubuntu-${{ matrix.ubuntu }}.sh', build['run'])
-        selection = next(step for step in steps
-                         if step['name'] == 'Verify persisted Canonical SDK and native toolchain selection')
-        self.assertLess(steps.index(build), steps.index(selection))
-        for token in ('test "${PATH#/usr/bin:}" != "$PATH"',
-                      'test "$(readlink -f "$(command -v dotnet)")" = /usr/lib/dotnet/dotnet',
-                      'test "$(command -v cmake)" = /usr/bin/cmake',
-                      'test "$(command -v c++)" = /usr/bin/c++'):
-            self.assertIn(token, selection['run'])
-        discovery = next(step for step in steps if step['name'] == 'Validate unaided apphost discovery')
-        self.assertLess(steps.index(selection), steps.index(discovery))
-        self.assertIn('bash scripts/release/test-ubuntu-apphost-discovery.sh', discovery['run'])
-        discovery_script = (ROOT / 'scripts/release/test-ubuntu-apphost-discovery.sh').read_text()
-        for token in ('/etc/dotnet', 'install_location_x64',
-                      '-u DOTNET_ROOT ', '-u DOTNET_ROOT_X64 ', '/Miningcore" --version'):
-            self.assertIn(token, discovery_script)
+        self.assertNotIn('env', job)
+        steps = job['steps']
+        self.require_private_sdk_build(steps)
+        sentinel = next(step for step in steps if 'check-canonical-servicing.sh' in step.get('run', ''))
+        self.assertNotIn('if', sentinel)
+        self.assertNotIn('continue-on-error', sentinel)
+        self.assertLess(next(i for i, step in enumerate(steps) if './build-ubuntu-' in step.get('run', '')),
+                        steps.index(sentinel))
         fixtures = next(step for step in workflow['jobs']['build']['steps']
                         if 'test-apphost-discovery-fixtures.py' in step.get('run', ''))
         self.assertNotIn('if', fixtures)
         self.assertNotIn('continue-on-error', fixtures)
-        self.require_source_validation(steps, build, selection, discovery)
         self.assertIn('run-managed-dependency-smoke',
                       (ROOT / 'scripts/release/test-ubuntu-source-build.sh').read_text())
 
@@ -349,6 +331,10 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn('env', job, 'Do not pin the private lane to the system runtime')
         self.assertEqual(['24.04', '26.04'], job['strategy']['matrix']['ubuntu'])
         steps = job['steps']
+        self.assertFalse(any('check-canonical-servicing.sh' in step.get('run', '') for step in steps))
+        self.require_private_sdk_build(steps)
+
+    def require_private_sdk_build(self, steps):
         setup = next(step for step in steps if 'actions/setup-dotnet@' in step.get('uses', ''))
         self.assertEqual('${{ env.CI_DOTNET_SDK }}', setup['with']['dotnet-version'])
         self.assertEqual('${{ runner.temp }}/miningcore-dotnet', setup['env']['DOTNET_INSTALL_DIR'])
@@ -366,10 +352,6 @@ class WorkflowPolicyTests(unittest.TestCase):
                       'test "$(command -v cmake)" = /usr/bin/cmake',
                       'test "$(command -v c++)" = /usr/bin/c++'):
             self.assertIn(token, selection['run'])
-        # Catch-up is an error only for a temporary default fallback, not this
-        # explicit compatibility exercise while Canonical is already serviced.
-        for step in steps:
-            self.assertNotIn('check-canonical-servicing.sh', step.get('run', ''))
         self.require_source_validation(steps, setup, build, selection)
 
     def test_required_source_check_runs_for_every_dev_pull_request(self):
