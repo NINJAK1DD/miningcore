@@ -344,7 +344,7 @@ public partial class WalletPayoutControlIntegrationTests
                         WHERE poolid=@id AND address=@miner) FROM pps_share_credits WHERE poolid=@id",new {id=pps.Id,miner=first.Miner}));
             }
         }
-        await CheckRepeatedPpsRecordsAsync(db,config,pps);
+        await CheckRepeatedPpsRecordsAsync(db,pps);
         await CheckLegacyPpsRebindAndRetirementAsync(db,config,pps);
         await CheckLegacyNonPpsRetirementAsync(db,pool.Template);
         var mapper=AutoMapperFactory.CreateMapper();
@@ -951,16 +951,16 @@ public partial class WalletPayoutControlIntegrationTests
         // old accepted receipt must not revive it or prevent the next payout.
         id=pooled.Id=row.PoolId=id+"-reorg";
         config.Pools=[pooled];
-        row.BlockHeight=102; row.Created=later.Created.AddSeconds(1); row.BlockHash=new string('9',64);
+        row.BlockHeight=103; row.Created=later.Created.AddSeconds(1); row.BlockHash=new string('9',64);
         row.WinningAccountingId=Guid.NewGuid();
         row.TransactionConfirmationData=parentPps?AuxPowBlockConfirmation.CreatePending(row.BlockHash):"another-coinbase";
         await restarted.Recorder.PersistBlockCandidateAsync(row);
-        var classified=await db.Admin.QuerySingleAsync<Block>("SELECT * FROM blocks WHERE poolid=@id AND blockheight=102",new{id});
+        var classified=await db.Admin.QuerySingleAsync<Block>("SELECT * FROM blocks WHERE poolid=@id AND blockheight=103",new{id});
         classified.Status=BlockStatus.Orphaned;
         classified.Reward=0;
         await manager.RunBlockUpdateTransactionAsync(pooled,classified,(c,t)=>blocks.UpdateBlockAsync(c,t,classified));
         await restarted.Recorder.PersistBlockCandidateAsync(row);
-        Assert.Equal("orphaned",await db.Admin.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@id AND blockheight=102",new{id}));
+        Assert.Equal("orphaned",await db.Admin.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@id AND blockheight=103",new{id}));
         later.PoolId=id; later.BlockHeight=103; later.Created=row.Created.AddSeconds(1); later.Status=BlockStatus.Pending;
         later.WinningAccountingId=Guid.NewGuid();
         await db.Admin.ExecuteAsync(@"INSERT INTO share_accounting_groups VALUES(@w,2,repeat('A',64),@t);
@@ -1489,8 +1489,11 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM pps_share_credits WHERE accountingid=@id",new{id=Guid.Parse(s.AccountingId)}));
     }
 
-    private static async Task CheckRepeatedPpsRecordsAsync(Database db, ClusterConfig config, PoolConfig pool)
+    private static async Task CheckRepeatedPpsRecordsAsync(Database db, PoolConfig pool)
     {
+        var config=CapacityConfig();
+        config.Pools=[pool];
+        await ApproveMergedSenderAsync(db,config);
         foreach(var gap in new[]{0,99})
         {
             await using var lab=new AccountingLab(db,config);

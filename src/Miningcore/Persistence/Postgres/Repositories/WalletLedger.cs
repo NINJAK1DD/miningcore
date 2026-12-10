@@ -162,7 +162,7 @@ internal static class WalletLedger
     internal static async Task PinMergedApprovalAsync(IDbConnection con,IDbTransaction tx,string approved,Scope scope,CancellationToken ct)
     {
         if(string.IsNullOrEmpty(approved))
-            throw new LedgerVerificationException("No approved merged mining ledger. Pooled intake and legacy merged recovery (including SOLO block-only outcomes) require persistence.postgres.mergedMiningLedger from --inspect-merged-ledger on the verified payout database");
+            throw new LedgerVerificationException("No approved merged mining ledger. Pooled intake and legacy recovery (including unstamped single PPS shares and SOLO block-only outcomes) require persistence.postgres.mergedMiningLedger from --inspect-merged-ledger on the verified payout database");
         var snapshot=await CaptureAsync(con,tx,ct);
         if(scope!=Scope.Intake && (snapshot.AccountedIntake==null || snapshot.Reward==null))
             throw new LedgerVerificationException("Block-only ledger approval cannot authorize pooled merged intake");
