@@ -12,7 +12,7 @@ permissions:
 
 # Advance this published servicing SDK in all three workflows together.
 env:
-  CI_DOTNET_SDK: '10.0.404'
+  CI_DOTNET_SDK: '10.0.405'
 
 jobs:
   alpine-musl:
@@ -39,7 +39,7 @@ jobs:
           --workdir /workspace \
           --env DOTNET_CLI_TELEMETRY_OPTOUT=1 \
           --env DOTNET_NOLOGO=1 \
-          mcr.microsoft.com/dotnet/sdk:10.0-alpine \
+          mcr.microsoft.com/dotnet/sdk:${{ env.CI_DOTNET_SDK }}-alpine3.24 \
           sh -euc '
             apk add --no-cache git
             git config --global --add safe.directory /workspace

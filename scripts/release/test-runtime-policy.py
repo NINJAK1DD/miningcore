@@ -148,6 +148,25 @@ class WorkerTests(unittest.TestCase):
 
 
 class BuildPolicyTests(unittest.TestCase):
+    def test_sdk_feature_band_boundaries_before_restore(self):
+        guard = HERE.parents[1] / "Directory.Build.targets"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "restore.proj"
+            project = ET.Element("Project")
+            ET.SubElement(project, "Import", Project=str(guard))
+            ET.SubElement(project, "Target", Name="Restore")
+            ET.ElementTree(project).write(path, encoding="utf-8")
+            for version, accepted in (("10.0.115", False), ("10.0.116", True),
+                                      ("10.0.204", False), ("10.0.303", False),
+                                      ("10.0.404", False), ("10.0.405", True)):
+                with self.subTest(version=version):
+                    result = subprocess.run(["dotnet", "msbuild", str(path), "-nologo", "-t:Restore",
+                                             "-p:UsingMicrosoftNETSdk=true", f"-p:NETCoreSdkVersion={version}"],
+                                            capture_output=True, text=True, timeout=60)
+                    self.assertEqual(accepted, result.returncode == 0, result.stdout + result.stderr)
+                    if not accepted:
+                        self.assertIn("CVE-2026-136567", result.stdout + result.stderr)
+
     def invoke(self, versions):
         # Exercise the actual committed target without restoring packages or compiling native code.
         source = ET.parse(HERE.parents[1] / "src/Miningcore/Miningcore.csproj")

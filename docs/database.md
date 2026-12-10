@@ -808,7 +808,7 @@ It starts no mining, API or wallet services and exits after recovery. Substitute
 for custom layouts. Preserve PostgreSQL environment settings (such as `PGSSLROOTCERT`) and
 certificate access. Do not change database roles to bypass a permission failure.
 Standalone recovery requires the same patched runtime as the service: .NET and ASP.NET Core
-10.0.15 or later in .NET 10, with the release's reviewed PKCS dependency. Runtime-policy
+10.0.16 or later in .NET 10, with the release's reviewed PKCS dependency. Runtime-policy
 failure returns operator-required status 78 before any database connection; only the separate
 read-only share-recovery verification command has a warning-only exemption.
 

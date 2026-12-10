@@ -208,10 +208,11 @@ python scripts/release/run-managed-dependency-smoke.py build/windows-x64
 ### Deployment when distribution packages lag
 
 Keep both shared frameworks patched to the latest supported .NET 10 servicing release, at least
-the common policy floor, raised to 10.0.15 for Microsoft's 10 November 2026 security servicing
-release. The Microsoft SDK lanes select 10.0.404; the Ubuntu 24.04/26.04 source lanes use
-Canonical's separately maintained SDK feature band (10.0.115 as of 11 November 2026).
-The reviewed PKCS and Microsoft.Extensions references are 10.0.15.
+the common policy floor of 10.0.16 from Microsoft's 8 December 2026 security release.
+The Microsoft SDK lanes select 10.0.405. The Ubuntu source lanes support the separately
+serviced 1xx SDK starting at 10.0.116. Both SDKs include the NuGet fix for
+[CVE-2026-136567](https://github.com/NuGet/Announcements/issues/77).
+The reviewed PKCS and Microsoft.Extensions package references are 10.0.16.
 Both container Dockerfiles use reviewed version tags with immutable manifest-list
 SHA-256 digests from Microsoft's registry. The source SDK tag matches the CI SDK; the runtime
 tag may advance independently to any stable `10.0.x` at or above the host minimum. Advancing a
@@ -231,7 +232,7 @@ with `unknown group` ([upstream rebase issue][dependabot-docker-rebase]), recrea
 apply it manually from current `dev`, keeping both runtime references aligned and all gates enabled.
 Review these PRs promptly: immutable bases do not absorb later servicing or OS-image changes on
 rebuild. For a manual update, inspect the intended version tag with
-`docker buildx imagetools inspect mcr.microsoft.com/dotnet/aspnet:10.0.15-resolute` (substitute the
+`docker buildx imagetools inspect mcr.microsoft.com/dotnet/aspnet:10.0.16-resolute` (substitute the
 reviewed version, or the SDK image), and record its top-level `Digest` after verifying the registry
 and release. Update the `tag@sha256:...` references together and rerun the container policy and
 actual-runtime checks. SDK image updates also require matching `CI_DOTNET_SDK` values in
@@ -274,7 +275,7 @@ export MININGCORE_PRIVATE_DOTNET_ROOT="$DOTNET_ROOT"
 ```
 
 The private SDK must be stable .NET 10 at or above `MiningcorePrivateSdkMinimum` in the shared
-policy (currently 10.0.404), selected in `PATH`, and separate from `/usr/lib/dotnet`. Its resolved
+policy (currently 10.0.405), selected in `PATH`, and separate from `/usr/lib/dotnet`. Its resolved
 host must not be owned by any dpkg package; a Microsoft APT installation under `/usr/share/dotnet`
 is not a private archive installation. Package-query errors fail closed. Both frameworks must also
 meet the runtime floor. Canonical's separately maintained SDK feature band remains supported by
@@ -392,8 +393,12 @@ remain offline; this procedure does not declare the older runtime safe for servi
 Keep this exception read-only: future commands that modify evidence, acknowledge incidents,
 submit payments or start services must remain inside the enforced runtime boundary.
 
-Baseline source: [Microsoft .NET 10.0.15 servicing release][november-servicing], published
-10 November 2026. Assess package-specific advisories as well as the shared frameworks: a runtime
+The [December security bulletin](https://devblogs.microsoft.com/dotnet/dotnet-and-dotnet-framework-december-2026-servicing-updates/)
+also calls for separate NuGet updates if the resolved graph contains
+`Microsoft.AspNetCore.Grpc.JsonTranscoding`, `System.Security.Cryptography.Cose` or
+`System.Net.Http.WinHttpHandler`. Inspect the restored graph and publish output when upgrading dependencies.
+
+The [November servicing release][november-servicing] also had a package-specific advisory. A runtime
 update cannot fix an affected `System.Formats.Cbor` NuGet dependency (CVE-2026-118747).
 Check every restored project and the published dependency manifest; update CBOR separately if
 present, and retain the complete transitive vulnerable-package audit as release evidence.

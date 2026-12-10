@@ -1,5 +1,13 @@
 # Installing a prebuilt Miningcore release
 
+## Unreleased December 2026 security update
+
+Before deploying a build containing the December update, install .NET and ASP.NET Core
+10.0.16 or later within .NET 10 on the service host. Source builds require a serviced SDK.
+Microsoft's build uses 10.0.405, and the supported Ubuntu 1xx SDK starts at 10.0.116.
+Check the host selected by the service with `dotnet --list-runtimes` and run the published
+dependency smoke before restarting Miningcore. [Deployment and verification](dependency-security.md#deployment-when-distribution-packages-lag)
+
 ## v0.4.0-rc.3 highlights
 
 RC.3 makes idle-worker disconnects distinguishable from broadcast failures, bounds
@@ -263,8 +271,7 @@ TTY startups can use `--no-payout-recovery-prompt`; it cannot be combined with s
 ### Selected .NET and PKCS runtime requirements
 
 New framework-dependent publishes declare serviced runtime minima and refuse hosts below
-the shared policy floor (currently .NET and ASP.NET Core 10.0.15, from Microsoft's
-10 November 2026 security servicing release). Install both serviced
+the shared policy floor for that release (10.0.15 in RC.2). Install both serviced
 frameworks before upgrading Miningcore; a distribution package may lag behind this floor.
 Normal startup checks the actual Core runtime, ASP.NET assembly and PKCS even if an operator
 lowers the runtimeconfig requirements. A direct PKCS package reference alone does not guarantee

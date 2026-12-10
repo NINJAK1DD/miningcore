@@ -130,11 +130,11 @@ printf 'dotnet %s\n' "$*" >> "$MININGCORE_HELPER_TEST_TRACE"
 
 case "${1:-}" in
   --version)
-    printf '%s\n' "${MININGCORE_HELPER_SDK_VERSION:-10.0.404}"
+    printf '%s\n' "${MININGCORE_HELPER_SDK_VERSION:-10.0.405}"
     ;;
   --list-runtimes)
-    printf 'Microsoft.NETCore.App %s [/usr/lib/dotnet/shared/Microsoft.NETCore.App]\n' "${MININGCORE_HELPER_CORE_VERSION:-10.0.15}"
-    printf 'Microsoft.AspNetCore.App %s [/usr/lib/dotnet/shared/Microsoft.AspNetCore.App]\n' "${MININGCORE_HELPER_ASPNET_VERSION:-10.0.15}"
+    printf 'Microsoft.NETCore.App %s [/usr/lib/dotnet/shared/Microsoft.NETCore.App]\n' "${MININGCORE_HELPER_CORE_VERSION:-10.0.16}"
+    printf 'Microsoft.AspNetCore.App %s [/usr/lib/dotnet/shared/Microsoft.AspNetCore.App]\n' "${MININGCORE_HELPER_ASPNET_VERSION:-10.0.16}"
     ;;
   --list-sdks)
     printf '%s\n' '10.0.100 [/usr/lib/dotnet/sdk]'
@@ -248,9 +248,9 @@ check_sdk() {
 }
 
 check_sdk 0
-check_sdk 0 MININGCORE_HELPER_CORE_VERSION=10.0.16 MININGCORE_HELPER_ASPNET_VERSION=10.0.16
+check_sdk 0 MININGCORE_HELPER_CORE_VERSION=10.0.17 MININGCORE_HELPER_ASPNET_VERSION=10.0.17
 for setting in MININGCORE_HELPER_CORE_VERSION MININGCORE_HELPER_ASPNET_VERSION; do
-  for version in 10.0.14 9.0.99 11.0.0 10.0.15-preview.1; do
+  for version in 10.0.15 9.0.99 11.0.0 10.0.16-preview.1; do
     check_sdk 78 "$setting=$version"
     grep -Fq 'Wait for serviced Canonical packages' "$work_dir/sdk-output"
   done
@@ -260,16 +260,16 @@ check_sdk 1 MININGCORE_PRIVATE_DOTNET_ROOT=/usr/lib/dotnet
 check_sdk 0 MININGCORE_HELPER_PRIVATE_HOST="$work_dir/bin/dotnet" \
   MININGCORE_PRIVATE_DOTNET_ROOT="$work_dir/bin"
 check_sdk 78 MININGCORE_HELPER_PRIVATE_HOST="$work_dir/bin/dotnet" \
-  MININGCORE_PRIVATE_DOTNET_ROOT="$work_dir/bin" MININGCORE_HELPER_ASPNET_VERSION=10.0.14
+  MININGCORE_PRIVATE_DOTNET_ROOT="$work_dir/bin" MININGCORE_HELPER_ASPNET_VERSION=10.0.15
 check_sdk 1 MININGCORE_HELPER_PRIVATE_HOST="$work_dir/bin/dotnet" \
   MININGCORE_PRIVATE_DOTNET_ROOT="$work_dir/bin" MININGCORE_HELPER_SDK_VERSION=11.0.100
 
-for version in 10.0.115 10.0.403 10.0.9 10.0.405-preview.1; do
+for version in 10.0.115 10.0.404 10.0.9 10.0.406-preview.1; do
   check_sdk 1 MININGCORE_HELPER_PRIVATE_HOST="$work_dir/bin/dotnet" \
     MININGCORE_PRIVATE_DOTNET_ROOT="$work_dir/bin" MININGCORE_HELPER_SDK_VERSION="$version"
 done
 check_sdk 0 MININGCORE_HELPER_PRIVATE_HOST="$work_dir/bin/dotnet" \
-  MININGCORE_PRIVATE_DOTNET_ROOT="$work_dir/bin" MININGCORE_HELPER_SDK_VERSION=10.0.405
+  MININGCORE_PRIVATE_DOTNET_ROOT="$work_dir/bin" MININGCORE_HELPER_SDK_VERSION=10.0.406
 for package_status in 0 2; do
   check_sdk 1 MININGCORE_HELPER_PRIVATE_HOST="$work_dir/bin/dotnet" \
     MININGCORE_PRIVATE_DOTNET_ROOT="$work_dir/bin" MININGCORE_HELPER_PACKAGE_STATUS="$package_status"
