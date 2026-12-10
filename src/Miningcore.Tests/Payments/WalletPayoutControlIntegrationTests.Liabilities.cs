@@ -1010,8 +1010,9 @@ public partial class WalletPayoutControlIntegrationTests
         await ApproveMergedSenderAsync(a,src);
         var aOrigin=src.Persistence.Postgres.MergedMiningLedger;
         await using var remote=new AccountingLab(b,dst);
+        long ticks=0;
         using var receiver=new ShareReceiver(dst,new StandardClock(),remote.Bus,TimeSpan.FromMilliseconds(50),
-            TimeSpan.FromSeconds(15),remote.Recorder,b.Factory);
+            TimeSpan.FromSeconds(15),remote.Recorder,b.Factory){RefusalTimestamp=()=>Interlocked.Read(ref ticks)};
         dst.Persistence.Postgres.MergedMiningLedger=null;
         await Assert.ThrowsAsync<LedgerVerificationException>(()=>receiver.StartAsync(default));
         dst.Persistence.Postgres.MergedMiningLedger=aOrigin;
@@ -1034,15 +1035,115 @@ public partial class WalletPayoutControlIntegrationTests
         }
         finally { await relay.StopAsync(default); await receiver.StopAsync(default); }
         Assert.Equal(AdminNotificationImportance.FinancialOrSecurity,Assert.Single(notices.Where(n=>n.Subject=="Merged relay accounting held")).Importance);
-        Assert.Contains("merged:"+aOrigin,await File.ReadAllTextAsync(dst.ShareRecoveryFile));
+        var local=dst.ShareRecoveryFile;
+        var shardA=ShareRecorder.RefusedRelayJournalPath(local,aOrigin);
+        Assert.False(File.Exists(local));
+        Assert.Contains("merged:"+aOrigin,await File.ReadAllTextAsync(shardA));
         Assert.Equal(0L,await b.Admin.ExecuteScalarAsync<long>(@"SELECT (SELECT count(*) FROM shares)+(SELECT count(*) FROM balances)+
             (SELECT count(*) FROM pps_share_credits)+(SELECT count(*) FROM share_recovery_imports)"));
-        var detached=Path.Combine(Path.GetDirectoryName(src.ShareRecoveryFile)!,"foreign-held.txt");
-        File.Copy(dst.ShareRecoveryFile,detached);
-        await ImportWithRecoveryCli(a,src,src.Pools[0],true,detached,aOrigin);
+        async Task Deliver(Miningcore.Blockchain.Share item,string origin,ShareReceiver consumer=null)
+        {
+            var snapshot=item.CreateRelaySnapshot(null);
+            snapshot.RelayLedger=origin;
+            using var bytes=new MemoryStream();
+            ProtoBuf.Serializer.Serialize(bytes,snapshot);
+            using var msg=new ZeroMQ.ZMessage {new ZeroMQ.ZFrame(item.PoolId),new ZeroMQ.ZFrame((uint)ShareRelay.WireFormat.LedgerBound),
+                new ZeroMQ.ZFrame(bytes.ToArray())};
+            await (consumer??receiver).ProcessMessageAsync("in-process relay",msg);
+        }
+        await using var c=await Database.Create();
+        var third=Config();
+        await ApproveMergedSenderAsync(c,third);
+        var cOrigin=third.Persistence.Postgres.MergedMiningLedger;
+        var localReceipt=PpsShare(dst.Pools[0]); localReceipt.Miner="local-b";
+        var thirdReceipt=PpsShare(dst.Pools[0]); thirdReceipt.Miner="remote-c";
+        await remote.Recorder.WriteRecoveryJournalAsync([localReceipt]);
+        var shardC=ShareRecorder.RefusedRelayJournalPath(local,cOrigin);
+        await Deliver(thirdReceipt,cOrigin);
+        ShareRecorder.ForgetRecoveryWriteStateForTests(shardA); // Restart: validate the independent terminal before appending.
+        var interval=(long)TimeSpan.FromMinutes(5).TotalMilliseconds;
+        Interlocked.Exchange(ref ticks,interval-1);
+        await Deliver(proof,aOrigin);
+        Assert.Single(notices.Where(n=>n.Subject=="Merged relay accounting held"));
+        Interlocked.Exchange(ref ticks,interval);
+        await Deliver(thirdReceipt,cOrigin);
+        Assert.Equal(2,notices.Count(n=>n.Subject=="Merged relay accounting held"));
+        var delivered=new List<Miningcore.Blockchain.Share>();
+        using var observe=remote.Bus.Listen<Miningcore.Blockchain.Share>().Subscribe(delivered.Add);
+        var invalid=new Miningcore.Blockchain.Share {PoolId=proof.PoolId,Miner="anonymous-weight",Created=DateTime.UtcNow,Difficulty=1000};
+        Assert.Throws<InvalidDataException>(()=>relay.PrepareEnvelope(invalid));
+        await Deliver(invalid,bOrigin); await Deliver(invalid,bOrigin);
+        Assert.Empty(delivered);
+        await Deliver(localReceipt,bOrigin); await Deliver(localReceipt,bOrigin);
+        Assert.Equal(2,delivered.Count);
+        foreach(var receipt in delivered) await remote.Recorder.PersistSharesCoreAsync([receipt]);
+        // Use the source path and its independent anchor, not an edited or detached mixed file.
+        foreach(var (db,path,origin,item) in new[]{(a,shardA,aOrigin,proof),(b,local,bOrigin,localReceipt),(c,shardC,cOrigin,thirdReceipt)})
+        {
+            var profile=Config(); profile.ShareRecoveryFile=path; profile.ShareRecoveryStateDirectory=dst.ShareRecoveryStateDirectory;
+            var raw=await File.ReadAllBytesAsync(path);
+            var terminal=new ShareRecoveryTerminalState(path,profile.ShareRecoveryStateDirectory).Filename;
+            var anchor=await File.ReadAllBytesAsync(terminal);
+            for(var i=0;i<2;i++)
+            {
+                if(i==1){await File.WriteAllBytesAsync(path,raw); await File.WriteAllBytesAsync(terminal,anchor);}
+                await ImportWithRecoveryCli(db,profile,profile.Pools[0],true,path,origin);
+                Assert.False(File.Exists(path)); Assert.False(File.Exists(terminal));
+                Assert.Equal((item.Miner,item.PpsCalculatedAmount.Value),await db.Admin.QuerySingleAsync<(string,decimal)>("SELECT address,amount FROM balances"));
+                Assert.Equal((1L,1L,1L,1L),await db.Admin.QuerySingleAsync<(long,long,long,long)>(@"SELECT
+                    (SELECT count(*) FROM shares),(SELECT count(*) FROM pps_share_credits),(SELECT count(*) FROM balance_changes),
+                    (SELECT count(*) FROM share_recovery_imports)"));
+            }
+        }
         await sender.Recorder.PersistSharesCoreAsync([proof]);
         Assert.Equal((1L,1L,proof.PpsCalculatedAmount.Value),await a.Admin.QuerySingleAsync<(long,long,decimal)>(@"SELECT
             (SELECT count(*) FROM pps_share_credits),(SELECT count(*) FROM balance_changes),(SELECT sum(amount) FROM balances)"));
+
+        var prop=Config();
+        var parent=prop.Pools[0];
+        parent.Coin="litecoin"; parent.Template=ModuleInitializer.CoinTemplates["litecoin"];
+        parent.PaymentProcessing.PayoutScheme=PayoutScheme.PROP; parent.Id="relay-prop";
+        var disabled=CapacityConfig().Pools[0]; disabled.Enabled=false;
+        var unrelated=CapacityConfig().Pools[0]; unrelated.Id="unrelated-pps";
+        prop.Pools=[..prop.Pools,disabled,unrelated];
+        disabled.Extra=new Dictionary<string,object>{["mergedMining"]=new {enabled=true,auxPoolId=unrelated.Id}};
+        Assert.Equal(new[]{parent.Id,"optional-doge"}.Order(),ShareRelay.GetPooledMergedTopics(prop).Order());
+        Assert.Equal(WalletLedger.Scope.AccountedIntake,ShareRelay.RequiredScope(prop));
+        var historic=Config(); historic.Pools[0].Enabled=false;
+        Assert.Empty(ShareRelay.GetPooledMergedTopics(historic));
+        historic.ShareRelay=new(){PublishUrl=RelayUrl(),SharedEncryptionKey=RelayTestKey};
+        using(var ordinaryRelay=new ShareRelay(historic,new MessageBus()))
+        {
+            await ordinaryRelay.StartAsync(default); // An enabled ordinary route beside a disabled historical parent needs no database.
+            await ordinaryRelay.StopAsync(default);
+        }
+        await ApproveMergedSenderAsync(b,prop);
+        await using var propLab=new AccountingLab(b,prop);
+        using var propRx=new ShareReceiver(prop,new StandardClock(),propLab.Bus,TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(2),propLab.Recorder,b.Factory);
+        var work=new List<Miningcore.Blockchain.Share>();
+        using var observeProp=propLab.Bus.Listen<Miningcore.Blockchain.Share>().Subscribe(work.Add);
+        invalid.PoolId=parent.Id;
+        await Deliver(invalid,bOrigin,propRx); await Deliver(invalid,bOrigin,propRx);
+        Assert.Empty(work);
+        var one=PpsShare(parent); one.Miner="one";
+        var three=PpsShare(parent); three.Miner="three"; three.Difficulty=3;
+        await Deliver(one,bOrigin,propRx); await Deliver(one,bOrigin,propRx); await Deliver(three,bOrigin,propRx);
+        Assert.Equal(3,work.Count);
+        foreach(var receipt in work) await propLab.Recorder.PersistSharesCoreAsync([receipt]);
+        var mapper=AutoMapperFactory.CreateMapper();
+        var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(parent);
+        var propHandler=Substitute.For<IPayoutHandler>();
+        propHandler.AdjustShareDifficulty(Arg.Any<double>()).Returns(call=>call.Arg<double>());
+        using(var tx=b.Admin.BeginTransaction())
+        {
+            var scheme=new PROPPaymentScheme(b.Factory,new ShareRepository(mapper),new BlockRepository(mapper),new BalanceRepository(mapper));
+            await scheme.UpdateBalancesAsync(b.Admin,tx,pool,propHandler,
+                new Block {PoolId=parent.Id,Type="merged-parent",BlockHeight=100,Created=DateTime.UtcNow.AddSeconds(1)},100m,default);
+            tx.Commit();
+        }
+        Assert.Equal(new[]{("one",25m),("three",75m)},await b.Admin.QueryAsync<(string,decimal)>(
+            "SELECT address,amount FROM balances WHERE poolid=@Id ORDER BY address",parent));
     }
 
     private static async Task CheckSoloMergedReplacementAsync()
@@ -1060,9 +1161,10 @@ public partial class WalletPayoutControlIntegrationTests
         var writer=new PayoutManager(services,db.Factory,blocks,shares,balances,cluster,new MessageBus(),lease,new ProcessStatus());
         foreach(var aux in new[]{true,false})
         foreach(var paid in new[]{true,false})
+        foreach(var ordinaryAt in new[]{-1,0,1})
         {
             var cfg=cluster.Pools[0];
-            cfg.Id=$"solo-{aux}-{paid}"; cfg.Template=ModuleInitializer.CoinTemplates[aux?"dogecoin":"litecoin"];
+            cfg.Id=$"solo-{aux}-{paid}-{ordinaryAt}"; cfg.Template=ModuleInitializer.CoinTemplates[aux?"dogecoin":"litecoin"];
             cfg.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
             var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(cfg);
             var handler=Substitute.For<IPayoutHandler>();
@@ -1074,7 +1176,7 @@ public partial class WalletPayoutControlIntegrationTests
             });
             for(var i=0;i<2;i++)
             {
-                var b=new Block {PoolId=cfg.Id,BlockHeight=100,Type=aux?"auxpow":"merged-parent",Hash=new string(i==0?'a':'b',64),
+                var b=new Block {PoolId=cfg.Id,BlockHeight=100,Type=i==ordinaryAt?null:aux?"auxpow":"merged-parent",Hash=new string(i==0?'a':'b',64),
                     Miner=i==0?"alice":"bob",Reward=50,Created=DateTime.UtcNow.AddSeconds(i),Status=BlockStatus.Pending,
                     TransactionConfirmationData="coinbase-"+i,NetworkDifficulty=1};
                 Assert.True(await blocks.InsertAsync(db.Admin,null,b));

@@ -2981,17 +2981,11 @@ public class Program : ProcessStatusBackgroundService
         if(!schemaReady)
             throw new PoolStartupException(
                 "Synchronous merged-mining and direct-PPS block persistence requires the block idempotency migration. Apply add_auxpow_block_idempotency.sql before enabling Litecoin-Dogecoin merged mining or direct Bitcoin-family PPS.");
-        var mergedSides = config.Pools.Where(p=>p.Enabled)
-            .Select(p=>(Parent:p, Merged:MergedMiningConfigLoader.GetNormalizedConfig(p)))
-            .Where(x=>x.Merged?.Enabled == true)
-            .SelectMany(x=>new[] { x.Parent, config.Pools.FirstOrDefault(p=>
-                string.Equals(p.Id,x.Merged.AuxPoolId,StringComparison.OrdinalIgnoreCase)) })
-            .OfType<PoolConfig>().ToArray();
+        var mergedSides = ShareRelay.ActiveMergedPairs(config).SelectMany(x=>new[]{x.Parent,x.Aux}).ToArray();
         if(cf is PgConnectionFactory pg && (!pg.RequiresWalletBinding || config.ShareRelay!=null || config.ShareRelays?.Length>0) &&
             mergedSides.Any(p=>p.PaymentProcessing?.PayoutScheme!=PayoutScheme.SOLO))
             await pg.MergedPreflight().RunTx((c,t)=>WalletLedger.PinMergedApprovalAsync(c,t,
-                config.Persistence?.Postgres?.MergedMiningLedger,mergedSides.Any(p=>p.PaymentProcessing?.PayoutScheme==PayoutScheme.PPS)
-                    ? WalletLedger.Scope.Pps : WalletLedger.Scope.AccountedIntake,ct),ct:ct);
+                config.Persistence?.Postgres?.MergedMiningLedger,ShareRelay.RequiredScope(config),ct),ct:ct);
         var sharedPools=mergedSides.Where(MergedMiningBitcoinJobManager.RequiresWinningShare).Select(p=>p.Id).Distinct().ToArray();
         if(sharedPools.Length != 0)
         {

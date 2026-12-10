@@ -401,6 +401,29 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
+        if(wireFormat==ShareRelay.WireFormat.LedgerBound)
+        {
+            if(!mergedTopics.Contains(topic) || !Stratum.ProofHex.IsExact(share.RelayLedger,64))
+            {
+                ReportLedgerRefusal(topic,false);
+                return;
+            }
+            share.RelayLedger=share.RelayLedger.ToLowerInvariant();
+            // Protobuf timestamps have no kind. Keep the sender's UTC receipt time stable on redelivery.
+            share.PreserveCreated=true;
+            NormalizeCreatedTimestamp(share,clock.Now);
+            if(share.PairedShare is {} paired)
+            {
+                paired.PreserveCreated=true;
+                NormalizeCreatedTimestamp(paired,share.Created);
+            }
+            try { ShareRelay.ValidateBoundEnvelope(share,accountingPools); }
+            catch(Exception ex) when(ex is InvalidDataException or ArgumentException)
+            {
+                ReportLedgerRefusal(topic,false);
+                return;
+            }
+        }
         if(wireFormat == ShareRelay.WireFormat.ProtocolBuffersAccounting ||
             wireFormat==ShareRelay.WireFormat.LedgerBound && !string.IsNullOrEmpty(share.AccountingId))
         {
@@ -452,8 +475,6 @@ public class ShareReceiver : BackgroundService
             // Never promote untrusted private fields, anonymous work or a mismatched topic to
             // financial evidence. A valid bound envelope keeps the sender's identity on disk.
             if(wireFormat==ShareRelay.WireFormat.LedgerBound && share.PoolId==topic &&
-                Stratum.ProofHex.IsExact(share.RelayLedger,64) && (!string.IsNullOrEmpty(share.AccountingId) ||
-                    share.BlockOnly && share.IsBlockCandidate && share.BlockType is ("auxpow" or "auxpow-claim" or "merged-parent" or "merged-parent-uncertain")) &&
                 accountingPools[topic].Template is not BeamCoinTemplate)
             {
                 NormalizeCreatedTimestamp(share,clock.Now);
@@ -513,17 +534,19 @@ public class ShareReceiver : BackgroundService
 
     private void ReportLedgerRefusal(string topic,bool retained)
     {
-        var now=Environment.TickCount64;
+        var now=RefusalTimestamp();
         if(!refusalAlerts.TryAdd(topic,now))
         {
             var prior=refusalAlerts[topic];
             if(now-prior<TimeSpan.FromMinutes(5).TotalMilliseconds || !refusalAlerts.TryUpdate(topic,now,prior)) return;
         }
-        var text=retained ? "Receipt retained in the recovery journal under the sender's ledger identity; no credit posted." :
+        var text=retained ? "Receipt retained in the sender-specific .relay- journal; no credit posted. Reconcile on its original ledger." :
             "Unbound or invalid relay frame was not admitted; verify sender format and approval.";
         logger.Error(()=> $"[{topic}] Merged relay ledger mismatch. {text}");
         messageBus.SendMessage(new AdminNotification("Merged relay accounting held",text,AdminNotificationImportance.FinancialOrSecurity,topic));
     }
+
+    internal Func<long> RefusalTimestamp { get; init; } = () => Environment.TickCount64;
 
     internal static bool BindRelayOrigin(Share share,string topic,ShareRelay.WireFormat format,bool requiresBinding,string approved)
     {

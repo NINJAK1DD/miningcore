@@ -476,14 +476,40 @@ Upgrade relay receivers before resuming pooled senders: ledger-bound frames cann
 by an old receiver, and legacy frames cannot authorize accounting on a configured pooled merged topic.
 Both relay endpoints verify their approval before startup. A payout-owning sender also checks
 the active payout lease before issuing work and derives its outgoing identity from that lease.
-If a valid receipt arrives with another ledger's fingerprint, the receiver journals it under
-the sender's identity instead of posting credit. On the financial alert, pause the affected
-senders and payouts, retain the journal, and reconcile it on the independently verified original
-database before settlement. Alerts repeat at most once per topic per five minutes.
+Ordinary bound work must have an accounting ID; only a validated block-only outcome may
+omit it. If a valid receipt arrives with another ledger's fingerprint, the receiver writes
+it to `<shareRecoveryFile>.relay-<sender fingerprint>`, never to the local-work file.
+Each origin has a separate lock, terminal anchor and import state. On the financial
+alert, pause affected senders and payouts and stop the receiver. Preserve all journals
+and the recovery state directory. For each origin, use an offline profile on the receiver
+host with **that journal's exact absolute path** as `shareRecoveryFile`, the original
+`shareRecoveryStateDirectory`, and the independently verified origin database and
+approval. Run `Miningcore -c offline.json -rs /exact/path/to/that-journal`; check
+the manifest, shares and credits there before resuming settlement. Do not concatenate
+files, rebind foreign work to the receiver, or change its path to bypass its terminal
+anchor. Alerts repeat at most once per topic per five minutes.
 
 A second custodial merged reward at an already credited height is quarantined even under SOLO.
 Both block histories are retained and new wallet batches for the affected pool are held.
 An earlier orphan that was never credited does not prevent paying its genuine replacement.
+Before upgrading or disabling merged mining, check for existing conflicting heights
+on the affected custodial pool IDs. This read-only report includes ordinary replacements:
+
+```sql
+SELECT b.poolid, b.blockheight, b.id AS unresolved_row, c.id AS credited_row
+FROM blocks b JOIN blocks c ON c.poolid=b.poolid AND c.blockheight=b.blockheight AND c.id<>b.id
+WHERE b.status IN ('pending','quarantined')
+  AND (c.status='confirmed' OR (c.status='quarantined' AND
+       (starts_with(c.transactionconfirmationdata,'merged-conflict:allocated:') OR
+        starts_with(c.transactionconfirmationdata,'merged-conflict:{"previousStatus":"confirmed",'))))
+  AND 'bitcoin-coinbase-direct' IS DISTINCT FROM b.type AND 'bitcoin-coinbase-direct' IS DISTINCT FROM c.type
+  AND (b.type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain') OR
+       c.type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain'));
+```
+
+Expect no rows. If any appear, keep the wallet paused and reconcile the block and
+balance histories; the report alone is not authority to delete or recredit either row.
+
 If an old SOLO claim contains a malformed stored header, preserve it for manual
 reconciliation; do not manufacture a replacement proof to clear the hold.
 

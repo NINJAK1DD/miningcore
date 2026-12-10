@@ -157,17 +157,12 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         this.blockRepo = blockRepo;
 
         pools = clusterConfig.Pools.ToDictionary(x => x.Id, x => x);
-        foreach(var parent in pools.Values.Where(p => p.Enabled))
+        foreach(var (parent,aux) in ShareRelay.ActiveMergedPairs(clusterConfig))
         {
-            var pair = MergedMiningConfigLoader.GetNormalizedConfig(parent);
-            if(pair?.Enabled == true && pools.Values.FirstOrDefault(p =>
-                    string.Equals(p.Id,pair.AuxPoolId,StringComparison.OrdinalIgnoreCase)) is {} aux)
-            {
-                var sides = aux.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO && parent.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO ?
-                    soloMergedSides : pooledMergedSides;
-                sides.Add(parent.Id);
-                sides.Add(aux.Id);
-            }
+            var sides = aux.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO && parent.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO ?
+                soloMergedSides : pooledMergedSides;
+            sides.Add(parent.Id);
+            sides.Add(aux.Id);
         }
 
         BuildFaultHandlingPolicy();
@@ -372,7 +367,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             (Guid.TryParse(s.AccountingId,out var id) && id.Version == 8) ||
             s.PairedShare != null || s.AccountingRole is ShareAccountingRole.Parent or ShareAccountingRole.Auxiliary ||
             (recovery && (configured || (s.RecoveryOriginLedger==null &&
-                s.AccountingRole==ShareAccountingRole.Single)))))
+                s.AccountingRole==ShareAccountingRole.Single && CouldBeMergedParent(s.PoolId))))))
             return true;
         // Offline recovery intentionally strips pool payment settings. A configured
         // approval still governs legacy PPS block-only outcomes without a winning ID.
@@ -380,6 +375,14 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             (s.WinningAccountingId.HasValue || pooledMergedSides.Contains(s.PoolId) ||
              pools.GetValueOrDefault(s.PoolId)?.PaymentProcessing?.PayoutScheme == PayoutScheme.PPS ||
              (recovery && !(s.SoloMergedOutcome && IsPlainMergedOutcome(s))));
+    }
+
+    private bool CouldBeMergedParent(string id)
+    {
+        var template=pools.GetValueOrDefault(id)?.Template;
+        return template==null || (template is BitcoinTemplate &&
+            (string.Equals(template.Symbol,"LTC",StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(template.Symbol,"DOGE",StringComparison.OrdinalIgnoreCase)));
     }
 
     private static bool IsPlainMergedOutcome(Share s) => s.IsBlockCandidate && s.BlockOnly &&
@@ -1082,14 +1085,28 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         foreach(var p in ShareAccounting.ValidateAndFlatten(share,pools))
             if(!string.IsNullOrEmpty(p.AccountingId))
                 ShareAccounting.CreatePpsCredit(new PoolConfig {Id=p.PoolId},p,true);
-        try { await WriteRecoveryJournalAsync([share]); }
+        var path=RefusedRelayJournalPath(recoveryFilename,share.RelayLedger);
+        if(!share.IsRelayed || share.RecoveryOriginLedger!="merged:"+share.RelayLedger)
+            throw new InvalidDataException("Refused relay receipt lacks its original ledger stamp");
+        try
+        {
+            using var ownership=new ShareRecoveryPathOwnership(path);
+            var stateDir=ShareRecoveryFatalState.ResolveStateDirectory(clusterConfig);
+            var terminal=new ShareRecoveryTerminalState(path,stateDir);
+            await AppendJournalBatchAsync([share],path,ownership,new ShareRecoveryImportState(path,stateDir),terminal,
+                RecoveryWriteStates.GetOrAdd(path,_=>new RecoveryJournalWriteState()),terminal.Write,acquire:true);
+        }
         catch(Exception ex)
         {
-            await recoveryFailureHandler.StopClusterAsync([share],recoveryFilename,
+            await recoveryFailureHandler.StopClusterAsync([share],path,
                 new LedgerVerificationException("Merged relay ledger mismatch"),ex);
             throw;
         }
     }
+
+    internal static string RefusedRelayJournalPath(string localPath,string origin) =>
+        Stratum.ProofHex.IsExact(origin,64) ? Path.GetFullPath(localPath)+".relay-"+origin.ToLowerInvariant() :
+        throw new InvalidDataException("Invalid relay journal origin");
 
     internal async Task WriteRecoveryJournalAsync(IList<Share> shares)
     {
@@ -1389,12 +1406,19 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         }
     }
 
-    private async Task AppendJournalBatchAsync(IList<Share> shares)
+    private Task AppendJournalBatchAsync(IList<Share> shares) =>
+        AppendJournalBatchAsync(shares,recoveryFilename,recoveryPathOwnership,recoveryImportState,recoveryTerminalState,
+            recoveryWriteState,RecoveryTerminalStateWrite,false);
+
+    private async Task AppendJournalBatchAsync(IList<Share> shares,string recoveryFilename,IShareRecoveryPathOwnership recoveryPathOwnership,
+        ShareRecoveryImportState recoveryImportState,ShareRecoveryTerminalState recoveryTerminalState,RecoveryJournalWriteState recoveryWriteState,
+        Action<long,string> writeTerminal,bool acquire)
     {
         await recoveryWriteState.Gate.WaitAsync(CancellationToken.None);
 
         try
         {
+            if(acquire) recoveryPathOwnership.Acquire();
             if(!recoveryPathOwnership.IsHeld)
                 throw new InvalidOperationException(
                     $"Recovery journal ownership is not held for {recoveryFilename}");
@@ -1422,7 +1446,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                         "Preserve the surrounding storage for reconciliation; refusing to create a replacement.");
 
                 recoveryTerminalState.EnsureJournalMayBeMissing();
-                await CreateRecoveryJournalAsync(shares);
+                await CreateRecoveryJournalAsync(shares,recoveryFilename,recoveryPathOwnership,recoveryWriteState,writeTerminal);
                 return;
             }
 
@@ -1457,7 +1481,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
 
                 try
                 {
-                    RecoveryTerminalStateWrite(payload.Sequence,
+                    writeTerminal(payload.Sequence,
                         payload.FrameDigest);
                 }
                 catch(Exception anchorError)
@@ -1488,11 +1512,13 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         }
         finally
         {
-            recoveryWriteState.Gate.Release();
+            try { if(acquire && recoveryPathOwnership.IsHeld) recoveryPathOwnership.Release(); }
+            finally { recoveryWriteState.Gate.Release(); }
         }
     }
 
-    private async Task CreateRecoveryJournalAsync(IList<Share> shares)
+    private async Task CreateRecoveryJournalAsync(IList<Share> shares,string recoveryFilename,IShareRecoveryPathOwnership recoveryPathOwnership,
+        RecoveryJournalWriteState recoveryWriteState,Action<long,string> writeTerminal)
     {
         var directory = Path.GetDirectoryName(recoveryFilename)!;
         var temporary = Path.Combine(directory,
@@ -1525,7 +1551,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 FileShare.None, FileOptions.WriteThrough, "Recovery journal");
             var identity = RecoveryJournalFileIdentity.Read(active);
             var tail = ValidateRecoveryJournalDetailed(active, recoveryFilename);
-            RecoveryTerminalStateWrite(tail.Sequence, tail.FrameDigest);
+            writeTerminal(tail.Sequence, tail.FrameDigest);
             Interlocked.Add(ref recoveryValidationBytesRead, active.Length);
             recoveryWriteState.Trust(identity, active.Length, tail);
         }
@@ -2280,6 +2306,9 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             : StringComparison.Ordinal;
         var configuredSource = string.Equals(filename, recoveryFilename,
             comparison);
+        if(!configuredSource && filename.StartsWith(recoveryFilename+".relay-",comparison) &&
+            Stratum.ProofHex.IsExact(filename[(recoveryFilename.Length+7)..],64))
+            throw new InvalidDataException("For an origin-specific relay journal, select its exact path as shareRecoveryFile in the offline recovery profile so its terminal anchor is verified");
         var operationOwnership = configuredSource
             ? recoveryPathOwnership
             : new ShareRecoveryPathOwnership(filename);

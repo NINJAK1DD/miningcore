@@ -252,12 +252,8 @@ public partial class WalletPayoutControlIntegrationTests
         // Recreate the recorder/coordinator, import the authenticated journal,
         // and replay the same evidence. Credits and balances must stay exactly once.
         await using var recovered = new AccountingLab(db, config, reuseDirectory: true);
-        // The unstamped outage receipt cannot distinguish direct PPS from a parent-only
-        // Litecoin receipt. Verify the restored fixture separately before importing it.
-        await Assert.ThrowsAsync<Miningcore.Persistence.Postgres.Repositories.LedgerVerificationException>(
-            ()=>recovered.Recorder.RecoverSharesAsync(config.ShareRecoveryFile));
-        Assert.True(File.Exists(config.ShareRecoveryFile));
-        await ApproveMergedSenderAsync(db,config);
+        // The assigned Bitcoin template rules out a legacy parent-only Litecoin receipt.
+        Assert.Null(config.Persistence?.Postgres?.MergedMiningLedger);
         var archive = await recovered.Recorder.RecoverSharesAsync(config.ShareRecoveryFile);
         Assert.True(File.Exists(archive));
         Assert.Equal(21, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM pps_share_credits"));

@@ -874,6 +874,8 @@ Miningcore -c config.json -rs /path/to/shares.json
 An unstamped single accounting receipt can be the Litecoin side of a merged payout, even
 when it carries share weight but no PPS amount. Recover such receipts only after independently checking the
 original payout database and supplying its [merged ledger fingerprint](merged-mining-litecoin-dogecoin.md).
+An unstamped plain Bitcoin PPS or Pearl single receipt does not need a merged-mining
+fingerprint just because it has an accounting ID. Its normal recovery checks still apply.
 Inspection does not create or change the marker. Confirmation binds the source, phase, old and new
 ledger and manifest evidence; it records a durable `.rebind-*` audit alongside the marker
 before replacing it. Neither command replays shares or clears a hold. A pending import

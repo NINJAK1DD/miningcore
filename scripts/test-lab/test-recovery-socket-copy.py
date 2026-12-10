@@ -134,7 +134,8 @@ def main(app, pg):
         def write_config(sock, approval=None):
             cfg.write_text(json.dumps({"pools": [{"id": name, "coin": coin, "daemons": [], "ports": {}}
                                                  for name, coin in (("test", "bitcoin"), ("beam-journal", "beam"),
-                                                                    ("ltc-solo", "litecoin"), ("doge-solo", "dogecoin"), ("prop-recovery","litecoin"))],
+                                                                    ("ltc-solo", "litecoin"), ("doge-solo", "dogecoin"), ("prop-recovery","litecoin"),
+                                                                    ("pearl-recovery","pearl"))],
                 "shareRecoveryFile": str(work / "active.txt"), "shareRecoveryStateDirectory": str(work / "state"),
                 "persistence": {"postgres": {"host": str(sock), "port": int(port), "database": "postgres",
                                             "user": "miningcore", "password": password,
@@ -632,6 +633,13 @@ def main(app, pg):
                 FROM balance_changes WHERE poolid='prop-recovery'""")!="t":
                 raise RuntimeError("Recovered parent-only round did not pay the expected 25/75 split")
             # A SOLO-only deployment need not have the optional accounting tables.
+            journal = work / "pearl-single.txt"
+            pearl = dict(workshare, poolId="pearl-recovery", miner="pearl-miner", accountingId=uuid4().hex)
+            for _ in range(2):
+                journal.write_text(json.dumps(pearl)+"\n")
+                recover(src,True)  # Known non-merged coin: no foreign approval required.
+            if sql(src,"-c",f"SELECT count(*) FROM shares WHERE accountingid='{pearl['accountingId']}'")!="1":
+                raise RuntimeError("Legacy Pearl Single receipt did not recover exactly once")
             sql(src, "-c", "ALTER TABLE pps_share_credits RENAME TO parked_pps_share_credits")
             write_config(src)
             output = subprocess.check_output(["dotnet", str(app), "-c", str(cfg), "--inspect-merged-ledger"],

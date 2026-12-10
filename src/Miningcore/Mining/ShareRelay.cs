@@ -3,6 +3,7 @@ using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
 using Miningcore.Blockchain;
 using Miningcore.Blockchain.Bitcoin.Configuration;
+using Miningcore.Blockchain.Bitcoin.MergedMining;
 using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.Messaging;
@@ -31,27 +32,28 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
         this.messageBus = messageBus ?? throw new ArgumentNullException(nameof(messageBus));
         this.failStopCoordinator = failStopCoordinator;
         mergedTopics=GetPooledMergedTopics(clusterConfig);
+        accountingPools=(clusterConfig.Pools ?? []).ToDictionary(p=>p.Id,StringComparer.Ordinal);
         ledgerFactory=Persistence.Postgres.PgConnectionFactory.ForLocalAccounting(connectionFactory) as Persistence.Postgres.PgConnectionFactory;
     }
 
     private readonly IMessageBus messageBus;
     private readonly ClusterConfig clusterConfig;
     private readonly HashSet<string> mergedTopics;
+    private readonly Dictionary<string,PoolConfig> accountingPools;
     private readonly Persistence.Postgres.PgConnectionFactory ledgerFactory;
 
-    internal static HashSet<string> GetPooledMergedTopics(ClusterConfig config)
+    internal static IEnumerable<(PoolConfig Parent,PoolConfig Aux)> ActiveMergedPairs(ClusterConfig config)
     {
-        var result=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach(var parent in config.Pools ?? [])
         {
-            if(MergedMiningConfigLoader.GetNormalizedConfig(parent) is not { Enabled:true } pair) continue;
-            var aux=config.Pools.FirstOrDefault(p=>string.Equals(p.Id,pair.AuxPoolId,StringComparison.OrdinalIgnoreCase));
-            if(aux?.PaymentProcessing?.PayoutScheme==PayoutScheme.SOLO && parent.PaymentProcessing?.PayoutScheme==PayoutScheme.SOLO) continue;
-            result.Add(parent.Id);
-            result.Add(pair.AuxPoolId);
+            if(!parent.Enabled || MergedMiningConfigLoader.GetNormalizedConfig(parent) is not { Enabled:true } pair) continue;
+            if(config.Pools.FirstOrDefault(p=>p.Enabled && string.Equals(p.Id,pair.AuxPoolId,StringComparison.OrdinalIgnoreCase)) is {} aux)
+                yield return (parent,aux);
         }
-        return result;
     }
+    internal static HashSet<string> GetPooledMergedTopics(ClusterConfig config) => ActiveMergedPairs(config)
+        .Where(x=>x.Parent.PaymentProcessing?.PayoutScheme!=PayoutScheme.SOLO || x.Aux.PaymentProcessing?.PayoutScheme!=PayoutScheme.SOLO)
+        .SelectMany(x=>new[]{x.Parent.Id,x.Aux.Id}).ToHashSet(StringComparer.Ordinal);
     private readonly IMiningFailStopCoordinator failStopCoordinator;
     private readonly CancellationTokenSource shutdown = new();
     private readonly object gate = new();
@@ -100,11 +102,14 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
     {
         if(factory is not Persistence.Postgres.PgConnectionFactory pg)
             throw new PoolStartupException("A pooled merged relay requires a verified PostgreSQL payout ledger");
-        var scope=config.Pools.Any(p=>p.PaymentProcessing?.PayoutScheme==PayoutScheme.PPS)
-            ? Persistence.Postgres.Repositories.WalletLedger.Scope.Pps : Persistence.Postgres.Repositories.WalletLedger.Scope.AccountedIntake;
         return pg.MergedPreflight().RunTx((c,t)=>Persistence.Postgres.Repositories.WalletLedger.PinMergedApprovalAsync(c,t,
-            config.Persistence?.Postgres?.MergedMiningLedger,scope,ct),ct:ct);
+            config.Persistence?.Postgres?.MergedMiningLedger,RequiredScope(config),ct),ct:ct);
     }
+
+    internal static Persistence.Postgres.Repositories.WalletLedger.Scope RequiredScope(ClusterConfig config) =>
+        ActiveMergedPairs(config).Any(x=>x.Parent.PaymentProcessing?.PayoutScheme==PayoutScheme.PPS ||
+            x.Aux.PaymentProcessing?.PayoutScheme==PayoutScheme.PPS)
+            ? Persistence.Postgres.Repositories.WalletLedger.Scope.Pps : Persistence.Postgres.Repositories.WalletLedger.Scope.AccountedIntake;
 
     internal (Share Snapshot, WireFormat Format) PrepareEnvelope(Share share)
     {
@@ -116,9 +121,35 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
                 snapshot.RelayLedger=ledgerFactory.ApprovedRelayOrigin(snapshot.RelayLedger);
             if(!Stratum.ProofHex.IsExact(snapshot.RelayLedger,64))
                 throw new InvalidDataException("A pooled merged relay needs the approved payout ledger");
+            ValidateBoundEnvelope(snapshot,accountingPools);
             return (snapshot,WireFormat.LedgerBound); // Older receivers must not silently ignore the binding.
         }
         return (snapshot,string.IsNullOrEmpty(snapshot.AccountingId) ? WireFormat.ProtocolBuffers : WireFormat.ProtocolBuffersAccounting);
+    }
+
+    internal static void ValidateBoundEnvelope(Share s,IReadOnlyDictionary<string,PoolConfig> pools)
+    {
+        ShareAccounting.ValidateAndFlatten(s,pools);
+        if(!s.BlockOnly && !string.IsNullOrEmpty(s.AccountingId)) return;
+        if(s.BlockOnly && s.IsBlockCandidate && s.BlockHeight>=0 && !string.IsNullOrWhiteSpace(s.Miner) &&
+            Stratum.ProofHex.IsExact(s.BlockHash,64) && s.TransactionConfirmationData is {} marker)
+        {
+            if(marker.StartsWith(AuxPowBlockConfirmation.RejectionPrefix+AuxPowBlockConfirmation.ReservationPrefix,StringComparison.Ordinal))
+                marker=marker[AuxPowBlockConfirmation.RejectionPrefix.Length..];
+            var reservation=AuxPowBlockConfirmation.IsReservation(marker);
+            if(reservation) marker=marker[AuxPowBlockConfirmation.ReservationPrefix.Length..];
+            string hash=null;
+            var valid=s.BlockType switch {
+                "merged-parent"=>!reservation && Stratum.ProofHex.IsExact(marker,64),
+                "merged-parent-uncertain"=>AuxPowBlockConfirmation.TryGetParentUncertain(marker,out hash,out _),
+                "auxpow"=>!reservation && AuxPowBlockConfirmation.TryGetPendingBlockHash(marker,out hash),
+                "auxpow-claim"=>AuxPowBlockConfirmation.TryGetClaim(marker,out hash,out var header,out _) &&
+                    Stratum.ProofHex.IsExact(header,160) && (!s.WinningAccountingId.HasValue ||
+                        AuxPowBlockConfirmation.WinningProofId(header)==s.WinningAccountingId),
+                _=>false };
+            if(valid && (hash==null || string.Equals(hash,s.BlockHash,StringComparison.OrdinalIgnoreCase))) return;
+        }
+        throw new InvalidDataException("A ledger-bound frame requires identified accounting work or a valid merged block outcome");
     }
 
     private void Enqueue(Share share)

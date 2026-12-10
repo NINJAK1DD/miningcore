@@ -616,7 +616,8 @@ public class BlockRepository : IBlockRepository
         if(seal && !await con.ExecuteScalarAsync<bool>("SELECT pg_catalog.pg_try_advisory_xact_lock("+RoundGate+")",new {poolid=block.PoolId},tx))
             return block.Id; // Concurrent writer: roll back, then classify again with a fresh snapshot.
         return await con.QueryFirstOrDefaultAsync<long?>("SELECT id FROM blocks WHERE poolid=@PoolId AND blockheight=@height AND id<>@Id "+
-            "AND type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND "+PaidMerged+" ORDER BY id LIMIT 1",
+            (block.IsMergedReward ? "AND type IS DISTINCT FROM 'bitcoin-coinbase-direct' " : "AND type IN "+MergedRoundTypes+" ")+
+            "AND "+PaidMerged+" ORDER BY id LIMIT 1",
             new{block.PoolId,block.Id,height=checked((long)block.BlockHeight)},tx);
     }
 
@@ -661,7 +662,7 @@ public class BlockRepository : IBlockRepository
     private const string RoundGate = "1111834963,pg_catalog.hashtext(@poolid)";
     internal const string MergedWalletGate = "1297567564,pg_catalog.hashtext(@poolid)";
     internal const string MergedWalletHold = @"SELECT EXISTS (SELECT FROM blocks q WHERE q.poolid=@poolId
-        AND q.status='quarantined' AND q.type IN "+MergedRoundTypes+@" AND
+        AND q.status='quarantined' AND (starts_with(q.transactionconfirmationdata,'merged-conflict:') OR q.type IN "+MergedRoundTypes+@") AND
         (starts_with(q.transactionconfirmationdata,'merged-conflict:') OR EXISTS (
             SELECT FROM blocks paid WHERE paid.poolid=q.poolid AND paid.id<>q.id
               AND paid.type IS DISTINCT FROM 'bitcoin-coinbase-direct'
@@ -892,7 +893,8 @@ public class BlockRepository : IBlockRepository
     public async Task<bool> UpdateBlockAsync(IDbConnection con, IDbTransaction tx, Block block)
     {
         var mapped = mapper.Map<Entities.Block>(block);
-        if(block.IsMergedReward && block.Status==BlockStatus.Quarantined)
+        if(block.Status==BlockStatus.Quarantined && (block.IsMergedReward ||
+            block.TransactionConfirmationData?.StartsWith("merged-conflict:",StringComparison.Ordinal)==true))
             await FenceMergedConflictAsync(con,tx,block.PoolId,default);
 
         if(string.Equals(block.SettlementMode,

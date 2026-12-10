@@ -85,6 +85,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
     }
 
     private static readonly ILogger logger = LogManager.GetCurrentClassLogger();
+    private static bool IsMergedCurrency(PoolConfig pool) => pool.Template is BitcoinTemplate coin &&
+        (string.Equals(coin.Symbol,"DOGE",StringComparison.OrdinalIgnoreCase) || string.Equals(coin.Symbol,"LTC",StringComparison.OrdinalIgnoreCase));
     private readonly IBalanceRepository balanceRepo;
     private readonly IBlockRepository blockRepo;
     private readonly IConnectionFactory cf;
@@ -798,7 +800,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 missingWinner="conflicting active merged proof; reconcile intervening allocations";
                 return await blockRepo.UpdateBlockAsync(con,tx,block);
             }
-            var mergedAllocation=block.Status==BlockStatus.Confirmed && persisted.IsMergedReward &&
+            var mergedAllocation=block.Status==BlockStatus.Confirmed && (persisted.IsMergedReward || IsMergedCurrency(poolConfig)) &&
                 !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
             if(mergedAllocation && await blockRepo.GetAllocatedMergedHeightAsync(con,tx,persisted,false) is {} paid)
             {
@@ -852,7 +854,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     return false;
                 }
                 var allocated = await Allocate();
-                if(allocated && await blockRepo.SharedRoundChangedAtCommitAsync(con,tx,persisted))
+                if(allocated && (await blockRepo.SharedRoundChangedAtCommitAsync(con,tx,persisted) ||
+                    mergedAllocation && !persisted.IsMergedReward && await blockRepo.GetAllocatedMergedHeightAsync(con,tx,persisted,false)!=null))
                     throw new SharedRoundChangedException();
                 return allocated;
             }
@@ -1142,9 +1145,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         var beam=config.Template is BeamCoinTemplate;
         // Check the coin, not the current scheme: changing the configuration
         // cannot clear a dispute recorded while this pool used shared rewards.
-        var mergedCurrency=config.Template is BitcoinTemplate &&
-            (string.Equals(config.Template.Symbol,"DOGE",StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(config.Template.Symbol,"LTC",StringComparison.OrdinalIgnoreCase));
+        var mergedCurrency=IsMergedCurrency(config);
         var financial=cf as PgConnectionFactory;
         if(payoutLease is PostgresPayoutManagerLease owner &&
             (!ReferenceEquals(owner.FinancialFactory,cf) ||
