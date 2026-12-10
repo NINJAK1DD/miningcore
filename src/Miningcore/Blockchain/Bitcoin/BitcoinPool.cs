@@ -1375,9 +1375,12 @@ public class BitcoinPool : PoolBase
             if(!connection.Context.ApplyPendingDifficulty())
                 return;
 
+            // Validate and build the assignment before emitting either message.
+            // A construction failure must not publish half a VarDiff update.
+            var minerJobParams = CreateWorkerJob(connection, false, source);
             await NotifyAssignedDifficultyAsync(connection);
             if(await CanIssueWorkAsync(ct))
-                await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, false, source));
+                await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
         }
         catch(OperationCanceledException ex) when(ex is StratumConnectionClosedException or BitcoinJobRegistryClosedException)
         {
