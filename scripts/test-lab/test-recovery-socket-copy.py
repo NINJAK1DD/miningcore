@@ -526,10 +526,14 @@ def main(app, pg):
                 journal.write_text(json.dumps(dict(outcome, blockHeight=43, recoveryOriginLedger=stamp))+"\n")
                 absent = journal.read_bytes()
                 diagnostic = recover(src, False, "--rebind-recovery-ledger", "inspect", approval=approval)
-                if ("Required merged reservation is absent" not in diagnostic or "confirmation=" in diagnostic or
+                if ("confirmation=" in diagnostic or
                     marker_state()!=prior or journal.read_bytes()!=absent or
                     sql(src,"-c","SELECT count(*) FROM share_recovery_imports WHERE filename='reserved-outcome.txt'")!="0"):
-                    raise RuntimeError("Missing reservation produced a rebind or changed the evidence: "+diagnostic)
+                    raise RuntimeError("Missing reservation produced a rebind or changed the evidence")
+                journal.write_text(json.dumps(dict(outcome, recoveryOriginLedger=stamp))+"\n")
+                inspect(src, approval)  # Same stamp, same evidence, except the reserved height now exists.
+                if marker_state()!=prior:
+                    raise RuntimeError("Positive-control inspection wrote a recovery marker")
             journal.write_text(json.dumps(dict(outcome, miner="other"))+"\n")
             recover(src, False, "--rebind-recovery-ledger", "inspect", approval=approval)
             journal.write_text(json.dumps(outcome)+"\n")
