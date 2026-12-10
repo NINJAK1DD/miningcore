@@ -735,7 +735,7 @@ public class ShareRepository : IShareRepository
             ValidateAccountingBatch(batch);
 
         var groups = batches.GroupBy(x => x.AccountingId).ToArray();
-        if(groups.Any(g => g.Skip(1).Any(x => x.PayloadHash != g.First().PayloadHash ||
+        if(groups.Any(g => g.Skip(1).Any(x => !Mining.ShareAccounting.MatchesPayloadHash(x,g.First().PayloadHash) ||
             !x.Shares.SequenceEqual(g.First().Shares) || !x.PpsCredits.SequenceEqual(g.First().PpsCredits))))
             throw new InvalidDataException("Conflicting payloads for one share-accounting id");
         // Keep the original result order and manifest count. Register each unique
@@ -1017,8 +1017,7 @@ public class ShareRepository : IShareRepository
     {
 
         if(group == null || group.ProjectionCount != batch.Shares.Length ||
-           !string.Equals(group.PayloadHash, batch.PayloadHash,
-               StringComparison.Ordinal))
+           !Mining.ShareAccounting.MatchesPayloadHash(batch,group.PayloadHash))
         {
             if(group == null && batch.Created < batch.NewReceiptNotBefore)
                 throw new InvalidDataException(

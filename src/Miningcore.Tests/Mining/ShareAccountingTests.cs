@@ -4,6 +4,8 @@ using System.IO;
 using Miningcore.Blockchain;
 using Miningcore.Configuration;
 using Miningcore.Mining;
+using PpsShareCredit = Miningcore.Persistence.Model.PpsShareCredit;
+using ShareAccountingBatch = Miningcore.Persistence.Model.ShareAccountingBatch;
 using ProtoBuf;
 using Xunit;
 
@@ -293,6 +295,23 @@ public class ShareAccountingTests
         share.Created = now.AddMinutes(5).AddTicks(1);
         Assert.Throws<InvalidDataException>(() =>
             ShareAccounting.ValidateReplayHorizon(share, now, 30));
+    }
+
+    [Fact]
+    public void WholeCreditJournalReplay_AuthenticatesBothExactHistoricalEncodingsOnly()
+    {
+        var id=Guid.NewGuid();
+        var rows=new[]{ShareAccounting.ToPersistenceShare(CreatePair())};
+        var a=new PpsShareCredit {AccountingId=id,PoolId="a",Address="alice",CalculatedAmount=50m};
+        var b=a with {PoolId="b",Address="bob",CalculatedAmount=8.0m};
+        var batch=new ShareAccountingBatch {AccountingId=id,Shares=rows,PpsCredits=[b,a],
+            PayloadHash=ShareAccounting.ComputePayloadHash(id,rows,[a,b])};
+        foreach(var first in new[]{50m,50.0m})
+        foreach(var second in new[]{8m,8.0m})
+            Assert.True(ShareAccounting.MatchesPayloadHash(batch,ShareAccounting.ComputePayloadHash(id,rows,
+                [a with {CalculatedAmount=first},b with {CalculatedAmount=second}])));
+        foreach(var different in new[]{a with {Address="bob"},a with {CalculatedAmount=50.1m},a with {Created=a.Created.AddTicks(1)}})
+            Assert.False(ShareAccounting.MatchesPayloadHash(batch,ShareAccounting.ComputePayloadHash(id,rows,[different,b])));
     }
 
     [Fact]

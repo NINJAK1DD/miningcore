@@ -28,6 +28,8 @@ reconnects without an invalid-share penalty. Offline recovery now recognises
 legacy paired PPS liabilities even without a winning ID. New split-sender
 journals identify their originating payout ledger; an explicitly marked
 SOLO/SOLO block-only outcome does not need pooled approval.
+Replaying an identical whole-number PPS credit written to JSON (for example
+`50` versus `50.0`) does not change its value or post a second balance entry.
 CryptoNote, Conceal and Ethereum still allocate configured recipient percentages
 from the gross reward, but fund their fixed transaction-fee reserve only up to
 the remaining reward. Any fee shortfall is the operator's expense; it does not
