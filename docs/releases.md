@@ -1,6 +1,6 @@
 # Installing a prebuilt Miningcore release
 
-## Unreleased December 2026 security update
+## Unreleased (after v0.4.0-rc.3): December 2026 security update
 
 Before deploying a build containing the December update, install .NET and ASP.NET Core
 10.0.16 or later within .NET 10 on the service host. Source builds require a serviced SDK.
