@@ -5,6 +5,7 @@
     <Error Condition="$([MSBuild]::VersionLessThan('$(NETCoreSdkVersion)', '10.0.116')) Or
                       ($([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '10.0.200')) And
                        $([MSBuild]::VersionLessThan('$(NETCoreSdkVersion)', '10.0.405')))"
-           Text="Install a serviced .NET 10 SDK before restore or build (10.0.116+ in the 1xx band, or 10.0.405+). See CVE-2026-136567." />
+           Code="MCSDK001"
+           Text="Selected .NET SDK $(NETCoreSdkVersion) has an unserviced NuGet client. Update the selected band to a serviced SDK (10.0.116+ in 1xx, or 10.0.405+), or remove the unserviced band so global.json can select an installed serviced SDK. See CVE-2026-136567." />
   </Target>
 </Project>

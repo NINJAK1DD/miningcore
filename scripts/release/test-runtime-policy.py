@@ -157,7 +157,8 @@ class BuildPolicyTests(unittest.TestCase):
             ET.SubElement(project, "Target", Name="Restore")
             ET.ElementTree(project).write(path, encoding="utf-8")
             for version, accepted in (("10.0.115", False), ("10.0.116", True),
-                                      ("10.0.204", False), ("10.0.303", False),
+                                      ("10.0.199", True), ("10.0.200", False),
+                                      ("10.0.204", False), ("10.0.303", False), ("10.0.400", False),
                                       ("10.0.404", False), ("10.0.405", True)):
                 with self.subTest(version=version):
                     result = subprocess.run(["dotnet", "msbuild", str(path), "-nologo", "-t:Restore",
@@ -165,6 +166,7 @@ class BuildPolicyTests(unittest.TestCase):
                                             capture_output=True, text=True, timeout=60)
                     self.assertEqual(accepted, result.returncode == 0, result.stdout + result.stderr)
                     if not accepted:
+                        self.assertIn(f"Selected .NET SDK {version}", result.stdout + result.stderr)
                         self.assertIn("CVE-2026-136567", result.stdout + result.stderr)
 
     def invoke(self, versions):

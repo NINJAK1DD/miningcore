@@ -5,8 +5,13 @@
 Before deploying a build containing the December update, install .NET and ASP.NET Core
 10.0.16 or later within .NET 10 on the service host. Source builds require a serviced SDK.
 Microsoft's build uses 10.0.405, and the supported Ubuntu 1xx SDK starts at 10.0.116.
-Check the host selected by the service with `dotnet --list-runtimes` and run the published
-dependency smoke before restarting Miningcore. [Deployment and verification](dependency-security.md#deployment-when-distribution-packages-lag)
+
+**Ubuntu deployment gate.** On 10 December 2026 the Ubuntu 24.04 and 26.04 CI hosts still
+provided frameworks below 10.0.16 after the Canonical package upgrade. The packaged service
+uses `/usr/bin/dotnet`. Before stopping the running pool, check the intended service host with
+`dotnet --list-runtimes` and require the staged release's published dependency smoke to pass
+under that host. If APT still falls short, defer deployment or follow the
+[verified private runtime and systemctl edit procedure](dependency-security.md#deployment-when-distribution-packages-lag).
 
 ## v0.4.0-rc.3 highlights
 

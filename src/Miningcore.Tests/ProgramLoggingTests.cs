@@ -102,7 +102,7 @@ public class ProgramLoggingTests
     }
 
     [Fact]
-    public void PackagedSystemdUnit_DoesNotRestartDurabilityLossExitStatus()
+    public void PackagedSystemdUnit_WaitsForOperatorRepair()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
 
@@ -117,8 +117,8 @@ public class ProgramLoggingTests
 
         Assert.Contains("Restart=on-failure", unit);
         Assert.Contains(
-            $"RestartPreventExitStatus={ProcessExitCodes.UnreconciledShareDurabilityLoss}",
-            unit);
+            $"RestartPreventExitStatus={ProcessExitCodes.UnreconciledShareDurabilityLoss} {ProcessExitCodes.ConfigurationRequiresOperator} 150",
+            unit.Split('\n').Select(line => line.TrimEnd('\r')));
         Assert.Contains("TimeoutStopSec=90", unit);
     }
 

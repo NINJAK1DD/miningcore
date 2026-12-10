@@ -212,6 +212,9 @@ the common policy floor of 10.0.16 from Microsoft's 8 December 2026 security rel
 The Microsoft SDK lanes select 10.0.405. The Ubuntu source lanes support the separately
 serviced 1xx SDK starting at 10.0.116. Both SDKs include the NuGet fix for
 [CVE-2026-136567](https://github.com/NuGet/Announcements/issues/77).
+On Windows, update Visual Studio to a serviced version before restoring through the IDE or
+Visual Studio's MSBuild. Those paths use Visual Studio's bundled NuGet client. The repository
+SDK check covers the client shipped with the selected .NET SDK.
 The reviewed PKCS and Microsoft.Extensions package references are 10.0.16.
 Both container Dockerfiles use reviewed version tags with immutable manifest-list
 SHA-256 digests from Microsoft's registry. The source SDK tag matches the CI SDK; the runtime
@@ -237,7 +240,9 @@ reviewed version, or the SDK image), and record its top-level `Digest` after ver
 and release. Update the `tag@sha256:...` references together and rerun the container policy and
 actual-runtime checks. SDK image updates also require matching `CI_DOTNET_SDK` values in
 `.github/workflows/dotnet.yml`, `.github/workflows/release.yml` and
-`.github/workflows/stratum-portability.yml`. Dependabot does not edit those variables, so SDK-image
+`.github/workflows/stratum-portability.yml`. Inspect the matching Alpine SDK tag in MCR and
+update the Alpine manifest-list digest in the portability workflow in the same change.
+The musl smoke verifies the SDK version inside the pinned image. Dependabot does not edit those variables, so SDK-image
 PRs will fail the coordination gate until a maintainer updates all three; review the private SDK
 minimum separately. Digests prevent retargeting after review, but do not establish
 that the original image is trustworthy. Keep actual-runtime validation and provenance checks.
@@ -322,7 +327,9 @@ The December fallback follows these steps. Use the same procedure for future ser
    apphost check from the temporary private lane and restore it on catch-up: during a servicing gap
    it would test the lagging Canonical runtime, not certify the private installation.
 4. Enable `check-canonical-servicing.sh` in each temporary default lane. Only its specific
-   under-serviced-framework refusal passes; unexpected failures or Canonical catch-up fail CI.
+   servicing-lag results pass. The verifier resolves the SDK from the repository root, checks
+   the selected Canonical SDK against the same MSBuild guard as restore, and checks both
+   shared frameworks. Run the sentinel after native and published-runtime validation.
 5. Update the workflow-policy tests to enforce that temporary selection, sentinel and mandatory
    smokes, instead of their current prohibition on private setup in the Canonical lanes. Run the
    helper regressions and both real source builds before adopting the fallback.

@@ -118,5 +118,8 @@ if __name__ == '__main__':
             'Use the Linux x64 archive matching your host: Ubuntu 26.04 (primary) or Ubuntu 22.04 '
             '(compatibility). Ubuntu 24.04 is a source-build target.\n\n'
             f'Install both .NET and ASP.NET Core {floor} or later within .NET 10. '
+            'Before stopping the pool, run the published dependency smoke with the intended service host. '
+            'If Ubuntu packages fall below the required versions, defer deployment or follow the '
+            f'[private runtime and systemd override procedure]({url}/docs/dependency-security.md#deployment-when-distribution-packages-lag). '
             'Read the packaged `INSTALL.md` and complete the applicable database steps before startup.\n\n'
             f'[Installation and upgrade guide for this build]({url}/docs/releases.md)\n', encoding='utf-8')

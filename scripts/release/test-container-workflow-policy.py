@@ -229,6 +229,9 @@ class WorkflowPolicyTests(unittest.TestCase):
         require_coordinated_sdk(versions, serviced_image(source, 'sdk', private_minimum, 'build-dependencies')[1])
         runtime = serviced_image(source, 'aspnet', minimum, 'runtime-dependencies')
         self.assertEqual(runtime, serviced_image(packaged, 'aspnet', minimum))
+        portability = yaml.safe_load((ROOT / '.github/workflows/stratum-portability.yml').read_text())
+        runs = '\n'.join(step.get('run', '') for step in portability['jobs']['alpine-musl']['steps'])
+        self.assertRegex(runs, r'mcr\.microsoft\.com/dotnet/sdk:\$\{\{ env\.CI_DOTNET_SDK \}\}-alpine[\d.]+@sha256:[0-9a-f]{64}\s')
 
     def test_sdk_drift_names_every_workflow_to_update(self):
         current = dict.fromkeys(SDK_WORKFLOWS, '10.0.404')
@@ -301,8 +304,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         sentinel = next(step for step in steps if 'check-canonical-servicing.sh' in step.get('run', ''))
         self.assertNotIn('if', sentinel)
         self.assertNotIn('continue-on-error', sentinel)
-        self.assertLess(next(i for i, step in enumerate(steps) if './build-ubuntu-' in step.get('run', '')),
-                        steps.index(sentinel))
+        self.assertIs(steps[-1], sentinel)
         fixtures = next(step for step in workflow['jobs']['build']['steps']
                         if 'test-apphost-discovery-fixtures.py' in step.get('run', ''))
         self.assertNotIn('if', fixtures)

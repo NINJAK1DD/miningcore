@@ -269,6 +269,7 @@ for ubuntu_version in "${MININGCORE_LINUX_RELEASE_TARGETS[@]}"; do
   grep -Fq "https://github.com/$GITHUB_REPOSITORY/blob/$recorded_source/scripts/test-lab/" "$extracted/$package_root/INSTALL.md"
   grep -Fxq "[Installation and upgrade guide for this build](https://github.com/fixture/miningcore/blob/$recorded_source/docs/releases.md)" "$work_dir/notes.md"
   grep -Fq 'both .NET and ASP.NET Core 10.0.16 or later within .NET 10' "$work_dir/notes.md"
+  grep -Fq "https://github.com/fixture/miningcore/blob/$recorded_source/docs/dependency-security.md#deployment-when-distribution-packages-lag" "$work_dir/notes.md"
   for asset in miningcore.service configure-postgresql-ordering.sh postgresql-ordering.conf.example; do
     cmp "$repository_root/packaging/systemd/$asset" "$extracted/$package_root/systemd/$asset"
   done

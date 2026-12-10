@@ -130,6 +130,13 @@ printf 'dotnet %s\n' "$*" >> "$MININGCORE_HELPER_TEST_TRACE"
 
 case "${1:-}" in
   --version)
+    if [ -n "${MININGCORE_HELPER_EXPECT_ROOT:-}" ]; then
+      test "$PWD" = "$MININGCORE_HELPER_EXPECT_ROOT"
+    fi
+    if [ -n "${MININGCORE_HELPER_RESOLVER_STATUS:-}" ]; then
+      echo 'A compatible .NET SDK was not found.' >&2
+      exit "$MININGCORE_HELPER_RESOLVER_STATUS"
+    fi
     printf '%s\n' "${MININGCORE_HELPER_SDK_VERSION:-10.0.405}"
     ;;
   --list-runtimes)
@@ -137,10 +144,20 @@ case "${1:-}" in
     printf 'Microsoft.AspNetCore.App %s [/usr/lib/dotnet/shared/Microsoft.AspNetCore.App]\n' "${MININGCORE_HELPER_ASPNET_VERSION:-10.0.16}"
     ;;
   --list-sdks)
-    printf '%s\n' '10.0.100 [/usr/lib/dotnet/sdk]'
+    printf '%s [/usr/lib/dotnet/sdk]\n' "${MININGCORE_HELPER_SDK_VERSION:-10.0.405}"
+    if [ -n "${MININGCORE_HELPER_EXTRA_SDK:-}" ]; then
+      printf '%s [/usr/lib/dotnet/sdk]\n' "$MININGCORE_HELPER_EXTRA_SDK"
+    fi
+    ;;
+  msbuild)
+    test "$*" = 'msbuild src/Miningcore/Miningcore.csproj -nologo -verbosity:quiet -target:RequireServicedNuGetSdk'
+    if [ -n "${MININGCORE_HELPER_MSBUILD_ERROR:-}" ]; then
+      echo "Directory.Build.targets: error $MININGCORE_HELPER_MSBUILD_ERROR: fixture" >&2
+      exit 1
+    fi
     ;;
   --info)
-    printf '%s\n' '.NET SDK 10.0.100 (Ubuntu fixture)'
+    printf '.NET SDK %s (Ubuntu fixture)\n' "${MININGCORE_HELPER_SDK_VERSION:-10.0.405}"
     ;;
   publish)
     if [ "${LC_ALL:-}" != C ] || [ "${DOTNET_CLI_UI_LANGUAGE:-}" != en ]; then
@@ -248,6 +265,13 @@ check_sdk() {
 }
 
 check_sdk 0
+(cd "$work_dir" && check_sdk 0 MININGCORE_HELPER_EXPECT_ROOT="$repository_root" MININGCORE_HELPER_SDK_VERSION=10.0.116)
+check_sdk 78 MININGCORE_HELPER_SDK_VERSION=10.0.115 MININGCORE_HELPER_RESOLVER_STATUS=155
+grep -Fq 'Wait for serviced Canonical packages' "$work_dir/sdk-output"
+check_sdk 78 MININGCORE_HELPER_EXTRA_SDK=10.0.116 MININGCORE_HELPER_SDK_VERSION=10.0.303 MININGCORE_HELPER_MSBUILD_ERROR=MCSDK001
+grep -Fq 'Wait for serviced Canonical packages' "$work_dir/sdk-output"
+check_sdk 1 MININGCORE_HELPER_RESOLVER_STATUS=42
+check_sdk 1 MININGCORE_HELPER_MSBUILD_ERROR=MSB1009
 check_sdk 0 MININGCORE_HELPER_CORE_VERSION=10.0.17 MININGCORE_HELPER_ASPNET_VERSION=10.0.17
 for setting in MININGCORE_HELPER_CORE_VERSION MININGCORE_HELPER_ASPNET_VERSION; do
   for version in 10.0.15 9.0.99 11.0.0 10.0.16-preview.1; do

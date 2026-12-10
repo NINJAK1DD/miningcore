@@ -627,10 +627,6 @@ jobs:
         command -v dotnet cmake c++
         cmake --version
 
-    - name: Detect Canonical servicing catch-up
-      shell: bash
-      run: bash scripts/release/check-canonical-servicing.sh
-
     - name: Validate published native libraries and runtime paths
       shell: bash
       run: >-
@@ -655,6 +651,10 @@ jobs:
         bash scripts/release/test-native-cpu-portability.sh "$GITHUB_WORKSPACE/build/ubuntu-24.04"
         bash scripts/release/test-blake2b-key-contract.sh "$GITHUB_WORKSPACE/build/ubuntu-24.04"
         bash scripts/release/test-randomx-cpu-os-state.sh "${TMPDIR:-/tmp}"
+
+    - name: Detect Canonical servicing catch-up
+      shell: bash
+      run: bash scripts/release/check-canonical-servicing.sh
 
   build-private-ubuntu-source:
     name: Build Ubuntu ${{ matrix.ubuntu }} private source
