@@ -60,28 +60,27 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
     // Ledger identity specifies the database, not which two rounds share work.
     internal sealed class MergedRoutes
     {
-        private readonly Dictionary<string,PoolConfig> parents=new(StringComparer.Ordinal);
-        private readonly HashSet<string> auxiliaries=new(StringComparer.Ordinal);
+        private readonly Dictionary<string,MergedRouteContract> parents=new(StringComparer.Ordinal);
+        private readonly Dictionary<string,MergedRouteContract> auxiliaries=new(StringComparer.Ordinal);
+        internal IEnumerable<MergedRouteContract> Contracts => parents.Values;
         public MergedRoutes(ClusterConfig config)
         {
             foreach(var (parent,aux) in ActiveMergedPairs(config))
             {
-                parents.Add(parent.Id,aux);
-                auxiliaries.Add(aux.Id);
+                if(parent.PaymentProcessing?.PayoutScheme==PayoutScheme.SOLO && aux.PaymentProcessing?.PayoutScheme==PayoutScheme.SOLO) continue;
+                var pair=MergedMiningConfigLoader.GetNormalizedConfig(parent);
+                var route=new MergedRouteContract { Parent=parent.Id,Auxiliary=aux.Id,Revision=pair.RouteRevision,
+                    RequireAuxAddress=pair.RequireAuxAddress,ParentScheme=parent.PaymentProcessing?.PayoutScheme.ToString(),
+                    AuxiliaryScheme=aux.PaymentProcessing?.PayoutScheme.ToString() };
+                parents.Add(parent.Id,route);
+                auxiliaries.Add(aux.Id,route);
             }
         }
 
-        public bool Accepts(Share share)
-        {
-            if(share.BlockOnly)
-                return share.BlockType switch {
-                    "auxpow" or "auxpow-claim" => auxiliaries.Contains(share.PoolId),
-                    "merged-parent" or "merged-parent-uncertain" => parents.ContainsKey(share.PoolId),
-                    _ => false };
-            return parents.TryGetValue(share.PoolId,out var aux) &&
-                (share.PairedShare is {} paired ? paired.PoolId==aux.Id :
-                    share.AccountingRole==ShareAccountingRole.Single && aux.PaymentProcessing?.PayoutScheme==PayoutScheme.SOLO);
-        }
+        public MergedRouteContract For(Share s) => string.IsNullOrEmpty(s.PoolId) ? null : (s.BlockOnly && s.BlockType is ("auxpow" or "auxpow-claim")
+            ? auxiliaries : parents).GetValueOrDefault(s.PoolId);
+        public bool Accepts(Share s) => For(s) is {} expected && expected.Matches(s) &&
+            (s.RouteContract==null || s.RouteContract==expected);
     }
     private readonly IMiningFailStopCoordinator failStopCoordinator;
     private readonly CancellationTokenSource shutdown = new();
@@ -131,8 +130,12 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
     {
         if(factory is not Persistence.Postgres.PgConnectionFactory pg)
             throw new PoolStartupException("A pooled merged relay requires a verified PostgreSQL payout ledger");
-        return pg.MergedPreflight().RunTx((c,t)=>Persistence.Postgres.Repositories.WalletLedger.PinMergedApprovalAsync(c,t,
-            config.Persistence?.Postgres?.MergedMiningLedger,RequiredScope(config),ct),ct:ct);
+        return pg.MergedPreflight().RunTx(async (c,t)=>{
+            await Persistence.Postgres.Repositories.WalletLedger.PinMergedApprovalAsync(c,t,
+                config.Persistence?.Postgres?.MergedMiningLedger,RequiredScope(config),ct);
+            foreach(var route in new MergedRoutes(config).Contracts.OrderBy(r=>r.Parent,StringComparer.Ordinal))
+                await route.PinAsync(c,t,ct);
+        },ct:ct);
     }
 
     internal static Persistence.Postgres.Repositories.WalletLedger.Scope RequiredScope(ClusterConfig config) =>
@@ -152,14 +155,15 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
                 throw new InvalidDataException("A pooled merged relay needs the approved payout ledger");
             ValidateBoundEnvelope(snapshot,accountingPools);
             if(!routes.Accepts(snapshot)) throw new InvalidDataException("Share does not match the commissioned merged relay route");
+            snapshot.RouteContract=routes.For(snapshot);
             return (snapshot,WireFormat.LedgerBound); // Older receivers must not silently ignore the binding.
         }
         return (snapshot,string.IsNullOrEmpty(snapshot.AccountingId) ? WireFormat.ProtocolBuffers : WireFormat.ProtocolBuffersAccounting);
     }
 
-    internal static void ValidateBoundEnvelope(Share s,IReadOnlyDictionary<string,PoolConfig> pools)
+    internal static void ValidateBoundEnvelope(Share s,IReadOnlyDictionary<string,PoolConfig> pools,bool allowHistoricalAuxiliary=false)
     {
-        ShareAccounting.ValidateAndFlatten(s,pools);
+        ShareAccounting.ValidateAndFlatten(s,pools,allowHistoricalAuxiliary);
         if(!s.BlockOnly && !string.IsNullOrEmpty(s.AccountingId)) return;
         if(s.BlockOnly && s.IsBlockCandidate && s.BlockHeight>=0 && !string.IsNullOrWhiteSpace(s.Miner) &&
             Stratum.ProofHex.IsExact(s.BlockHash,64) && s.TransactionConfirmationData is {} marker)

@@ -104,6 +104,7 @@ public partial class MergedMiningPayoutRegtestTests
                 cluster.Pools[0].PaymentProcessing.PayoutScheme = scheme;
                 cluster.Pools[1].PaymentProcessing.PayoutScheme = scheme == PayoutScheme.SOLO ? PayoutScheme.SOLO : PayoutScheme.PROP;
                 Program.ValidateMergedMiningDeployment(cluster, requireAssignedTemplates: true);
+                await WalletPayoutControlIntegrationTests.CommissionTestRoutesAsync(control,cluster);
                 Program.ValidatePpsDeployment(cluster, requireAssignedTemplates: true);
                 await Program.EnsureMergedMiningSchemaAsync(cluster, database, blocks, CancellationToken.None);
                 await Program.EnsureShareAccountingSchemaAsync(cluster, database, shares, CancellationToken.None);

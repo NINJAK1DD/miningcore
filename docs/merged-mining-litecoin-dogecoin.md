@@ -447,6 +447,36 @@ pooled intake, reconcile any journals and open rounds against the authoritative
 ledger, inspect there again, and restart the senders with the reviewed value.
 Missing or mismatched approval refuses the work; copying the database or
 redirecting the sender does not transfer approval. Live SOLO/SOLO mining needs no new setting.
+
+**Commission each pooled pair on the payout database before upgrading any writer.**
+Stop senders, receivers and payouts; reconcile the old journals, commissions and
+open rounds first. Never run old and new financial writers together. The fingerprint
+identifies tables, not beneficiaries. As a separate trusted DBA, install
+[`create-merged-route-control.sql`](../scripts/ops/create-merged-route-control.sql)
+once on that database with `psql -X -v ON_ERROR_STOP=1 -f`. It deliberately refuses
+an existing control schema. Then register the independently verified mapping.
+For example, replace the shares schema, pool IDs, schemes, policy and runtime
+role below with the deployment's actual values:
+
+```sql
+BEGIN;
+INSERT INTO miningcore_route_control.routes
+  (shares_root,parent,auxiliary,revision,require_aux_address,parent_scheme,auxiliary_scheme)
+VALUES ('public.shares'::regclass,'ltc','doge',1,true,'PPS','PROP');
+GRANT USAGE ON SCHEMA miningcore_route_control TO miningcore;
+GRANT EXECUTE ON FUNCTION miningcore_route_control.verify_v1(oid,text,text,integer,boolean,text,text) TO miningcore;
+COMMIT;
+```
+
+Grant runtime logins neither table writes nor ownership of the control schema.
+Use the same positive `mergedMining.routeRevision` (default 1), pool IDs,
+`requireAuxAddress` and payout schemes on all hosts. A parent-only receipt is
+valid only when the auxiliary is SOLO **and** its address is optional. Writers
+verify and lock the matching database row through the share, winner reservation
+or PPS commit. Missing approval stops intake; a sender cannot register itself.
+For a route change, stop all writers, settle or reconcile old work, increment the
+revision on the administrator's row and in each config, and recheck before resuming.
+Never edit a journal's route to make an old receipt pass.
 Pooled senders probe the approved ledger on refresh, when issuing a job and on cached-job submissions
 (five-second cache). A failed check pauses the pair and raises a financial alert.
 Submissions refused for this reason do not count as invalid shares or toward a
@@ -502,8 +532,11 @@ range 1–256) and `recoveryMaxMiB` (default 64, range 1–4096). Each distinct
 origin/hold type consumes one slot. Retained archives count toward inbox bytes and
 ownership files still occupy slots. Keep additional disk space for anchors and filesystem
 overhead. When a batch would exceed either limit, the receiver reports used slots and
-bytes and writes `admission.paused` in that endpoint’s inbox. Other endpoints continue.
-The pause survives restart. Frames not retained before a pause or dropped by PUB/SUB
+bytes and writes `admission.paused` in that endpoint’s inbox. This pauses **only
+retention of refused frames**. Correctly bound work from that same sender and
+other endpoints continues through normal validation. A valid known-parent receipt
+naming a removed auxiliary is held as disputed evidence, not posted to a new pool.
+The retention pause survives restart. Refused frames not retained during a pause or dropped by PUB/SUB
 are **not** recoverable from that inbox. Compare sender evidence; use a local authoritative
 recorder if every acknowledged ordinary share must be durable. After reconciliation,
 with sender and receiver stopped, back up the complete inbox and state directory,

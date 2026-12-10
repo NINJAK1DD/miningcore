@@ -1050,11 +1050,15 @@
       "properties": {
         "recoveryMaxMiB": {
           "type": "integer",
-          "default": 64
+          "default": 64,
+          "minimum": 1.0,
+          "maximum": 4096.0
         },
         "recoveryMaxOrigins": {
           "type": "integer",
-          "default": 16
+          "default": 16,
+          "minimum": 1.0,
+          "maximum": 256.0
         },
         "sharedEncryptionKey": {
           "type": [

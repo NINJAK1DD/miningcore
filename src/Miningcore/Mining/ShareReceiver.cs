@@ -199,7 +199,6 @@ public class ShareReceiver : BackgroundService
                                     if(msg != null)
                                     {
                                         lastMessageReceived[i] = clock.Now;
-                                        if(paused.ContainsKey(relays[i].Url)) { msg.Dispose(); continue; }
 
                                         // Bound retained native messages too. Block this socket
                                         // poller, never a Stratum admission thread, when full.
@@ -319,7 +318,7 @@ public class ShareReceiver : BackgroundService
     internal async Task ProcessMessageAsync(string url, ZMessage msg)
     {
         var pending=new List<(string Url,Share Receipt)>();
-        await DecodeFrameAsync(url,msg,pending);
+        DecodeFrame(url,msg,pending);
         await FlushRefusalsAsync(pending);
     }
 
@@ -331,7 +330,7 @@ public class ShareReceiver : BackgroundService
         {
             using(frame.Message)
             {
-                try { await DecodeFrameAsync(frame.Url,frame.Message,pending); }
+                try { DecodeFrame(frame.Url,frame.Message,pending); }
                 catch(Exception ex) { logger.Error(ex); }
             }
             if(i>=16 || !source.TryReceive(out frame)) break;
@@ -341,18 +340,25 @@ public class ShareReceiver : BackgroundService
 
     private async Task FlushRefusalsAsync(List<(string Url,Share Receipt)> pending)
     {
-        foreach(var group in pending.GroupBy(x=>(x.Url,x.Receipt.RelayLedger,x.Receipt.RelayRouteDisputed)))
+        foreach(var group in pending.GroupBy(x=>(x.Url,x.Receipt.RelayLedger,x.Receipt.RelayRouteDisputed)).ToArray())
         {
             var (url,_,disputed)=group.Key;
-            if(paused.ContainsKey(url)) continue;
             var batch=group.Select(x=>x.Receipt).ToList();
-            var usage=await recorder.PreserveRefusedRelayAsync(endpoints[url],batch);
-            if(!usage.Stored)
+            if(paused.ContainsKey(url))
             {
-                paused.TryAdd(url,0);
-                NotifyPaused(url,$"{usage.Slots} retained slots, {usage.Bytes} bytes",batch[0].PoolId);
+                foreach(var topic in batch.Select(x=>x.PoolId).Distinct()) ReportLedgerRefusal(topic,false);
             }
-            else foreach(var topic in batch.Select(x=>x.PoolId).Distinct()) ReportLedgerRefusal(topic,true,disputed);
+            else
+            {
+                var usage=await recorder.PreserveRefusedRelayAsync(endpoints[url],batch,pending.Select(x=>x.Receipt).ToArray());
+                if(!usage.Stored)
+                {
+                    paused.TryAdd(url,0);
+                    NotifyPaused(url,$"{usage.Slots} retained slots, {usage.Bytes} bytes",batch[0].PoolId);
+                }
+                else foreach(var topic in batch.Select(x=>x.PoolId).Distinct()) ReportLedgerRefusal(topic,true,disputed);
+            }
+            pending.RemoveAll(x=>x.Url==url && x.Receipt.RelayLedger==group.Key.RelayLedger && x.Receipt.RelayRouteDisputed==disputed);
         }
         pending.Clear();
     }
@@ -360,14 +366,13 @@ public class ShareReceiver : BackgroundService
     private void NotifyPaused(string endpoint,string detail,string topic)
     {
         var inbox=ShareRecorder.RelayInbox(ShareRecoveryFatalState.ResolveRecoveryFilename(clusterConfig),endpoint);
-        var text=$"Relay inbox {Path.GetFileName(inbox)}: {detail}. Endpoint admission paused; new frames not retained. Stop this sender and reconcile the inbox.";
+        var text=$"Relay inbox {Path.GetFileName(inbox)}: {detail}. Refused-receipt retention paused; verified work continues. Stop the misconfigured sender and reconcile the inbox.";
         logger.Error(text);
         messageBus.SendMessage(new AdminNotification("Merged relay admission paused",text,AdminNotificationImportance.FinancialOrSecurity,topic));
     }
 
-    private async Task DecodeFrameAsync(string url,ZMessage msg,List<(string Url,Share Receipt)> pending)
+    private void DecodeFrame(string url,ZMessage msg,List<(string Url,Share Receipt)> pending)
     {
-        if(paused.ContainsKey(url)) return;
         if(msg.Count != 3 || msg[1].Length != sizeof(uint))
             throw new InvalidDataException("Invalid share relay frame count or flags");
         // extract frames
@@ -460,6 +465,10 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
+        if(share.RouteContract!=null && wireFormat!=ShareRelay.WireFormat.LedgerBound) return;
+        var historical=wireFormat==ShareRelay.WireFormat.LedgerBound && share.PoolId==topic &&
+            endpoints.ContainsKey(url) && mergedTopics.Contains(topic) && share.PairedShare is {PoolId:not null} prior &&
+            !accountingPools.ContainsKey(prior.PoolId) && routes.For(share)?.Parent==topic;
         if(wireFormat==ShareRelay.WireFormat.LedgerBound)
         {
             if(!mergedTopics.Contains(topic) || !Stratum.ProofHex.IsExact(share.RelayLedger,64))
@@ -476,7 +485,7 @@ public class ShareReceiver : BackgroundService
                 paired.PreserveCreated=true;
                 NormalizeCreatedTimestamp(paired,share.Created);
             }
-            try { ShareRelay.ValidateBoundEnvelope(share,accountingPools); }
+            try { ShareRelay.ValidateBoundEnvelope(share,accountingPools,historical); }
             catch(Exception ex) when(ex is InvalidDataException or ArgumentException)
             {
                 ReportLedgerRefusal(topic,false);
@@ -503,11 +512,11 @@ public class ShareReceiver : BackgroundService
                     clusterConfig.PaymentProcessing?
                         .ShareAccountingRetentionDays ?? 30);
                 var projections = ShareAccounting.ValidateAndFlatten(share,
-                    accountingPools);
+                    accountingPools,historical);
 
                 foreach(var projection in projections)
                 {
-                    if(pools.ContainsKey(projection.PoolId) ||
+                    if(!accountingPools.ContainsKey(projection.PoolId) || pools.ContainsKey(projection.PoolId) ||
                        !offlineAccountingWarnings.TryAdd(projection.PoolId, 0))
                         continue;
 
@@ -540,11 +549,12 @@ public class ShareReceiver : BackgroundService
             {
                 NormalizeCreatedTimestamp(share,clock.Now);
                 // Reject malformed liabilities individually, before batching with valid evidence.
-                foreach(var p in ShareAccounting.ValidateAndFlatten(share,accountingPools))
+                foreach(var p in ShareAccounting.ValidateAndFlatten(share,accountingPools,historical))
                     if(!string.IsNullOrEmpty(p.AccountingId))
                         ShareAccounting.CreatePpsCredit(new PoolConfig {Id=p.PoolId},p,true);
                 share.RecoveryOriginLedger="merged:"+share.RelayLedger;
                 share.RelayRouteDisputed=routeConflict;
+                share.RefusedRelayReceipt=true;
                 pending.Add((url,share));
             }
             else ReportLedgerRefusal(topic,false);
@@ -552,11 +562,7 @@ public class ShareReceiver : BackgroundService
         }
 
         // store
-        if(pending.Any(x=>x.Url==url))
-        {
-            await FlushRefusalsAsync(pending);
-            if(paused.ContainsKey(url)) return;
-        }
+        if(wireFormat==ShareRelay.WireFormat.LedgerBound) share.RouteContract??=routes.For(share);
         if(accountingPools.TryGetValue(topic,out var configured) && configured.Template is BeamCoinTemplate)
         {
             logger.Warn("Beam credit must be committed by its origin; refusing legacy relay delivery");

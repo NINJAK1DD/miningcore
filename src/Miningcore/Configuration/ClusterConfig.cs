@@ -1472,8 +1472,10 @@ public class ShareRelayEndpointConfig
 {
     public string Url { get; set; }
     [DefaultValue(16)]
+    [Range(1,256)]
     public int RecoveryMaxOrigins { get; set; } = 16;
     [DefaultValue(64)]
+    [Range(1,4096)]
     public int RecoveryMaxMiB { get; set; } = 64;
 
     /// <summary>

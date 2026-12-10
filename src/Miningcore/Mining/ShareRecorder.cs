@@ -346,11 +346,20 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 context, ct);
     }
 
-    public Task VerifyMergedIntakeAsync(bool pps, CancellationToken ct)
+    public async Task VerifyMergedIntakeAsync(bool pps, CancellationToken ct)
     {
         if(clusterConfig.ShareRelay!=null && cf is Persistence.Postgres.PgConnectionFactory {RequiresWalletBinding:true} owner)
             owner.ApprovedRelayOrigin(clusterConfig.Persistence?.Postgres?.MergedMiningLedger);
-        return VerifyMergedLedgerAsync(pps ? WalletLedger.Scope.Pps : WalletLedger.Scope.AccountedIntake,ct);
+        var scope=pps ? WalletLedger.Scope.Pps : WalletLedger.Scope.AccountedIntake;
+        if(mergedRoutes.Contracts.Any())
+            await cf.RunTx(async (c,t)=>{
+                if(cf is Persistence.Postgres.PgConnectionFactory {RequiresWalletBinding:true} financial)
+                    await financial.PinWalletLedgerAsync(c,t,ct,scope);
+                else await WalletLedger.PinMergedApprovalAsync(c,t,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,scope,ct);
+                foreach(var route in mergedRoutes.Contracts.OrderBy(r=>r.Parent,StringComparer.Ordinal))
+                    await route.PinAsync(c,t,ct);
+            },ct:ct);
+        else await VerifyMergedLedgerAsync(scope,ct);
     }
 
     private Task VerifyMergedLedgerAsync(WalletLedger.Scope scope,CancellationToken ct) =>
@@ -857,6 +866,18 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 await WalletLedger.PinMergedApprovalAsync(con,tx,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,scope,ct);
         }
 
+        var routesToPin=new HashSet<MergedRouteContract>();
+        foreach(var share in shares)
+        {
+            var route=share.RouteContract ?? (allowMissingPpsConfiguration ? null : mergedRoutes.For(share));
+            if(route==null) continue;
+            if(!route.Matches(share) || (!allowMissingPpsConfiguration && route!=mergedRoutes.For(share)))
+                throw new LedgerVerificationException("Merged receipt does not match the authorized payout route");
+            routesToPin.Add(route);
+        }
+        foreach(var route in routesToPin.OrderBy(r=>r.Parent,StringComparer.Ordinal))
+            await route.PinAsync(con,tx,ct);
+
         foreach(var envelope in shares.Where(x => !x.BlockOnly))
         {
             var projections = ShareAccounting.ValidateAndFlatten(envelope, pools);
@@ -1103,12 +1124,12 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         throw new InvalidDataException("Invalid relay journal origin");
 
     private readonly SemaphoreSlim refusedWriteGate=new(1,1);
-    // At most one hot append tail per configured endpoint. Switching origin revalidates the
-    // physical file and terminal anchor; ordinary bursts need not reread the entire journal.
-    private readonly Dictionary<string,(string Path,RecoveryJournalWriteState Tail)> refusedTails=new(StringComparer.Ordinal);
+    // At most one tail per occupied slot. Restart cold-validates each occupied slot once.
+    private readonly Dictionary<string,Dictionary<string,RecoveryJournalWriteState>> refusedTails=new(StringComparer.Ordinal);
     internal bool RelayPaused(string endpoint) => File.Exists(Path.Combine(RelayInbox(recoveryFilename,endpoint),"admission.paused"));
 
-    internal async Task<(bool Stored,int Slots,long Bytes)> PreserveRefusedRelayAsync(ShareRelayEndpointConfig endpoint,IList<Share> batch)
+    internal async Task<(bool Stored,int Slots,long Bytes)> PreserveRefusedRelayAsync(ShareRelayEndpointConfig endpoint,IList<Share> batch,
+        IReadOnlyCollection<Share> outstanding)
     {
         var first=batch[0];
         var path=RefusedRelayJournalPath(recoveryFilename,endpoint.Url,first.RelayLedger,first.RelayRouteDisputed);
@@ -1155,15 +1176,19 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             }
             var stateDir=ShareRecoveryFatalState.ResolveStateDirectory(clusterConfig);
             var terminal=new ShareRecoveryTerminalState(path,stateDir);
-            if(!refusedTails.TryGetValue(endpoint.Url,out var hot) || hot.Path!=path)
-                refusedTails[endpoint.Url]=hot=(path,new RecoveryJournalWriteState());
+            if(!refusedTails.TryGetValue(endpoint.Url,out var cache)) refusedTails[endpoint.Url]=cache=new(StringComparer.Ordinal);
+            if(!cache.TryGetValue(path,out var hot))
+            {
+                if(cache.Count>=endpoint.RecoveryMaxOrigins) cache.Remove(cache.Keys.First());
+                cache[path]=hot=new RecoveryJournalWriteState();
+            }
             await AppendJournalBatchAsync(batch,path,ownership,new ShareRecoveryImportState(path,stateDir),terminal,
-                hot.Tail,terminal.Write,acquire:true);
+                hot,terminal.Write,acquire:true);
             return (true,slots,bytes);
         }
         catch(Exception ex)
         {
-            await recoveryFailureHandler.StopClusterAsync(batch.ToArray(),path,
+            await recoveryFailureHandler.StopClusterAsync(outstanding,path,
                 new LedgerVerificationException("Merged relay ledger mismatch"),ex);
             throw;
         }
@@ -1532,6 +1557,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                         recoveryFilename);
                     EnsureRecoveryJournalNewlineBoundary(stream, recoveryFilename);
                     tail = recoveryWriteState.Tail;
+                    if(acquire) recoveryTerminalState.EnsureConsistent(tail.Sequence,tail.FrameDigest,true);
                 }
 
                 var payload = BuildRecoveryJournalPayload(shares,
@@ -2035,6 +2061,11 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         var shareRecords = shares
             .Select(share =>
             {
+                if(share.RouteContract==null && mergedRoutes.For(share) is {} expected)
+                {
+                    share=share.SnapshotForBeamReceipt();
+                    share.RouteContract=expected;
+                }
                 if(DisputedLiveRoute(share))
                 {
                     share=share.SnapshotForBeamReceipt();

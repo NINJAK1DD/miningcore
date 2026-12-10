@@ -415,6 +415,16 @@ public class ConfigurationContractTests
         }
     }
 
+    [Theory]
+    [InlineData("recoveryMaxOrigins",256)]
+    [InlineData("recoveryMaxMiB",4096)]
+    public void RelayRetentionSchema_RejectsOutsideBudget(string field,int max)
+    {
+        var schema=Newtonsoft.Json.Schema.JSchema.Parse(ConfigSchema.Value["definitions"]["ShareRelayEndpointConfig"].ToString());
+        foreach(var value in new[]{0,1,max,max+1})
+            Assert.Equal(value>=1 && value<=max,Newtonsoft.Json.Schema.SchemaExtensions.IsValid(new JObject{[field]=value},schema));
+    }
+
     [Fact]
     public void CommittedConfigSchema_MatchesGenerator()
     {

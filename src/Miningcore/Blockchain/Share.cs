@@ -153,6 +153,9 @@ public class Share
     // Transport envelope, not part of the proof or its accounting digest.
     [ProtoMember(35), Newtonsoft.Json.JsonIgnore]
     internal string RelayLedger { get; set; }
+    // Published with new merged receipts and retained through offline recovery.
+    [ProtoMember(36), Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    internal MergedRouteContract RouteContract { get; set; }
 
     /// <summary>
     /// The block record was emitted independently as a block-only message. The original share is

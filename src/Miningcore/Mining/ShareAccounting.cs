@@ -43,7 +43,7 @@ internal static class ShareAccounting
     }
 
     internal static Share[] ValidateAndFlatten(Share envelope,
-        IReadOnlyDictionary<string, PoolConfig> pools)
+        IReadOnlyDictionary<string, PoolConfig> pools,bool allowHistoricalAuxiliary=false)
     {
         ArgumentNullException.ThrowIfNull(envelope);
         ArgumentNullException.ThrowIfNull(pools);
@@ -110,7 +110,7 @@ internal static class ShareAccounting
             throw new InvalidDataException(
                 "Paired share projections must target different pools");
 
-        ValidateProjection(auxiliary, pools);
+        ValidateProjection(auxiliary, pools, allowHistoricalAuxiliary);
         RequireSame(!string.Equals(envelope.Worker, auxiliary.Worker,
             StringComparison.Ordinal), "worker");
         RequireSame(!string.Equals(envelope.UserAgent, auxiliary.UserAgent,
@@ -237,10 +237,10 @@ internal static class ShareAccounting
     }
 
     private static void ValidateProjection(Share share,
-        IReadOnlyDictionary<string, PoolConfig> pools)
+        IReadOnlyDictionary<string, PoolConfig> pools,bool allowHistorical=false)
     {
         if(string.IsNullOrWhiteSpace(share.PoolId) ||
-           !pools.ContainsKey(share.PoolId))
+           (!allowHistorical && !pools.ContainsKey(share.PoolId)))
             throw new InvalidDataException(
                 $"Accounting share targets unknown pool '{share.PoolId}'");
         if(share.BlockHeight < 0)
