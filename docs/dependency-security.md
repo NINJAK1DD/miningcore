@@ -330,8 +330,9 @@ The December fallback follows these steps. Use the same procedure for future ser
 3. Retain published runtime/native validation and native vectors. Drop the unaided Canonical
    apphost check from the temporary private lane and restore it on catch-up: during a servicing gap
    it would test the lagging Canonical runtime, not certify the private installation.
-   The installed preflight resolves `dotnet` from `PATH`. It uses the private host during
-   fallback and returns to `/usr/bin/dotnet` when the required lanes switch back to Canonical.
+   The source-build test resolves `dotnet` from `PATH` and passes its absolute path to the
+   installed preflight. That path points to the private host during fallback and to
+   `/usr/bin/dotnet` when the required lanes switch back to Canonical.
 4. Enable `check-canonical-servicing.sh` in each temporary default lane. Only its specific
    servicing-lag results pass. The verifier resolves the SDK from the repository root, checks
    the selected Canonical SDK against the same MSBuild guard as restore, and checks both

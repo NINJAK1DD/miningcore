@@ -244,6 +244,13 @@ class WorkflowPolicyTests(unittest.TestCase):
         runs = '\n'.join(step.get('run', '') for step in portability['jobs']['alpine-musl']['steps'])
         self.assertRegex(runs, r'mcr\.microsoft\.com/dotnet/sdk:\$\{\{ env\.CI_DOTNET_SDK \}\}-alpine[\d.]+@sha256:[0-9a-f]{64}\s')
 
+    def test_jammy_archive_uses_digest_pinned_native_dependencies(self):
+        script = (ROOT / 'scripts/release/test-archive-runtime.sh').read_text()
+        jammy = script.partition('22.04)')[2].partition(';;')[0]
+        images = re.findall(r'^\s*image=(.*)$', jammy, re.MULTILINE)
+        self.assertEqual(1, len(images), 'Expected one image selection for Ubuntu 22.04')
+        self.assertRegex(images[0], r'^mcr\.microsoft\.com/dotnet/runtime-deps:8\.0-jammy@sha256:[0-9a-f]{64}$')
+
     def test_sdk_drift_names_every_workflow_to_update(self):
         current = dict.fromkeys(SDK_WORKFLOWS, '10.0.404')
         require_coordinated_sdk(current, '10.0.404')

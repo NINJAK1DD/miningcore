@@ -13,9 +13,10 @@ case "$ubuntu" in
         image=$(awk '$1 == "FROM" { print $2; exit }' "$repo/packaging/docker/Dockerfile.release")
         ;;
     22.04)
-        # This digest pins Jammy and its native dependencies. The managed runtime
-        # comes from Microsoft's portable .NET 10 SDK. The 22.04 source helper
-        # obtains its runtime from Canonical's dotnet/backports PPA.
+        # .NET 8 reached end of support on 2026-11-10. This fixture intentionally
+        # uses its pinned runtime-deps image only for Jammy's native libraries.
+        # Microsoft supplies the portable .NET 10 runtime mounted below. The
+        # 22.04 source helper obtains its runtime from Canonical's dotnet/backports PPA.
         image=mcr.microsoft.com/dotnet/runtime-deps:8.0-jammy@sha256:01e4e9b15b57a2e8012a872dfe52ca333e0ee8a18e5a9bbd16830c86b0b232b0
         current=/serviced/dotnet
         serviced=$(dirname "$(readlink -f "$(command -v dotnet)")")
