@@ -104,6 +104,7 @@ public class ProgramLoggingTests
     [Fact]
     public void PackagedSystemdUnit_WaitsForOperatorRepair()
     {
+        const int linuxHostFrameworkMissing = 150;
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
 
         while(directory != null &&
@@ -117,7 +118,7 @@ public class ProgramLoggingTests
 
         Assert.Contains("Restart=on-failure", unit);
         Assert.Contains(
-            $"RestartPreventExitStatus={ProcessExitCodes.UnreconciledShareDurabilityLoss} {ProcessExitCodes.ConfigurationRequiresOperator} 150",
+            $"RestartPreventExitStatus={ProcessExitCodes.UnreconciledShareDurabilityLoss} {ProcessExitCodes.ConfigurationRequiresOperator} {linuxHostFrameworkMissing}",
             unit.Split('\n').Select(line => line.TrimEnd('\r')));
         Assert.Contains("TimeoutStopSec=90", unit);
     }

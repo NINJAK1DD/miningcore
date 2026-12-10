@@ -168,7 +168,8 @@ runtimeconfig, not just these build properties. The host refuses older framework
 Miningcore startup also checks the selected Core runtime, an actual ASP.NET shared-framework
 assembly and PKCS before opening connections, including when runtimeconfig settings were changed.
 If this guard rejects the runtime or cannot load its policy, Miningcore exits with
-operator-required status 78. The packaged service will not restart automatically; repair the
+operator-required status 78. On Linux, if the host cannot load the required shared frameworks,
+it exits 150 before Miningcore starts. The packaged service suppresses retries for both statuses. Repair the
 installation before restarting. This also applies to standalone payout ownership recovery.
 The reviewed PKCS minimum is embedded from the package reference at build time; startup enforces
 it as well as the security floor. A missing or damaged policy requires reinstalling the complete
@@ -191,7 +192,10 @@ directories. They never install an older SDK into the publishing toolchain or ch
 Network, TLS, HTTP-protocol and response-read failures receive at most three attempts with 2- and
 4-second backoff. Local archive open, write and flush failures stop immediately, as do checksum
 mismatches, archive-size violations and permanent HTTP failures.
-Each archive is capped at 128 MiB. A separate download worker has a 300-second total deadline
+Runtime fixture archives are capped at 128 MiB. A separate read-only CI job downloads the final
+Linux archives and checks the published command in SDK-free containers against serviced and
+previous runtimes. Only this job installs the SHA-512-pinned 10.0.404 SDK fixture (256 MiB cap)
+for the solution restore regression. A separate download worker has a 300-second total deadline
 covering all attempts, backoff and checksum verification; it is terminated before cleanup on timeout,
 and extraction cannot begin unless it succeeds. Windows CI explicitly selects
 Python 3.13 rather than relying on the runner's default Python.
@@ -361,7 +365,9 @@ Environment=DOTNET_ROOT=/opt/dotnet-miningcore
 Schedule a maintenance window. Confirm the release comes from the approved commit and verify its
 published checksums. Before stopping the service, preserve its complete tested release,
 unit/drop-ins and configuration, and rehearse rollback with a supported patched runtime. Run the
-published dependency smoke using the intended host in `PATH`; inspect `systemctl cat miningcore`
+packaged `./scripts/release/check-runtime.sh . "$DOTNET_HOST"` from the staged archive directory
+as the service user, with `DOTNET_HOST` set to the absolute host path from `ExecStart`. The archive
+supplies the compiled probe and uses the staged application's own manifests. Inspect `systemctl cat miningcore`
 and the service account's effective `DOTNET_ROOT`, `DOTNET_ROOT_X64` and roll-forward settings
 privately (environment files may contain secrets). Shell runtime inventories alone do not prove
 service selection. Stop Miningcore cleanly before replacing files, reload the unit with

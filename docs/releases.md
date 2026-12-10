@@ -13,6 +13,16 @@ uses `/usr/bin/dotnet`. Before stopping the running pool, check the intended ser
 under that host. If APT still falls short, defer deployment or follow the
 [verified private runtime and systemctl edit procedure](dependency-security.md#deployment-when-distribution-packages-lag).
 
+From the extracted release directory, set `DOTNET_HOST` to the absolute dotnet path in the
+effective service unit. Run this as the service user before replacing the running installation:
+
+```sh
+./scripts/release/check-runtime.sh . "$DOTNET_HOST"
+```
+
+Update existing units to `RestartPreventExitStatus=74 78 150` and run `sudo systemctl daemon-reload`.
+Exit 150 means the Linux .NET host could not load a required framework.
+
 ## v0.4.0-rc.3 highlights
 
 RC.3 makes idle-worker disconnects distinguishable from broadcast failures, bounds

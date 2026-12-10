@@ -32,6 +32,17 @@ def serviced_image(docker, family, minimum, stage=None):
 
 
 class WorkflowPolicyTests(unittest.TestCase):
+    def test_previous_sdk_is_confined_to_read_only_archive_acceptance(self):
+        jobs = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())['jobs']
+        consumers = [name for name, job in jobs.items()
+                     if any('--previous-sdk' in step.get('run', '') for step in job['steps'])]
+        self.assertEqual(['archive-runtime-check'], consumers)
+        job = jobs[consumers[0]]
+        self.assertEqual({'contents': 'read'}, job['permissions'])
+        self.assertIn('build-release', job['needs'])
+        self.assertIn(consumers[0], jobs['publish-release']['needs'])
+        self.assertFalse(any('upload-artifact' in step.get('uses', '') for step in job['steps']))
+
     def test_tag_version_checked_before_resolver_outputs(self):
         jobs = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())['jobs']
         resolver, = [s['run'] for s in jobs['resolve-release']['steps'] if s.get('id') == 'release']

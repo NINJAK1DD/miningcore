@@ -30,7 +30,10 @@ def main():
     parser.add_argument("publish", type=Path)
     parser.add_argument("previous_sdk_root", type=Path)
     args = parser.parse_args()
-    current = Path(shutil.which("dotnet")).resolve()
+    dotnet = shutil.which("dotnet")
+    if not dotnet:
+        parser.error("The serviced dotnet SDK must be available on PATH")
+    current = Path(dotnet).resolve()
     previous = args.previous_sdk_root.resolve() / "dotnet"
     if invoke(previous, "--version") != "10.0.404":
         raise AssertionError("Expected the isolated pre-December SDK 10.0.404")
@@ -44,7 +47,7 @@ def main():
             raise AssertionError(f"Expected solution restore to be refused by the SDK guard:\n{rejected}")
         invoke(current, *target)
         projects = {Path(p) for p in json.loads(graph.read_text())["projects"]}
-        listed = {SOLUTION.parent / line for line in invoke(current, "sln", SOLUTION, "list").splitlines()
+        listed = {SOLUTION.parent / line.replace("\\", "/") for line in invoke(current, "sln", SOLUTION, "list").splitlines()
                   if line.endswith(".csproj")}
         if not projects or projects != listed:
             raise AssertionError(f"Restore graph {projects} does not cover solution projects {listed}")
