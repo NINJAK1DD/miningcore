@@ -1267,6 +1267,8 @@ public partial class WalletPayoutControlIntegrationTests
         await Deliver(pair,bOrigin,routeRx); await Deliver(pair,bOrigin,routeRx);
         Assert.Equal(2,received.Count);
         foreach(var receipt in received) await routing.Recorder.PersistSharesCoreAsync([receipt]);
+        Assert.Equal(new[]{(doge.Id,"doge-finder"),(ltc.Id,"ltc-finder")},await b.Admin.QueryAsync<(string,string)>(
+            "SELECT poolid,miner FROM shares WHERE poolid=ANY(@ids) ORDER BY miner",ids));
         foreach(var side in new[]{ltc,doge})
         {
             var mining=Substitute.For<IMiningPool>(); mining.Config.Returns(side);
@@ -1278,7 +1280,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
         Assert.Equal(new[]{("doge-finder",100m),("ltc-finder",100m)},await b.Admin.QueryAsync<(string,decimal)>(
             "SELECT address,amount FROM balances WHERE poolid=ANY(@ids) ORDER BY address",ids));
-        Assert.Equal(2L,await b.Admin.ExecuteScalarAsync<long>("SELECT count(*) FROM shares WHERE poolid=ANY(@ids)",ids));
+        Assert.Equal(0L,await b.Admin.ExecuteScalarAsync<long>("SELECT count(*) FROM shares WHERE poolid=ANY(@ids)",ids));
     }
 
     private static async Task CheckSoloMergedReplacementAsync()
