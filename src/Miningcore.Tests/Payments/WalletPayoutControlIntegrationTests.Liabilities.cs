@@ -1049,7 +1049,15 @@ public partial class WalletPayoutControlIntegrationTests
             ProtoBuf.Serializer.Serialize(bytes,snapshot);
             using var msg=new ZeroMQ.ZMessage {new ZeroMQ.ZFrame(item.PoolId),new ZeroMQ.ZFrame((uint)ShareRelay.WireFormat.LedgerBound),
                 new ZeroMQ.ZFrame(bytes.ToArray())};
-            await (consumer??receiver).ProcessMessageAsync("in-process relay",msg);
+            // Constructed outgoing frames are positioned for sending, not reading.
+            // Exercise the same received multipart representation as the live subscriber.
+            using var rx=new ZeroMQ.ZSocket(ZeroMQ.ZSocketType.PAIR){ReceiveTimeout=TimeSpan.FromSeconds(5)};
+            using var tx=new ZeroMQ.ZSocket(ZeroMQ.ZSocketType.PAIR){SendTimeout=TimeSpan.FromSeconds(5)};
+            var endpoint="inproc://ledger-fixture-"+Guid.NewGuid().ToString("N");
+            rx.Bind(endpoint); tx.Connect(endpoint); tx.SendMessage(msg);
+            using var incoming=rx.ReceiveMessage();
+            Assert.NotNull(incoming);
+            await (consumer??receiver).ProcessMessageAsync("in-process relay",incoming);
         }
         await using var c=await Database.Create();
         var third=Config();
@@ -1060,6 +1068,7 @@ public partial class WalletPayoutControlIntegrationTests
         await remote.Recorder.WriteRecoveryJournalAsync([localReceipt]);
         var shardC=ShareRecorder.RefusedRelayJournalPath(local,cOrigin);
         await Deliver(thirdReceipt,cOrigin);
+        Assert.True(File.Exists(shardC));
         ShareRecorder.ForgetRecoveryWriteStateForTests(shardA); // Restart: validate the independent terminal before appending.
         var interval=(long)TimeSpan.FromMinutes(5).TotalMilliseconds;
         Interlocked.Exchange(ref ticks,interval-1);
