@@ -13,15 +13,10 @@ case "$ubuntu" in
         image=$(awk '$1 == "FROM" { print $2; exit }' "$repo/packaging/docker/Dockerfile.release")
         ;;
     22.04)
-        # Microsoft does not publish a .NET 10 Jammy image. Start with the same
-        # pinned Jammy userspace as the release build and expose only runtime files.
-        source "$repo/scripts/release/linux-release-targets.sh"
-        image=$(docker build -q --build-arg "BASE=$(miningcore_linux_release_target_image "$ubuntu")" - <<'DOCKER'
-ARG BASE
-FROM ${BASE}
-RUN apt-get -o Acquire::Retries=3 update && apt-get install -y --no-install-recommends libicu70 libssl3 libstdc++6 zlib1g && rm -rf /var/lib/apt/lists/*
-DOCKER
-        )
+        # This digest pins Jammy and its native dependencies. The managed runtime
+        # comes from Microsoft's portable .NET 10 SDK. The 22.04 source helper
+        # obtains its runtime from Canonical's dotnet/backports PPA.
+        image=mcr.microsoft.com/dotnet/runtime-deps:8.0-jammy@sha256:01e4e9b15b57a2e8012a872dfe52ca333e0ee8a18e5a9bbd16830c86b0b232b0
         current=/serviced/dotnet
         serviced=$(dirname "$(readlink -f "$(command -v dotnet)")")
         for component in dotnet host shared; do

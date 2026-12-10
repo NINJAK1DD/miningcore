@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compile against one staged application at two distinct, clean checkout paths.
+# Verify the archived probe against two clean builds at distinct checkout paths.
 set -euo pipefail
 repo=$(git rev-parse --show-toplevel)
 application=$(realpath "$1")
@@ -18,4 +18,5 @@ done
 assembly=Miningcore.ManagedDependencySmoke.dll
 (cd "$work/first-output" && sha256sum "$assembly") > "$work/expected.sha256"
 (cd "$work/second-output" && sha256sum --check "$work/expected.sha256")
+(cd "$application" && sha256sum --check "$work/expected.sha256")
 cat "$work/expected.sha256"
