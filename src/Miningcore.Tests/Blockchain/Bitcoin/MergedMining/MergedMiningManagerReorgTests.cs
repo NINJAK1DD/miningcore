@@ -2050,6 +2050,14 @@ public partial class MergedMiningManagerReorgTests
     }
 
     [Fact]
+    public void NullParentHeaderIsMissingButOtherNonStringProofsAreInvalid()
+    {
+        Assert.Null(JsonConvert.DeserializeObject<AuxPow>("{\"parentblock\":null}").ParentBlock);
+        foreach(var value in new[]{"true","123","{}","[]"})
+            Assert.Throws<JsonSerializationException>(()=>JsonConvert.DeserializeObject<AuxPow>("{\"parentblock\":"+value+"}"));
+    }
+
+    [Fact]
     public async Task NumericParentProofAfterSuccessfulSubmit_RetainsExactClaim()
     {
         var claim=await RecordDelayedAuxiliaryAsync(DateTime.UtcNow,false,()=>Task.CompletedTask,
@@ -2103,6 +2111,10 @@ public partial class MergedMiningManagerReorgTests
         pool.Bans.DidNotReceiveWithAnyArgs().Ban(default,default);
         trusted=true;
         Assert.True(await manager.MergedIntakeReadyAsync(default));
+        Assert.True(await manager.MergedIntakeReadyAsync(default));
+        var resumed=Assert.Single(notices.Where(n=>n.Subject=="Merged mining intake resumed"));
+        Assert.Equal(parent.Id,resumed.PoolId);
+        Assert.Equal(AdminNotificationImportance.Routine,resumed.Importance);
     }
 
     private sealed class SequenceJsonRpcServer : IAsyncDisposable

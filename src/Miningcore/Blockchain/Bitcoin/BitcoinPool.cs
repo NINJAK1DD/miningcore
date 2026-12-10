@@ -369,7 +369,8 @@ public class BitcoinPool : PoolBase
     protected virtual async Task PublishReplacementAssignmentAsync(StratumConnection connection)
     {
         var context = connection.ContextAs<BitcoinWorkerContext>();
-        if(context.IsSubscribed && (!manager.DirectCoinbasePayoutEnabled || context.IsAuthorized))
+        if(context.IsSubscribed && (!manager.DirectCoinbasePayoutEnabled || context.IsAuthorized) &&
+            await CanIssueWorkAsync(default))
             await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, false));
     }
 
@@ -909,12 +910,15 @@ public class BitcoinPool : PoolBase
         var context = connection.ContextAs<BitcoinWorkerContext>();
         if(ApplyBroadcastDifficulty(context) || announceInitialDifficulty)
             await NotifyAssignedDifficultyAsync(connection);
+        if(!await CanIssueWorkAsync(default)) return;
         await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, cleanJob, source));
     }
 
     protected virtual bool ApplyBroadcastDifficulty(BitcoinWorkerContext context) =>
         context.ApplyPendingDifficulty() ||
         context.AnnouncedDifficulty is { } announced && announced != context.Difficulty;
+
+    protected virtual ValueTask<bool> CanIssueWorkAsync(CancellationToken ct) => ValueTask.FromResult(true);
 
     protected virtual async Task OnNewJobAsync(object jobParams)
     {
@@ -1353,7 +1357,7 @@ public class BitcoinPool : PoolBase
 
     protected override async Task OnVarDiffUpdateAsync(StratumConnection connection, double newDiff, CancellationToken ct)
     {
-        if(connection.IsDisconnectRequested)
+        if(connection.IsDisconnectRequested || !await CanIssueWorkAsync(ct))
             return;
 
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
@@ -1371,9 +1375,9 @@ public class BitcoinPool : PoolBase
             if(!connection.Context.ApplyPendingDifficulty())
                 return;
 
-            var minerJobParams = CreateWorkerJob(connection, false, source);
             await NotifyAssignedDifficultyAsync(connection);
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+            if(await CanIssueWorkAsync(ct))
+                await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, false, source));
         }
         catch(OperationCanceledException ex) when(ex is StratumConnectionClosedException or BitcoinJobRegistryClosedException)
         {

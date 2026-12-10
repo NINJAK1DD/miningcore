@@ -143,7 +143,7 @@ def main(app, pg):
             p = subprocess.run(["dotnet", str(app), "-c", str(cfg), "-rs", str(journal), *options], cwd=root,
                                capture_output=True, text=True, timeout=60)
             if (p.returncode == 0) != success:
-                raise RuntimeError(p.stdout + p.stderr)
+                raise RuntimeError((p.stdout + p.stderr).replace(password, "[redacted]"))
             return (p.stdout + p.stderr).replace(password, "[redacted]")
 
         def inspect(sock):
@@ -472,8 +472,9 @@ def main(app, pg):
                     del block["requiresMergedLedger"]
                 content = (json.dumps(block) + "\n").encode()
                 journal.write_bytes(content)
-                if marked:
-                    recover(dst, False)
+                recover(dst, False)
+                if journal.read_bytes() != content or sql(dst, "-c", count) != "0":
+                    raise RuntimeError("Missing approval allowed merged outcome import or retirement")
                 recover(dst, False, approval=approval)
                 if journal.read_bytes() != content or sql(dst, "-c", count) != "0":
                     raise RuntimeError("Wrong-ledger PPS outcome inserted or retired")
@@ -481,6 +482,20 @@ def main(app, pg):
                 if journal.exists() or sql(src, "-c", count) != "1":
                     raise RuntimeError("Approved PPS outcome was not recovered exactly once")
             print("PASS: -rs refuses PPS-side merged outcomes on the copy and recovers on the approved ledger")
+            # A SOLO-only deployment need not have the optional accounting tables.
+            sql(src, "-c", "ALTER TABLE pps_share_credits RENAME TO parked_pps_share_credits")
+            write_config(src)
+            output = subprocess.check_output(["dotnet", str(app), "-c", str(cfg), "--inspect-merged-ledger"],
+                                             cwd=root, text=True, timeout=30)
+            solo_approval, = re.findall(r"(?m)^[0-9a-f]{64}$", output)
+            if solo_approval == approval:
+                raise RuntimeError("Block-only approval reused the original pooled approval")
+            block.update(miner="solo-finder", blockHash="c"*64, blockHeight=9)
+            journal.write_text(json.dumps(block) + "\n")
+            recover(src, False, approval=approval)
+            recover(src, True, approval=solo_approval)
+            if journal.exists() or sql(src, "-c", "SELECT count(*) FROM blocks WHERE miner='solo-finder'") != "1":
+                raise RuntimeError("Legacy SOLO outcome not recovered on its approved ledger")
     print("PASS: redirected socket, same-path copy, legacy socket markers and restart refused; original v6 retired once")
     print("PASS: witnessed Beam intake and API status; rerouted TCP selection and post-send debit refused")
     print("PASS: copied balances never reached the wallet; original payment and debit persisted only on the lease ledger")

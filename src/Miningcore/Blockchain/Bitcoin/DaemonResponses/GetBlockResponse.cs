@@ -36,6 +36,7 @@ internal sealed class ParentHeaderConverter : JsonConverter<string>
 {
     public override string ReadJson(JsonReader reader, Type objectType, string existingValue,
         bool hasExistingValue, JsonSerializer serializer) =>
+        reader.TokenType == JsonToken.Null ? null :
         reader.TokenType == JsonToken.String ? (string) reader.Value :
             throw new JsonSerializationException("Expected a string DOGE parent header");
 

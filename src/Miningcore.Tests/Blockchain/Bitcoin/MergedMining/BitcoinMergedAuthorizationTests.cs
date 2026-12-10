@@ -26,6 +26,50 @@ namespace Miningcore.Tests.Blockchain.Bitcoin.MergedMining;
 
 public partial class MergedMiningManagerReorgTests
 {
+    [Fact]
+    public async Task PausedMergedPair_IssuesNoSubscribedOrRetargetedWorkUntilLedgerRecovers()
+    {
+        var (parent,aux,cluster)=CreateConfig();
+        aux.PaymentProcessing.PayoutScheme=PayoutScheme.PPS;
+        parent.Template=new LoginTemplate { Symbol="LTC",Name="Litecoin",Family=CoinFamily.Bitcoin };
+        var builder=new ContainerBuilder();
+        builder.RegisterInstance(new JsonSerializerSettings());
+        builder.RegisterInstance(new RecyclableMemoryStreamManager());
+        builder.RegisterInstance(Substitute.For<IShareRepository>());
+        builder.RegisterInstance(Substitute.For<IBlockRepository>());
+        using var services=builder.Build();
+        var clock=new MockMasterClock { CurrentTime=DateTime.UtcNow };
+        var timer=new ManualTimeProvider();
+        var bus=new MessageBus();
+        var recorder=Substitute.For<IBlockCandidateRecorder>();
+        var ready=false;
+        recorder.VerifyMergedIntakeAsync(true,Arg.Any<CancellationToken>()).Returns(_=>ready ?
+            Task.CompletedTask : Task.FromException(new IOException("ledger unavailable")));
+        var manager=new TestManager(services,clock,bus,new BitcoinExtraNonceProvider("wire",null),recorder){LedgerClock=timer};
+        manager.Configure(parent,cluster);
+        manager.Seed(CreateParentTemplate(),CreateAuxiliaryTemplate());
+        Assert.False(await manager.MergedIntakeReadyAsync(default));
+        await using var wire=new BitcoinBlake2bWireSession(services,clock,parent,manager,bus,merged:true,difficulty:8,
+            varDiff:new VarDiffConfig { MinDiff=1,TargetTime=10,RetargetTime=30 });
+        Assert.NotNull((await wire.RequestAsync("mining.subscribe","regular-miner"))["result"]);
+        Assert.Equal("mining.set_difficulty",(string)(await wire.ReadAsync())["method"]);
+        await wire.UpdateVarDiffAsync(16);
+        // A later response is an ordered wire barrier: no timing-based negative read.
+        await wire.SendRawAsync("{\"id\":99,\"method\":\"mining.extranonce.subscribe\",\"params\":[]}");
+        Assert.Equal(99,(int)(await wire.ReadAsync())["id"]);
+        Assert.Equal(0,wire.JobsCreated);
+        ready=true;
+        timer.AdvanceMonotonic(TimeSpan.FromSeconds(6));
+        await wire.UpdateVarDiffAsync(16);
+        Assert.Equal("mining.set_difficulty",(string)(await wire.ReadAsync())["method"]);
+        var notification=await wire.ReadAsync();
+        Assert.Equal("mining.notify",(string)notification["method"]);
+        var worker=wire.Connection.ContextAs<MergedMiningBitcoinWorkerContext>();
+        var job=worker.GetJob((string)notification["params"][0]);
+        Assert.NotNull(job);
+        Assert.Equal(worker.Difficulty,worker.ValidateShareDifficulty(worker.Difficulty,false,job));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

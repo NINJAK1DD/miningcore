@@ -2259,7 +2259,13 @@ public partial class BitcoinPayoutHandlerTests : TestBase
         fixture.Handler.CanonicalHash=replacement;
         fixture.Handler.CanonicalBlock=new DaemonBlock {Hash=replacement,Height=height,Confirmations=depth};
         fixture.Handler.BlockResponse=new RpcResponse<DaemonBlock>(null,new JsonRpcError(-5,"Block not found",null));
-        return rows=>fixture.Handler.ClassifyBlocksAsync(fixture.Pool,rows,default);
+        return async rows=>{
+            var before=fixture.Handler.TransactionCalls;
+            var result=await fixture.Handler.ClassifyBlocksAsync(fixture.Pool,rows,default);
+            Assert.Equal(rows,result);
+            Assert.Equal(before,fixture.Handler.TransactionCalls);
+            return result;
+        };
     }
 
     [Theory]

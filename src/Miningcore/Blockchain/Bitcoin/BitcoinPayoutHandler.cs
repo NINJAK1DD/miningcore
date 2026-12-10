@@ -236,13 +236,15 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 if(!isAcceptedMarker && !isAuxPowClaim && !isParentUncertain)
                     continue;
 
+                // This entire pass belongs to marker reconciliation. Mutating a
+                // marker into terminal evidence cannot turn it into a wallet txid.
+                deferredWalletBlocks.Add(block);
                 var response = await GetCustodialBlockAsync(blockHash, ct);
                 if(response == null)
                 {
                     ResetCustodialNotificationFlags(block);
                     DeferCustodialEvidence(block, "chain-activity-unverified");
                     result.Add(block);
-                    deferredWalletBlocks.Add(block);
                     continue;
                 }
                 var blockIsKnown = IsExpectedBlock(response, blockHash);
@@ -278,7 +280,6 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     }
                     DeferCustodialEvidence(block, "merged-submission-outcome-unverified");
                     result.Add(block);
-                    deferredWalletBlocks.Add(block);
                     continue;
                 }
 
@@ -293,7 +294,6 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     {
                         DeferCustodialEvidence(block,"active-block-parent-proof-missing");
                         result.Add(block);
-                        deferredWalletBlocks.Add(block);
                         continue;
                     }
                     if(string.IsNullOrEmpty(acceptedParentBlock))
@@ -424,7 +424,6 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 }
 
                 block.TransactionConfirmationData = coinbaseTransaction;
-                deferredWalletBlocks.Add(block);
                 result.Add(block);
                 logger.Info(() => $"[{LogCategory}] Reconciled accepted auxiliary block {block.BlockHeight} [{blockHash}] to coinbase transaction {coinbaseTransaction}");
             }

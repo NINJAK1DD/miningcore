@@ -169,7 +169,7 @@ internal static class RpcConsumerOperations
         "MergedMiningBitcoinJobManager.MergedIntakeReadyAsync",
         "MergedMiningBitcoinJobManager.ObserveCandidateOperationAsync",
         "MergedMiningBitcoinJobManager.PublishAuxiliaryTemplateState",
-        "MergedMiningBitcoinJobManager.ReportLedgerPause",
+        "MergedMiningBitcoinJobManager.ReportLedgerReadiness",
         "MergedMiningBitcoinJobManager.ReportUnsubmittedCandidate",
         "MergedMiningBitcoinJobManager.SubmitAndPersistParentBlockAsync",
         "MergedMiningBitcoinJobManager.SubmitAuxiliaryBlockAsync",

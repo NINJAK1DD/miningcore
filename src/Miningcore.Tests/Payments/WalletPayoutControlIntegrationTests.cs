@@ -122,6 +122,7 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         await CheckLiabilityLedgerAsync();
         await CheckMergedWalletConflictAsync();
         await CheckMergedWalletConflictAsync(lateOnly:true);
+        await CheckMergedWalletConflictAsync(lateOnly:true,inverted:true);
         await CheckAllocatedHeightCardinalityAsync();
         await CheckRestrictedJournalResumeAsync();
         await CheckRenamedBeamLedgerAsync();

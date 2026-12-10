@@ -20,6 +20,9 @@ Late merged winners that call booked allocations into question also block wallet
 admission. On split deployments, a failed ledger check pauses pooled merged intake;
 ordinary share batches and offline PPS-side outcomes must reach the approved ledger.
 An ambiguous daemon reply or malformed DOGE header cannot by itself release a pooled round.
+A verified mature replacement closes the orphaned round without a wallet lookup.
+Conflicting height and time order cannot bypass a paid-round hold. A paused
+sender withholds new Stratum assignments and notifies the operator on recovery.
 CryptoNote, Conceal and Ethereum still allocate configured recipient percentages
 from the gross reward, but fund their fixed transaction-fee reserve only up to
 the remaining reward. Any fee shortfall is the operator's expense; it does not

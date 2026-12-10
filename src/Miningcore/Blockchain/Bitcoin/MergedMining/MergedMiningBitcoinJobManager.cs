@@ -140,24 +140,25 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
                 if(prior?.Ready != false)
                 {
                     RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"MergedMiningBitcoinJobManager.MergedIntakeReadyAsync",failure:ex);
-                    ReportLedgerPause();
+                    ReportLedgerReadiness(false);
                 }
             }
-            if(ready && prior?.Ready == false)
-                logger.Info("Approved merged ledger verified; resuming pooled intake for {0}",poolConfig.Id);
             Volatile.Write(ref lastLedgerProbe,new LedgerProbe(LedgerClock.GetTimestamp(),ready));
+            if(ready && prior?.Ready == false)
+                ReportLedgerReadiness(true);
             return ready;
         }
         finally { ledgerProbeGate.Release(); }
     }
 
-    private void ReportLedgerPause()
+    private void ReportLedgerReadiness(bool ready)
     {
-        var message = $"Pool {poolConfig.Id}: pooled merged intake paused. Verify the approved payout database and mergedMiningLedger; jobs and shares are refused until verification succeeds.";
-        logger.Warn(message);
-        try { messageBus.SendMessage(new AdminNotification("Merged mining intake paused",message,
-            AdminNotificationImportance.FinancialOrSecurity,poolConfig.Id)); }
-        catch(Exception ex) { RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"MergedMiningBitcoinJobManager.ReportLedgerPause",failure:ex); }
+        var message = ready ? $"Pool {poolConfig.Id}: approved merged ledger verified; pooled intake resumed." :
+            $"Pool {poolConfig.Id}: pooled merged intake paused. Verify the approved payout database and mergedMiningLedger; jobs and shares are refused until verification succeeds.";
+        if(ready) logger.Info(message); else logger.Warn(message);
+        try { messageBus.SendMessage(new AdminNotification(ready ? "Merged mining intake resumed" : "Merged mining intake paused",message,
+            ready ? AdminNotificationImportance.Routine : AdminNotificationImportance.FinancialOrSecurity,poolConfig.Id)); }
+        catch(Exception ex) { RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"MergedMiningBitcoinJobManager.ReportLedgerReadiness",failure:ex); }
     }
 
     private bool MergedMiningEnabled => mergedMiningConfig?.Enabled == true;
@@ -820,7 +821,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
                         {
                             var prior = Volatile.Read(ref lastLedgerProbe);
                             Volatile.Write(ref lastLedgerProbe,new LedgerProbe(LedgerClock.GetTimestamp(),false));
-                            if(prior?.Ready != false) ReportLedgerPause();
+                            if(prior?.Ready != false) ReportLedgerReadiness(false);
                         }
                         finally { ledgerProbeGate.Release(); }
                         throw;

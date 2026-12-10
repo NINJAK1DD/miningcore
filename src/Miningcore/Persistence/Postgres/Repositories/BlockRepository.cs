@@ -604,16 +604,22 @@ public class BlockRepository : IBlockRepository
         // under the commit gate so a conflicting arrival rolls back the allocation.
         if(block.RewardHeightLimit is {} height)
         {
-            const string candidates = $@"SELECT id FROM blocks
-                WHERE poolid=@PoolId AND type IN {MergedRoundTypes}
-                AND status IN ('pending','quarantined','confirmed')";
-            var conflict = await con.QueryFirstOrDefaultAsync<long?>($@"
-                ({candidates} AND created>@Created AND blockheight<@height LIMIT 1)
-                UNION ALL
-                ({candidates} AND blockheight>@height AND created<@Created LIMIT 1)
-                LIMIT 1", new {block.PoolId,height,block.Created}, tx);
-            if(conflict.HasValue)
-                return new SharedRoundHold(conflict.Value,false,false,false) { HeightConflict=true };
+            var conflict = await con.QuerySingleOrDefaultAsync<SharedRoundHold>($@"
+                SELECT id, (status='confirmed' OR (status='quarantined' AND
+                    (starts_with(coalesce(transactionconfirmationdata,''),'merged-conflict:allocated:') OR
+                     starts_with(coalesce(transactionconfirmationdata,''),'merged-conflict:{{""previousStatus"":""confirmed"",')))) AS AlreadySettled,
+                    false AS EqualTime, status='quarantined' AS Quarantined
+                FROM blocks WHERE poolid=@PoolId AND type IN {MergedRoundTypes}
+                    AND status IN ('pending','quarantined','confirmed') AND
+                    ((created>@Created AND blockheight<@height) OR (created<@Created AND blockheight>@height))
+                ORDER BY AlreadySettled DESC,id LIMIT 1", new {block.PoolId,height,block.Created}, tx);
+            if(conflict != null)
+            {
+                if(!conflict.AlreadySettled && await con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,
+                    new {block.PoolId,block.Id,block.Created},tx) is { AlreadySettled:true } settled)
+                    return settled;
+                return conflict with { HeightConflict=true };
+            }
         }
         return await con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,new {block.PoolId, block.Id, block.Created}, tx);
     }
@@ -644,7 +650,8 @@ public class BlockRepository : IBlockRepository
         (starts_with(q.transactionconfirmationdata,'merged-conflict:') OR EXISTS (
             SELECT FROM blocks paid WHERE paid.poolid=q.poolid AND paid.id<>q.id
               AND paid.type IS DISTINCT FROM 'bitcoin-coinbase-direct'
-              AND paid.status='confirmed' AND paid.created>=q.created)))";
+              AND paid.status='confirmed' AND (paid.created>=q.created OR
+                  (paid.type IN "+MergedRoundTypes+@" AND paid.blockheight>q.blockheight)))))";
     private static Task FenceMergedConflictAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(tx);

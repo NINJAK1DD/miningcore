@@ -406,7 +406,18 @@ payout process; other pools remain independent. A batch already admitted cannot
 be recalled. Keep payouts paused, compare the exact proofs on synchronized nodes, then audit
 all later allocations and wallet history before any manual reconciliation.
 This hold also applies when an older winner is first discovered after a later
-round has paid. Its quarantine records the original evidence and the settled row ID.
+round has paid, even if sender clock skew reverses their timestamp order. Its
+quarantine records the original evidence and the settled row ID. Before upgrading
+from an intermediate build, inspect existing merged quarantines on the payout database:
+
+```sql
+SELECT poolid, id, blockheight, created, type FROM blocks
+WHERE status = 'quarantined'
+  AND type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain');
+```
+
+An unaffected SOLO/SOLO pool should have none. Investigate returned rows;
+do not clear them to re-enable payouts.
 If neither verified chain evidence nor an intact journal resolves the hold,
 leave payouts for that pool stopped and escalate
 to the pool operator responsible for funds and the maintainer for a documented
@@ -432,15 +443,21 @@ A PostgreSQL restart, failover or layout change can invalidate approval. Stop
 pooled intake, reconcile any journals and open rounds against the authoritative
 ledger, inspect there again, and restart the senders with the reviewed value.
 Missing or mismatched approval refuses the work; copying the database or
-redirecting the sender does not transfer approval. SOLO/SOLO needs no new setting.
-Pooled senders probe the approved ledger on job refresh and on cached-job submissions
+redirecting the sender does not transfer approval. Live SOLO/SOLO mining needs no new setting.
+Pooled senders probe the approved ledger on refresh, when issuing a job and on cached-job submissions
 (five-second cache). A failed check pauses the pair and raises a financial alert.
 Submissions refused for this reason do not count as invalid shares or toward a
-miner ban. The same approval must verify before intake resumes. The server start time is
+miner ban. No new job is sent to subscribing or retargeted miners during a pause.
+A routine notification reports recovery when the same approval verifies. The server start time is
 deliberately part of the approval: a restarted physical copy can retain catalog IDs.
 Ordinary merged work, including PPS credits, is checked again in the recording
 transaction. Supply the reviewed fingerprint to offline recovery even for an
 old journal containing only a PPS-side block with no winning-share ID.
+An unmarked legacy block-only record does not establish whether the pair was
+SOLO/SOLO or PPS. To import genuine SOLO records with `-rs`, use the same
+inspection procedure on the known original database and supply its fingerprint
+in the recovery configuration. A SOLO-only schema without the optional pooled
+accounting tables can authorize block-only recovery, not pooled mining.
 If an old SOLO claim contains a malformed stored header, preserve it for manual
 reconciliation; do not manufacture a replacement proof to clear the hold.
 

@@ -143,9 +143,13 @@ internal static class WalletLedger
 
     private static string MergedApproval(Snapshot snapshot)
     {
-        if(snapshot.JournalOrigin==null || snapshot.AccountedIntake==null || snapshot.Reward==null)
-            throw new LedgerVerificationException("Cannot identify the pooled merged payout ledger and its financial tables");
-        var evidence=string.Join("|","merged-ledger-v1",snapshot.JournalOrigin,snapshot.AccountedIntake,snapshot.Reward,snapshot.Pps ?? "-");
+        if(snapshot.JournalOrigin==null || snapshot.Intake==null)
+            throw new LedgerVerificationException("Cannot identify the merged payout ledger and its intake tables");
+        // Legacy SOLO-only installations need not have the optional accounting
+        // tables. Keep their block-only approval distinct from a pooled approval.
+        var evidence=snapshot.AccountedIntake==null || snapshot.Reward==null
+            ? string.Join("|","merged-outcome-only-v1",snapshot.JournalOrigin,snapshot.Intake)
+            : string.Join("|","merged-ledger-v1",snapshot.JournalOrigin,snapshot.AccountedIntake,snapshot.Reward,snapshot.Pps ?? "-");
         return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(evidence)));
     }
 
@@ -157,6 +161,8 @@ internal static class WalletLedger
         if(string.IsNullOrEmpty(approved))
             throw new LedgerVerificationException("No approved merged mining ledger. Set persistence.postgres.mergedMiningLedger from the verified payout database before starting pooled merged intake");
         var snapshot=await CaptureAsync(con,tx,ct);
+        if(scope!=Scope.Intake && (snapshot.AccountedIntake==null || snapshot.Reward==null))
+            throw new LedgerVerificationException("Block-only ledger approval cannot authorize pooled merged intake");
         if(!string.Equals(approved,MergedApproval(snapshot),StringComparison.Ordinal))
             throw new LedgerVerificationException("Merged mining ledger differs from the approved payout database; reconcile the route before resuming");
         await PinAsync(con,tx,snapshot,scope,ct);

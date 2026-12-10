@@ -613,6 +613,7 @@ public partial class WalletPayoutControlIntegrationTests
                 {
                     await CheckLostMergedAdmissionAsync(db,manager,cfg.Template,scheme,blocks,parentPps);
                     await CheckLostMergedAdmissionAsync(db,manager,cfg.Template,scheme,blocks,parentPps,ambiguous:true);
+                    await CheckLostMergedAdmissionAsync(db,manager,cfg.Template,scheme,blocks,parentPps,ambiguous:true,replaced:true);
                 }
                 await CheckConcurrentRoundAsync(db,cf,manager,cfg,pool,handler,scheme,blocks,notices);
             }
@@ -734,10 +735,10 @@ public partial class WalletPayoutControlIntegrationTests
     }
 
     private static async Task CheckLostMergedAdmissionAsync(Database db,PayoutManager manager,CoinTemplate template,
-        IPayoutScheme scheme,IBlockRepository blocks,bool parentPps,bool ambiguous=false)
+        IPayoutScheme scheme,IBlockRepository blocks,bool parentPps,bool ambiguous=false,bool replaced=false)
     {
         var config=CapacityConfig();
-        PoolConfig Side(string side,bool pps)=>new(){Id=$"crash-{parentPps}-{ambiguous}-{side}",Template=template,
+        PoolConfig Side(string side,bool pps)=>new(){Id=$"crash-{parentPps}-{ambiguous}-{replaced}-{side}",Template=template,
             PaymentProcessing=new(){Enabled=true,PayoutScheme=pps?PayoutScheme.PPS:PayoutScheme.PROP},RewardRecipients=[]};
         var parent=Side("parent",parentPps);
         var aux=Side("aux",!parentPps);
@@ -847,6 +848,20 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Equal(2,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@id AND status='pending'",new{id}));
             Assert.Equal(2,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id",new{id}));
             Assert.Equal(0,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@id",new{id}));
+            if(replaced)
+            {
+                var canonical=new string('f',64);
+                classify=await new BitcoinPayoutHandlerTests().ReplacementClassifierAsync(canonical);
+                await Cycle(); await Cycle(); await Cycle();
+                // Fresh database read, not the classifier's mutated in-memory row.
+                using var reloaded=await db.AdminFactory.OpenConnectionAsync();
+                Assert.Equal(("orphaned",row.TransactionConfirmationData+":replaced-by:"+canonical),
+                    await reloaded.QuerySingleAsync<(string,string)>("SELECT status,transactionconfirmationdata FROM blocks WHERE poolid=@id AND blockheight=100",new{id}));
+                Assert.Empty(await blocks.GetPendingBlocksForPoolAsync(reloaded,id));
+                Assert.Equal(new[]{("bob",25m),(finder,25m)}.OrderBy(x=>x.Item1),
+                    await reloaded.QueryAsync<(string,decimal)>("SELECT address,amount FROM balance_changes WHERE poolid=@id ORDER BY address",new{id}));
+                return;
+            }
             classify=await new BitcoinPayoutHandlerTests().MatureAuxClassifierAsync(row.BlockHash,header);
             await Cycle(); await Cycle(); await Cycle();
             Assert.Equal(new[]{("bob",50m),(finder,50m)}.OrderBy(x=>x.Item1),
@@ -914,7 +929,7 @@ public partial class WalletPayoutControlIntegrationTests
         config.Persistence.Postgres.MergedMiningLedger=await WalletLedger.InspectMergedApprovalAsync(db.Factory,default);
     }
 
-    private static async Task CheckMergedWalletConflictAsync(bool lateOnly=false)
+    private static async Task CheckMergedWalletConflictAsync(bool lateOnly=false,bool inverted=false)
     {
         await using var db=await Database.Create();
         await db.SetPaused(false);
@@ -969,7 +984,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
         cfg.Id="doge-conflict";
         var older=new Block {PoolId=cfg.Id,Miner="finder",BlockHeight=100,Type="auxpow",Hash=new string('b',64),
-            Reward=50,Created=at.AddSeconds(-1),Status=BlockStatus.Pending,WinningAccountingId=Guid.NewGuid(),
+            Reward=50,Created=at.AddSeconds(inverted?1:-1),Status=BlockStatus.Pending,WinningAccountingId=Guid.NewGuid(),
             TransactionConfirmationData="older",NetworkDifficulty=1};
         Assert.True(await blocks.InsertAsync(db.Admin,null,older));
         // Classify the persisted observation, as the real payout loop does. An
@@ -1007,6 +1022,9 @@ public partial class WalletPayoutControlIntegrationTests
             await next.PayoutPoolBalancesAsync(pool,cfg,handler,default);
             await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
             Assert.Equal(0,await db.Admin.QuerySingleAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches"));
+            cfg.Id="doge-unrelated";
+            await next.PayoutPoolBalancesAsync(pool,cfg,handler,default);
+            await handler.Received(1).PayoutAsync(pool,Arg.Is<Balance[]>(v=>v.Length==1 && v[0].Amount==12),default);
         }
     }
 
