@@ -42,7 +42,7 @@ class DownloadTests(unittest.TestCase):
             fixture.main()
         download.assert_called_once_with(
             "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.404/dotnet-sdk-10.0.404-linux-x64.tar.gz",
-            self.archive, fixture.PREVIOUS_SDK_HASH, 256 * 1024 * 1024)
+            self.archive.resolve(), fixture.PREVIOUS_SDK_HASH, 256 * 1024 * 1024)
 
     def test_transient_failures_retry_with_bounded_backoff(self):
         self.opener.side_effect = [urllib.error.URLError("network"),
