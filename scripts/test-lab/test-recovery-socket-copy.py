@@ -521,19 +521,30 @@ def main(app, pg):
             markers = work / "state" / "share-recovery-import"
             def marker_state():
                 return {p.name: p.read_bytes() for p in markers.glob("*") if p.is_file()}
-            prior = marker_state()
             for stamp in ("merged:"+before_restart, origin):  # Split sender or local lease owner.
+                local_owner = stamp == origin
+                journal = work / ("owner-absent.txt" if local_owner else "reserved-outcome.txt")
                 journal.write_text(json.dumps(dict(outcome, blockHeight=43, recoveryOriginLedger=stamp))+"\n")
                 absent = journal.read_bytes()
+                if local_owner:
+                    recover(src, False, approval=approval)  # Normal owner-stamped import creates its pending marker first.
+                prior = marker_state()
                 diagnostic = recover(src, False, "--rebind-recovery-ledger", "inspect", approval=approval)
                 if ("confirmation=" in diagnostic or
                     marker_state()!=prior or journal.read_bytes()!=absent or
-                    sql(src,"-c","SELECT count(*) FROM share_recovery_imports WHERE filename='reserved-outcome.txt'")!="0"):
+                    sql(src,"-c",f"SELECT count(*) FROM share_recovery_imports WHERE filename='{journal.name}'")!="0"):
                     raise RuntimeError("Missing reservation produced a rebind or changed the evidence")
+                if local_owner:
+                    journal = work / "owner-present.txt"
                 journal.write_text(json.dumps(dict(outcome, recoveryOriginLedger=stamp))+"\n")
+                if local_owner:
+                    recover(src, False, approval=approval)
+                prior = marker_state()
                 inspect(src, approval)  # Same stamp, same evidence, except the reserved height now exists.
                 if marker_state()!=prior:
                     raise RuntimeError("Positive-control inspection wrote a recovery marker")
+            journal = work / "reserved-outcome.txt"
+            prior = marker_state()
             journal.write_text(json.dumps(dict(outcome, miner="other"))+"\n")
             recover(src, False, "--rebind-recovery-ledger", "inspect", approval=approval)
             journal.write_text(json.dumps(outcome)+"\n")
