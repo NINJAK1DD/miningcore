@@ -459,7 +459,7 @@ public class ShareReceiver : BackgroundService
         }
 
         if(share.BeamJournalOutcome.HasValue || share.RecoveryOriginLedger!=null || share.RequiresMergedLedger || share.SoloMergedOutcome ||
-            share.RefusedRelayReceipt || share.RelayRouteDisputed)
+            share.RefusedRelayReceipt || share.RelayRouteDisputed || share.RecoveryRelayEndpoint!=null)
         {
             logger.Warn("Refusing private recovery metadata on a share relay");
             return;
@@ -538,7 +538,7 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
-        var routeConflict=wireFormat==ShareRelay.WireFormat.LedgerBound && !routes.Accepts(share);
+        var routeConflict=wireFormat==ShareRelay.WireFormat.LedgerBound && (share.RouteContract==null || !routes.Accepts(share));
         if(routeConflict || !BindRelayOrigin(share,topic,wireFormat,mergedTopics.Contains(topic) ||
             mergedTopics.Contains(share.PairedShare?.PoolId),clusterConfig.Persistence?.Postgres?.MergedMiningLedger))
         {
@@ -555,6 +555,7 @@ public class ShareReceiver : BackgroundService
                 share.RecoveryOriginLedger="merged:"+share.RelayLedger;
                 share.RelayRouteDisputed=routeConflict;
                 share.RefusedRelayReceipt=true;
+                share.RecoveryRelayEndpoint=ShareRecorder.RelayEndpointId(url);
                 pending.Add((url,share));
             }
             else ReportLedgerRefusal(topic,false);
@@ -562,7 +563,6 @@ public class ShareReceiver : BackgroundService
         }
 
         // store
-        if(wireFormat==ShareRelay.WireFormat.LedgerBound) share.RouteContract??=routes.For(share);
         if(accountingPools.TryGetValue(topic,out var configured) && configured.Template is BeamCoinTemplate)
         {
             logger.Warn("Beam credit must be committed by its origin; refusing legacy relay delivery");

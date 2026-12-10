@@ -42,6 +42,8 @@ public class Share
     internal bool RefusedRelayReceipt { get; set; }
     [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
     internal bool RelayRouteDisputed { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    internal string RecoveryRelayEndpoint { get; set; }
     internal Share SnapshotForBeamReceipt() => (Share) MemberwiseClone();
 
     internal Share CreateRelaySnapshot(string source)

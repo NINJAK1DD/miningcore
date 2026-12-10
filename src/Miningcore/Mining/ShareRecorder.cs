@@ -409,6 +409,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             var winner = ShareAccounting.ParseCanonicalId(accounting.AccountingId);
             if(accounting.IsBlockCandidate || accounting.BlockOnly || reservations.Any(s=>s.WinningAccountingId!=winner))
                 throw new InvalidDataException("Merged candidate and statistical accounting identity differ");
+            if(!mergedRoutes.Accepts(accounting) || reservations.Any(row=>!mergedRoutes.For(accounting).Matches(row)))
+                throw new InvalidDataException("Merged candidate reservation is outside its commissioned parent and auxiliary route");
             // Same financial transaction: neither a sender crash nor a lost relay frame
             // can expose a round without its original projections and PPS liability.
             var admitted=await PersistSharesBatchAsync(con,tx,[accounting],ct,mergedAdmission:true);
@@ -1115,8 +1117,9 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             Stratum.ProofHex.IsExact(name[^64..],64);
     }
 
+    internal static string RelayEndpointId(string endpoint) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
     internal static string RelayInbox(string localPath,string endpoint) =>
-        Path.GetFullPath(localPath)+".relay-inbox-"+Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint))).ToLowerInvariant();
+        Path.GetFullPath(localPath)+".relay-inbox-"+RelayEndpointId(endpoint);
 
     internal static string RefusedRelayJournalPath(string localPath,string endpoint,string origin,bool disputed=false) =>
         Stratum.ProofHex.IsExact(origin,64) ? Path.Combine(RelayInbox(localPath,endpoint),
@@ -2061,7 +2064,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         var shareRecords = shares
             .Select(share =>
             {
-                if(share.RouteContract==null && mergedRoutes.For(share) is {} expected)
+                if(!share.RefusedRelayReceipt && share.RouteContract==null && mergedRoutes.For(share) is {} expected)
                 {
                     share=share.SnapshotForBeamReceipt();
                     share.RouteContract=expected;

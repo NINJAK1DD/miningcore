@@ -13,7 +13,10 @@ Unpaid pre-maturity reorgs do not freeze later rounds. Genuine merged conflicts
 block new wallet batches for the affected pool, and quarantining a previously
 paid round does not erase its allocation boundary. Mining-only pooled senders
 and offline importers must pin the reviewed payout ledger as described in the
-cutover guide. The fresh schema's share-height index improves merged effort
+cutover guide. Before upgrading **any pooled LTC/DOGE writer**, a DBA must
+register the exact pair, schemes, route revision and auxiliary-address policy on
+the payout database. Stop and upgrade all writers together. Pure SOLO/SOLO does
+not require route registration. The fresh schema's share-height index improves merged effort
 queries at the cost of storage and index maintenance on all share inserts;
 existing installations acquire it only by running the optional index script.
 Late merged winners that call booked allocations into question also block wallet

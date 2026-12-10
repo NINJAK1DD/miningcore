@@ -390,6 +390,11 @@ public class ClusterConfigValidator : AbstractValidator<ClusterConfig>
             .SetValidator(new ClusterLoggingConfigValidator())
             .When(j => j.Logging != null);
 
+        RuleForEach(j=>j.ShareRelays).ChildRules(endpoint=>{
+            endpoint.RuleFor(x=>x.RecoveryMaxOrigins).InclusiveBetween(1,256);
+            endpoint.RuleFor(x=>x.RecoveryMaxMiB).InclusiveBetween(1,4096);
+        }).When(j=>!recoveryMode && j.ShareRelays!=null);
+
         RuleFor(j => j.PaymentProcessing)
             .NotNull()
             .When(_ => !recoveryMode)

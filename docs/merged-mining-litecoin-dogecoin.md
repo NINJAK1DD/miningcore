@@ -511,7 +511,8 @@ omit it. If a valid receipt arrives with another ledger's fingerprint, the recei
 it to `receipts.relay-<sender fingerprint>` in an inbox next to the local journal
 (`<shareRecoveryFile>.relay-inbox-<endpoint hash>`). The old
 `<shareRecoveryFile>.relay-<sender fingerprint>` filenames still require their original anchors.
-Database approval is not route approval: the nested pool must match the commissioned
+Database approval is not route approval: an older bound frame with no route
+revision is held, not silently assigned today's policy. The nested pool must match the commissioned
 parent’s auxiliary. A mismatched but otherwise valid receipt goes to a separate
 `route-held.relay-<fingerprint>` file. No credit is posted, and normal import refuses
 it. Stop the affected sender and settlements, preserve both configurations, receipts
