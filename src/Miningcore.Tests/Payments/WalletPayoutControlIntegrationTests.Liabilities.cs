@@ -1036,12 +1036,12 @@ public partial class WalletPayoutControlIntegrationTests
         finally { await relay.StopAsync(default); await receiver.StopAsync(default); }
         Assert.Equal(AdminNotificationImportance.FinancialOrSecurity,Assert.Single(notices.Where(n=>n.Subject=="Merged relay accounting held")).Importance);
         var local=dst.ShareRecoveryFile;
-        var shardA=ShareRecorder.RefusedRelayJournalPath(local,aOrigin);
+        var shardA=ShareRecorder.RefusedRelayJournalPath(local,url,aOrigin);
         Assert.False(File.Exists(local));
         Assert.Contains("merged:"+aOrigin,await File.ReadAllTextAsync(shardA));
         Assert.Equal(0L,await b.Admin.ExecuteScalarAsync<long>(@"SELECT (SELECT count(*) FROM shares)+(SELECT count(*) FROM balances)+
             (SELECT count(*) FROM pps_share_credits)+(SELECT count(*) FROM share_recovery_imports)"));
-        async Task Deliver(Miningcore.Blockchain.Share item,string origin,ShareReceiver consumer=null)
+        ZeroMQ.ZMessage Frame(Miningcore.Blockchain.Share item,string origin)
         {
             var snapshot=item.CreateRelaySnapshot(null);
             snapshot.RelayLedger=origin;
@@ -1055,9 +1055,14 @@ public partial class WalletPayoutControlIntegrationTests
             using var tx=new ZeroMQ.ZSocket(ZeroMQ.ZSocketType.PAIR){SendTimeout=TimeSpan.FromSeconds(5)};
             var endpoint="inproc://ledger-fixture-"+Guid.NewGuid().ToString("N");
             rx.Bind(endpoint); tx.Connect(endpoint); tx.SendMessage(msg);
-            using var incoming=rx.ReceiveMessage();
+            var incoming=rx.ReceiveMessage();
             Assert.NotNull(incoming);
-            await (consumer??receiver).ProcessMessageAsync("in-process relay",incoming);
+            return incoming;
+        }
+        async Task Deliver(Miningcore.Blockchain.Share item,string origin,ShareReceiver consumer=null,string source=null)
+        {
+            using var incoming=Frame(item,origin);
+            await (consumer??receiver).ProcessMessageAsync(source??url,incoming);
         }
         await using var c=await Database.Create();
         var third=Config();
@@ -1066,7 +1071,7 @@ public partial class WalletPayoutControlIntegrationTests
         var localReceipt=PpsShare(dst.Pools[0]); localReceipt.Miner="local-b";
         var thirdReceipt=PpsShare(dst.Pools[0]); thirdReceipt.Miner="remote-c";
         await remote.Recorder.WriteRecoveryJournalAsync([localReceipt]);
-        var shardC=ShareRecorder.RefusedRelayJournalPath(local,cOrigin);
+        var shardC=ShareRecorder.RefusedRelayJournalPath(local,url,cOrigin);
         await Deliver(thirdReceipt,cOrigin);
         Assert.True(File.Exists(shardC));
         var files=new[]{local,shardA,shardC}.SelectMany(p=>new[]{p,
@@ -1086,13 +1091,15 @@ public partial class WalletPayoutControlIntegrationTests
                 Arg.Any<Exception>(),Arg.Any<Exception>());
         }
         foreach(var path in files) Assert.Equal(before[path],File.ReadAllBytes(path));
-        ShareRecorder.ForgetRecoveryWriteStateForTests(shardA); // Restart: validate the independent terminal before appending.
         var interval=(long)TimeSpan.FromMinutes(5).TotalMilliseconds;
         Interlocked.Exchange(ref ticks,interval-1);
         await Deliver(proof,aOrigin);
         Assert.Single(notices.Where(n=>n.Subject=="Merged relay accounting held"));
         Interlocked.Exchange(ref ticks,interval);
-        await Deliver(thirdReceipt,cOrigin);
+        var buffered=new System.Threading.Tasks.Dataflow.BufferBlock<(string Url,ZeroMQ.ZMessage Message)>();
+        Assert.True(await System.Threading.Tasks.Dataflow.DataflowBlock.SendAsync(buffered,(url,Frame(thirdReceipt,cOrigin))));
+        await receiver.ProcessReadyFramesAsync((url,Frame(thirdReceipt,cOrigin)),buffered);
+        Assert.Equal(2,File.ReadLines(shardC).Count(line=>line.StartsWith("# miningcore-recovery-batch-v2 end ")));
         Assert.Equal(2,notices.Count(n=>n.Subject=="Merged relay accounting held"));
         var delivered=new List<Miningcore.Blockchain.Share>();
         using var observe=remote.Bus.Listen<Miningcore.Blockchain.Share>().Subscribe(delivered.Add);
@@ -1103,6 +1110,44 @@ public partial class WalletPayoutControlIntegrationTests
         await Deliver(localReceipt,bOrigin); await Deliver(localReceipt,bOrigin);
         Assert.Equal(2,delivered.Count);
         foreach(var receipt in delivered) await remote.Recorder.PersistSharesCoreAsync([receipt]);
+        var limited=RelayUrl();
+        dst.ShareRelays=[..dst.ShareRelays,new(){Url=limited,RecoveryMaxOrigins=1,RecoveryMaxMiB=1}];
+        using(var quotaRx=new ShareReceiver(dst,new StandardClock(),remote.Bus,TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(2),remote.Recorder,b.Factory))
+        {
+            await Deliver(proof,aOrigin,quotaRx,limited);
+            var retained=ShareRecorder.RefusedRelayJournalPath(local,limited,aOrigin);
+            var retainedBytes=File.ReadAllBytes(retained);
+            await Deliver(thirdReceipt,cOrigin,quotaRx,limited);
+            Assert.False(File.Exists(ShareRecorder.RefusedRelayJournalPath(local,limited,cOrigin)));
+            Assert.Equal(retainedBytes,File.ReadAllBytes(retained));
+            Assert.True(remote.Recorder.RelayPaused(limited));
+            using var restarted=new ShareReceiver(dst,new StandardClock(),remote.Bus,TimeSpan.FromSeconds(1),
+                TimeSpan.FromSeconds(2),remote.Recorder,b.Factory);
+            await Deliver(localReceipt,bOrigin,restarted,limited);
+            Assert.Equal(2,delivered.Count);
+            await Deliver(localReceipt,bOrigin,restarted,url);
+            Assert.Equal(3,delivered.Count);
+            await remote.Recorder.PersistSharesCoreAsync([delivered[^1]]);
+        }
+        var full=File.ReadAllBytes(shardC);
+        var cAnchor=new ShareRecoveryTerminalState(shardC,dst.ShareRecoveryStateDirectory).Filename;
+        var savedAnchor=File.ReadAllBytes(cAnchor);
+        File.WriteAllBytes(shardC,before[shardC]); // Still a complete, self-consistent first frame.
+        try
+        {
+            foreach(var selected in new[]{Path.Combine(Path.GetDirectoryName(local)!,"different-journal"),shardC})
+            {
+                var profile=Config(); profile.ShareRecoveryFile=selected; profile.ShareRecoveryStateDirectory=dst.ShareRecoveryStateDirectory;
+                await ImportWithRecoveryCli(c,profile,profile.Pools[0],false,shardC,cOrigin,null);
+                Assert.Equal(before[shardC],File.ReadAllBytes(shardC));
+                Assert.Equal(savedAnchor,File.ReadAllBytes(cAnchor));
+                Assert.False(File.Exists(new ShareRecoveryImportState(shardC,profile.ShareRecoveryStateDirectory).Filename));
+                Assert.Equal(0L,await c.Admin.ExecuteScalarAsync<long>(@"SELECT (SELECT count(*) FROM shares)+(SELECT count(*) FROM balances)+
+                    (SELECT count(*) FROM pps_share_credits)+(SELECT count(*) FROM balance_changes)+(SELECT count(*) FROM share_recovery_imports)"));
+            }
+        }
+        finally { File.WriteAllBytes(shardC,full); }
         // Use the source path and its independent anchor, not an edited or detached mixed file.
         foreach(var (db,path,origin,item) in new[]{(a,shardA,aOrigin,proof),(b,local,bOrigin,localReceipt),(c,shardC,cOrigin,thirdReceipt)})
         {
@@ -1121,6 +1166,10 @@ public partial class WalletPayoutControlIntegrationTests
                     (SELECT count(*) FROM share_recovery_imports)"));
             }
         }
+        var limitedShard=ShareRecorder.RefusedRelayJournalPath(local,limited,aOrigin);
+        var limitedProfile=Config(); limitedProfile.ShareRecoveryFile=limitedShard; limitedProfile.ShareRecoveryStateDirectory=dst.ShareRecoveryStateDirectory;
+        await ImportWithRecoveryCli(a,limitedProfile,limitedProfile.Pools[0],true,limitedShard,aOrigin);
+        Assert.False(File.Exists(limitedShard));
         await sender.Recorder.PersistSharesCoreAsync([proof]);
         Assert.Equal((1L,1L,proof.PpsCalculatedAmount.Value),await a.Admin.QuerySingleAsync<(long,long,decimal)>(@"SELECT
             (SELECT count(*) FROM pps_share_credits),(SELECT count(*) FROM balance_changes),(SELECT sum(amount) FROM balances)"));
@@ -1170,6 +1219,53 @@ public partial class WalletPayoutControlIntegrationTests
         }
         Assert.Equal(new[]{("one",25m),("three",75m)},await b.Admin.QueryAsync<(string,decimal)>(
             "SELECT address,amount FROM balances WHERE poolid=@Id ORDER BY address",parent));
+
+        var route=Config(); route.ShareRelays=[new(){Url=url}];
+        var ltc=route.Pools[0]; ltc.Id="ltc-route"; ltc.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        var doge=route.Pools[1]; doge.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        var other=new PoolConfig {Id="doge-other",Enabled=true,PaymentProcessing=new(){PayoutScheme=PayoutScheme.PROP}};
+        route.Pools=[ltc,doge,other];
+        await ApproveMergedSenderAsync(b,route);
+        await using var routing=new AccountingLab(b,route);
+        using var routeRx=new ShareReceiver(route,new StandardClock(),routing.Bus,TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(2),routing.Recorder,b.Factory);
+        using var routeTx=new ShareRelay(route,routing.Bus);
+        var received=new List<Miningcore.Blockchain.Share>();
+        using var observes=routing.Bus.Listen<Miningcore.Blockchain.Share>().Subscribe(received.Add);
+        var pair=PpsShare(ltc); pair.AccountingRole=ShareAccountingRole.Parent; pair.Miner="ltc-finder";
+        pair.PairedShare=PpsShare(other); pair.PairedShare.AccountingRole=ShareAccountingRole.Auxiliary;
+        pair.PairedShare.AccountingId=pair.AccountingId; pair.PairedShare.Created=pair.Created; pair.PairedShare.Miner="doge-finder";
+        Assert.Throws<InvalidDataException>(()=>routeTx.PrepareEnvelope(pair));
+        await Deliver(pair,bOrigin,routeRx);
+        Assert.Empty(received);
+        await Assert.ThrowsAsync<InvalidDataException>(()=>routing.Recorder.PersistSharesCoreAsync([pair]));
+        var held=ShareRecorder.RefusedRelayJournalPath(route.ShareRecoveryFile,url,bOrigin,true);
+        Assert.True(File.Exists(held));
+        var holdProfile=Config(); holdProfile.Pools=route.Pools; holdProfile.ShareRecoveryFile=held;
+        holdProfile.ShareRecoveryStateDirectory=route.ShareRecoveryStateDirectory;
+        await ImportWithRecoveryCli(b,holdProfile,ltc,false,held,bOrigin,null);
+        Assert.True(File.Exists(held));
+        Assert.False(File.Exists(new ShareRecoveryImportState(held,holdProfile.ShareRecoveryStateDirectory).Filename));
+        var ids=new {ids=new[]{ltc.Id,doge.Id,other.Id}};
+        Assert.Equal(0L,await b.Admin.ExecuteScalarAsync<long>(@"SELECT (SELECT count(*) FROM shares WHERE poolid=ANY(@ids))+
+            (SELECT count(*) FROM balances WHERE poolid=ANY(@ids))",ids));
+        pair.PairedShare.PoolId=doge.Id;
+        Assert.Equal(ShareRelay.WireFormat.LedgerBound,routeTx.PrepareEnvelope(pair).Format);
+        await Deliver(pair,bOrigin,routeRx); await Deliver(pair,bOrigin,routeRx);
+        Assert.Equal(2,received.Count);
+        foreach(var receipt in received) await routing.Recorder.PersistSharesCoreAsync([receipt]);
+        foreach(var side in new[]{ltc,doge})
+        {
+            var mining=Substitute.For<IMiningPool>(); mining.Config.Returns(side);
+            using var tx=b.Admin.BeginTransaction();
+            var scheme=new PROPPaymentScheme(b.Factory,new ShareRepository(mapper),new BlockRepository(mapper),new BalanceRepository(mapper));
+            await scheme.UpdateBalancesAsync(b.Admin,tx,mining,propHandler,new Block {PoolId=side.Id,Type=side==ltc?"merged-parent":"auxpow",
+                BlockHeight=100,Created=DateTime.UtcNow.AddSeconds(1)},100m,default);
+            tx.Commit();
+        }
+        Assert.Equal(new[]{("doge-finder",100m),("ltc-finder",100m)},await b.Admin.QueryAsync<(string,decimal)>(
+            "SELECT address,amount FROM balances WHERE poolid=ANY(@ids) ORDER BY address",ids));
+        Assert.Equal(2L,await b.Admin.ExecuteScalarAsync<long>("SELECT count(*) FROM shares WHERE poolid=ANY(@ids)",ids));
     }
 
     private static async Task CheckSoloMergedReplacementAsync()
@@ -1932,7 +2028,7 @@ public partial class WalletPayoutControlIntegrationTests
             finally { if(!child.HasExited) { child.Kill(true); await child.WaitForExitAsync(); } }
             var output=((await stdout)+(await stderr)).Replace(pg.Password,"[redacted]");
             Assert.True((child.ExitCode==0)==expectSuccess,output);
-            if(!expectSuccess) Assert.Contains(error,output);
+            if(!expectSuccess && error!=null) Assert.Contains(error,output);
         }
         finally { File.Delete(file); }
     }

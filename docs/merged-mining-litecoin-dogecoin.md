@@ -478,7 +478,15 @@ Both relay endpoints verify their approval before startup. A payout-owning sende
 the active payout lease before issuing work and derives its outgoing identity from that lease.
 Ordinary bound work must have an accounting ID; only a validated block-only outcome may
 omit it. If a valid receipt arrives with another ledger's fingerprint, the receiver writes
-it to `<shareRecoveryFile>.relay-<sender fingerprint>`, never to the local-work file.
+it to `receipts.relay-<sender fingerprint>` in an inbox next to the local journal
+(`<shareRecoveryFile>.relay-inbox-<endpoint hash>`). The old
+`<shareRecoveryFile>.relay-<sender fingerprint>` filenames still require their original anchors.
+Database approval is not route approval: the nested pool must match the commissioned
+parent’s auxiliary. A mismatched but otherwise valid receipt goes to a separate
+`route-held.relay-<fingerprint>` file. No credit is posted, and normal import refuses
+it. Stop the affected sender and settlements, preserve both configurations, receipts
+and anchors, and establish the correct pool and any existing credit before reconciliation.
+Do not edit pool IDs, strip markers or replay disputed work as a fresh share.
 Each origin has a separate lock, terminal anchor and import state. On the financial
 alert, pause affected senders and payouts and stop the receiver. Preserve all journals
 and the recovery state directory. For each origin, use an offline profile on the receiver
@@ -488,6 +496,20 @@ approval. Run `Miningcore -c offline.json -rs /exact/path/to/that-journal`; chec
 the manifest, shares and credits there before resuming settlement. Do not concatenate
 files, rebind foreign work to the receiver, or change its path to bypass its terminal
 anchor. Alerts repeat at most once per topic per five minutes.
+
+Each receiving `shareRelays[]` endpoint has its own `recoveryMaxOrigins` (default 16,
+range 1–256) and `recoveryMaxMiB` (default 64, range 1–4096). Each distinct
+origin/hold type consumes one slot. Retained archives count toward inbox bytes and
+ownership files still occupy slots. Keep additional disk space for anchors and filesystem
+overhead. When a batch would exceed either limit, the receiver reports used slots and
+bytes and writes `admission.paused` in that endpoint’s inbox. Other endpoints continue.
+The pause survives restart. Frames not retained before a pause or dropped by PUB/SUB
+are **not** recoverable from that inbox. Compare sender evidence; use a local authoritative
+recorder if every acknowledged ordinary share must be durable. After reconciliation,
+with sender and receiver stopped, back up the complete inbox and state directory,
+verify recovered manifests and balances, and free capacity or raise the limit. Only
+then remove the pause marker and restart. Never remove an active ownership file or
+an unimported journal to make room.
 
 A second custodial merged reward at an already credited height is quarantined even under SOLO.
 Both block histories are retained and new wallet batches for the affected pool are held.

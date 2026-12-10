@@ -1048,6 +1048,12 @@
         "null"
       ],
       "properties": {
+        "recoveryMaxMiB": {
+          "type": "integer"
+        },
+        "recoveryMaxOrigins": {
+          "type": "integer"
+        },
         "sharedEncryptionKey": {
           "type": [
             "string",

@@ -48,6 +48,17 @@ public class ShareReceiver : BackgroundService
         this.recorder=recorder;
         this.connectionFactory=connectionFactory;
         mergedTopics=ShareRelay.GetPooledMergedTopics(clusterConfig);
+        routes=new(clusterConfig);
+        foreach(var endpoint in clusterConfig.ShareRelays ?? [])
+        {
+            if(endpoint.RecoveryMaxOrigins is <1 or >256 || endpoint.RecoveryMaxMiB is <1 or >4096)
+                throw new ArgumentException("Relay recoveryMaxOrigins must be 1–256 and recoveryMaxMiB must be 1–4096");
+            if(endpoint.Url!=null)
+            {
+                endpoints[endpoint.Url]=endpoint;
+                if(recorder?.RelayPaused(endpoint.Url)==true) paused.TryAdd(endpoint.Url,0);
+            }
+        }
         this.clock = clock;
         this.messageBus = messageBus;
         accountingPools = (clusterConfig.Pools ?? Array.Empty<PoolConfig>())
@@ -61,6 +72,9 @@ public class ShareReceiver : BackgroundService
     private readonly IMessageBus messageBus;
     private readonly ClusterConfig clusterConfig;
     private readonly HashSet<string> mergedTopics;
+    private readonly ShareRelay.MergedRoutes routes;
+    private readonly Dictionary<string,ShareRelayEndpointConfig> endpoints=new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string,byte> paused=new(StringComparer.Ordinal);
     private readonly ShareRecorder recorder;
     private readonly Persistence.IConnectionFactory connectionFactory;
     private readonly ConcurrentDictionary<string,long> refusalAlerts=new(StringComparer.Ordinal);
@@ -183,6 +197,7 @@ public class ShareReceiver : BackgroundService
                                     if(msg != null)
                                     {
                                         lastMessageReceived[i] = clock.Now;
+                                        if(paused.ContainsKey(relays[i].Url)) { msg.Dispose(); continue; }
 
                                         // Bound retained native messages too. Block this socket
                                         // poller, never a Stratum admission thread, when full.
@@ -280,12 +295,7 @@ public class ShareReceiver : BackgroundService
         return subSocket;
     }
 
-    private Task StartMessageProcessors(CancellationToken ct)
-    {
-        var tasks = Enumerable.Repeat(ProcessMessages(ct), Environment.ProcessorCount);
-
-        return Task.WhenAll(tasks);
-    }
+    private Task StartMessageProcessors(CancellationToken ct) => ProcessMessages(ct);
 
     private async Task ProcessMessages(CancellationToken ct)
     {
@@ -293,12 +303,8 @@ public class ShareReceiver : BackgroundService
         {
             try
             {
-                var (url, msg) = await queue.ReceiveAsync(ct);
-
-                using(msg)
-                {
-                    await ProcessMessageAsync(url, msg);
-                }
+                var frame = await queue.ReceiveAsync(ct);
+                await ProcessReadyFramesAsync(frame,queue);
             }
 
             catch(Exception ex)
@@ -310,6 +316,50 @@ public class ShareReceiver : BackgroundService
 
     internal async Task ProcessMessageAsync(string url, ZMessage msg)
     {
+        var pending=new List<(string Url,Share Receipt)>();
+        await DecodeFrameAsync(url,msg,pending);
+        await FlushRefusalsAsync(pending);
+    }
+
+    internal async Task ProcessReadyFramesAsync((string Url,ZMessage Message) frame,
+        IReceivableSourceBlock<(string Url,ZMessage Message)> source)
+    {
+        var pending=new List<(string Url,Share Receipt)>();
+        for(var i=1;;i++)
+        {
+            using(frame.Message)
+            {
+                try { await DecodeFrameAsync(frame.Url,frame.Message,pending); }
+                catch(Exception ex) { logger.Error(ex); }
+            }
+            if(i>=16 || !source.TryReceive(out frame)) break;
+        }
+        await FlushRefusalsAsync(pending);
+    }
+
+    private async Task FlushRefusalsAsync(List<(string Url,Share Receipt)> pending)
+    {
+        foreach(var group in pending.GroupBy(x=>(x.Url,x.Receipt.RelayLedger,x.Receipt.RelayRouteDisputed)))
+        {
+            var (url,_,disputed)=group.Key;
+            if(paused.ContainsKey(url)) continue;
+            var batch=group.Select(x=>x.Receipt).ToList();
+            var usage=await recorder.PreserveRefusedRelayAsync(endpoints[url],batch);
+            if(!usage.Stored)
+            {
+                paused.TryAdd(url,0);
+                var text=$"Relay inbox {Path.GetFileName(ShareRecorder.RelayInbox(clusterConfig.ShareRecoveryFile??"shares",url))}: {usage.Slots} retained slots, {usage.Bytes} bytes. Endpoint admission paused; new frames not retained. Stop this sender and reconcile the inbox.";
+                logger.Error(text);
+                messageBus.SendMessage(new AdminNotification("Merged relay admission paused",text,AdminNotificationImportance.FinancialOrSecurity,batch[0].PoolId));
+            }
+            else foreach(var topic in batch.Select(x=>x.PoolId).Distinct()) ReportLedgerRefusal(topic,true,disputed);
+        }
+        pending.Clear();
+    }
+
+    private async Task DecodeFrameAsync(string url,ZMessage msg,List<(string Url,Share Receipt)> pending)
+    {
+        if(paused.ContainsKey(url)) return;
         if(msg.Count != 3 || msg[1].Length != sizeof(uint))
             throw new InvalidDataException("Invalid share relay frame count or flags");
         // extract frames
@@ -395,7 +445,8 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
-        if(share.BeamJournalOutcome.HasValue || share.RecoveryOriginLedger!=null || share.RequiresMergedLedger || share.SoloMergedOutcome)
+        if(share.BeamJournalOutcome.HasValue || share.RecoveryOriginLedger!=null || share.RequiresMergedLedger || share.SoloMergedOutcome ||
+            share.RefusedRelayReceipt || share.RelayRouteDisputed)
         {
             logger.Warn("Refusing private recovery metadata on a share relay");
             return;
@@ -470,23 +521,29 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
-        if(!BindRelayOrigin(share,topic,wireFormat,mergedTopics.Contains(topic),clusterConfig.Persistence?.Postgres?.MergedMiningLedger))
+        var routeConflict=wireFormat==ShareRelay.WireFormat.LedgerBound && !routes.Accepts(share);
+        if(routeConflict || !BindRelayOrigin(share,topic,wireFormat,mergedTopics.Contains(topic),clusterConfig.Persistence?.Postgres?.MergedMiningLedger))
         {
             // Never promote untrusted private fields, anonymous work or a mismatched topic to
             // financial evidence. A valid bound envelope keeps the sender's identity on disk.
             if(wireFormat==ShareRelay.WireFormat.LedgerBound && share.PoolId==topic &&
-                accountingPools[topic].Template is not BeamCoinTemplate)
+                accountingPools[topic].Template is not BeamCoinTemplate && endpoints.ContainsKey(url))
             {
                 NormalizeCreatedTimestamp(share,clock.Now);
                 share.RecoveryOriginLedger="merged:"+share.RelayLedger;
-                await recorder.PreserveRefusedRelayAsync(share);
-                ReportLedgerRefusal(topic,true);
+                share.RelayRouteDisputed=routeConflict;
+                pending.Add((url,share));
             }
             else ReportLedgerRefusal(topic,false);
             return;
         }
 
         // store
+        if(pending.Any(x=>x.Url==url))
+        {
+            await FlushRefusalsAsync(pending);
+            if(paused.ContainsKey(url)) return;
+        }
         if(accountingPools.TryGetValue(topic,out var configured) && configured.Template is BeamCoinTemplate)
         {
             logger.Warn("Beam credit must be committed by its origin; refusing legacy relay delivery");
@@ -532,15 +589,17 @@ public class ShareReceiver : BackgroundService
             logger.Info(() => $"External {(!string.IsNullOrEmpty(share.Source) ? $"[{share.Source.ToUpper()}] " : string.Empty)}share accepted: D={Math.Round(share.Difficulty, 4)}");
     }
 
-    private void ReportLedgerRefusal(string topic,bool retained)
+    private void ReportLedgerRefusal(string topic,bool retained,bool disputed=false)
     {
         var now=RefusalTimestamp();
-        if(!refusalAlerts.TryAdd(topic,now))
+        var key=disputed ? "route:"+topic : topic;
+        if(!refusalAlerts.TryAdd(key,now))
         {
-            var prior=refusalAlerts[topic];
-            if(now-prior<TimeSpan.FromMinutes(5).TotalMilliseconds || !refusalAlerts.TryUpdate(topic,now,prior)) return;
+            var prior=refusalAlerts[key];
+            if(now-prior<TimeSpan.FromMinutes(5).TotalMilliseconds || !refusalAlerts.TryUpdate(key,now,prior)) return;
         }
-        var text=retained ? "Receipt retained in the sender-specific .relay- journal; no credit posted. Reconcile on its original ledger." :
+        var text=disputed ? "Commissioned parent and auxiliary route mismatch. Evidence retained separately; do not import or post credit before reconciliation." :
+            retained ? "Receipt retained in the sender-specific .relay- journal; no credit posted. Reconcile on its original ledger." :
             "Unbound or invalid relay frame was not admitted; verify sender format and approval.";
         logger.Error(()=> $"[{topic}] Merged relay ledger mismatch. {text}");
         messageBus.SendMessage(new AdminNotification("Merged relay accounting held",text,AdminNotificationImportance.FinancialOrSecurity,topic));

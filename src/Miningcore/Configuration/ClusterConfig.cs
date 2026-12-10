@@ -1471,6 +1471,8 @@ public class ZmqPubSubEndpointConfig
 public class ShareRelayEndpointConfig
 {
     public string Url { get; set; }
+    public int RecoveryMaxOrigins { get; set; } = 16;
+    public int RecoveryMaxMiB { get; set; } = 64;
 
     /// <summary>
     /// Curve Transport Layer Security Encryption key shared by client and server

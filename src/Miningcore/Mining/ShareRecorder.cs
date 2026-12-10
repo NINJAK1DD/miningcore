@@ -157,6 +157,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         this.blockRepo = blockRepo;
 
         pools = clusterConfig.Pools.ToDictionary(x => x.Id, x => x);
+        mergedRoutes=new(clusterConfig);
         foreach(var (parent,aux) in ShareRelay.ActiveMergedPairs(clusterConfig))
         {
             var sides = aux.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO && parent.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO ?
@@ -226,6 +227,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             ? StringComparer.OrdinalIgnoreCase
             : StringComparer.Ordinal);
     private readonly RecoveryJournalWriteState recoveryWriteState;
+    private readonly ShareRelay.MergedRoutes mergedRoutes;
     private readonly ShareRecoveryTerminalState recoveryTerminalState;
     private readonly ShareRecoveryImportState recoveryImportState;
     internal string RecoveryTerminalStateFilename => recoveryTerminalState.Filename;
@@ -836,6 +838,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
 
         // Verify the destination before any write, including the early Beam receipt
         // and block-only paths. A destination failure is not malformed miner evidence.
+        if(!allowMissingPpsConfiguration && shares.Any(DisputedLiveRoute))
+            throw new InvalidDataException("Share does not match the commissioned merged relay route");
         if(cf is Persistence.Postgres.PgConnectionFactory financial)
         {
             var scope = shares.Any(ShareAccounting.HasPpsLiability) ? WalletLedger.Scope.Pps :
@@ -1078,35 +1082,91 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         }
     }
 
-    internal async Task PreserveRefusedRelayAsync(Share share)
+    private bool DisputedLiveRoute(Share s) =>
+        (s.IsRelayed && s.RelayLedger!=null || pooledMergedSides.Contains(s.PoolId) &&
+         (s.AccountingId!=null || s.BlockType is "merged-parent" or "merged-parent-uncertain" or "auxpow" or "auxpow-claim")) &&
+        !mergedRoutes.Accepts(s);
+
+    internal static bool IsRelayShard(string path)
     {
-        // This is a foreign receipt, not local intake. Validate its immutable
-        // evidence without interpreting it using this deployment's payout scheme.
-        foreach(var p in ShareAccounting.ValidateAndFlatten(share,pools))
-            if(!string.IsNullOrEmpty(p.AccountingId))
-                ShareAccounting.CreatePpsCredit(new PoolConfig {Id=p.PoolId},p,true);
-        var path=RefusedRelayJournalPath(recoveryFilename,share.RelayLedger);
-        if(!share.IsRelayed || share.RecoveryOriginLedger!="merged:"+share.RelayLedger)
-            throw new InvalidDataException("Refused relay receipt lacks its original ledger stamp");
+        var name=Path.GetFileName(path);
+        return name.Length>=71 && name[^71..^64].Equals(".relay-",StringComparison.OrdinalIgnoreCase) &&
+            Stratum.ProofHex.IsExact(name[^64..],64);
+    }
+
+    internal static string RelayInbox(string localPath,string endpoint) =>
+        Path.GetFullPath(localPath)+".relay-inbox-"+Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint))).ToLowerInvariant();
+
+    internal static string RefusedRelayJournalPath(string localPath,string endpoint,string origin,bool disputed=false) =>
+        Stratum.ProofHex.IsExact(origin,64) ? Path.Combine(RelayInbox(localPath,endpoint),
+            (disputed?"route-held":"receipts")+".relay-"+origin.ToLowerInvariant()) :
+        throw new InvalidDataException("Invalid relay journal origin");
+
+    private readonly SemaphoreSlim refusedWriteGate=new(1,1);
+    internal bool RelayPaused(string endpoint) => File.Exists(Path.Combine(RelayInbox(recoveryFilename,endpoint),"admission.paused"));
+
+    internal async Task<(bool Stored,int Slots,long Bytes)> PreserveRefusedRelayAsync(ShareRelayEndpointConfig endpoint,IList<Share> batch)
+    {
+        var first=batch[0];
+        var path=RefusedRelayJournalPath(recoveryFilename,endpoint.Url,first.RelayLedger,first.RelayRouteDisputed);
+        var dir=Path.GetDirectoryName(path)!;
+        foreach(var share in batch)
+        {
+            if(!share.IsRelayed || share.RelayLedger!=first.RelayLedger || share.RelayRouteDisputed!=first.RelayRouteDisputed ||
+                share.RecoveryOriginLedger!="merged:"+share.RelayLedger)
+                throw new InvalidDataException("Refused relay receipt lacks its original ledger stamp");
+            foreach(var p in ShareAccounting.ValidateAndFlatten(share,pools))
+                if(!string.IsNullOrEmpty(p.AccountingId))
+                    ShareAccounting.CreatePpsCredit(new PoolConfig {Id=p.PoolId},p,true);
+            share.RefusedRelayReceipt=true;
+        }
+        await refusedWriteGate.WaitAsync();
         try
         {
+            if(!Directory.Exists(dir))
+            {
+                if(OperatingSystem.IsWindows()) Directory.CreateDirectory(dir);
+                else Directory.CreateDirectory(dir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+                ShareRecoveryFatalState.SyncDirectoryWhereSupported(Path.GetDirectoryName(dir)!);
+            }
+            if(File.GetAttributes(dir).HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("Refused relay inbox must be a physical directory");
             using var ownership=new ShareRecoveryPathOwnership(path);
+            // Count durable slots (including retired archives), not attacker-controlled keys in a process-wide cache.
+            int slots=0;
+            long bytes=0;
+            foreach(var file in new DirectoryInfo(dir).EnumerateFiles())
+            {
+                if(file.Name.EndsWith(".owner.lock",StringComparison.Ordinal)) slots++;
+                bytes=checked(bytes+file.Length);
+            }
+            var needed=BuildRecoveryJournalPayload(batch,true,long.MaxValue,EmptyFrameDigest).Bytes.Length;
+            if(RelayPaused(endpoint.Url) || !File.Exists(ownership.OwnershipFilename) && slots>=endpoint.RecoveryMaxOrigins ||
+                bytes+needed>(long)endpoint.RecoveryMaxMiB*1024*1024)
+            {
+                var marker=Path.Combine(dir,"admission.paused");
+                if(!File.Exists(marker))
+                {
+                    using var paused=new FileStream(marker,FileMode.CreateNew,FileAccess.Write,FileShare.Read);
+                    paused.Flush(true);
+                    ShareRecoveryFatalState.SyncDirectoryWhereSupported(dir);
+                }
+                return (false,slots,bytes);
+            }
             var stateDir=ShareRecoveryFatalState.ResolveStateDirectory(clusterConfig);
             var terminal=new ShareRecoveryTerminalState(path,stateDir);
-            await AppendJournalBatchAsync([share],path,ownership,new ShareRecoveryImportState(path,stateDir),terminal,
-                RecoveryWriteStates.GetOrAdd(path,_=>new RecoveryJournalWriteState()),terminal.Write,acquire:true);
+            await AppendJournalBatchAsync(batch,path,ownership,new ShareRecoveryImportState(path,stateDir),terminal,
+                new RecoveryJournalWriteState(),terminal.Write,acquire:true);
+            return (true,slots,bytes);
         }
         catch(Exception ex)
         {
-            await recoveryFailureHandler.StopClusterAsync([share],path,
+            await recoveryFailureHandler.StopClusterAsync(batch.ToArray(),path,
                 new LedgerVerificationException("Merged relay ledger mismatch"),ex);
             throw;
         }
+        finally { refusedWriteGate.Release(); }
     }
-
-    internal static string RefusedRelayJournalPath(string localPath,string origin) =>
-        Stratum.ProofHex.IsExact(origin,64) ? Path.GetFullPath(localPath)+".relay-"+origin.ToLowerInvariant() :
-        throw new InvalidDataException("Invalid relay journal origin");
 
     internal async Task WriteRecoveryJournalAsync(IList<Share> shares)
     {
@@ -1973,6 +2033,11 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         var shareRecords = shares
             .Select(share =>
             {
+                if(DisputedLiveRoute(share))
+                {
+                    share=share.SnapshotForBeamReceipt();
+                    share.RelayRouteDisputed=true;
+                }
                 if(IsPlainMergedOutcome(share) && soloMergedSides.Contains(share.PoolId) && !pooledMergedSides.Contains(share.PoolId))
                 {
                     share=share.SnapshotForBeamReceipt();
@@ -2306,8 +2371,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             : StringComparison.Ordinal;
         var configuredSource = string.Equals(filename, recoveryFilename,
             comparison);
-        if(!configuredSource && filename.StartsWith(recoveryFilename+".relay-",comparison) &&
-            Stratum.ProofHex.IsExact(filename[(recoveryFilename.Length+7)..],64))
+        var relayShard=IsRelayShard(filename);
+        if(!configuredSource && relayShard)
             throw new InvalidDataException("For an origin-specific relay journal, select its exact path as shareRecoveryFile in the offline recovery profile so its terminal anchor is verified");
         var operationOwnership = configuredSource
             ? recoveryPathOwnership
@@ -2401,6 +2466,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 {
                     stream.Seek(0, SeekOrigin.Begin);
                     var tail = ValidateRecoveryJournalDetailed(stream, filename);
+                    if(relayShard && !tail.IsChainedFormat)
+                        throw new InvalidDataException("Refused relay journals require a chained terminal anchor");
                     recoveryTerminalState.EnsureConsistent(tail.Sequence,
                         tail.FrameDigest, tail.IsChainedFormat);
                     configuredTail = tail;
@@ -2420,6 +2487,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 var mergedApprovalRequired = false;
                 validatedCount = await ProcessRecoveryRecordsAsync(reader, shares =>
                 {
+                    if(shares.Any(s=>s.RefusedRelayReceipt) && (!relayShard || !configuredSource || configuredTail?.IsChainedFormat!=true))
+                        throw new InvalidDataException("Refused relay receipts require their original configured shard and terminal anchor");
                     validationHash.Append(shares);
                     foreach(var s in shares)
                     {
@@ -3077,6 +3146,9 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             if(share == null)
                 throw new InvalidDataException(
                     $"Recovery record at line {lineNumber} is null");
+
+            if(share.RelayRouteDisputed)
+                throw new InvalidDataException("Disputed merged relay route requires independent reconciliation; refusing financial import");
 
             ValidateRecoveryRecordLength(share, line,
                 $"Recovery record at line {lineNumber}");
