@@ -997,6 +997,7 @@ public partial class WalletPayoutControlIntegrationTests
         // A pre-maturity chain reorg after acceptance is normal. Replaying the
         // old accepted receipt must not revive it or prevent the next payout.
         id=pooled.Id=row.PoolId=id+"-reorg";
+        await CommissionFixtureRoundAsync(db,pooled);
         config.Pools=[pooled];
         row.BlockHeight=103; row.Created=later.Created.AddSeconds(1); row.BlockHash=new string('9',64);
         row.WinningAccountingId=Guid.NewGuid();
@@ -2410,7 +2411,8 @@ public partial class WalletPayoutControlIntegrationTests
         var restarted=new PayoutManager(services,db.Factory,blocks,shares,balances,staleCluster,new MessageBus(),
             Substitute.For<IPayoutManagerLease>(),new ProcessStatus());
         await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
-            VALUES(@PoolId,@Miner,'',@BlockHeight,1,1,@Created)",winner);
+            VALUES(@PoolId,@Miner,'',@height,1,1,@Created)",
+            new {winner.PoolId,winner.Miner,height=checked((long)winner.BlockHeight),winner.Created});
         await Assert.ThrowsAsync<LedgerVerificationException>(()=>restarted.RunBlockUpdateTransactionAsync(stale,winner,
             (_,_)=>throw new InvalidOperationException("Stale allocator reached fee or share processing")));
         await db.Factory.RunTx(async(c,t)=>Assert.Equal(0,(await shares.PruneSharesBeforeInclusiveAsync(c,t,aux.Id,
