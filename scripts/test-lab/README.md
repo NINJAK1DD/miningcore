@@ -50,14 +50,26 @@ network access; actual publication testing remains confined to the two disposabl
 
 The documented local lab is WSL2 `Ubuntu` (Ubuntu 26.04.1), running as the ordinary
 `ubuntu` user. Keep Linux source and build outputs separate from Windows outputs.
-The original lab image has .NET SDK 10.0.114/runtime 10.0.14. With that SDK or 10.0.115,
-`dotnet --version` in the checkout reports that a compatible SDK was not found because
-`global.json` requires at least 10.0.116. Before running this revision, select a verified private SDK 10.0.405 or
-later with both .NET and ASP.NET Core 10.0.16 or later in .NET 10, following
-[the private SDK procedure](../../docs/dependency-security.md). Set
-`MININGCORE_PRIVATE_DOTNET_ROOT` to that installation and put it first in `PATH` for
-both build and live-test commands; retain the same `PATH` when invoking the root helper.
-The helper checks the real CLI's runtime policy before creating temporary resources and
+The December 2026 lab installation at `/opt/miningcore-test-lab/dotnet-10.0.405`
+contains SDK **10.0.405**, Microsoft.NETCore.App **10.0.16** and Microsoft.AspNetCore.App
+**10.0.16**. Fresh `ubuntu` login shells select it automatically.
+
+In an existing shell or at the start of a non-login script, source the lab environment
+before invoking `dotnet` or a test helper. It sets `DOTNET_ROOT`, `DOTNET_ROOT_X64` and
+`MININGCORE_PRIVATE_DOTNET_ROOT` and puts the private SDK first on `PATH`.
+
+```sh
+. /opt/miningcore-test-lab/dotnet-env.sh
+command -v dotnet       # /opt/miningcore-test-lab/dotnet-10.0.405/dotnet
+dotnet --version        # 10.0.405
+dotnet --list-runtimes  # Both 10.0.16 frameworks under the private SDK
+```
+
+If the checkout reports that a compatible SDK was not found, check the selected path.
+The original SDK 10.0.114 and the November SDK 10.0.115 are below the `global.json`
+minimum of 10.0.116. See the [private SDK servicing procedure](../../docs/dependency-security.md#deployment-when-distribution-packages-lag).
+
+The payout recovery helper checks the real CLI's runtime policy before creating temporary resources and
 uses the selected host for its systemd units too. The lab has native build prerequisites (including
 Rust/Cargo), and Bitcoin Core 31.1, Litecoin Core 0.21.5.8 and Dogecoin Core 1.14.9
 at `/opt/miningcore-test-lab/bin/{bitcoind,litecoind,dogecoind}`. PostgreSQL server
@@ -192,7 +204,7 @@ checkout in PowerShell, export a bundle (including Git history for GitVersion):
 git bundle create build/test-lab/miningcore.bundle --all
 wsl -d Ubuntu --exec git clone /mnt/c/path/to/miningcore/build/test-lab/miningcore.bundle /home/ubuntu/miningcore-review
 wsl -d Ubuntu --exec git -C /home/ubuntu/miningcore-review checkout --detach <commit-sha>
-wsl -d Ubuntu --exec bash /home/ubuntu/miningcore-review/scripts/test-lab/run-tests.sh
+wsl -d Ubuntu --exec bash -c '. /opt/miningcore-test-lab/dotnet-env.sh && exec bash /home/ubuntu/miningcore-review/scripts/test-lab/run-tests.sh'
 ```
 
 Create `build/test-lab` first if needed. Substitute the actual source path, a new
@@ -634,7 +646,7 @@ restart a private PostgreSQL server and exercise a real Bitcoin wallet. See the
 After building the current source, run:
 
 ```powershell
-wsl -d Ubuntu -u root --exec bash /home/ubuntu/miningcore/scripts/test-lab/test-payout-recovery.sh
+wsl -d Ubuntu -u root --exec bash -c '. /opt/miningcore-test-lab/dotnet-env.sh && exec bash /home/ubuntu/miningcore/scripts/test-lab/test-payout-recovery.sh'
 ```
 
 Substitute the separate checkout path when testing a PR. Root is used only to manage
