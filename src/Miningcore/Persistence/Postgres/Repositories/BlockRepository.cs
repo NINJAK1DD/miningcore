@@ -965,14 +965,22 @@ public class BlockRepository : IBlockRepository
     public async Task<bool> UpdateBlockAsync(IDbConnection con, IDbTransaction tx, Block block)
     {
         var mapped = mapper.Map<Entities.Block>(block);
-        // Even a legacy ordinary quarantine can fence a custodial LTC/DOGE wallet.
-        if(block.Status==BlockStatus.Quarantined)
-            await FenceMergedConflictAsync(con,tx,block.PoolId,default);
-
-        if(string.Equals(block.SettlementMode,
-               BitcoinDirectCoinbaseSettlement.Mode,
-               StringComparison.Ordinal))
+        var direct = string.Equals(mapped.SettlementMode, BitcoinDirectCoinbaseSettlement.Mode, StringComparison.Ordinal);
+        if(direct)
             BitcoinDirectSubmission.ValidatePersistedProjection(block);
+        else if(block.Status==BlockStatus.Quarantined)
+        {
+            // Only custodial evidence fences wallet admission. Keep the lock and
+            // update atomic even when a legacy caller did not supply a transaction.
+            if(tx==null)
+            {
+                using var local=con.BeginTransaction();
+                var updated=await UpdateBlockAsync(con,local,block);
+                local.Commit();
+                return updated;
+            }
+            await FenceMergedConflictAsync(con,tx,block.PoolId,default);
+        }
 
         const string legacyQuery = @"UPDATE blocks SET blockheight = @blockheight,
             status = @status, type = @type, reward = @reward, effort = @effort,
@@ -1010,11 +1018,7 @@ public class BlockRepository : IBlockRepository
         // authority: the direct CTE must match the persisted row, while the row trigger
         // rejects a legacy statement against a persisted direct row. The AFTER STATEMENT
         // trigger then revokes authority before another statement in the transaction.
-        var command = mapped.Type == "auxpow" ? auxPowPromotionQuery :
-            string.Equals(mapped.SettlementMode,
-                BitcoinDirectCoinbaseSettlement.Mode, StringComparison.Ordinal)
-                ? directQuery
-                : legacyQuery;
+        var command = direct ? directQuery : mapped.Type == "auxpow" ? auxPowPromotionQuery : legacyQuery;
 
         return await con.ExecuteAsync(command, mapped, tx) > 0;
     }

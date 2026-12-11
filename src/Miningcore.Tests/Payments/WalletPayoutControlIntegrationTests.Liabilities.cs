@@ -2298,6 +2298,13 @@ public partial class WalletPayoutControlIntegrationTests
                 await db.Admin.QueryAsync<(string,decimal)>($"SELECT address,sum(amount) FROM {table} WHERE poolid=@id GROUP BY address ORDER BY address",new{id}));
         Assert.Equal(scheme is PROPPaymentScheme ? 0 : 1,
             await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id",new{id}));
+        var late = new Block {PoolId=id,BlockHeight=100,Created=time.AddMinutes(1),Status=BlockStatus.Pending,
+            NetworkDifficulty=1,Miner="late",TransactionConfirmationData="legacy"};
+        Assert.True(await blocks.InsertAsync(db.Admin,null,late));
+        late=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Admin,id));
+        late.Status=BlockStatus.Quarantined;
+        Assert.True(await blocks.UpdateBlockAsync(db.Admin,null,late));
+        Assert.True(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.MergedWalletHold,new {poolId=id}));
     }
 
     private static async Task CheckOrdinaryCutoffAsync(Database db,IConnectionFactory cf,PoolConfig prototype,
