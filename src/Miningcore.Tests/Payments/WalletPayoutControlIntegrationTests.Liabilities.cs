@@ -1175,7 +1175,7 @@ public partial class WalletPayoutControlIntegrationTests
             parent.Extra=new Dictionary<string,object>{["mergedMining"]=new {enabled=true,auxPoolId=aux.Id}};
         cluster.Pools=[left,right,aux];
         var time=DateTime.UtcNow;
-        Share Win(int n,string finder) => new() {PoolId=aux.Id,BlockHeight=n,Miner=finder,Created=time.AddSeconds(n),
+        Miningcore.Blockchain.Share Win(int n,string finder) => new() {PoolId=aux.Id,BlockHeight=n,Miner=finder,Created=time.AddSeconds(n),
             NetworkDifficulty=1,BlockOnly=true,IsBlockCandidate=true,BlockType="auxpow",BlockHash=new string((char)('a'+n),64),
             TransactionConfirmationData=AuxPowBlockConfirmation.CreatePending(new string((char)('a'+n),64)),BlockReward=50};
         var wins=new[]{Win(1,"finder-left"),Win(2,"finder-right")};
@@ -1205,6 +1205,14 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Equal(new[]{(aux.Id,"finder-left",50m),(aux.Id,"finder-right",50m)},
                 await db.Admin.QueryAsync<(string,string,decimal)>($"SELECT poolid,address,amount FROM {table} WHERE poolid=ANY(@ids) ORDER BY address",
                     new {ids=cluster.Pools.Select(p=>p.Id).ToArray()}));
+
+        // A stale sender must check both parents, not just the last one in its config.
+        await InstallTestRouteControlAsync(db);
+        await db.Admin.ExecuteAsync(@"INSERT INTO miningcore_route_control.routes VALUES
+            ('shares'::regclass,@Id,'separate-doge',1,true,'PROP','PROP')",right);
+        await using var stale=new AccountingLab(db,cluster);
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>stale.Recorder.PersistSharesCoreAsync([Win(3,"held")]));
+        Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id",aux));
     }
 
     private static async Task CheckLegacySoloProgressAsync(Database db)
