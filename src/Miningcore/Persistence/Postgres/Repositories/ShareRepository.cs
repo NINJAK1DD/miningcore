@@ -1137,15 +1137,23 @@ public class ShareRepository : IShareRepository
         {
             // Locators identify only these locked tuples within this transaction; they
             // never determine payout order and are not persisted across rewrites.
-            var deleted = await con.ExecuteAsync(new CommandDefinition(@"DELETE FROM shares s
-                USING unnest(@relations,@tuples) AS picked(rel,loc) WHERE s.poolid=@poolId
-                AND s.tableoid=picked.rel::oid AND s.ctid=picked.loc::tid",
-                new {poolId,relations=page.Select(x => x.Relation.Value).ToArray(),tuples=page.Select(x => x.Tuple).ToArray()},
-                tx,cancellationToken:ct));
-            if(deleted != page.Count) throw new InvalidOperationException("PROP allocation did not consume its exact reward page");
+            foreach(var group in page.GroupBy(row => row.Relation.Value))
+            {
+                var tuples = group.Select(row => row.Tuple).ToArray();
+                var deleted = await con.ExecuteAsync(new CommandDefinition(DeleteRewardPageSql,
+                    new { poolId, relation = group.Key, tuples }, tx, cancellationToken:ct));
+                if(deleted != tuples.Length)
+                    throw new InvalidOperationException("PROP allocation did not consume its exact reward page");
+            }
         }
         return page.Select(mapper.Map<Share>).ToArray();
     }
+
+    // Build one runtime TID array per physical relation. The scalar array predicate
+    // permits direct tuple lookup without a hash join against the full share history.
+    internal const string DeleteRewardPageSql = @"DELETE FROM shares s
+        WHERE s.poolid=@poolId AND s.tableoid=@relation::oid
+          AND s.ctid = ANY(ARRAY(SELECT unnest(@tuples::text[])::tid))";
 
     private static string HeightFilter(long? maxHeight) => maxHeight.HasValue ? "AND blockheight<=@maxHeight" : "";
 
@@ -1188,11 +1196,11 @@ public class ShareRepository : IShareRepository
     }
 
     public Task DeleteSettledSoloSharesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
-        DateTime through, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition(@"
-            DELETE FROM shares s WHERE s.poolid=@poolId AND s.miner=@miner AND s.created<=@through
+        long height, DateTime through, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition(@"
+            DELETE FROM shares s WHERE s.poolid=@poolId AND s.miner=@miner AND s.created<=@through AND s.blockheight<=@height
               AND NOT EXISTS (SELECT FROM blocks b WHERE b.poolid=@poolId AND b.created<=@through
                   AND b.created>=s.created AND b.status IN ('pending','quarantined'))",
-            new {poolId,miner,through},tx,cancellationToken:ct));
+            new {poolId,miner,through,height},tx,cancellationToken:ct));
 
     public Task<int> DeleteSettledBeamSoloSharesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
         long height, DateTime through, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition($@"

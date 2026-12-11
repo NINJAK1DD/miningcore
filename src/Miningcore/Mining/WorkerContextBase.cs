@@ -24,6 +24,7 @@ public class WorkerContextBase
     private double? pendingDifficulty;
     // Keep the identity's hint separate from the provider's baseline: subscription can be repeated.
     private double? identityPasswordDifficulty;
+    private (double Difficulty, double? Floor, VarDiffContext VarDiff, double? Pending, DifficultyOrigin Origin)? loginBaseline;
     private double? deviceDifficultyFloor;
     private string userAgent;
     private VarDiffContext varDiff;
@@ -74,10 +75,26 @@ public class WorkerContextBase
     internal void AuthorizeIdentity(string miner, string worker)
     {
         if(!IsAuthorized || Miner != miner || Worker != worker)
-            identityPasswordDifficulty = null;
+            DiscardLoginPolicy();
         Miner = miner;
         Worker = worker;
         IsAuthorized = true;
+    }
+
+    // Called under the assignment gate. A login before subscription may have
+    // suppressed a pending retarget; it does not own the underlying port policy.
+    internal void DiscardLoginPolicy()
+    {
+        identityPasswordDifficulty = null;
+        if(!IsSubscribed && loginBaseline is { } baseline)
+        {
+            VarDiff = baseline.VarDiff;
+            ExplicitDifficultyFloor = baseline.Floor;
+            SetDifficulty(baseline.Difficulty, DifficultyOrigin.Automatic);
+            pendingDifficulty = baseline.Pending;
+            PendingDifficultyOrigin = baseline.Origin;
+        }
+        loginBaseline = null;
     }
 
     /// <summary>
@@ -154,6 +171,7 @@ public class WorkerContextBase
         this.difficulty = difficulty;
         ExplicitDifficultyFloor = null;
         identityPasswordDifficulty = null;
+        loginBaseline = null;
         deviceDifficultyFloor = null;
         PendingDifficultyOrigin = DifficultyOrigin.Automatic;
         LastActivity = clock.Now;
@@ -237,6 +255,8 @@ public class WorkerContextBase
         if(VarDiff == null && value <= Difficulty)
             return false; // No wire or assignment change against the current baseline.
 
+        if(!IsSubscribed)
+            loginBaseline ??= (Difficulty, ExplicitDifficultyFloor, VarDiff, pendingDifficulty, PendingDifficultyOrigin);
         VarDiff = null;
         SetDifficulty(value, DifficultyOrigin.Static);
         return true;
@@ -245,6 +265,9 @@ public class WorkerContextBase
     // Both halves of this negotiation run under the assignment gate; the provider lookup does not.
     internal void CompleteSubscriptionDifficulty(double? providerMinimum)
     {
+        if(!IsAuthorized)
+            DiscardLoginPolicy();
+        loginBaseline = null;
         if(providerMinimum is not { } minimum)
             return;
 
@@ -268,6 +291,9 @@ public class WorkerContextBase
                 ExplicitDifficultyFloor = difficulty;
                 if(origin == DifficultyOrigin.Device)
                 {
+                    if(!IsSubscribed && loginBaseline is { } baseline)
+                        VarDiff = baseline.VarDiff;
+                    loginBaseline = null;
                     identityPasswordDifficulty = null;
                     deviceDifficultyFloor = difficulty;
                 }

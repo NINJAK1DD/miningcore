@@ -527,6 +527,46 @@ public class PoolFamilyAssignmentTests : TestBase
     }
 
     [Theory]
+    [InlineData("Equihash")]
+    [InlineData("Ergo")]
+    [InlineData("Handshake")]
+    [InlineData("Nexa")]
+    [InlineData("Progpow")]
+    [InlineData("Satoshicash")]
+    public async Task PreSubscribeLogin_RestoresPortAndDevicePolicy(string family)
+    {
+        await using var fixture = await Fixture.Create(this, family);
+        var worker = fixture.Connection.Context;
+        worker.IsSubscribed = worker.IsAuthorized = false;
+        var automatic = worker.VarDiff;
+        Assert.NotNull(automatic);
+        worker.EnqueueNewDifficulty(12);
+        await fixture.Authorize(difficulty:128);
+        Assert.Equal(128, worker.Difficulty);
+        Assert.Null(worker.VarDiff);
+        await fixture.Authorize(passwordOverride:"x");
+        Assert.Equal(128, worker.Difficulty);
+        await fixture.Authorize(passwordOverride:"x", identity:"fixture.second");
+        Assert.Equal(10, worker.Difficulty);
+        Assert.Null(worker.ExplicitDifficultyFloor);
+        Assert.Same(automatic, worker.VarDiff);
+        Assert.Equal(12d, worker.PendingDifficulty);
+        await fixture.Authorize(difficulty:128);
+        await fixture.Authorize(difficulty:32, identity:"other.worker");
+        Assert.Equal(32, worker.Difficulty);
+        worker.IsAuthorized = false; // failed login, then retry with no hint
+        await fixture.Authorize(passwordOverride:"x", identity:"other.worker");
+        Assert.Same(automatic, worker.VarDiff);
+        worker.SetDifficulty(20, DifficultyOrigin.Device);
+        await fixture.Authorize(difficulty:128);
+        await fixture.Authorize(passwordOverride:"x", identity:"fixture.final");
+        worker.CompleteSubscriptionDifficulty(null);
+        Assert.Equal(20, worker.Difficulty);
+        Assert.Equal(20d, worker.ExplicitDifficultyFloor);
+        Assert.Same(automatic, worker.VarDiff);
+    }
+
+    [Theory]
     [InlineData("Bitcoin")]
     [InlineData("Nexa")]
     [InlineData("Satoshicash")]
@@ -1286,7 +1326,8 @@ public class PoolFamilyAssignmentTests : TestBase
         internal Task ZanoGetJob() => DispatchRequest(new JsonRpcRequest(ZanoStratumMethods.GetWork, Array.Empty<object>(), 30));
         internal Task SuggestDifficulty() => DispatchRequest(new JsonRpcRequest("mining.suggest_difficulty",
             family == "Nexa" ? (object) 55d : new object[] { 55d }, 2));
-        internal Task Authorize(CancellationToken? ct = null, double difficulty = 55)
+        internal Task Authorize(CancellationToken? ct = null, double difficulty = 55,
+            string passwordOverride = null, string identity = null)
         {
             var address = family switch
             {
@@ -1296,9 +1337,9 @@ public class PoolFamilyAssignmentTests : TestBase
                 _ => "fixture",
             };
             var login = family is "Conceal" or "Cryptonote";
-            var password = "d=" + difficulty.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+            var password = passwordOverride ?? "d=" + difficulty.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
             var request = new JsonRpcRequest(login ? "login" : family == "Beam" ? "login" : "mining.authorize",
-                login ? JObject.FromObject(new { login = address, pass = password, agent = "fixture" }) : (object) new[] { address + ".worker", password }, 1);
+                login ? JObject.FromObject(new { login = address, pass = password, agent = "fixture" }) : (object) new[] { identity ?? address + ".worker", password }, 1);
             if(family == "Beam")
                 request = JsonConvert.DeserializeObject<JsonRpcRequest>("{\"id\":1,\"method\":\"login\",\"api_key\":\"fixture.worker\",\"pass\":\"d=55\"}");
             if(family == "Xelis")

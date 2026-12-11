@@ -247,6 +247,15 @@ reconciliation. The lookup uses the existing pool/miner index; no extra
 all-coin index on untagged shares is needed. Rerunning the migration removes
 the superseded index from earlier development builds.
 
+**If Beam shared settlement reports `inverted-round-order`:** the miners' recorded
+timestamps and chain heights disagree. Verify both proofs on a synchronized node,
+check sender clock offsets and reconcile journal arrivals. Keep the affected
+wallet paused. A conclusively orphaned candidate can leave the pending set via
+normal classification; a late winner after settlement is quarantined. Review
+the consumed work, fees, balances and wallet history before releasing funds.
+Never edit a timestamp to force the desired order. SOLO finder rewards do not
+depend on shared round order.
+
 **If settlement reports `journal-awaiting-import`:** a short-lived reservation
 is normal during a submission. If it persists after all writers stop, preserve
 the database, recovery files and their state directories. Check counts without

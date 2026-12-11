@@ -1540,14 +1540,63 @@ public class BeamSettlementTests
 
         foreach(var mode in new[]{PayoutScheme.PROP,PayoutScheme.PPLNS,PayoutScheme.PPLNSBF})
         {
-            config.Id = "paged-" + mode;
+            config.Id = "inverted-" + mode;
             var count = mode == PayoutScheme.PROP ? 100002 : 50002;
             config.PaymentProcessing.PayoutScheme = mode;
-            config.PaymentProcessing.PayoutSchemeConfig = Newtonsoft.Json.Linq.JObject.FromObject(new { factor=count, blockFinderPercentage=0 });
+            config.PaymentProcessing.PayoutSchemeConfig = Newtonsoft.Json.Linq.JObject.FromObject(new { factor=1, blockFinderPercentage=0 });
             scheme = mode switch {
                 PayoutScheme.PROP => new PROPPaymentScheme(db.Factory,shares,blocks,balances),
                 PayoutScheme.PPLNS => new PPLNSPaymentScheme(db.Factory,shares,blocks,balances),
                 _ => new PPLNSBFPaymentScheme(db.Factory,shares,blocks,balances) };
+            // The higher height arrived first. Even a classification batch that
+            // omits the missing proof must respect the persisted lower height.
+            var lowerRound = await Insert(101,'a',101,2);
+            var upperRound = await Insert(102,'b',102,1);
+            await AddShare(upperRound);
+            await AddShare(lowerRound);
+            Assert.True(await Classify(upperRound,true));
+            await Settle(upperRound);
+            Assert.True(await Classify(lowerRound,true));
+            await Settle(lowerRound);
+            Assert.Equal((2L,2L,0L,0L),await db.Observer.QuerySingleAsync<(long,long,long,long)>(@"SELECT
+                (SELECT count(*) FROM blocks WHERE poolid=@Id AND status='pending'),
+                (SELECT count(*) FROM shares WHERE poolid=@Id),
+                (SELECT count(*) FROM balance_changes WHERE poolid=@Id),
+                (SELECT count(*) FROM beam_receipt_windows WHERE poolid=@Id AND allocatedmarker IS NOT NULL)",new {config.Id}));
+            lowerRound.Status = BlockStatus.Orphaned;
+            lowerRound.Reward = 0;
+            await manager.RunBlockUpdateTransactionAsync(config,lowerRound,(c,t)=>blocks.UpdateBlockAsync(c,t,lowerRound));
+            await Settle(upperRound);
+            Assert.Equal(1m,await Balance(upperRound));
+            var lateWinner = await Insert(99,'c',99,3);
+            Assert.True(await Classify(lateWinner,true));
+            await Settle(lateWinner);
+            Assert.Equal("quarantined",await db.Observer.QuerySingleAsync<string>("SELECT status FROM blocks WHERE id=@Id",lateWinner));
+            Assert.True(await db.Observer.ExecuteScalarAsync<bool>("SELECT false"+BlockRepository.BeamRoundWalletHold,new {poolId=config.Id}));
+
+            config.Id = "lower-receipt-" + mode;
+            var winner = await Insert(111,'d',111,1);
+            await AddShare(winner);
+            Assert.True(await Classify(winner,true));
+            var delayed = new Block { PoolId=config.Id, BlockHeight=110, Miner="late", Created=winner.Created.AddMinutes(1),
+                Hash=new string('a',BeamConstants.SolutionSize+BeamConstants.NonceSize), NetworkDifficulty=1,
+                TransactionConfirmationData=BeamDeferredCredit.Encode(1) };
+            var attempted = false;
+            await manager.RunBlockUpdateTransactionAsync(config,winner,async(c,t)=>{
+                Assert.True(await manager.ApplyConfirmedBlockAsync(c,t,pool,winner,handler,scheme,ct));
+                attempted = true;
+                await db.Factory.RunTx((other,tx)=>blocks.FenceBeamJournalAsync(other,tx,config.Id,"lower","fixture",delayed));
+                return true;
+            });
+            Assert.True(attempted);
+            await Settle(winner);
+            Assert.Equal((1L,0L,0L),await db.Observer.QuerySingleAsync<(long,long,long)>(@"SELECT
+                (SELECT count(*) FROM shares WHERE poolid=@Id),
+                (SELECT count(*) FROM balance_changes WHERE poolid=@Id),
+                (SELECT count(*) FROM beam_receipt_windows WHERE poolid=@Id AND allocatedmarker IS NOT NULL)",new {config.Id}));
+
+            config.Id = "paged-" + mode;
+            config.PaymentProcessing.PayoutSchemeConfig = Newtonsoft.Json.Linq.JObject.FromObject(new { factor=count, blockFinderPercentage=0 });
             await db.Observer.ExecuteAsync(@"INSERT INTO shares(poolid,blockheight,miner,difficulty,networkdifficulty,ipaddress,created)
                 SELECT @Id,250,CASE WHEN n%2=0 THEN 'even' ELSE 'odd' END,1,1,'',@start FROM generate_series(1,@count) n",
                 new {config.Id,start,count});

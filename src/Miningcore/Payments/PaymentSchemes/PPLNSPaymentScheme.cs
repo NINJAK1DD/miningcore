@@ -58,7 +58,7 @@ public class PPLNSPaymentScheme : IPayoutScheme
 
             if(amount > 0)
             {
-                logger.Info(() => $"Crediting {address} with {payoutHandler.FormatAmount(amount)} for {FormatUtil.FormatQuantity(shares.GetValueOrDefault(address))} ({shares.GetValueOrDefault(address)}) shares for block {block.BlockHeight}");
+                logger.Info(() => $"Crediting miner (identity withheld) with {payoutHandler.FormatAmount(amount)} for {FormatUtil.FormatQuantity(shares.GetValueOrDefault(address))} ({shares.GetValueOrDefault(address)}) shares for block {block.BlockHeight}");
                 await balanceRepo.AddAmountAsync(con, tx, poolConfig.Id, address, amount, $"Reward for {FormatUtil.FormatQuantity(shares.GetValueOrDefault(address))} shares for block {block.BlockHeight}");
             }
         }
@@ -66,14 +66,14 @@ public class PPLNSPaymentScheme : IPayoutScheme
         // delete discarded shares
         if(shareCutOffDate.HasValue)
         {
-            var cutOffCount = await shareRepo.CountSharesBeforeAsync(con, tx, poolConfig.Id, shareCutOffDate.Value, ct, block.RewardHeightLimit);
+            var cutOffCount = await shareRepo.CountSharesBeforeAsync(con, tx, poolConfig.Id, shareCutOffDate.Value, ct, RewardHistory.HeightLimit(poolConfig, block));
 
             if(cutOffCount > 0)
             {
                 await LogDiscardedSharesAsync(con, tx, ct, poolConfig, block, shareCutOffDate.Value);
 
                 logger.Info(() => $"Deleting {cutOffCount} discarded shares before {shareCutOffDate.Value:O}");
-                await shareRepo.DeleteSharesBeforeAsync(con, tx, poolConfig.Id, shareCutOffDate.Value, ct, block.RewardHeightLimit);
+                await shareRepo.DeleteSharesBeforeAsync(con, tx, poolConfig.Id, shareCutOffDate.Value, ct, RewardHistory.HeightLimit(poolConfig, block));
             }
         }
 
@@ -87,7 +87,7 @@ public class PPLNSPaymentScheme : IPayoutScheme
 
     private async Task LogDiscardedSharesAsync(IDbConnection con, IDbTransaction tx, CancellationToken ct, PoolConfig poolConfig, Block block, DateTime value)
     {
-        var shares = await shareRepo.GetDiscardedDifficultyAsync(con, tx, poolConfig.Id, value, ct, block.RewardHeightLimit);
+        var shares = await shareRepo.GetDiscardedDifficultyAsync(con, tx, poolConfig.Id, value, ct, RewardHistory.HeightLimit(poolConfig, block));
 
         if(shares.Keys.Count > 0)
         {
@@ -97,7 +97,7 @@ public class PPLNSPaymentScheme : IPayoutScheme
             logger.Info(() => $"{FormatUtil.FormatQuantity(shares.Values.Sum())} ({shares.Values.Sum()}) total discarded shares, block {block.BlockHeight}");
 
             foreach(var address in addressesByShares)
-                logger.Info(() => $"{address} = {FormatUtil.FormatQuantity(shares.GetValueOrDefault(address))} ({shares.GetValueOrDefault(address)}) discarded shares, block {block.BlockHeight}");
+                logger.Info(() => $"miner (identity withheld) = {FormatUtil.FormatQuantity(shares.GetValueOrDefault(address))} ({shares.GetValueOrDefault(address)}) discarded shares, block {block.BlockHeight}");
         }
     }
 
@@ -119,7 +119,7 @@ public class PPLNSPaymentScheme : IPayoutScheme
             logger.Info(() => $"Fetching page {currentPage} of shares for pool {poolConfig.Id}, block {block.BlockHeight}");
 
             ct.ThrowIfCancellationRequested();
-            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, currentPage == 0, pageSize, ct, block.RewardHeightLimit);
+            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, currentPage == 0, pageSize, ct, RewardHistory.HeightLimit(poolConfig, block));
             currentPage++;
 
             for(var i = 0; !done && i < page.Length; i++)

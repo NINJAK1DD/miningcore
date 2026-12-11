@@ -188,6 +188,20 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         var manager=new PayoutManager(services,db.Factory,blocks,new ShareRepository(mapper),balances,
             new ClusterConfig {PaymentProcessing=new ClusterPaymentProcessingConfig()},new MessageBus(),lease,new ProcessStatus());
         Task Pay() => manager.PayoutPoolBalancesAsync(pool,config,handler,default);
+        config.PaymentProcessing.PayoutScheme = PayoutScheme.PROP;
+        var late = new Block { PoolId=config.Id, BlockHeight=11, Created=DateTime.UtcNow.AddMinutes(1), Miner="late",
+            Hash=new string('b',BeamConstants.NonceSize+BeamConstants.SolutionSize), NetworkDifficulty=1,
+            TransactionConfirmationData=BeamDeferredCredit.Encode(1) };
+        await db.Factory.RunTx((c,t)=>blocks.FenceBeamJournalAsync(c,t,config.Id,"late-recovery","fixture",late));
+        await Pay();
+        await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
+        await db.Factory.RunTx((c,t)=>blocks.ClearBeamJournalAsync(c,t,config.Id,"late-recovery"));
+        await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,transactionconfirmationdata,networkdifficulty)
+            VALUES(@Id,11,now()+interval '1 minute','quarantined','late-lower',1)",config);
+        await Pay();
+        await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@Id",config));
+        await db.Admin.ExecuteAsync("UPDATE blocks SET status='orphaned' WHERE poolid=@Id AND blockheight=11",config);
         await using(var intake=await db.Admin.BeginTransactionAsync())
         {
             await blocks.RecordBeamOutcomeAsync(db.Admin,intake,claim,"receipt",false);
@@ -729,7 +743,10 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         var real=new Blockchain.BeamPayoutHandlerTests.TestBeamPayoutHandler(services,factory,mapper,new ShareRepository(mapper),
             blocks,balances,testedPayments,new StandardClock(),Substitute.For<System.Net.Http.IHttpClientFactory>(),new MessageBus());
         real.Configure(config);
-        real.EnqueueSubmission(async (_,_)=>{
+        if(aclDuringDebit)
+            await db.Admin.ExecuteAsync("UPDATE balances SET amount=3.000000019999 WHERE poolid=@shared",new {shared});
+        real.EnqueueSubmission(async (request,_)=>{
+            if(aclDuringDebit) Assert.Equal(300000001UL, request.Value);
             if(!renameDuringDebit && !aclDuringDebit) await ShadowBalances();
             return new RpcResponse<SendTransactionResponse>(new SendTransactionResponse {TxId="fixture-wallet-receipt"});
         });
@@ -740,7 +757,12 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             await boundManager.PayoutPoolBalancesAsync(pool,config,sender,default);
             Assert.Equal(2,debitAttempts);
             Assert.Equal(1,real.SubmissionCalls);
-            Assert.Equal(0m,await balances.GetBalanceAsync(db.Admin,shared,"worker"));
+            Assert.Equal(0.000000009999m,await balances.GetBalanceAsync(db.Admin,shared,"worker"));
+            Assert.Equal(3.00000001m,await db.Admin.QuerySingleAsync<decimal>("SELECT amount FROM payments WHERE poolid=@shared",new {shared}));
+            var digest=WalletPayoutBatch.Create(shared,[new Balance {PoolId=shared, Address="worker", Amount=3.00000001m}]).Digest;
+            Assert.Equal(digest,await db.Admin.QuerySingleAsync<string>("SELECT payout_digest FROM miningcore_payout_control.batches WHERE pool_id=@shared",new {shared}));
+            await boundManager.PayoutPoolBalancesAsync(pool,config,sender,default);
+            Assert.Equal(1,real.SubmissionCalls);
             Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM public.payments WHERE poolid=@shared",new {shared}));
             Assert.True(await db.Admin.ExecuteScalarAsync<bool>(@"SELECT count(*)=1 AND count(completed)=1
                 FROM miningcore_payout_control.batches WHERE pool_id=@shared",new {shared}));

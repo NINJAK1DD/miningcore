@@ -457,7 +457,19 @@ WHERE (status = 'quarantined' AND type IS DISTINCT FROM 'bitcoin-coinbase-direct
        AND type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain'));
 ```
 
-An unaffected SOLO/SOLO pool should have none. Investigate returned rows;
+An unaffected SOLO/SOLO pool should have none. Scope the results to the intended
+pool IDs. Old ordinary quarantines can still block a wallet even if they predate
+merged mining: the first merged timestamp is not evidence that no shared work was
+consumed. Keep all payout writers paused and preserve the original database,
+receipts and previous reconciliation records. For each disputed row verify the
+canonical proof, competing heights, prior round boundaries, per-miner credits,
+fees and payments against a restored copy. Only a proven non-winning candidate
+with no allocation may be adjudicated orphaned by the responsible administrator
+under a reviewed repair plan. Preserve the row and its evidence. For an actual
+winner or uncertain attribution there is no generic status edit: reconcile the
+ledger under independent review first. Repeat the inventory and verify the
+affected wallet on the restored copy before authorising production resumption.
+Investigate returned rows;
 do not clear them to re-enable payouts. A pending replacement is rechecked against the
 original candidate and the mature active block at that height. Missing, mismatched or
 immature evidence leaves it pending; the stored marker is not a wallet transaction ID.

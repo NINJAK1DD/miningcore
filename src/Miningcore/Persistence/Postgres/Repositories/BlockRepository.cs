@@ -27,14 +27,14 @@ public class BlockRepository : IBlockRepository
         await RequireBeamStorageAsync(con,tx);
         if(seal && !await con.ExecuteScalarAsync<bool>(@"SELECT bool_and(pg_try_advisory_xact_lock(
             hashtextextended(@PoolId || ':' || label,1111834958))) FROM unnest(@keys) k(label)",
-            new {block.PoolId, keys=BeamWindowKeys(block,true,solo).ToArray()},tx))
+            new {block.PoolId, keys=BeamWindowKeys(block,true).ToArray()},tx))
             return -1;
         return await con.ExecuteScalarAsync<long>(BeamWindowRevisionSql,
-            new {block.PoolId, height=checked((long)block.BlockHeight),block.Created,solo}, tx);
+            new {block.PoolId, height=checked((long)block.BlockHeight),block.Created}, tx);
     }
 
     internal const string BeamWindowRevisionSql = @"SELECT coalesce((SELECT revision FROM beam_receipt_windows
-        WHERE poolid=@PoolId AND (height=-1 OR height=@height OR (@solo AND height<=@height) OR earliest<=@Created)
+        WHERE poolid=@PoolId AND (height<=@height OR earliest<=@Created)
         ORDER BY revision DESC LIMIT 1),0)";
 
     public async Task LockRecoveryIntakeAsync(IDbConnection con, IDbTransaction tx, string[] poolIds, bool requireBeam)
@@ -145,15 +145,15 @@ public class BlockRepository : IBlockRepository
     // locks on the ancestors of its timestamp point. The seal intersects it iff the
     // receipt is in the interval, has the winner's height, or lacks trusted bounds.
     // At most 60 time and 64 height locks per point; no blocking settlement seal.
-    private static IEnumerable<string> BeamWindowKeys(Block b, bool seal, bool solo = false)
+    private static IEnumerable<string> BeamWindowKeys(Block b, bool seal)
     {
         if(seal || b == null) yield return "unscoped";
         if(b == null) yield break;
         yield return FormattableString.Invariant($"height/{b.BlockHeight}");
         foreach(var key in RangeKeys("time", (ulong)b.Created.Ticks/10, seal)) yield return key;
-        // SOLO removes the finder's rows through the winning height, including late receipts.
-        if(!seal || solo)
-            foreach(var key in RangeKeys("cleanup-height", b.BlockHeight, seal)) yield return key;
+        // A late lower height can affect both SOLO cleanup and shared ordering.
+        // Seal the union of both prefixes, exactly as in BeamWindowRevisionSql.
+        foreach(var key in RangeKeys("cleanup-height", b.BlockHeight, seal)) yield return key;
     }
 
     private static IEnumerable<string> RangeKeys(string domain, ulong point, bool seal)
@@ -301,6 +301,19 @@ public class BlockRepository : IBlockRepository
         OR EXISTS(" + OpenHolds + ") OR EXISTS(SELECT FROM beam_proof_claims c" +
         DecisionJoin + "WHERE c.poolid=@poolId AND c.outcomes=3 AND d.resolution IS NULL)";
     internal const int BeamWalletFence = 1111834959;
+    // Admission only: don't prevent the classifier from resolving a genuine orphan.
+    internal const string BeamRoundWalletHold = @" OR EXISTS (
+        SELECT FROM (
+            SELECT poolid,blockheight,created FROM blocks
+                WHERE poolid=@poolId AND status IN ('pending','quarantined')
+            UNION ALL
+            SELECT poolid,height,observed FROM beam_journal_receipts WHERE poolid=@poolId
+        ) disputed
+        WHERE NOT EXISTS (SELECT FROM blocks original WHERE original.poolid=disputed.poolid
+              AND original.status='confirmed' AND original.blockheight=disputed.blockheight)
+          AND EXISTS (SELECT FROM blocks paid WHERE paid.poolid=disputed.poolid
+              AND paid.status='confirmed' AND (disputed.blockheight IS NULL OR paid.blockheight>disputed.blockheight
+                  OR (paid.blockheight<>disputed.blockheight AND paid.created>=disputed.created))))";
     public Task<bool> HasBeamOutcomeConflictAsync(IDbConnection con, IDbTransaction tx,string poolId) =>
         con.ExecuteScalarAsync<bool>(BeamConflictSql,new {poolId},tx);
 
@@ -530,16 +543,18 @@ public class BlockRepository : IBlockRepository
         if(await con.ExecuteScalarAsync<bool>(@"SELECT EXISTS(SELECT FROM beam_journal_receipts WHERE poolid=@PoolId
             AND (height IS NULL OR observed IS NULL OR height=@height OR
                 ((NOT @solo OR materializedminer IS NULL OR materializedminer=@Miner)
-                 AND ((@solo AND height<=@height) OR observed<=@Created))))",
-            new {block.PoolId,height=checked((long)block.BlockHeight),block.Created,block.Miner,solo}, tx))
+                 AND (((@solo OR @shared) AND height<=@height) OR observed<=@Created))))",
+            new {block.PoolId,height=checked((long)block.BlockHeight),block.Created,block.Miner,solo,shared}, tx))
             return new(block.Id, checked((long)block.BlockHeight), "journal-awaiting-import");
-        return await con.QuerySingleOrDefaultAsync<BeamSettlementBlocker>(@"SELECT id, blockheight AS height, CASE
+        var blocker = await con.QuerySingleOrDefaultAsync<BeamSettlementBlocker>(@"SELECT id, blockheight AS height, CASE
             WHEN status = 'confirmed' AND blockheight = @height THEN 'height-already-settled'
             WHEN status = 'confirmed' THEN 'later-round-settled'
             WHEN claim.conflict THEN CASE WHEN @solo THEN 'conflicting-solo-recipient' ELSE 'conflicting-beam-claim' END
             WHEN status = 'quarantined' THEN 'earlier-quarantined'
+            WHEN (blockheight < @height AND created > @created) OR
+                 (blockheight > @height AND created < @created) THEN 'inverted-round-order'
             WHEN created = @created THEN 'equal-round-time' ELSE 'earlier-pending' END AS reason
-            FROM blocks CROSS JOIN LATERAL (SELECT
+            FROM blocks candidate CROSS JOIN LATERAL (SELECT
                    starts_with(transactionconfirmationdata, @pendingPrefix) OR
                    starts_with(transactionconfirmationdata, @readyPrefix) OR starts_with(transactionconfirmationdata, @acceptedPrefix) OR
                    starts_with(transactionconfirmationdata, @releasedPrefix) AS receipt) sibling
@@ -554,8 +569,11 @@ public class BlockRepository : IBlockRepository
                        ELSE hash IS NULL OR length(hash) <> length(@winningProof)
                          OR hash !~ '^[0-9A-Fa-f]+$' OR lower(hash) = @winningProof END AS conflict) claim
             WHERE poolid = @poolId AND id <> @id AND
-              ((status = 'confirmed' AND (blockheight = @height OR (@shared AND created >= @created)))
-               OR (@shared AND status IN ('pending','quarantined') AND created <= @created)
+              ((status = 'confirmed' AND (blockheight = @height OR (@shared AND (created >= @created OR blockheight > @height))))
+               OR (@shared AND status IN ('pending','quarantined') AND (created <= @created OR
+                   (blockheight < @height AND NOT EXISTS (
+                       SELECT FROM blocks original WHERE original.poolid=candidate.poolid
+                       AND original.status='confirmed' AND original.blockheight=candidate.blockheight))))
                OR claim.conflict)
             ORDER BY (status = 'confirmed') DESC, (blockheight = @height) DESC, created, id LIMIT 1",
             new { block.PoolId, height = checked((long) block.BlockHeight), block.Created, block.Id, shared, solo,
@@ -563,6 +581,10 @@ public class BlockRepository : IBlockRepository
                 pendingPrefix = BeamDeferredCredit.Prefix, releasedPrefix = BeamDeferredCredit.ReleasedPrefix,
                 readyPrefix = BeamDeferredCredit.ReadyPrefix, acceptedPrefix = BeamDeferredCredit.AcceptedPrefix,
                 solutionSize = (int) Miningcore.Blockchain.Beam.BeamConstants.SolutionSize }, tx);
+        if(shared && blocker?.Reason == "later-round-settled")
+            await con.ExecuteAsync("SELECT pg_advisory_xact_lock(@ns,hashtext(@PoolId))",
+                new { ns = BeamWalletFence, block.PoolId }, tx);
+        return blocker;
     }
 
     public Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,

@@ -306,7 +306,12 @@ public abstract class PoolBase : StratumServer,
         {
             worker.IsAuthorized = false;
             var gate = await EnterAssignmentAsync(connection, ct);
-            gate.Release();
+            try
+            {
+                if(!worker.IsAuthorized && !worker.IsSubscribed)
+                    worker.DiscardLoginPolicy();
+            }
+            finally { gate.Release(); }
         }
         ct.ThrowIfCancellationRequested();
         return CanCompleteWorkerRequest(connection);

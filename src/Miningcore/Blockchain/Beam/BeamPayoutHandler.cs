@@ -89,11 +89,14 @@ public class BeamPayoutHandler : PayoutHandlerBase,
         ct.ThrowIfCancellationRequested();
         if(string.IsNullOrWhiteSpace(balance.Address))
             throw new InvalidDataException("Missing Beam payout address; no transaction submitted");
-        var validation = ValidateAddressResponse.Interpret(await ReadWalletAddressAsync(balance.Address, ct));
+        var address = await ReadWalletAddressAsync(balance.Address, ct);
+        var validation = ValidateAddressResponse.Interpret(address);
         ct.ThrowIfCancellationRequested();
         if(validation.Valid != true)
             throw new InvalidDataException(validation.Valid == null ? "Beam wallet address validation unavailable; no transaction submitted" :
                 "Beam payout address is invalid or has no offline payments left; no transaction submitted");
+        if(string.Equals(address.Response.Type, "max_privacy", StringComparison.OrdinalIgnoreCase))
+            logger.Warn("Beam payout uses a Max Privacy address intended for one-time use (identity withheld)");
         // Callers normalize the complete batch before admission and tracking. Never
         // silently truncate here: payment persistence must debit exactly what was sent.
         var amount = checked((ulong)(balance.Amount * BeamConstants.SmallestUnit));

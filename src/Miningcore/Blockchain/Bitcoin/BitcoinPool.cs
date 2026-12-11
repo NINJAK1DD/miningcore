@@ -1401,6 +1401,8 @@ public class BitcoinPool : PoolBase
                 publishing.BeginMergedRetarget();
             }
             var minerJobParams = CreateWorkerJob(connection, false, source);
+            // Readiness was sampled at VarDiff entry, not reserved. The check
+            // after announcement must still pair the job or close the connection.
             await NotifyAssignedDifficultyAsync(connection,readinessChecked:true);
             if(!await PublicationReadyAsync(connection,ct)) return;
             await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);

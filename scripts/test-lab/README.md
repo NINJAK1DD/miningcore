@@ -713,6 +713,14 @@ suite through `with-postgres.sh`. This includes uncertain wallet submissions, me
 restart/revalidation and duplicate-payment checks. Record remaining optional daemon/hardware
 skips individually; a passing PostgreSQL recovery test does not replace wallet reconciliation.
 
+For PROP page deletion performance, run `python3 scripts/test-lab/benchmark-prop-pages.py`
+on a disposable Docker host with the four PostgreSQL images from the operator matrix
+already cached. This optional drill creates isolated containers, uses up to five million
+synthetic rows per run and removes each container and its volumes on exit. It measures
+the production deletion predicate, not end-to-end allocator throughput. Check TID pages,
+buffers, temporary writes, transaction time and the concurrent insert; compare runs on
+the same hardware. The separate managed suite verifies actual payouts and rollback.
+
 After building the Ubuntu lab, run the Beam proof-history contention probe with
 `TMPDIR=/proc DOTNET_EnableDiagnostics=0 dotnet src/Miningcore.Tests.ProcessHost/bin/Debug/net10.0/Miningcore.Tests.ProcessHost.dll beam-history`.
 It archives a credited puzzle, fills eight active heights and compares four

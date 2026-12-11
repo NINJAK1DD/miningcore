@@ -86,8 +86,6 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
     }
 
     private static readonly ILogger logger = LogManager.GetCurrentClassLogger();
-    private static bool IsMergedCurrency(PoolConfig pool) => pool.Template is BitcoinTemplate coin &&
-        (string.Equals(coin.Symbol,"DOGE",StringComparison.OrdinalIgnoreCase) || string.Equals(coin.Symbol,"LTC",StringComparison.OrdinalIgnoreCase));
     private readonly IBalanceRepository balanceRepo;
     private readonly IBlockRepository blockRepo;
     private readonly IConnectionFactory cf;
@@ -401,7 +399,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
 
         if(updatedBlocks.Any())
         {
-            foreach(var block in updatedBlocks.OrderBy(x => x.Created))
+            var orderByHeight = poolConfig.Template is BeamCoinTemplate && RewardHistory.IsShared(poolConfig);
+            foreach(var block in updatedBlocks.OrderBy(x => orderByHeight ? x.BlockHeight : 0UL).ThenBy(x => x.Created))
             {
                 if(!observed.TryGetValue(block.Id, out var identity))
                 {
@@ -820,7 +819,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 missingWinner="conflicting active merged proof; reconcile intervening allocations";
                 return await blockRepo.UpdateBlockAsync(con,tx,block);
             }
-            var mergedAllocation=block.Status==BlockStatus.Confirmed && (persisted.IsMergedReward || IsMergedCurrency(poolConfig)) &&
+            var mergedAllocation=block.Status==BlockStatus.Confirmed && (persisted.IsMergedReward || RewardHistory.IsMergedCurrency(poolConfig)) &&
                 !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
             if(mergedAllocation && await blockRepo.GetAllocatedMergedHeightAsync(con,tx,persisted,false) is {} paid)
             {
@@ -1165,7 +1164,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         var beam=config.Template is BeamCoinTemplate;
         // Check the coin, not the current scheme: changing the configuration
         // cannot clear a dispute recorded while this pool used shared rewards.
-        var mergedCurrency=IsMergedCurrency(config);
+        var mergedCurrency=RewardHistory.IsMergedCurrency(config);
         var financial=cf as PgConnectionFactory;
         if(payoutLease is PostgresPayoutManagerLease owner &&
             (!ReferenceEquals(owner.FinancialFactory,cf) ||
@@ -1202,6 +1201,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 return;
             }
             var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam,
+                CheckBeamRoundOrder = beam && RewardHistory.IsShared(config),
                 CheckMergedOutcomes=mergedCurrency, BeamBalanceLedger=balanceLedger, CheckWalletTables=bindWallet, WalletScope=scope };
             if(!await payoutLease.TryBeginWalletPayoutAsync(ct, batch))
                 return;
@@ -1348,9 +1348,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             [BlockStatus.Confirmed, BlockStatus.Orphaned, BlockStatus.Pending, BlockStatus.Quarantined],
             block.Created, tx, ct);
         var from = previous?.Created ?? DateTime.MinValue;
+        var height = RewardHistory.HeightLimit(config, block);
         var effort = await shareRepo.GetRoundEffortAsync(writer, tx, config.Id, block.Miner, from, block.Created, ct,
-            block.RewardHeightLimit, block.IsMergedReward ? previous?.RewardHeightLimit : null);
-        if(block.IsMergedReward)
+            height, height.HasValue ? RewardHistory.HeightLimit(config, previous) : null);
+        if(height.HasValue)
         {
             // A pending marker may already contain an unbounded estimate from a
             // previous binary. A maximum would preserve next-height work forever.

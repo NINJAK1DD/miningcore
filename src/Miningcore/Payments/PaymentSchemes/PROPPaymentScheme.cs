@@ -53,7 +53,7 @@ public class PROPPaymentScheme : IPayoutScheme
 
             if(amount > 0)
             {
-                logger.Info(() => $"Crediting {address} with {payoutHandler.FormatAmount(amount)} for {FormatUtil.FormatQuantity(shares[address])} ({shares[address]}) shares for block {block.BlockHeight}");
+                logger.Info(() => $"Crediting miner (identity withheld) with {payoutHandler.FormatAmount(amount)} for {FormatUtil.FormatQuantity(shares[address])} shares for block {block.BlockHeight}");
                 await balanceRepo.AddAmountAsync(con, tx, poolConfig.Id, address, amount, $"Reward for {FormatUtil.FormatQuantity(shares[address])} shares for block {block.BlockHeight}");
             }
         }
@@ -79,13 +79,13 @@ public class PROPPaymentScheme : IPayoutScheme
         DateTime? shareCutOffDate = null;
         var scores = new WindowAllocation();
 
-        await shareRepo.OpenPropRewardCursorAsync(con, tx, cursor, poolConfig.Id, block.Created, ct, block.RewardHeightLimit);
+        await shareRepo.OpenPropRewardCursorAsync(con, tx, cursor, poolConfig.Id, block.Created, ct, RewardHistory.HeightLimit(poolConfig, block));
         while(!done)
         {
             logger.Info(() => $"Fetching page {currentPage} of shares for pool {poolConfig.Id}, block {block.BlockHeight}");
 
             ct.ThrowIfCancellationRequested();
-            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, false, pageSize, ct, block.RewardHeightLimit);
+            var page = await shareRepo.ReadRewardPageAsync(con, tx, cursor, poolConfig.Id, block.Created, false, pageSize, ct, RewardHistory.HeightLimit(poolConfig, block));
             currentPage++;
 
             for(var i = 0; i < page.Length; i++)

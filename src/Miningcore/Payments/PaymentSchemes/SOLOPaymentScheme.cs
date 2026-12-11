@@ -46,7 +46,7 @@ public class SOLOPaymentScheme : IPayoutScheme
 
             if(amount > 0)
             {
-                logger.Info(() => $"Crediting {address} with {payoutHandler.FormatAmount(amount)} for block {block.BlockHeight}");
+                logger.Info(() => $"Crediting finder (identity withheld) with {payoutHandler.FormatAmount(amount)} for block {block.BlockHeight}");
 
                 await balanceRepo.AddAmountAsync(con, tx, poolConfig.Id, address, amount, $"Reward for block {block.BlockHeight}");
             }
@@ -61,7 +61,7 @@ public class SOLOPaymentScheme : IPayoutScheme
                 await shareRepo.DeleteSettledBeamSoloSharesAsync(con, tx, poolConfig.Id, block.Miner, checked((long)block.BlockHeight), block.Created, ct);
                 return;
             }
-            await shareRepo.DeleteSettledSoloSharesAsync(con, tx, poolConfig.Id, block.Miner, block.Created, ct);
+            await shareRepo.DeleteSettledSoloSharesAsync(con, tx, poolConfig.Id, block.Miner, checked((long) block.BlockHeight), block.Created, ct);
         }
     }
 

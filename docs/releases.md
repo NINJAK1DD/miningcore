@@ -266,6 +266,11 @@ interval, up to two minutes. Configure a backup pool on miners before maintenanc
 
 Before upgrading, finish any outstanding `-rs` import on the old version and verify
 its share-recovery-import marker is gone from the configured state directory.
+Import and drain unmarked legacy LTC/DOGE block-only journals on the previous release,
+including PPS-side outcomes without a winning ID or original route. A ledger fingerprint
+alone no longer permits their import. Review [merged-mining quarantines](merged-mining-litecoin-dogecoin.md)
+before cutover: even an old ordinary custodial quarantine can hold the wallet once
+a later merged reward has paid. No automatic release is inferred from its age.
 Released v1/v2 markers have no ledger identity: never delete them or try to
 rebind them to a guessed database after upgrading.
 
@@ -282,6 +287,10 @@ also verify their accounting tables. Stop writers before schema migrations
 and restart the payout owner after a table is replaced.
 Beam wallet batches, payment records and balance debits use whole groth (eight
 decimal places). A smaller remainder stays in the miner's balance for a later payout.
+Beam shared payouts hold contradictory height/time order, including outstanding
+receipts; a late lower winner after a paid higher round requires reconciliation.
+Custodial LTC/DOGE and Beam payout windows exclude future heights even when the
+sender clock runs behind. SOLO cleanup preserves the finder's later-height shares.
 Ordinary shares and block-only candidates on combined mining/payout nodes also
 verify their destination before writing. A mismatch preserves valid work in the
 normal recovery journal, not the malformed-record quarantine. Correct the

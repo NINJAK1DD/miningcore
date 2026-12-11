@@ -119,13 +119,8 @@ public class ErgoPool : PoolBase
 
     private void ApplyStaticDifficulty(StratumConnection connection, ErgoWorkerContext context, double? staticDiff)
     {
-        if(staticDiff.HasValue &&
-           (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
-               context.VarDiff == null && staticDiff.Value > context.Difficulty))
+        if(context.TryApplyPasswordDifficulty(staticDiff))
         {
-            context.VarDiff = null; // disable vardiff
-            context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
-
             logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
         }
     }
