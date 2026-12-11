@@ -43,6 +43,30 @@ namespace Miningcore.Tests.Mining;
 public class ShareRecorderTests
 {
     private const string FixtureLedger = "shares:tcp-live:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    [Fact]
+    public void FirstGenerationRefusedRelayJournal_MatchesOriginalFrameAndTerminalAnchor()
+    {
+        // Captured from 4b9730dd, not written by the implementation under test.
+        // Base64 preserves the actual LF bytes on Windows as well as Linux.
+        var fixture=Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(Path.Combine(
+            AppContext.BaseDirectory,"Fixtures","refused-relay-4b9730dd.json")));
+        var path=(string)fixture["path"];
+        var journal=Convert.FromBase64String((string)fixture["journal"]);
+        var anchor=Encoding.UTF8.GetString(Convert.FromBase64String((string)fixture["anchor"]));
+        Assert.True(ShareRecorder.IsRelayShard(path));
+        using var stream=new MemoryStream(journal);
+        var tail=ShareRecorder.ValidateRecoveryJournalDetailed(stream,path);
+        Assert.True(tail.IsChainedFormat);
+        Assert.Equal(1,tail.Sequence);
+        var pathDigest=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path)));
+        Assert.Equal($"miningcore-share-recovery-terminal-v1\nrecoveryPathSha256={pathDigest}\nsequence=1\ndigest={tail.FrameDigest}\n",anchor);
+        var record=Assert.Single(Encoding.UTF8.GetString(journal).Split('\n').Where(line=>line.StartsWith('{')));
+        Assert.DoesNotContain("RefusedRelayReceipt",record,StringComparison.OrdinalIgnoreCase);
+        var share=JsonConvert.DeserializeObject<Share>(record);
+        Assert.Equal("merged:"+path[^64..],share.RecoveryOriginLedger,ignoreCase:true);
+        Assert.Null(share.RouteContract);
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -6,6 +6,12 @@ Merged LTC/DOGE settlement now checks the round's original commissioned route
 before allocating rewards. A stale SOLO worker cannot bypass a pooled commission.
 Before rollout reconcile old rounds and unversioned refused relay receipts;
 see the [route commissioning procedure](merged-mining-litecoin-dogecoin.md).
+Existing route-control installations require the v2 upgrade and runtime grants
+before pooled writers restart. A logical restore with different table identities
+holds settlement until reconciliation. PPS retention cannot discard an unpaid
+pooled round's shares based on a stale worker configuration. A transient database
+outage need not cost an otherwise eligible SOLO/SOLO miner a found block:
+submission continues, but recovery refuses a conflicting later commission.
 
 For pooled LTC/DOGE, the sender now commits a candidate reservation to the
 shared database together with its accounting projections and any PPS credit
