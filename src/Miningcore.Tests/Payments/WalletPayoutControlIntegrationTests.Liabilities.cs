@@ -740,6 +740,13 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(("orphaned",0m),await db.Admin.QuerySingleAsync<(string,decimal)>(
             "SELECT status,reward FROM blocks WHERE poolid=@id AND blockheight=102",new{id=ltc.Id}));
 
+        // The rejected round above legitimately leaves a losing projection for
+        // its next PROP winner. Use a fresh route for the isolated 25/75 round.
+        var oldId=cfg.Id;
+        id=cfg.Id="split-prop-25-75";
+        ltc.Id="split-ltc-25-75";
+        ltc.Extra=new Dictionary<string,object>{["mergedMining"]=new {enabled=true,auxPoolId=id}};
+        await CommissionTestRoutesAsync(db,config);
         var ending=time.AddMinutes(3);
         var proof=Guid.NewGuid();
         await db.Admin.ExecuteAsync(@"INSERT INTO share_accounting_groups VALUES(@proof,2,repeat('A',64),@ending);
@@ -765,7 +772,8 @@ public partial class WalletPayoutControlIntegrationTests
         for(var pass=0;pass<2;pass++)
             await manager.RunBlockUpdateTransactionAsync(cfg,next,(c,t)=>manager.ApplyConfirmedBlockAsync(c,t,pool,next,handler,scheme,default));
         Assert.Equal(new[]{("finder",75m),("quarter",25m)},await db.Admin.QueryAsync<(string,decimal)>(
-            "SELECT address,amount FROM balance_changes WHERE poolid=@id AND address IN ('quarter','finder') ORDER BY address",new{id}));
+            "SELECT address,amount FROM balance_changes WHERE poolid=@id ORDER BY address",new{id}));
+        cfg.Id=oldId;
     }
 
     private static async Task CheckLostMergedAdmissionAsync(Database db,PayoutManager manager,CoinTemplate template,
