@@ -834,7 +834,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
                         try
                         {
                             var prior = Volatile.Read(ref lastLedgerProbe);
-                            Volatile.Write(ref lastLedgerProbe,new LedgerProbe(LedgerClock.GetTimestamp(),false));
+                            Volatile.Write(ref lastLedgerProbe,new LedgerProbe(LedgerClock.GetTimestamp(),false,false));
                             if(prior?.Ready != false) ReportLedgerReadiness(false);
                         }
                         finally { ledgerProbeGate.Release(); }
