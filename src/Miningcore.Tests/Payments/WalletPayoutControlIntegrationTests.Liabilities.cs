@@ -228,6 +228,7 @@ public partial class WalletPayoutControlIntegrationTests
         var pool=new PoolConfig {Id="window", Enabled=true, Coin="bitcoin", Template=pps.Template,
             RewardRecipients=[], PaymentProcessing=new() {Enabled=true,PayoutScheme=PayoutScheme.PPLNS}};
         config.Pools=[pps,pool];
+        await CommissionFixtureRoundAsync(db,pool);
         var created=DateTime.UtcNow.AddMinutes(-2);
         var winning=ShareAccounting.CreateId();
         Miningcore.Blockchain.Share Work(string miner)=>new() {PoolId=pool.Id, Miner=miner, Difficulty=1, ActualDifficulty=1,

@@ -600,7 +600,7 @@ public class BlockRepositoryTests
 
         protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel)
         {
-            throw new NotSupportedException();
+            return new RecordingTransaction(this,isolationLevel);
         }
 
         protected override DbCommand CreateDbCommand()
@@ -616,6 +616,15 @@ public class BlockRepositoryTests
                 .ToDictionary(x => x.ParameterName.TrimStart('@'), x => x.Value,
                     StringComparer.OrdinalIgnoreCase);
         }
+    }
+
+    // These tests inspect generated SQL; rollback durability is exercised with PostgreSQL.
+    private sealed class RecordingTransaction(DbConnection connection, IsolationLevel level) : DbTransaction
+    {
+        protected override DbConnection DbConnection => connection;
+        public override IsolationLevel IsolationLevel => level;
+        public override void Commit() { }
+        public override void Rollback() { }
     }
 
     private sealed class RecordingDbCommand : DbCommand
