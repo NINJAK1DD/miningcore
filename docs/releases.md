@@ -489,8 +489,8 @@ Before deploying a build containing the December update, install .NET and ASP.NE
 10.0.16 or later within .NET 10 on the service host. Source builds require a serviced SDK.
 Microsoft's build uses 10.0.405, and the supported Ubuntu 1xx SDK starts at 10.0.116.
 
-**Ubuntu deployment gate.** On 10 December 2026 the Ubuntu 24.04 and 26.04 CI hosts still
-provided frameworks below 10.0.16 after the Canonical package upgrade. The packaged service
+**Ubuntu deployment gate.** On 11 December 2026 the Ubuntu 24.04 and 26.04 CI hosts
+verified serviced Canonical packages. This does not verify your pool host. The packaged service
 uses `/usr/bin/dotnet`. Before stopping the running pool, check the intended service host with
 `dotnet --list-runtimes` and require the staged release's published dependency smoke to pass
 under that host. If APT still falls short, defer deployment or follow the

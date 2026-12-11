@@ -294,11 +294,11 @@ This explicit selection does not authenticate
 the archive; verify Microsoft's SHA-512 first. Native packages still come from Canonical, and no
 Microsoft APT feed is added. On 11 November 2026, the source-lane servicing checks confirmed
 Canonical SDK 10.0.115 with Core/ASP.NET 10.0.15 on both Ubuntu 24.04 and 26.04.
-On 10 December, both hosted Ubuntu source-build runners still supplied runtime packages
-below 10.0.16. Both required lanes now use the reviewed private SDK with Ubuntu's native
-toolchain and run the published binding checks. Each lane also checks the Canonical host
-after upgrading its Ubuntu packages. Once a lane reports catch-up, restore its Canonical
-build and unaided apphost launch check as described below. Operators can check the service's
+On 11 December 2026 both hosted Ubuntu source-build lanes reported that Canonical's
+serviced packages met the December floor. The required Ubuntu 24.04 and 26.04 lanes
+use Canonical's packaged SDK and APT native toolchain. Each checks both the published
+dependencies and runtime discovery by launching the apphost without root overrides.
+This does not certify the packages installed on a pool operator's host. Check the service's
 registered runtime location using Microsoft's [runtime discovery guidance][runtime-discovery].
 
 The package checks verify path, dpkg ownership and Ubuntu maintainer metadata; the maintainer
@@ -315,9 +315,9 @@ select its host and both root variables, then run the source build, published ru
 and native known-answer tests. The private root is first in `PATH`, immediately followed by
 `/usr/bin` so both routes use Ubuntu's APT native toolchain. A later step verifies the persisted
 ordering and resolved `dotnet`, `cmake` and `c++` paths. These jobs do not replace either required
-source lane. Only the required fallback lanes run the Canonical catch-up sentinel.
+source lane. The catch-up sentinel is only for a temporary fallback, not the normal lanes.
 
-The December fallback follows these steps. Use the same procedure for future servicing gaps:
+The temporary December fallback used these steps. Use the same procedure for future servicing gaps:
 
 1. Use the optional private job's pinned `setup-dotnet` action, isolated install directory and build
    step as the template for both required source jobs. Preserve their check names and target matrix.
