@@ -59,6 +59,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         this.balanceRepo = balanceRepo;
         this.messageBus = messageBus;
         this.clusterConfig = clusterConfig;
+        mergedRoutes=new ShareRelay.MergedRoutes(clusterConfig);
         this.payoutLease = payoutLease;
         subscribeToPoolStatus = true;
 
@@ -100,6 +101,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
     // result is sufficient; do not access this cache from parallel pool work.
     private bool? directSettlementSchemaReady;
     private readonly ClusterConfig clusterConfig;
+    private readonly ShareRelay.MergedRoutes mergedRoutes;
     private readonly IPayoutManagerLease payoutLease;
     private readonly Func<CancellationToken, Task> executeOverride;
     private readonly bool subscribeToPoolStatus;
@@ -611,6 +613,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             if(persisted.IsMergedReward)
             {
                 if(persisted.PoolId!=poolConfig.Id) return false;
+                if(mergedRoutes.ForSide(persisted.PoolId) is {} localRoute)
+                    await localRoute.PinAsync(con,tx,default);
                 await Blockchain.MergedRouteContract.VerifySettlementAsync(con,tx,persisted,poolConfig.PaymentProcessing?.PayoutScheme.ToString());
             }
 

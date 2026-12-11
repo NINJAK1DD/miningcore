@@ -114,18 +114,18 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
     // Both periodic job refresh and submissions of cached jobs use the same
     // bounded probe. No database round-trip per nonce; the actual financial
     // transaction independently verifies the destination before every write.
-    internal async ValueTask<bool> MergedIntakeReadyAsync(CancellationToken ct)
+    internal async ValueTask<bool> MergedIntakeReadyAsync(CancellationToken ct,bool force=false)
     {
         if(!MergedMiningEnabled) return true;
         bool Fresh(LedgerProbe probe) => probe != null &&
             LedgerClock.GetElapsedTime(probe.CheckedAt) < TimeSpan.FromSeconds(5);
         var prior = Volatile.Read(ref lastLedgerProbe);
-        if(Fresh(prior)) return prior.Ready;
+        if(!force && Fresh(prior)) return prior.Ready;
         await ledgerProbeGate.WaitAsync(ct);
         try
         {
             prior = Volatile.Read(ref lastLedgerProbe);
-            if(Fresh(prior)) return prior.Ready;
+            if(!force && Fresh(prior)) return prior.Ready;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
             var ready = true;
@@ -714,8 +714,8 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             share.IpAddress, now);
         share.Created = now;
         var hasCandidate = share.IsBlockCandidate || !string.IsNullOrEmpty(result.AuxPowHex);
-        if(hasCandidate && !usesPairedAccounting)
-            await blockCandidateRecorder.VerifyMergedIntakeAsync(poolConfig.Id,auxiliaryPoolConfig.Id,false,true,ct);
+        if(hasCandidate && !usesPairedAccounting && !await MergedIntakeReadyAsync(ct,force:true))
+            throw new MergedIntakePausedException();
         if(usesPairedAccounting)
             share.AccountingId = hasCandidate && ProofHex.IsExact(result.ParentHeaderHex, 160)
                 ? AuxPowBlockConfirmation.WinningProofId(result.ParentHeaderHex).ToString("N")

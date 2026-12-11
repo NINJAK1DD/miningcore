@@ -64,6 +64,7 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
         private readonly Dictionary<string,MergedRouteContract> auxiliaries=new(StringComparer.Ordinal);
         internal IEnumerable<MergedRouteContract> Contracts => parents.Values;
         internal MergedRouteContract ForParent(string id) => parents.GetValueOrDefault(id);
+        internal MergedRouteContract ForSide(string id) => ForParent(id) ?? auxiliaries.GetValueOrDefault(id);
         public MergedRoutes(ClusterConfig config)
         {
             foreach(var (parent,aux) in ActiveMergedPairs(config))

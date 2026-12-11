@@ -739,6 +739,33 @@ public partial class WalletPayoutControlIntegrationTests
         await sender.Recorder.PersistBlockCandidateAsync(rejected);
         Assert.Equal(("orphaned",0m),await db.Admin.QuerySingleAsync<(string,decimal)>(
             "SELECT status,reward FROM blocks WHERE poolid=@id AND blockheight=102",new{id=ltc.Id}));
+
+        var ending=time.AddMinutes(3);
+        var proof=Guid.NewGuid();
+        await db.Admin.ExecuteAsync(@"INSERT INTO share_accounting_groups VALUES(@proof,2,repeat('A',64),@ending);
+            INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+            VALUES(@id,'quarter','',103,1,1,@ending-interval '1 second');
+            INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created,accountingid,accountingrole,rewardbasissatoshis)
+            VALUES(@id,'finder','',103,3,1,@ending,@proof,3,5000000000)",new{id,ending,proof});
+        var next=new Block {PoolId=id,Type="auxpow",BlockHeight=103,Hash=new string('e',64),Miner="finder",
+            Created=ending,Reward=100,Status=BlockStatus.Pending,NetworkDifficulty=1,WinningAccountingId=proof,TransactionConfirmationData="coinbase-103"};
+        Assert.True(await blocks.InsertAsync(db.Admin,null,next));
+        next=Assert.Single((await blocks.GetPendingBlocksForPoolAsync(db.Admin,id)).Where(x=>x.BlockHeight==103));
+        next.Status=BlockStatus.Confirmed;
+        cfg.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.RunBlockUpdateTransactionAsync(cfg,next,(_,_)=>throw new InvalidOperationException("stale allocator entered")));
+        cfg.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        await db.Admin.ExecuteAsync("UPDATE miningcore_route_control.routes SET revision=revision+1 WHERE auxiliary=@id",new{id});
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.RunBlockUpdateTransactionAsync(cfg,next,(_,_)=>throw new InvalidOperationException("old round repriced")));
+        Assert.Equal(("pending",2L,0L),await db.Admin.QuerySingleAsync<(string,long,long)>(@"SELECT status,
+            (SELECT count(*) FROM shares WHERE poolid=@id AND blockheight=103),
+            (SELECT count(*) FROM balance_changes WHERE poolid=@id AND address IN ('quarter','finder'))
+            FROM blocks WHERE id=@IdValue",new{id,IdValue=next.Id}));
+        await db.Admin.ExecuteAsync("UPDATE miningcore_route_control.routes SET revision=revision-1 WHERE auxiliary=@id",new{id});
+        for(var pass=0;pass<2;pass++)
+            await manager.RunBlockUpdateTransactionAsync(cfg,next,(c,t)=>manager.ApplyConfirmedBlockAsync(c,t,pool,next,handler,scheme,default));
+        Assert.Equal(new[]{("finder",75m),("quarter",25m)},await db.Admin.QueryAsync<(string,decimal)>(
+            "SELECT address,amount FROM balance_changes WHERE poolid=@id AND address IN ('quarter','finder') ORDER BY address",new{id}));
     }
 
     private static async Task CheckLostMergedAdmissionAsync(Database db,PayoutManager manager,CoinTemplate template,
@@ -1062,14 +1089,14 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(0L,await b.Admin.ExecuteScalarAsync<long>(@"SELECT (SELECT count(*) FROM shares)+(SELECT count(*) FROM balances)+
             (SELECT count(*) FROM pps_share_credits)+(SELECT count(*) FROM share_recovery_imports)"));
         var frameRoutes=new ShareRelay.MergedRoutes(src).Contracts.ToDictionary(r=>r.Parent);
-        ZeroMQ.ZMessage Frame(Miningcore.Blockchain.Share item,string origin)
+        ZeroMQ.ZMessage Frame(Miningcore.Blockchain.Share item,string origin,ShareRelay.WireFormat format=ShareRelay.WireFormat.LedgerBound)
         {
             var snapshot=item.CreateRelaySnapshot(null);
             snapshot.RelayLedger=origin;
             snapshot.RouteContract??=frameRoutes.GetValueOrDefault(item.PoolId);
             using var bytes=new MemoryStream();
             ProtoBuf.Serializer.Serialize(bytes,snapshot);
-            using var msg=new ZeroMQ.ZMessage {new ZeroMQ.ZFrame(item.PoolId),new ZeroMQ.ZFrame((uint)ShareRelay.WireFormat.LedgerBound),
+            using var msg=new ZeroMQ.ZMessage {new ZeroMQ.ZFrame(item.PoolId),new ZeroMQ.ZFrame((uint)format),
                 new ZeroMQ.ZFrame(bytes.ToArray())};
             // Constructed outgoing frames are positioned for sending, not reading.
             // Exercise the same received multipart representation as the live subscriber.
@@ -1374,6 +1401,52 @@ public partial class WalletPayoutControlIntegrationTests
         }
         await CheckSplitRouteAuthorityAsync();
 
+        var legacy=pair.SnapshotForBeamReceipt();
+        legacy.PairedShare=pair.PairedShare.SnapshotForBeamReceipt();
+        legacy.PairedShare.PoolId=other.Id;
+        legacy.AccountingId=legacy.PairedShare.AccountingId=ShareAccounting.CreateId();
+        legacy.RouteContract=null; legacy.IsRelayed=true; legacy.RelayLedger=bOrigin; legacy.RecoveryOriginLedger="merged:"+bOrigin;
+        var legacyEndpoint=new ShareRelayEndpointConfig{Url=RelayUrl()};
+        Assert.True((await routing.Recorder.PreserveRefusedRelayAsync(legacyEndpoint,[legacy],[legacy])).Stored);
+        var oldPath=ShareRecorder.RefusedRelayJournalPath(route.ShareRecoveryFile,legacyEndpoint.Url,bOrigin);
+        holdProfile.ShareRecoveryFile=oldPath;
+        holdProfile.Pools=[ltc,doge,other];
+        var oldBytes=File.ReadAllBytes(oldPath);
+        async Task<(long,long,long,long)> HistoricalCounts()=>await b.Admin.QuerySingleAsync<(long,long,long,long)>(@"SELECT
+            (SELECT count(*) FROM shares),(SELECT count(*) FROM balances),(SELECT count(*) FROM pps_share_credits),(SELECT count(*) FROM share_recovery_imports)");
+        var counts=await HistoricalCounts();
+        await ImportWithRecoveryCli(b,holdProfile,ltc,false,oldPath,bOrigin,null);
+        Assert.Equal(counts,await HistoricalCounts());
+        Assert.Equal(oldBytes,File.ReadAllBytes(oldPath));
+        var oldRecord=Assert.Single(File.ReadLines(oldPath).Where(line=>line.StartsWith('{')));
+        var digest=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(oldRecord)));
+        await b.Admin.ExecuteAsync(@"INSERT INTO miningcore_route_control.historical_receipts
+            SELECT shares_root,@origin,@digest,ROW(shares_root,parent,@oldAux,revision,require_aux_address,parent_scheme,auxiliary_scheme)::miningcore_route_control.routes
+            FROM miningcore_route_control.routes WHERE parent=@parent",new{origin="merged:"+bOrigin,digest,oldAux=other.Id,parent=ltc.Id});
+        await ImportWithRecoveryCli(b,holdProfile,ltc,false,oldPath,bOrigin,null);
+        Assert.Equal(counts,await HistoricalCounts());
+        await b.Admin.ExecuteAsync("UPDATE miningcore_route_control.routes SET auxiliary=@oldAux WHERE parent=@parent",new{oldAux=other.Id,parent=ltc.Id});
+        await ImportWithRecoveryCli(b,holdProfile,ltc,true,oldPath,bOrigin);
+        Assert.Equal((counts.Item1+2,counts.Item2,counts.Item3,counts.Item4+1),await HistoricalCounts());
+        await b.Admin.ExecuteAsync("UPDATE miningcore_route_control.routes SET auxiliary=@aux WHERE parent=@parent",new{aux=doge.Id,parent=ltc.Id});
+
+        var localPool=Substitute.For<IMiningPool>(); localPool.Config.Returns(ltc);
+        var malformedAlerts=new List<AdminNotification>();
+        using(var probeRx=new ShareReceiver(route,new StandardClock(),routing.Bus,TimeSpan.FromSeconds(1),
+            TimeSpan.FromSeconds(2),routing.Recorder,b.Factory))
+        {
+            await probeRx.StartAsync(default);
+            try
+            {
+                routing.Bus.SendMessage(new PoolStatusNotification{Pool=localPool,Status=PoolStatus.Online});
+                using var subAlerts=routing.Bus.Listen<AdminNotification>().Subscribe(malformedAlerts.Add);
+                using var unbound=Frame(pair,bOrigin,ShareRelay.WireFormat.ProtocolBuffers);
+                await probeRx.ProcessMessageAsync(url,unbound);
+            }
+            finally { await probeRx.StopAsync(default); }
+        }
+        Assert.Contains(malformedAlerts,n=>n.Subject=="Merged relay accounting held");
+
         var multi=Config(); multi.ShareRelays=[new(){Url=url,RecoveryMaxOrigins=1}];
         var independent=Config().Pools[0]; independent.Id="other-parent";
         independent.Extra=new Dictionary<string,object>{["mergedMining"]=new {enabled=true,auxPoolId="other-aux",requireAuxAddress=false}};
@@ -1381,6 +1454,9 @@ public partial class WalletPayoutControlIntegrationTests
         await ApproveMergedSenderAsync(b,multi);
         frameRoutes[independent.Id]=new ShareRelay.MergedRoutes(multi).Contracts.Single(r=>r.Parent==independent.Id);
         await using var multiLab=new AccountingLab(b,multi);
+        await b.Admin.ExecuteAsync("UPDATE miningcore_route_control.routes SET revision=revision+1 WHERE parent=@Id",multi.Pools[0]);
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>multiLab.Recorder.VerifyMergedIntakeAsync(multi.Pools[0].Id,multi.Pools[1].Id,true,false,default));
+        await multiLab.Recorder.VerifyMergedIntakeAsync(independent.Id,"other-aux",true,false,default);
         using var multiRx=new ShareReceiver(multi,new StandardClock(),multiLab.Bus,TimeSpan.FromSeconds(1),
             TimeSpan.FromSeconds(2),multiLab.Recorder,b.Factory);
         await Deliver(proof,aOrigin,multiRx); await Deliver(thirdReceipt,cOrigin,multiRx);
@@ -1438,6 +1514,14 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(ShareRelay.WireFormat.LedgerBound,tx.PrepareEnvelope(win).Format); // locally legitimate
         await Assert.ThrowsAsync<LedgerVerificationException>(()=>sender.Recorder.PersistSharesCoreAsync([win]));
         await Assert.ThrowsAsync<LedgerVerificationException>(()=>sender.Recorder.ReserveMergedCandidatesAsync([candidate],win,default));
+        var solo=Host("doge-b"); solo.Pools[0].PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
+        solo.Persistence=current.Persistence;
+        await using var oldSender=new AccountingLab(db,solo);
+        await db.Admin.ExecuteAsync("UPDATE miningcore_route_control.routes SET auxiliary_scheme='PROP' WHERE parent='route-ltc'");
+        await Blockchain.Bitcoin.MergedMining.MergedMiningManagerReorgTests.AssertSoloCommissionRefusedAsync(oldSender.Recorder,"route-ltc","doge-b");
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>oldSender.Recorder.PersistSharesCoreAsync([PpsShare(solo.Pools[0])]));
+        await oldSender.Recorder.VerifyMergedIntakeAsync("other-ltc","other-doge",false,true,default);
+        await db.Admin.ExecuteAsync("UPDATE miningcore_route_control.routes SET auxiliary_scheme='SOLO' WHERE parent='route-ltc'");
         // Inspect before any receiver has even been constructed.
         Assert.Equal(0L,await db.Admin.ExecuteScalarAsync<long>(@"SELECT (SELECT count(*) FROM shares)+(SELECT count(*) FROM blocks)+
             (SELECT count(*) FROM pps_share_credits)+(SELECT count(*) FROM share_accounting_groups)+(SELECT count(*) FROM balances)+(SELECT count(*) FROM balance_changes)"));

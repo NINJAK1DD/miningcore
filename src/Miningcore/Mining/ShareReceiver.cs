@@ -398,6 +398,7 @@ public class ShareReceiver : BackgroundService
         if(string.IsNullOrEmpty(topic) || !pools.TryGetValue(topic,out var poolContext) &&
             !(wireFormat==ShareRelay.WireFormat.LedgerBound && mergedTopics.Contains(topic) && accountingPools.ContainsKey(topic)))
         {
+            if(topic!=null && mergedTopics.Contains(topic)) ReportLedgerRefusal(topic,false);
             logger.Warn(() => $"Received share for pool '{topic}' which is not known locally. Ignoring ...");
             return;
         }

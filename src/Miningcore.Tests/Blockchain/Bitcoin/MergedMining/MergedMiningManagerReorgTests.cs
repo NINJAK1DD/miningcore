@@ -2117,6 +2117,30 @@ public partial class MergedMiningManagerReorgTests
         Assert.Equal(AdminNotificationImportance.Routine,resumed.Importance);
     }
 
+    internal static async Task AssertSoloCommissionRefusedAsync(IBlockCandidateRecorder recorder,string parentId,string auxId)
+    {
+        var builder=new ContainerBuilder();
+        builder.RegisterInstance(new JsonSerializerSettings());
+        builder.RegisterInstance(Substitute.For<Miningcore.Persistence.Repositories.IBlockRepository>());
+        builder.RegisterInstance(Substitute.For<Miningcore.Persistence.Repositories.IShareRepository>());
+        using var services=builder.Build();
+        var clock=new StandardClock();
+        var manager=new TestManager(services,clock,new MessageBus(),Substitute.For<IExtraNonceProvider>(),recorder);
+        var (parent,aux,cluster)=CreateConfig();
+        parent.Id=parentId; aux.Id=auxId;
+        parent.Extra["mergedMining"]=new {enabled=true,auxPoolId=auxId};
+        manager.Configure(parent,cluster);
+        manager.Seed(CreateParentTemplate(),CreateAuxiliaryTemplate());
+        var worker=new StratumConnection(new NullLogger(LogManager.LogFactory),new RecyclableMemoryStreamManager(),clock,"old-solo",false);
+        var context=new MergedMiningBitcoinWorkerContext{Miner="finder",AuxiliaryMiner="aux-finder"};
+        context.Init(1,null,clock); context.IsAuthorized=context.IsSubscribed=true;
+        context.AddJob(manager.Current,4); worker.SetContext(context);
+        await Assert.ThrowsAsync<MergedIntakePausedException>(async()=>await manager.SubmitShareAsync(worker,
+            new object[]{"finder",manager.Current.JobId,"00","00000000","00000000"},default));
+        Assert.False(await manager.MergedIntakeReadyAsync(default));
+        Assert.Equal(0,manager.ParentSubmissionCalls);
+    }
+
     private sealed class SequenceJsonRpcServer : IAsyncDisposable
     {
         public SequenceJsonRpcServer(params JObject[] responses)
