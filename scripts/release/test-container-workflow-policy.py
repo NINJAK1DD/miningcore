@@ -310,8 +310,8 @@ class WorkflowPolicyTests(unittest.TestCase):
 
     def test_canonical_source_lanes_select_packaged_host_and_keep_runtime_validation(self):
         workflow = yaml.load((ROOT / '.github/workflows/dotnet.yml').read_text(), Loader=yaml.BaseLoader)
-        job = next(job for job in workflow['jobs'].values()
-                   if job.get('name') == 'Build Ubuntu ${{ matrix.ubuntu }} source')
+        job = workflow['jobs']['build-ubuntu-source']
+        self.assertEqual('Build Ubuntu ${{ matrix.ubuntu }} source', job['name'])
         steps = job['steps']
         self.assertEqual(['24.04', '26.04'], job['strategy']['matrix']['ubuntu'])
         self.assertEqual('ubuntu-${{ matrix.ubuntu }}', job['runs-on'])

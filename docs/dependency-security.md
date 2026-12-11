@@ -294,11 +294,10 @@ This explicit selection does not authenticate
 the archive; verify Microsoft's SHA-512 first. Native packages still come from Canonical, and no
 Microsoft APT feed is added. On 11 November 2026, the source-lane servicing checks confirmed
 Canonical SDK 10.0.115 with Core/ASP.NET 10.0.15 on both Ubuntu 24.04 and 26.04.
-On 11 December 2026 both hosted Ubuntu source-build lanes reported that Canonical's
-serviced packages met the December floor. The required Ubuntu 24.04 and 26.04 lanes
-use Canonical's packaged SDK and APT native toolchain. Each checks both the published
-dependencies and runtime discovery by launching the apphost without root overrides.
-This does not certify the packages installed on a pool operator's host. Check the service's
+On 11 December 2026, the Canonical servicing checks on both hosted runners confirmed that
+the packaged SDK and both shared frameworks met the December requirements. The required
+Ubuntu 24.04 and 26.04 jobs use the Canonical SDK and native toolchain, verify the published
+runtime bindings, and launch the apphost without runtime overrides. Operators can check the service's
 registered runtime location using Microsoft's [runtime discovery guidance][runtime-discovery].
 
 The package checks verify path, dpkg ownership and Ubuntu maintainer metadata; the maintainer
@@ -317,7 +316,7 @@ and native known-answer tests. The private root is first in `PATH`, immediately 
 ordering and resolved `dotnet`, `cmake` and `c++` paths. These jobs do not replace either required
 source lane. The catch-up sentinel is only for a temporary fallback, not the normal lanes.
 
-The temporary December fallback used these steps. Use the same procedure for future servicing gaps:
+For a future servicing gap, use the December fallback procedure:
 
 1. Use the optional private job's pinned `setup-dotnet` action, isolated install directory and build
    step as the template for both required source jobs. Preserve their check names and target matrix.
