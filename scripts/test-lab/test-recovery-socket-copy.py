@@ -651,16 +651,19 @@ def main(app, pg):
             solo_approval, = re.findall(r"(?m)^[0-9a-f]{64}$", output)
             if solo_approval == approval:
                 raise RuntimeError("Block-only approval reused the original pooled approval")
+            block.pop("requiresMergedLedger")
             block.update(miner="solo-finder", blockHash="c"*64, blockHeight=9)
-            journal.write_text(json.dumps(block) + "\n")
+            legacy = (json.dumps(block) + "\n").encode()
+            journal.write_bytes(legacy)
             recover(src, False, approval=approval)
-            recover(src, True, approval=solo_approval)
-            if journal.exists() or sql(src, "-c", "SELECT count(*) FROM blocks WHERE miner='solo-finder'") != "1":
-                raise RuntimeError("Legacy SOLO outcome not recovered on its approved ledger")
+            recover(src, False, approval=solo_approval)
+            if journal.read_bytes() != legacy or sql(src, "-c", "SELECT count(*) FROM blocks WHERE miner='solo-finder'") != "0":
+                raise RuntimeError("SOLO-only schema inferred entitlement from an unmarked outcome")
+            journal = work / "marked-solo.txt"  # Preserve the refused evidence.
             block.update(miner="new-solo-finder", blockHash="b"*64, blockHeight=10, soloMergedOutcome=True)
             journal.write_text(json.dumps(block) + "\n")
             recover(src, True)
-            if journal.exists() or sql(src, "-c", "SELECT count(*) FROM blocks WHERE miner='new-solo-finder'") != "1":
+            if journal.exists() or sql(src, "-c", "SELECT count(*) FROM blocks WHERE miner='new-solo-finder' AND mergedsoloentitlement") != "1":
                 raise RuntimeError("Known SOLO/SOLO outcome required pooled approval")
     print("PASS: redirected socket, same-path copy, legacy socket markers and restart refused; original v6 retired once")
     print("PASS: witnessed Beam intake and API status; rerouted TCP selection and post-send debit refused")
