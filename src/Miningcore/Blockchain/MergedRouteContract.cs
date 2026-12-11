@@ -24,9 +24,18 @@ internal sealed record MergedRouteContract
     internal static Task<bool> InstalledAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct) =>
         con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT pg_catalog.to_regnamespace('miningcore_route_control') IS NOT NULL",transaction:tx,cancellationToken:ct));
 
+    private static async Task VerifyInstallationAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct)
+    {
+        if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition(
+            "SELECT miningcore_route_control.ready_v2('shares'::regclass::oid,'blocks'::regclass::oid)",transaction:tx,cancellationToken:ct)))
+            throw new LedgerVerificationException("Merged route ledger or capture trigger differs from its installation; reconcile before resuming");
+    }
+
     internal static async Task VerifySoloAsync(IDbConnection con,IDbTransaction tx,string parent,string auxiliary,CancellationToken ct)
     {
-        if(await InstalledAsync(con,tx,ct) && !await con.ExecuteScalarAsync<bool>(new CommandDefinition("""
+        if(!await InstalledAsync(con,tx,ct)) return;
+        await VerifyInstallationAsync(con,tx,ct);
+        if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("""
             SELECT miningcore_route_control.uncommissioned_v1('shares'::regclass::oid,@parent,@auxiliary)
             """,new {parent,auxiliary},tx,cancellationToken:ct)))
             throw new LedgerVerificationException("Local SOLO policy conflicts with a commissioned merged route");
@@ -34,7 +43,9 @@ internal sealed record MergedRouteContract
 
     internal static async Task VerifySettlementAsync(IDbConnection con,IDbTransaction tx,Persistence.Model.Block block,string scheme)
     {
-        if(await InstalledAsync(con,tx,default) && !await con.ExecuteScalarAsync<bool>(new CommandDefinition("""
+        if(!await InstalledAsync(con,tx,default)) return;
+        await VerifyInstallationAsync(con,tx,default);
+        if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("""
             SELECT miningcore_route_control.settlement_v1('shares'::regclass::oid,'blocks'::regclass::oid,@Id,@PoolId,@scheme)
             """,new {block.Id,block.PoolId,scheme},tx)))
             throw new LedgerVerificationException("Merged settlement held: admitted round, commissioned route and payout scheme must agree");
@@ -52,6 +63,7 @@ internal sealed record MergedRouteContract
 
     public async Task PinAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct)
     {
+        await VerifyInstallationAsync(con,tx,ct);
         if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("""
             SELECT miningcore_route_control.verify_v1(pg_catalog.to_regclass('shares')::oid,
                 @Parent,@Auxiliary,@Revision,@RequireAuxAddress,@ParentScheme,@AuxiliaryScheme)

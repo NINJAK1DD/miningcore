@@ -841,7 +841,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     private async Task<ShareBatchPersistenceResult> PersistSharesBatchAsync(
         IDbConnection con, IDbTransaction tx, IList<Share> shares,
         CancellationToken ct = default,
-        bool allowMissingPpsConfiguration = false, IReadOnlySet<string> recoveryFences = null,bool mergedAdmission=false)
+        bool allowMissingPpsConfiguration = false, IReadOnlySet<string> recoveryFences = null,bool mergedAdmission=false,
+        bool anchoredRefusedRelay=false)
     {
         var blocks = new List<(string PoolId, Block Block)>();
         var accounting = new List<ShareAccountingTelemetryEvent>();
@@ -882,8 +883,12 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             await MergedRouteContract.VerifySoloAsync(con,tx,pair.Parent,pair.Auxiliary,ct);
         foreach(var share in shares)
         {
+            // Offline import deliberately strips live pair settings. The recorded
+            // SOLO outcome still belongs to this pool, never to a later commission.
+            if(allowMissingPpsConfiguration && share.SoloMergedOutcome && IsPlainMergedOutcome(share))
+                await MergedRouteContract.VerifySoloAsync(con,tx,share.PoolId,share.PoolId,ct);
             var route=share.RouteContract ?? (allowMissingPpsConfiguration ? null : mergedRoutes.For(share));
-            if(route==null && allowMissingPpsConfiguration && share.RefusedRelayReceipt)
+            if(route==null && allowMissingPpsConfiguration && (share.RefusedRelayReceipt || anchoredRefusedRelay))
                 route=await MergedRouteContract.HistoricalAsync(con,tx,share,ct);
             if(route==null) continue;
             if(!route.Matches(share) || (!allowMissingPpsConfiguration && route!=mergedRoutes.For(share)))
@@ -2734,7 +2739,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                                 {
                                     var persisted = await PersistSharesBatchAsync(con, tx,
                                         shares.Where(s => !s.BeamJournalOutcome.HasValue).ToArray(), allowMissingPpsConfiguration: true,
-                                        recoveryFences: recoveryFences);
+                                        recoveryFences: recoveryFences, anchoredRefusedRelay: relayShard && configuredSource && configuredTail?.IsChainedFormat==true);
                                     result.AddRange(persisted.Blocks);
                                     accounting.AddRange(persisted.Accounting);
                                     foreach(var outcome in shares.Where(s=>s.BeamJournalOutcome.HasValue))

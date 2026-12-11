@@ -22,7 +22,7 @@ using DaemonBlock = Miningcore.Blockchain.Bitcoin.DaemonResponses.Block;
 namespace Miningcore.Blockchain.Bitcoin.MergedMining;
 
 internal sealed class MergedIntakePausedException() :
-    StratumException(StratumError.JobNotFound,"pooled merged intake paused: payout ledger unavailable");
+    StratumException(StratumError.JobNotFound,"merged intake paused: payout policy not verified");
 
 internal enum AuxiliaryTemplateChange
 {
@@ -106,7 +106,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
     private bool candidateOperationsQuiescing;
     private TaskCompletionSource<bool> candidateQuiescence;
     private bool usesPairedAccounting;
-    private sealed record LedgerProbe(long CheckedAt, bool Ready);
+    private sealed record LedgerProbe(long CheckedAt, bool Ready, bool Unreachable);
     private readonly SemaphoreSlim ledgerProbeGate = new(1,1);
     private LedgerProbe lastLedgerProbe;
     internal TimeProvider LedgerClock { get; init; } = TimeProvider.System;
@@ -114,26 +114,37 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
     // Both periodic job refresh and submissions of cached jobs use the same
     // bounded probe. No database round-trip per nonce; the actual financial
     // transaction independently verifies the destination before every write.
-    internal async ValueTask<bool> MergedIntakeReadyAsync(CancellationToken ct,bool force=false)
+    internal async ValueTask<bool> MergedIntakeReadyAsync(CancellationToken ct)
     {
         if(!MergedMiningEnabled) return true;
         bool Fresh(LedgerProbe probe) => probe != null &&
             LedgerClock.GetElapsedTime(probe.CheckedAt) < TimeSpan.FromSeconds(5);
         var prior = Volatile.Read(ref lastLedgerProbe);
-        if(!force && Fresh(prior)) return prior.Ready;
+        if(Fresh(prior)) return prior.Ready;
         await ledgerProbeGate.WaitAsync(ct);
         try
         {
             prior = Volatile.Read(ref lastLedgerProbe);
-            if(!force && Fresh(prior)) return prior.Ready;
+            if(Fresh(prior)) return prior.Ready;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
             var ready = true;
+            var unreachable = false;
             try
             {
                 await blockCandidateRecorder.VerifyMergedIntakeAsync(poolConfig.Id,auxiliaryPoolConfig.Id,
                     poolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPS ||
                     auxiliaryPoolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPS,!usesPairedAccounting,timeout.Token);
+            }
+            catch(Exception ex) when(!ct.IsCancellationRequested && !usesPairedAccounting &&
+                ex is IOException or TimeoutException or OperationCanceledException or Npgsql.NpgsqlException { IsTransient: true })
+            {
+                // Never forget an observed conflict just because the next probe timed out.
+                // Unverified SOLO wins still require transaction-time policy verification.
+                ready = prior?.Ready != false;
+                unreachable = true;
+                if(prior?.Unreachable != true)
+                    logger.Warn($"Pool {poolConfig.Id}: SOLO route database unreachable; retaining last intake decision. Candidate credit still requires ledger verification.");
             }
             catch(Exception ex) when(!ct.IsCancellationRequested)
             {
@@ -144,7 +155,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
                     ReportLedgerReadiness(false);
                 }
             }
-            Volatile.Write(ref lastLedgerProbe,new LedgerProbe(LedgerClock.GetTimestamp(),ready));
+            Volatile.Write(ref lastLedgerProbe,new LedgerProbe(LedgerClock.GetTimestamp(),ready,unreachable));
             if(ready && prior?.Ready == false)
                 ReportLedgerReadiness(true);
             return ready;
@@ -154,7 +165,8 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
 
     private void ReportLedgerReadiness(bool ready)
     {
-        var message = ready ? $"Pool {poolConfig.Id}: approved merged ledger verified; pooled intake resumed." :
+        var message = ready ? $"Pool {poolConfig.Id}: approved merged ledger verified; merged intake resumed." :
+            !usesPairedAccounting ? $"Pool {poolConfig.Id}: SOLO intake paused. Check for a conflicting pooled commission or an invalid route-control installation." :
             $"Pool {poolConfig.Id}: pooled merged intake paused. Verify the approved payout database and mergedMiningLedger; jobs and shares are refused until verification succeeds.";
         if(ready) logger.Info(message); else logger.Warn(message);
         try { messageBus.SendMessage(new AdminNotification(ready ? "Merged mining intake resumed" : "Merged mining intake paused",message,
@@ -714,10 +726,6 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             share.IpAddress, now);
         share.Created = now;
         var hasCandidate = share.IsBlockCandidate || !string.IsNullOrEmpty(result.AuxPowHex);
-        // A validated candidate already belongs to the manager, not to the
-        // disconnecting miner. The database probe has its own bounded timeout.
-        if(hasCandidate && !usesPairedAccounting && !await MergedIntakeReadyAsync(CancellationToken.None,force:true))
-            throw new MergedIntakePausedException();
         if(usesPairedAccounting)
             share.AccountingId = hasCandidate && ProofHex.IsExact(result.ParentHeaderHex, 160)
                 ? AuxPowBlockConfirmation.WinningProofId(result.ParentHeaderHex).ToString("N")

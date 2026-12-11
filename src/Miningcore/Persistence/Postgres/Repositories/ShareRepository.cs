@@ -1235,6 +1235,12 @@ public class ShareRepository : IShareRepository
         if(batchSize <= 0)
             throw new ArgumentOutOfRangeException(nameof(batchSize));
 
+        if(await Blockchain.MergedRouteContract.InstalledAsync(con,tx,ct) &&
+            !await con.ExecuteScalarAsync<bool>(new CommandDefinition(
+                "SELECT miningcore_route_control.pps_retention_v2('shares'::regclass::oid,'blocks'::regclass::oid,@poolId)",
+                new {poolId},tx,cancellationToken:ct)))
+            return new ShareAccountingPruneResult(0,false);
+
         const string query = @"WITH candidates AS (
                 SELECT tableoid, ctid FROM shares
                 WHERE poolid = @poolId AND created <= @before

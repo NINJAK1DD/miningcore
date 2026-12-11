@@ -1969,7 +1969,8 @@ public partial class MergedMiningManagerReorgTests
     // submitauxblock is outstanding, then return the actual recorded candidate.
     internal static async Task<Share> RecordDelayedAuxiliaryAsync(DateTime proofTime,
         bool uncertain, Func<Task> duringSubmit, Func<Share[],Share,Task> reserve = null,
-        string header=null, PayoutScheme? dualPps=null, Action<AdminNotification> observe=null,JToken lookupHeader=null)
+        string header=null, PayoutScheme? dualPps=null, Action<AdminNotification> observe=null,JToken lookupHeader=null,
+        IBlockCandidateRecorder offlineSolo=null)
     {
         var hash = new string('a',64);
         header ??= new string('b',160);
@@ -1995,13 +1996,16 @@ public partial class MergedMiningManagerReorgTests
             recorder.ReserveMergedCandidatesAsync(Arg.Any<Share[]>(),Arg.Any<Share>(),Arg.Any<CancellationToken>())
                 .Returns(c=>reserve(c.Arg<Share[]>(),c.Arg<Share>()));
         recorder.PersistBlockCandidateAsync(Arg.Any<Share>()).Returns(c=>{
-            captured=c.Arg<Share>(); return Task.CompletedTask;
+            captured=c.Arg<Share>(); return offlineSolo?.PersistBlockCandidateAsync(captured) ?? Task.CompletedTask;
         });
+        if(offlineSolo!=null)
+            recorder.VerifyMergedIntakeAsync(Arg.Any<string>(),Arg.Any<string>(),false,true,Arg.Any<CancellationToken>())
+                .Returns(c=>offlineSolo.VerifyMergedIntakeAsync(c.ArgAt<string>(0),c.ArgAt<string>(1),false,true,c.Arg<CancellationToken>()));
         var bus=new MessageBus();
         using var alerts=bus.Listen<AdminNotification>().Subscribe(n=>observe?.Invoke(n));
         var manager=new TestManager(container,clock,bus,Substitute.For<IExtraNonceProvider>(),recorder);
         var (parent,aux,cluster)=CreateConfig(rpc.Port);
-        aux.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        aux.PaymentProcessing.PayoutScheme=offlineSolo==null ? PayoutScheme.PROP : PayoutScheme.SOLO;
         if(dualPps.HasValue)
         {
             parent.PaymentProcessing.PayoutScheme=dualPps.Value;
@@ -2009,6 +2013,7 @@ public partial class MergedMiningManagerReorgTests
         }
         manager.Configure(parent,cluster);
         var template=new AuxBlockTemplate { Height=100,Hash=hash,CoinbaseValue=5_000_000_000L };
+        if(offlineSolo!=null) Assert.True(await manager.MergedIntakeReadyAsync(default));
         var job=TestJob.Create(new BlockTemplate {CoinbaseValue=5_000_000_000L},template,"proof-time");
         manager.ProcessMergedShareHandler=()=>new MergedMiningShareResult {
             Share=new Share { Difficulty=1,ShareDifficulty=1,ActualDifficulty=1,NetworkDifficulty=1,
@@ -2021,6 +2026,13 @@ public partial class MergedMiningManagerReorgTests
         Share share;
         try { share=await manager.SubmitShareAsync(worker,new object[]{"parent-miner.rig",job.JobId,"00","00000000","00000000"},default); }
         catch when(dualPps.HasValue) { Assert.Equal(0,manager.ParentSubmissionCalls); throw; }
+        if(offlineSolo!=null)
+        {
+            Assert.Null(share.PairedShare);
+            Assert.Equal("auxpow",captured.BlockType);
+            await recorder.Received(1).VerifyMergedIntakeAsync(parent.Id,aux.Id,false,true,Arg.Any<CancellationToken>());
+            return captured;
+        }
         Assert.Equal(proofTime,share.PairedShare.Created);
         Assert.Equal(uncertain || lookupHeader!=null?"auxpow-claim":"auxpow",captured.BlockType);
         Assert.Equal(share.PairedShare.Created,captured.Created);

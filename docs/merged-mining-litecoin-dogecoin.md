@@ -454,7 +454,13 @@ open rounds first. Never run old and new financial writers together. The fingerp
 identifies tables, not beneficiaries. As a separate trusted DBA, install
 [`create-merged-route-control.sql`](../scripts/ops/create-merged-route-control.sql)
 once on that database with `psql -X -v ON_ERROR_STOP=1 -f`. It deliberately refuses
-an existing control schema. Then register the independently verified mapping.
+an existing control schema. For a previous installation on the **same ledger**, run
+[`upgrade-merged-route-control-v2.sql`](../scripts/ops/upgrade-merged-route-control-v2.sql)
+instead, as its original DBA owner, with the same psql options. This preserves existing
+commissions, round policies and historical approvals. Review every pending round it
+lists against original evidence; absent a proven policy, leave it held. Do not
+reconstruct historical policy from the current configuration. Apply the function
+grants below to existing runtime roles too. For a new installation register the independently verified mapping.
 For example, replace the shares schema, pool IDs, schemes, policy and runtime
 role below with the deployment's actual values:
 
@@ -465,6 +471,8 @@ INSERT INTO miningcore_route_control.routes
 VALUES ('public.shares'::regclass,'ltc','doge',1,true,'PPS','PROP');
 GRANT USAGE ON SCHEMA miningcore_route_control TO miningcore;
 GRANT EXECUTE ON FUNCTION miningcore_route_control.verify_v1(oid,text,text,integer,boolean,text,text),
+  miningcore_route_control.ready_v2(oid,oid),
+  miningcore_route_control.pps_retention_v2(oid,oid,text),
   miningcore_route_control.uncommissioned_v1(oid,text,text),
   miningcore_route_control.settlement_v1(oid,oid,bigint,text,text),
   miningcore_route_control.historical_v1(oid,text,text) TO miningcore;
@@ -479,8 +487,23 @@ round keeps its original route and schemes even after a worker restarts. A stale
 payout worker, a changed commission, or a pre-existing round without the required
 binding must not allocate balances or consume shares. Keep payouts stopped while
 reconciling these cases; do not reinsert a block to manufacture a binding.
-SOLO/SOLO needs no registration, but the miner-facing process must be able to
-check the payout database: either pool ID in a pooled commission pauses that pair.
+SOLO/SOLO needs no registration. A positive commission conflict pauses that pair.
+A connection outage does not reverse a known conflict or prevent an otherwise
+eligible SOLO miner submitting a found block. The recorder still checks the
+policy before writing, including offline replay of a journalled SOLO result.
+Neither replay nor settlement can turn that SOLO reward into PPS.
+PPS retention checks the installed policy inside its deletion transaction.
+Non-PPS commissions and unresolved merged rounds without a proven PPS policy retain their shares.
+
+A logical restore can change relation OIDs. Do not reinstall route control or
+delete its binding to clear a hold. Stop all writers; compare the source and
+restored shares, blocks, commissions, captured rounds and historical receipts.
+Using a trusted DBA transaction, remap only the independently verified original
+shares/blocks OIDs in `routes`, `rounds` (including its composite policy),
+`historical_receipts` (including its composite policy) and finally `binding_v2`.
+Verify the enabled capture trigger on the restored blocks table and check
+`ready_v2('shares'::regclass,'blocks'::regclass)` before restarting. If original
+round identity or policy cannot be established, leave payouts stopped.
 Never change commissions while miners, recovery or payout workers are running.
 
 Route verification uses PostgreSQL row share locks through commit, including

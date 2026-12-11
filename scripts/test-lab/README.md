@@ -82,6 +82,7 @@ From the repository root, as the ordinary lab user:
 
 ```sh
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-operator-schema-privileges.py
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-merged-route-restore.py
 ```
 
 The PostgreSQL 15–18 compatibility jobs also run this fixture with each major's
