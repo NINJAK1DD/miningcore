@@ -560,6 +560,17 @@ jobs:
       env:
         POSTGRES_MAJOR: ${{ matrix.postgres }}
       run: bash scripts/test-lab/test-operator-schema-matrix.sh "$POSTGRES_MAJOR"
+    - name: Verify restored merged reward settlement on this PostgreSQL major
+      env:
+        MININGCORE_ROUTE_TEST_SERVICE: ${{ job.services.postgres.id }}
+        MININGCORE_TEST_POSTGRES_BIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
+        MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
+      run: |
+        mkdir -p build/test-lab
+        python3 scripts/test-lab/test-merged-route-restore.py | tee build/test-lab/merged-route-restore.log
+        export MININGCORE_TEST_RESTORED_DATABASE
+        MININGCORE_TEST_RESTORED_DATABASE=$(tail -1 build/test-lab/merged-route-restore.log)
+        dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build --no-restore --filter FullyQualifiedName~MergedEntitlement_UsesRecordedPolicy
     - name: Test non-superuser wallet-control owners
       env:
         MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests

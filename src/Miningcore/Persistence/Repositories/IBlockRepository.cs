@@ -22,6 +22,7 @@ public interface IBlockRepository
     Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task<long?> GetAllocatedMergedHeightAsync(IDbConnection con,IDbTransaction tx,Block block,bool seal);
     Task<bool> HasWinningShareColumnAsync(IDbConnection con, CancellationToken ct);
+    Task<bool> HasMergedSoloEntitlementColumnAsync(IDbConnection con, CancellationToken ct);
     Task<bool> HasUnboundMergedRoundsAsync(IDbConnection con, string[] poolIds, CancellationToken ct);
     Task<bool> LockWinningShareAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task<bool> SharedRoundChangedAtCommitAsync(IDbConnection con, IDbTransaction tx, Block block);

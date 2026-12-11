@@ -450,10 +450,17 @@ redirecting the sender does not transfer approval. Live SOLO/SOLO mining needs n
 
 **Commission each pooled pair on the payout database before upgrading any writer.**
 Stop senders, receivers and payouts; reconcile the old journals, commissions and
-open rounds first. Never run old and new financial writers together. The fingerprint
+open rounds first. Every merged deployment upgrading past RC.3 (including pure SOLO)
+needs `add_merged_solo_entitlement.sql` before restarting. No pooled route registration
+is needed for pure SOLO. Never run old and new financial writers together. The fingerprint
 identifies tables, not beneficiaries. As a separate trusted DBA, install
 [`create-merged-route-control.sql`](../scripts/ops/create-merged-route-control.sql)
-once on that database with `psql -X -v ON_ERROR_STOP=1 -f`. It deliberately refuses
+once on that ledger with `psql -X -v ON_ERROR_STOP=1`. In the **same session**
+first set `miningcore.route_runtime_roles` to a JSON array of every actual runtime
+login, for example `SET miningcore.route_runtime_roles = '["miningcore"]';`, then
+use `\i /absolute/path/to/create-merged-route-control.sql`. A named or inherited
+write grant, including column grants, or access to the DBA role aborts provisioning.
+Review default grants too. The installer deliberately refuses
 an existing control schema. For a previous installation on the **same ledger**, run
 [`upgrade-merged-route-control-v2.sql`](../scripts/ops/upgrade-merged-route-control-v2.sql)
 instead, as its original DBA owner, with the same psql options. This preserves existing
@@ -472,6 +479,7 @@ VALUES ('public.shares'::regclass,'ltc','doge',1,true,'PPS','PROP');
 GRANT USAGE ON SCHEMA miningcore_route_control TO miningcore;
 GRANT EXECUTE ON FUNCTION miningcore_route_control.verify_v1(oid,text,text,integer,boolean,text,text),
   miningcore_route_control.ready_v2(oid,oid),
+  miningcore_route_control.captured_v3(oid,oid,bigint,text,boolean),
   miningcore_route_control.pps_retention_v2(oid,oid,text),
   miningcore_route_control.uncommissioned_v1(oid,text,text),
   miningcore_route_control.settlement_v1(oid,oid,bigint,text,text),
@@ -480,6 +488,11 @@ COMMIT;
 ```
 
 Grant runtime logins neither table writes nor ownership of the control schema.
+Independent ledgers share only a read-only registration lookup. To commission
+an additional schema, stop affected writers, select its trusted search path,
+set the runtime login list and `SET miningcore.upgrade_routes='attach-v3';` in
+a fresh DBA session before running the installer. Close that session afterwards.
+Never use attach mode to clear a changed identity or to adopt a restored copy.
 
 Run the installer with the intended trusted ledger schema first on the DBA search
 path. It installs an insert trigger on that ledger's blocks table: a commissioned
@@ -491,6 +504,9 @@ SOLO/SOLO needs no registration. A positive commission conflict pauses that pair
 A connection outage does not reverse a known conflict or prevent an otherwise
 eligible SOLO miner submitting a found block. The recorder still checks the
 policy before writing, including offline replay of a journalled SOLO result.
+Loss of the payout lease alone is not a commission conflict. Payouts remain
+fenced; a combined host that never had an approved ledger preserves its SOLO
+receipts as unverified, for manual reconciliation rather than automatic import.
 Neither replay nor settlement can turn that SOLO reward into PPS.
 PPS retention checks the installed policy inside its deletion transaction.
 Non-PPS commissions and unresolved merged rounds without a proven PPS policy retain their shares.

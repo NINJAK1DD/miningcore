@@ -1029,14 +1029,91 @@ public partial class WalletPayoutControlIntegrationTests
     {
         var routes=new ShareRelay.MergedRoutes(config).Contracts.ToArray();
         if(routes.Length==0) return;
-        if(!await db.Admin.ExecuteScalarAsync<bool>("SELECT to_regnamespace('miningcore_route_control') IS NOT NULL"))
-        {
-            await db.Admin.ExecuteAsync(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,"Fixtures","Ops","create-merged-route-control.sql")));
-            await db.Admin.ExecuteAsync($"GRANT USAGE ON SCHEMA miningcore_route_control TO {db.AppRole}; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA miningcore_route_control TO {db.AppRole}");
-        }
+        await InstallTestRouteControlAsync(db);
         foreach(var route in routes)
             await db.Admin.ExecuteAsync(@"DELETE FROM miningcore_route_control.routes WHERE parent=@Parent OR auxiliary=@Auxiliary;
                 INSERT INTO miningcore_route_control.routes VALUES ('shares'::regclass,@Parent,@Auxiliary,@Revision,@RequireAuxAddress,@ParentScheme,@AuxiliaryScheme)",route);
+    }
+
+    private static async Task InstallTestRouteControlAsync(Database db)
+    {
+        if(!await db.Admin.ExecuteScalarAsync<bool>("SELECT to_regnamespace('miningcore_route_control') IS NOT NULL"))
+        {
+            await db.Admin.ExecuteAsync("SELECT set_config('miningcore.route_runtime_roles',json_build_array(@role::text)::text,false)",new {role=db.AppRole});
+            await db.Admin.ExecuteAsync(await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,"Fixtures","Ops","create-merged-route-control.sql")));
+            await db.Admin.ExecuteAsync($"GRANT USAGE ON SCHEMA miningcore_route_control TO {db.AppRole}; GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA miningcore_route_control TO {db.AppRole}");
+        }
+    }
+
+    [WalletControlFact]
+    public async Task MergedEntitlement_UsesRecordedPolicy()
+    {
+        await using var db=await Database.Create();
+        await using var offline=new AccountingLab(db,CapacityConfig(),recorderFactory:new PgConnectionFactory(db.ConnectionString,false,true));
+        var noLease=await Assert.ThrowsAsync<PostgresConnectionException>(()=>offline.Recorder.VerifyMergedIntakeAsync("ltc","doge",false,true,default));
+        Assert.Equal(PostgresConnectFailure.PayoutEndpointMismatch,noLease.Category);
+        await Blockchain.Bitcoin.MergedMining.MergedMiningManagerReorgTests.AssertSoloReadyWithoutLeaseAsync(offline.Recorder);
+        var repo=new BlockRepository(AutoMapperFactory.CreateMapper());
+        var solo=new Block {PoolId="solo",BlockHeight=1,Type="auxpow",Hash=new string('a',64),Miner="finder",
+            Created=DateTime.UtcNow,Status=BlockStatus.Pending,NetworkDifficulty=1,TransactionConfirmationData="coinbase",MergedSoloEntitlement=true};
+        Assert.True(await repo.InsertAsync(db.Admin,null,solo));
+        var recorded=Assert.Single(await repo.GetPendingBlocksForPoolAsync(db.Admin,solo.PoolId));
+        await db.Factory.RunTx(async(c,t)=>{
+            await Miningcore.Blockchain.MergedRouteContract.VerifySettlementAsync(c,t,recorded,"SOLO");
+            await Assert.ThrowsAsync<LedgerVerificationException>(()=>Miningcore.Blockchain.MergedRouteContract.VerifySettlementAsync(c,t,recorded,"PPS"));
+            recorded.MergedSoloEntitlement=false;
+            await Assert.ThrowsAsync<LedgerVerificationException>(()=>Miningcore.Blockchain.MergedRouteContract.VerifySettlementAsync(c,t,recorded,"SOLO"));
+        });
+        await InstallTestRouteControlAsync(db);
+        await db.Admin.ExecuteAsync(@"CREATE SCHEMA side; CREATE TABLE side.blocks (LIKE public.blocks);
+            CREATE TABLE side.shares(poolid text,created timestamptz); INSERT INTO side.shares VALUES('pps',now()-interval '1 month')");
+        using(var t=db.Admin.BeginTransaction())
+        {
+            await db.Admin.ExecuteAsync("SET LOCAL search_path=side,public",transaction:t);
+            await Miningcore.Blockchain.MergedRouteContract.VerifySoloAsync(db.Admin,t,"side-ltc","side-doge",default);
+            var pruned=await new ShareRepository(AutoMapperFactory.CreateMapper()).PruneSharesBeforeInclusiveAsync(db.Admin,t,"pps",DateTime.UtcNow,10,default);
+            Assert.Equal(1,pruned.PrunedRows);
+            t.Commit();
+        }
+        await db.Admin.ExecuteAsync(@"INSERT INTO miningcore_route_control.routes VALUES('shares'::regclass,'parent','aux',1,true,'SOLO','PROP');
+            CREATE FUNCTION pg_temp.omit_capture() RETURNS trigger LANGUAGE plpgsql AS
+            $$ BEGIN DELETE FROM miningcore_route_control.rounds WHERE block_id=NEW.id AND blocks_root=TG_RELID; RETURN NULL; END $$;
+            CREATE TRIGGER z_fixture AFTER INSERT ON blocks FOR EACH ROW EXECUTE FUNCTION pg_temp.omit_capture()");
+        var unbound=new Block {PoolId="aux",BlockHeight=2,Type="auxpow",Hash=new string('b',64),Miner="finder",
+            Created=DateTime.UtcNow,Status=BlockStatus.Pending,NetworkDifficulty=1,TransactionConfirmationData="coinbase"};
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>repo.InsertAsync(db.Admin,null,unbound));
+        Assert.Empty(await repo.GetPendingBlocksForPoolAsync(db.Admin,"aux"));
+
+        var restored=Environment.GetEnvironmentVariable("MININGCORE_TEST_RESTORED_DATABASE");
+        if(restored==null) return; // Real combined-host lease test above also runs without an external restore fixture.
+        Assert.Matches("^route_[0-9a-f]{32}$",restored);
+        var settings=new NpgsqlConnectionStringBuilder(Environment.GetEnvironmentVariable("MININGCORE_TEST_POSTGRES")){Database=restored};
+        var cf=new PgConnectionFactory(settings.ConnectionString);
+        using var con=await cf.OpenConnectionAsync();
+        var mapper=AutoMapperFactory.CreateMapper();
+        var blocks=new BlockRepository(mapper); var shares=new ShareRepository(mapper); var balances=new BalanceRepository(mapper);
+        var cluster=CapacityConfig(); var cfg=cluster.Pools.Single(); cfg.Id="doge"; cfg.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        using var services=new ContainerBuilder().Build();
+        var manager=new PayoutManager(services,cf,blocks,shares,balances,cluster,new MessageBus(),Substitute.For<IPayoutManagerLease>(),new ProcessStatus());
+        var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(cfg);
+        var handler=Substitute.For<IPayoutHandler>();
+        handler.AdjustShareDifficulty(Arg.Any<double>()).Returns(c=>c.Arg<double>());
+        handler.UpdateBlockRewardBalancesAsync(default,default,default,default,default).ReturnsForAnyArgs(100m);
+        var winner=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(con,"doge"));
+        winner.Status=BlockStatus.Confirmed;
+        var scheme=new PROPPaymentScheme(cf,shares,blocks,balances);
+        for(var pass=0;pass<2;pass++)
+            await manager.RunBlockUpdateTransactionAsync(cfg,winner,(c,t)=>manager.ApplyConfirmedBlockAsync(c,t,pool,winner,handler,scheme,default));
+        foreach(var table in new[]{"balances","balance_changes"})
+            Assert.Equal(new[]{("finder",75m),("quarter",25m)},await con.QueryAsync<(string,decimal)>($"SELECT address,amount FROM {table} WHERE poolid='doge' ORDER BY address"));
+        Assert.Equal("confirmed",await con.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid='doge'"));
+    }
+
+    private static async Task CommissionFixtureRoundAsync(Database db,PoolConfig pool)
+    {
+        await InstallTestRouteControlAsync(db);
+        await db.Admin.ExecuteAsync(@"INSERT INTO miningcore_route_control.routes VALUES('shares'::regclass,
+            'parent-'||@Id,@Id,1,true,'SOLO',@scheme)",new {pool.Id,scheme=pool.PaymentProcessing.PayoutScheme.ToString()});
     }
 
     private static async Task CheckOwnerRelayLedgerAsync()
@@ -1607,6 +1684,7 @@ public partial class WalletPayoutControlIntegrationTests
                 var b=new Block {PoolId=cfg.Id,BlockHeight=100,Type=i==ordinaryAt?null:aux?"auxpow":"merged-parent",Hash=new string(i==0?'a':'b',64),
                     Miner=i==0?"alice":"bob",Reward=50,Created=DateTime.UtcNow.AddSeconds(i),Status=BlockStatus.Pending,
                     TransactionConfirmationData="coinbase-"+i,NetworkDifficulty=1};
+                b.MergedSoloEntitlement=b.IsMergedReward;
                 Assert.True(await blocks.InsertAsync(db.Admin,null,b));
                 b=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Admin,cfg.Id));
                 b.Status=i==0 && !paid ? BlockStatus.Orphaned : BlockStatus.Confirmed;
@@ -1635,6 +1713,7 @@ public partial class WalletPayoutControlIntegrationTests
         var cfg=cluster.Pools.Single();
         cfg.Id="doge-conflict"; cfg.Template=ModuleInitializer.CoinTemplates["dogecoin"];
         cfg.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        await CommissionFixtureRoundAsync(db,cfg);
         var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(cfg);
         var mapper=AutoMapperFactory.CreateMapper();
         var blocks=new BlockRepository(mapper);
@@ -1733,6 +1812,7 @@ public partial class WalletPayoutControlIntegrationTests
         foreach(var scenario in new[]{"inverted","concurrent","legacy","drain"})
         {
             var id=cfg.Id="merged-order-"+scenario;
+            await CommissionFixtureRoundAsync(db,cfg);
             Block Candidate(int height,string miner,int second)=>new() {PoolId=id,Type="auxpow",Hash=height.ToString("x64"),
                 TransactionConfirmationData=height.ToString(),Status=BlockStatus.Pending,NetworkDifficulty=1,BlockHeight=(ulong)height,
                 Reward=50,Miner=miner,Created=t.AddSeconds(second),WinningAccountingId=Guid.NewGuid()};
@@ -1950,6 +2030,7 @@ public partial class WalletPayoutControlIntegrationTests
         foreach(var legacy in new[]{false,true})
         {
             var id=cfg.Id=$"aux-boundary-{cfg.PaymentProcessing.PayoutScheme}-{uncertain}-{legacy}";
+            await CommissionFixtureRoundAsync(db,cfg);
             Task Share(string miner,int height,DateTime created)=>db.Admin.ExecuteAsync(@"INSERT INTO shares
                 (poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created) VALUES(@id,@miner,'',@height,1,1,@created)",
                 new{id,miner,height,created});
@@ -2320,6 +2401,13 @@ public partial class WalletPayoutControlIntegrationTests
         var winner=Assert.Single((await blocks.GetPendingBlocksForPoolAsync(db.Admin,aux.Id)).Where(b=>b.Hash==outcome.BlockHash));
         winner.Status=BlockStatus.Confirmed; winner.Reward=50;
         var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(aux);
+        Assert.True(winner.MergedSoloEntitlement);
+        aux.PaymentProcessing.PayoutScheme=PayoutScheme.PPS;
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.RunBlockUpdateTransactionAsync(aux,winner,
+            (_,_)=>throw new InvalidOperationException("Stale allocator reached fee or share processing")));
+        Assert.Equal("pending",await db.Admin.QuerySingleAsync<string>("SELECT status FROM blocks WHERE id=@Id",winner));
+        Assert.Equal(counts.Item3,await db.Admin.QuerySingleAsync<long>("SELECT count(*) FROM balance_changes"));
+        aux.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
         for(var pass=0;pass<2;pass++)
             await manager.RunBlockUpdateTransactionAsync(aux,winner,(c,t)=>manager.ApplyConfirmedBlockAsync(c,t,pool,winner,handler,
                 new SOLOPaymentScheme(shares,balances),default));

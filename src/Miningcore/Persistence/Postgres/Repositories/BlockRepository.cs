@@ -650,6 +650,11 @@ public class BlockRepository : IBlockRepository
             WHERE attrelid=to_regclass('blocks') AND attname='winningaccountingid' AND NOT attisdropped
               AND atttypid='uuid'::regtype AND NOT attnotnull)",cancellationToken:ct));
 
+    public Task<bool> HasMergedSoloEntitlementColumnAsync(IDbConnection con, CancellationToken ct) =>
+        con.ExecuteScalarAsync<bool>(new CommandDefinition(@"SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute
+            WHERE attrelid=to_regclass('blocks') AND attname='mergedsoloentitlement' AND NOT attisdropped
+              AND atttypid='boolean'::regtype AND NOT attnotnull AND NOT atthasdef)",cancellationToken:ct));
+
     public Task<bool> LockWinningShareAsync(IDbConnection con, IDbTransaction tx, Block block) =>
         con.ExecuteScalarAsync<bool>(@"SELECT EXISTS (SELECT FROM shares WHERE poolid=@PoolId AND accountingid=@WinningAccountingId
             AND miner=@Miner AND blockheight=@height AND created=@Created AND
@@ -719,6 +724,13 @@ public class BlockRepository : IBlockRepository
             AuxPowBlockConfirmation.RejectionPrefix,StringComparison.Ordinal) == true;
         if(rejected && !block.WinningAccountingId.HasValue)
             throw new InvalidDataException("Rejected merged candidate lacks a winning proof reference");
+        if(block.IsMergedReward && tx==null)
+        {
+            using var local=con.BeginTransaction();
+            var result=await InsertCoreAsync(con,local,block,recoveryFenced,ct);
+            local.Commit();
+            return result;
+        }
 
         if(block.IsMergedReward && block.WinningAccountingId.HasValue &&
             !AuxPowBlockConfirmation.IsReservation(block.TransactionConfirmationData))
@@ -810,6 +822,13 @@ public class BlockRepository : IBlockRepository
 
         var winningColumn = block.WinningAccountingId.HasValue ? ",winningaccountingid" : "";
         var winningValue = block.WinningAccountingId.HasValue ? ",@WinningAccountingId" : "";
+        if(block.MergedSoloEntitlement)
+        {
+            if(!block.IsMergedReward || block.WinningAccountingId.HasValue)
+                throw new InvalidDataException("SOLO entitlement requires a standalone merged outcome");
+            winningColumn+=",mergedsoloentitlement";
+            winningValue+=",true";
+        }
         var legacyQuery =
             @"INSERT INTO blocks(poolid, blockheight, networkdifficulty, status, type, transactionconfirmationdata,
                 miner, reward, effort, minereffort, confirmationprogress, source, hash, created"+winningColumn+@")
@@ -876,6 +895,15 @@ public class BlockRepository : IBlockRepository
                 await con.ExecuteAsync(@"UPDATE beam_proof_claims SET blockid=@id
                     WHERE poolid=@PoolId AND proofkey=@proof AND claimkey=@claim AND blockid IS NULL",
                     new {id,block.PoolId,proof=BeamDeferredCredit.ProofKey(block.BlockHeight,block.Hash),claim=ClaimKey(block)},tx);
+        }
+        else if(block.IsMergedReward && await Blockchain.MergedRouteContract.InstalledAsync(con,tx,ct))
+        {
+            var id=await con.QuerySingleOrDefaultAsync<long?>(new CommandDefinition(command+" RETURNING id",mapped,tx,cancellationToken:ct));
+            inserted=id.HasValue;
+            if(inserted && !await con.ExecuteScalarAsync<bool>(new CommandDefinition(
+                "SELECT miningcore_route_control.captured_v3('shares'::regclass,'blocks'::regclass,@id,@PoolId,@MergedSoloEntitlement)",
+                new {id,block.PoolId,block.MergedSoloEntitlement},tx,cancellationToken:ct)))
+                throw new LedgerVerificationException("Merged admission held: original round policy was not captured");
         }
         else inserted=await con.ExecuteAsync(new CommandDefinition(command, mapped, tx,cancellationToken:ct))>0;
         if(inserted && BeamDeferredCredit.IsReceipt(block.TransactionConfirmationData) &&
@@ -1031,6 +1059,8 @@ public class BlockRepository : IBlockRepository
     public async Task<Block[]> GetPendingBlocksForPoolAsync(IDbConnection con, string poolId)
     {
         var query = $@"SELECT {BlockMetadataColumns},
+            CASE WHEN type IN {MergedRoundTypes}
+                THEN (to_jsonb(blocks)->>'mergedsoloentitlement')::boolean END AS mergedsoloentitlement,
             CASE WHEN type IN {MergedRoundTypes}
                 THEN (to_jsonb(blocks)->>'winningaccountingid')::uuid END AS winningaccountingid,
             CASE

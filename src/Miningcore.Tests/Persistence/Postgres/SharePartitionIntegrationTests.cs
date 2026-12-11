@@ -187,6 +187,7 @@ public class SharePartitionIntegrationTests
                 CREATE TABLE shares(
                     poolid text NOT NULL, created timestamptz NOT NULL)
                     PARTITION BY LIST(poolid);
+                CREATE TABLE blocks(poolid text,status text,type text);
                 CREATE TABLE shares_ltc PARTITION OF shares
                     FOR VALUES IN ('ltc') PARTITION BY RANGE(created);
                 CREATE TABLE shares_old PARTITION OF shares_ltc FOR VALUES FROM (MINVALUE) TO ('2001-01-01');

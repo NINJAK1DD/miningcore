@@ -727,9 +727,12 @@ public partial class ProgramPoolTemplateTests
         Assert.True(Program.ShouldRunPaymentProcessor(config));
         Assert.True(Program.RequiresMergedMiningPersistence(config));
         Program.ValidateMergedMiningDeployment(config);
+        blockRepository.HasMergedSoloEntitlementColumnAsync(connection,default).Returns(false,true);
+        var missing=await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureMergedMiningSchemaAsync(config,connectionFactory,blockRepository,default));
+        Assert.Contains("add_merged_solo_entitlement.sql",missing.Message);
         await Program.EnsureMergedMiningSchemaAsync(config, connectionFactory,
             blockRepository, CancellationToken.None);
-        await connectionFactory.Received(1).OpenConnectionAsync();
+        await connectionFactory.Received(4).OpenConnectionAsync();
     }
 
     [Fact]
@@ -1119,6 +1122,7 @@ public partial class ProgramPoolTemplateTests
         factory.OpenConnectionAsync().Returns(Task.FromResult(con));
         blocks.HasMergedMiningBlockIndexesAsync(con,default).Returns(true);
         blocks.HasWinningShareColumnAsync(con,default).Returns(true);
+        blocks.HasMergedSoloEntitlementColumnAsync(con,default).Returns(true);
         blocks.HasUnboundMergedRoundsAsync(con,Arg.Is<string[]>(ids=>ids.Length==1 && ids[0]==config.Pools[shared].Id),default)
             .Returns(true,false);
         var ex=await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureMergedMiningSchemaAsync(config,factory,blocks,default));

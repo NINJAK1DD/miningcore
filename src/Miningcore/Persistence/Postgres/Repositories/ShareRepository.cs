@@ -1235,10 +1235,13 @@ public class ShareRepository : IShareRepository
         if(batchSize <= 0)
             throw new ArgumentOutOfRangeException(nameof(batchSize));
 
-        if(await Blockchain.MergedRouteContract.InstalledAsync(con,tx,ct) &&
-            !await con.ExecuteScalarAsync<bool>(new CommandDefinition(
+        var controlled=await Blockchain.MergedRouteContract.InstalledAsync(con,tx,ct);
+        if(controlled ? !await con.ExecuteScalarAsync<bool>(new CommandDefinition(
                 "SELECT miningcore_route_control.pps_retention_v2('shares'::regclass::oid,'blocks'::regclass::oid,@poolId)",
-                new {poolId},tx,cancellationToken:ct)))
+                new {poolId},tx,cancellationToken:ct)) :
+            await con.ExecuteScalarAsync<bool>(new CommandDefinition(@"SELECT EXISTS(SELECT FROM blocks WHERE poolid=@poolId
+                AND status IN ('pending','quarantined') AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+                AND type IN ('merged-parent','merged-parent-uncertain','auxpow','auxpow-claim'))",new {poolId},tx,cancellationToken:ct)))
             return new ShareAccountingPruneResult(0,false);
 
         const string query = @"WITH candidates AS (

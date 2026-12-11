@@ -404,6 +404,7 @@ CREATE TABLE blocks
     directsubmissiondefinitivemisses INT NULL,
     directsubmissionlastattempt TIMESTAMPTZ NULL,
     winningaccountingid UUID NULL,
+    mergedsoloentitlement boolean,
     CONSTRAINT CHK_BLOCKS_BITCOIN_DIRECT_SETTLEMENT CHECK (
         (num_nonnulls(settlementmode, grossrewardsatoshis,
             directminerrewardsatoshis, directminerscriptpubkey,

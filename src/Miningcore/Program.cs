@@ -2993,6 +2993,8 @@ public class Program : ProcessStatusBackgroundService
             throw new PoolStartupException(
                 "Synchronous merged-mining and direct-PPS block persistence requires the block idempotency migration. Apply add_auxpow_block_idempotency.sql before enabling Litecoin-Dogecoin merged mining or direct Bitcoin-family PPS.");
         var mergedSides = ShareRelay.ActiveMergedPairs(config).SelectMany(x=>new[]{x.Parent,x.Aux}).ToArray();
+        if(mergedSides.Length!=0 && !await cf.Run(c=>blockRepo.HasMergedSoloEntitlementColumnAsync(c,ct)))
+            throw new PoolStartupException("Merged mining requires original finder entitlement evidence. Apply add_merged_solo_entitlement.sql before restarting writers.");
         if(cf is PgConnectionFactory pg && (!pg.RequiresWalletBinding || config.ShareRelay!=null || config.ShareRelays?.Length>0) &&
             mergedSides.Any(p=>p.PaymentProcessing?.PayoutScheme!=PayoutScheme.SOLO))
             await pg.MergedPreflight().RunTx((c,t)=>WalletLedger.PinMergedApprovalAsync(c,t,

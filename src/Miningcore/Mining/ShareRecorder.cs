@@ -989,6 +989,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
 
             var blockEntity = mapper.Map<Block>(share);
             blockEntity.Status = BlockStatus.Pending;
+            blockEntity.MergedSoloEntitlement=IsPlainMergedOutcome(share) &&
+                (allowMissingPpsConfiguration ? share.SoloMergedOutcome : soloPairs.ContainsKey(share.PoolId));
             var inserted = await Insert(blockEntity);
 
             if(!inserted)
@@ -2105,7 +2107,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 else if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial && !IsBeamEnvelope(share))
                 {
                     share = share.SnapshotForBeamReceipt();
-                    share.RecoveryOriginLedger = financial.JournalStamp(RecoveryJournalOrigins.FinancialScope(share));
+                    share.RecoveryOriginLedger = financial.JournalOrigin==null && soloPairs.ContainsKey(share.PoolId)
+                        ? "unverified" : financial.JournalStamp(RecoveryJournalOrigins.FinancialScope(share));
                 }
                 else if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding:false } && RequiresMergedApproval(share,false))
                 {

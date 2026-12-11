@@ -2129,6 +2129,16 @@ public partial class MergedMiningManagerReorgTests
         Assert.Equal(AdminNotificationImportance.Routine,resumed.Importance);
     }
 
+    internal static async Task AssertSoloReadyWithoutLeaseAsync(IBlockCandidateRecorder recorder)
+    {
+        var builder=new ContainerBuilder(); builder.RegisterInstance(new JsonSerializerSettings());
+        using var container=builder.Build();
+        var manager=new TestManager(container,new StandardClock(),new MessageBus(),Substitute.For<IExtraNonceProvider>(),recorder);
+        var (parent,_,cluster)=CreateConfig();
+        manager.Configure(parent,cluster);
+        Assert.True(await manager.MergedIntakeReadyAsync(default));
+    }
+
     internal static async Task AssertSoloCommissionRefusedAsync(IBlockCandidateRecorder recorder,string parentId,string auxId)
     {
         var builder=new ContainerBuilder();

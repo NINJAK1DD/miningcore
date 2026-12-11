@@ -21,6 +21,7 @@ public class Block
     public string Hash { get; set; }
     public DateTime Created { get; set; }
     public string SettlementMode { get; set; }
+    public bool MergedSoloEntitlement { get; set; }
     public long? GrossRewardSatoshis { get; set; }
     public long? DirectMinerRewardSatoshis { get; set; }
     public string DirectMinerScriptPubKey { get; set; }

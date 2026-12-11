@@ -21,8 +21,10 @@ internal sealed record MergedRouteContract
         _=>false } : share.PoolId==Parent && (share.PairedShare is {} paired ? paired.PoolId==Auxiliary :
             share.AccountingRole==ShareAccountingRole.Single && !RequireAuxAddress && AuxiliaryScheme=="SOLO");
 
-    internal static Task<bool> InstalledAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct) =>
-        con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT pg_catalog.to_regnamespace('miningcore_route_control') IS NOT NULL",transaction:tx,cancellationToken:ct));
+    internal static async Task<bool> InstalledAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct) =>
+        await con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT pg_catalog.to_regnamespace('miningcore_route_control') IS NOT NULL",transaction:tx,cancellationToken:ct)) &&
+        await con.ExecuteScalarAsync<bool>(new CommandDefinition(
+            "SELECT miningcore_route_control.registered_v3('shares'::regclass,'blocks'::regclass)",transaction:tx,cancellationToken:ct));
 
     private static async Task VerifyInstallationAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct)
     {
@@ -43,11 +45,19 @@ internal sealed record MergedRouteContract
 
     internal static async Task VerifySettlementAsync(IDbConnection con,IDbTransaction tx,Persistence.Model.Block block,string scheme)
     {
-        if(!await InstalledAsync(con,tx,default)) return;
+        if(block.MergedSoloEntitlement && scheme!="SOLO")
+            throw new LedgerVerificationException("Merged SOLO finder entitlement cannot be settled by a different allocator");
+        if(!await InstalledAsync(con,tx,default))
+        {
+            if(!block.MergedSoloEntitlement)
+                throw new LedgerVerificationException("Merged settlement held: no recorded entitlement or commissioned round");
+            return;
+        }
         await VerifyInstallationAsync(con,tx,default);
         if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("""
-            SELECT miningcore_route_control.settlement_v1('shares'::regclass::oid,'blocks'::regclass::oid,@Id,@PoolId,@scheme)
-            """,new {block.Id,block.PoolId,scheme},tx)))
+            SELECT CASE WHEN @MergedSoloEntitlement THEN miningcore_route_control.captured_v3('shares'::regclass,'blocks'::regclass,@Id,@PoolId,true)
+                ELSE miningcore_route_control.settlement_v1('shares'::regclass::oid,'blocks'::regclass::oid,@Id,@PoolId,@scheme) END
+            """,new {block.Id,block.PoolId,block.MergedSoloEntitlement,scheme},tx)))
             throw new LedgerVerificationException("Merged settlement held: admitted round, commissioned route and payout scheme must agree");
     }
 

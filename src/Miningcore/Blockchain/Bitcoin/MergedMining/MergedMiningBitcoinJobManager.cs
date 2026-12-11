@@ -137,7 +137,8 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
                     auxiliaryPoolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPS,!usesPairedAccounting,timeout.Token);
             }
             catch(Exception ex) when(!ct.IsCancellationRequested && !usesPairedAccounting &&
-                ex is IOException or TimeoutException or OperationCanceledException or Npgsql.NpgsqlException { IsTransient: true })
+                ex is IOException or TimeoutException or OperationCanceledException or Npgsql.NpgsqlException { IsTransient: true }
+                    or Miningcore.Persistence.Postgres.PostgresConnectionException)
             {
                 // Never forget an observed conflict just because the next probe timed out.
                 // Unverified SOLO wins still require transaction-time policy verification.
