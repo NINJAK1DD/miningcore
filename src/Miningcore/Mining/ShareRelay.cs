@@ -63,6 +63,7 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
         private readonly Dictionary<string,MergedRouteContract> parents=new(StringComparer.Ordinal);
         private readonly Dictionary<string,MergedRouteContract> auxiliaries=new(StringComparer.Ordinal);
         internal IEnumerable<MergedRouteContract> Contracts => parents.Values;
+        internal MergedRouteContract ForParent(string id) => parents.GetValueOrDefault(id);
         public MergedRoutes(ClusterConfig config)
         {
             foreach(var (parent,aux) in ActiveMergedPairs(config))
@@ -133,8 +134,8 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
         return pg.MergedPreflight().RunTx(async (c,t)=>{
             await Persistence.Postgres.Repositories.WalletLedger.PinMergedApprovalAsync(c,t,
                 config.Persistence?.Postgres?.MergedMiningLedger,RequiredScope(config),ct);
-            foreach(var route in new MergedRoutes(config).Contracts.OrderBy(r=>r.Parent,StringComparer.Ordinal))
-                await route.PinAsync(c,t,ct);
+            // Ledger identity is deployment-wide; route validity is per pair.
+            // One stale pair must not prevent unrelated relay topics from starting.
         },ct:ct);
     }
 

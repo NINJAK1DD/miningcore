@@ -464,11 +464,39 @@ INSERT INTO miningcore_route_control.routes
   (shares_root,parent,auxiliary,revision,require_aux_address,parent_scheme,auxiliary_scheme)
 VALUES ('public.shares'::regclass,'ltc','doge',1,true,'PPS','PROP');
 GRANT USAGE ON SCHEMA miningcore_route_control TO miningcore;
-GRANT EXECUTE ON FUNCTION miningcore_route_control.verify_v1(oid,text,text,integer,boolean,text,text) TO miningcore;
+GRANT EXECUTE ON FUNCTION miningcore_route_control.verify_v1(oid,text,text,integer,boolean,text,text),
+  miningcore_route_control.uncommissioned_v1(oid,text,text),
+  miningcore_route_control.settlement_v1(oid,oid,bigint,text,text),
+  miningcore_route_control.historical_v1(oid,text,text) TO miningcore;
 COMMIT;
 ```
 
 Grant runtime logins neither table writes nor ownership of the control schema.
+
+Run the installer with the intended trusted ledger schema first on the DBA search
+path. It installs an insert trigger on that ledger's blocks table: a commissioned
+round keeps its original route and schemes even after a worker restarts. A stale
+payout worker, a changed commission, or a pre-existing round without the required
+binding must not allocate balances or consume shares. Keep payouts stopped while
+reconciling these cases; do not reinsert a block to manufacture a binding.
+SOLO/SOLO needs no registration, but the miner-facing process must be able to
+check the payout database: either pool ID in a pooled commission pauses that pair.
+Never change commissions while miners, recovery or payout workers are running.
+
+Route verification uses PostgreSQL row share locks through commit, including
+across simultaneous recorders. Monitor MultiXact age (`mxid_age(relminmxid)`
+on the route table), autovacuum and lock waits during soak.
+
+An intact refused-relay journal predating route stamps cannot prove its own
+route. Preserve the journal and anchor. A trusted DBA must independently match
+the beneficiary, accounting ID, original ledger, auxiliary policy and revision
+to contemporaneous records. Only then approve the individual record in
+`miningcore_route_control.historical_receipts`: use the shares OID, original
+`merged:<fingerprint>`, uppercase SHA-256 of the UTF-8 JSON record excluding
+its line terminator, and the complete verified route row. Recovery requires that
+exact policy to be commissioned on that ledger; a changed mapping is not approval.
+Without that evidence leave the receipt held. Ordinary Bitcoin/Pearl legacy
+receipts do not require this approval.
 Use the same positive `mergedMining.routeRevision` (default 1), pool IDs,
 `requireAuxAddress` and payout schemes on all hosts. A parent-only receipt is
 valid only when the auxiliary is SOLO **and** its address is optional. Writers

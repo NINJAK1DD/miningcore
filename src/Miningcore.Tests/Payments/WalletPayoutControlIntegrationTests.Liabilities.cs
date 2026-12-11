@@ -1024,7 +1024,7 @@ public partial class WalletPayoutControlIntegrationTests
         using var relay=new ShareRelay(src,sender.Bus,sender.Coordinator,owner);
         var proof=PpsShare(src.Pools[0]); proof.PreserveCreated=true;
         await Assert.ThrowsAsync<LedgerVerificationException>(()=>relay.StartAsync(default));
-        await Assert.ThrowsAsync<LedgerVerificationException>(()=>sender.Recorder.VerifyMergedIntakeAsync(true,default));
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>sender.Recorder.VerifyMergedIntakeAsync(src.Pools[0].Id,"optional-doge",true,false,default));
         Assert.Throws<LedgerVerificationException>(()=>relay.PrepareEnvelope(proof));
         Assert.Equal(0,relay.AcceptedCount);
         await ApproveMergedSenderAsync(a,src);

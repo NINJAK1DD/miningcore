@@ -164,6 +164,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 soloMergedSides : pooledMergedSides;
             sides.Add(parent.Id);
             sides.Add(aux.Id);
+            if(sides==soloMergedSides)
+                soloPairs[parent.Id]=soloPairs[aux.Id]=(parent.Id,aux.Id);
         }
 
         BuildFaultHandlingPolicy();
@@ -228,6 +230,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             : StringComparer.Ordinal);
     private readonly RecoveryJournalWriteState recoveryWriteState;
     private readonly ShareRelay.MergedRoutes mergedRoutes;
+    private readonly Dictionary<string,(string Parent,string Auxiliary)> soloPairs=new(StringComparer.Ordinal);
     private readonly ShareRecoveryTerminalState recoveryTerminalState;
     private readonly ShareRecoveryImportState recoveryImportState;
     internal string RecoveryTerminalStateFilename => recoveryTerminalState.Filename;
@@ -346,20 +349,25 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 context, ct);
     }
 
-    public async Task VerifyMergedIntakeAsync(bool pps, CancellationToken ct)
+    public async Task VerifyMergedIntakeAsync(string parent,string auxiliary,bool pps,bool soloPair,CancellationToken ct)
     {
+        if(soloPair)
+        {
+            await cf.RunTx((c,t)=>MergedRouteContract.VerifySoloAsync(c,t,parent,auxiliary,ct),ct:ct);
+            return;
+        }
         if(clusterConfig.ShareRelay!=null && cf is Persistence.Postgres.PgConnectionFactory {RequiresWalletBinding:true} owner)
             owner.ApprovedRelayOrigin(clusterConfig.Persistence?.Postgres?.MergedMiningLedger);
         var scope=pps ? WalletLedger.Scope.Pps : WalletLedger.Scope.AccountedIntake;
-        if(mergedRoutes.Contracts.Any())
-            await cf.RunTx(async (c,t)=>{
-                if(cf is Persistence.Postgres.PgConnectionFactory {RequiresWalletBinding:true} financial)
-                    await financial.PinWalletLedgerAsync(c,t,ct,scope);
-                else await WalletLedger.PinMergedApprovalAsync(c,t,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,scope,ct);
-                foreach(var route in mergedRoutes.Contracts.OrderBy(r=>r.Parent,StringComparer.Ordinal))
-                    await route.PinAsync(c,t,ct);
-            },ct:ct);
-        else await VerifyMergedLedgerAsync(scope,ct);
+        var route=mergedRoutes.ForParent(parent);
+        if(route==null || route.Auxiliary!=auxiliary)
+            throw new LedgerVerificationException("No matching pooled route for merged intake");
+        await cf.RunTx(async (c,t)=>{
+            if(cf is Persistence.Postgres.PgConnectionFactory {RequiresWalletBinding:true} financial)
+                await financial.PinWalletLedgerAsync(c,t,ct,scope);
+            else await WalletLedger.PinMergedApprovalAsync(c,t,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,scope,ct);
+            await route.PinAsync(c,t,ct);
+        },ct:ct);
     }
 
     private Task VerifyMergedLedgerAsync(WalletLedger.Scope scope,CancellationToken ct) =>
@@ -869,9 +877,14 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         }
 
         var routesToPin=new HashSet<MergedRouteContract>();
+        foreach(var pair in shares.Where(s=>s.PoolId!=null && soloPairs.ContainsKey(s.PoolId))
+            .Select(s=>soloPairs[s.PoolId]).Distinct().OrderBy(p=>p.Parent,StringComparer.Ordinal))
+            await MergedRouteContract.VerifySoloAsync(con,tx,pair.Parent,pair.Auxiliary,ct);
         foreach(var share in shares)
         {
             var route=share.RouteContract ?? (allowMissingPpsConfiguration ? null : mergedRoutes.For(share));
+            if(route==null && allowMissingPpsConfiguration && share.RefusedRelayReceipt)
+                route=await MergedRouteContract.HistoricalAsync(con,tx,share,ct);
             if(route==null) continue;
             if(!route.Matches(share) || (!allowMissingPpsConfiguration && route!=mergedRoutes.For(share)))
                 throw new LedgerVerificationException("Merged receipt does not match the authorized payout route");

@@ -608,6 +608,12 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             if(persisted == null)
                 return false;
 
+            if(persisted.IsMergedReward)
+            {
+                if(persisted.PoolId!=poolConfig.Id) return false;
+                await Blockchain.MergedRouteContract.VerifySettlementAsync(con,tx,persisted,poolConfig.PaymentProcessing?.PayoutScheme.ToString());
+            }
+
             if(block.CustodialClassificationIdentity is {} input &&
                 (input.PoolId != poolConfig.Id || input != CustodialBlockIdentity.Capture(persisted)))
             {

@@ -2076,7 +2076,7 @@ public partial class MergedMiningManagerReorgTests
         using var container=builder.Build();
         var recorder=Substitute.For<IBlockCandidateRecorder>();
         var trusted=true;
-        recorder.VerifyMergedIntakeAsync(true,Arg.Any<CancellationToken>()).Returns(_=>
+        recorder.VerifyMergedIntakeAsync(Arg.Any<string>(),Arg.Any<string>(),true,false,Arg.Any<CancellationToken>()).Returns(_=>
             trusted ? Task.CompletedTask : Task.FromException(new IOException("ledger changed")));
         var bus=new MessageBus();
         var notices=new List<AdminNotification>();

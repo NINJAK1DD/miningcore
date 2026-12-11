@@ -21,6 +21,35 @@ internal sealed record MergedRouteContract
         _=>false } : share.PoolId==Parent && (share.PairedShare is {} paired ? paired.PoolId==Auxiliary :
             share.AccountingRole==ShareAccountingRole.Single && !RequireAuxAddress && AuxiliaryScheme=="SOLO");
 
+    internal static Task<bool> InstalledAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct) =>
+        con.ExecuteScalarAsync<bool>(new CommandDefinition("SELECT pg_catalog.to_regnamespace('miningcore_route_control') IS NOT NULL",transaction:tx,cancellationToken:ct));
+
+    internal static async Task VerifySoloAsync(IDbConnection con,IDbTransaction tx,string parent,string auxiliary,CancellationToken ct)
+    {
+        if(await InstalledAsync(con,tx,ct) && !await con.ExecuteScalarAsync<bool>(new CommandDefinition("""
+            SELECT miningcore_route_control.uncommissioned_v1('shares'::regclass::oid,@parent,@auxiliary)
+            """,new {parent,auxiliary},tx,cancellationToken:ct)))
+            throw new LedgerVerificationException("Local SOLO policy conflicts with a commissioned merged route");
+    }
+
+    internal static async Task VerifySettlementAsync(IDbConnection con,IDbTransaction tx,Persistence.Model.Block block,string scheme)
+    {
+        if(await InstalledAsync(con,tx,default) && !await con.ExecuteScalarAsync<bool>(new CommandDefinition("""
+            SELECT miningcore_route_control.settlement_v1('shares'::regclass::oid,'blocks'::regclass::oid,@Id,@PoolId,@scheme)
+            """,new {block.Id,block.PoolId,scheme},tx)))
+            throw new LedgerVerificationException("Merged settlement held: admitted round, commissioned route and payout scheme must agree");
+    }
+
+    internal static async Task<MergedRouteContract> HistoricalAsync(IDbConnection con,IDbTransaction tx,Share share,CancellationToken ct)
+    {
+        var route=await con.QuerySingleOrDefaultAsync<MergedRouteContract>(new CommandDefinition("""
+            SELECT parent,auxiliary,revision,require_aux_address AS RequireAuxAddress,
+                parent_scheme AS ParentScheme,auxiliary_scheme AS AuxiliaryScheme
+            FROM miningcore_route_control.historical_v1('shares'::regclass::oid,@RecoveryOriginLedger,@ImportedRecordDigest)
+            """,new {share.RecoveryOriginLedger,share.ImportedRecordDigest},tx,cancellationToken:ct));
+        return route ?? throw new LedgerVerificationException("Unversioned refused merged receipt requires explicit historical approval on its original ledger");
+    }
+
     public async Task PinAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct)
     {
         if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition("""

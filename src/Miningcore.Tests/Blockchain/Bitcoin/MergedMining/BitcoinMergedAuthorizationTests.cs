@@ -44,7 +44,7 @@ public partial class MergedMiningManagerReorgTests
         var bus=new MessageBus();
         var recorder=Substitute.For<IBlockCandidateRecorder>();
         var ready=false;
-        recorder.VerifyMergedIntakeAsync(true,Arg.Any<CancellationToken>()).Returns(_=>ready ?
+        recorder.VerifyMergedIntakeAsync(Arg.Any<string>(),Arg.Any<string>(),true,false,Arg.Any<CancellationToken>()).Returns(_=>ready ?
             Task.CompletedTask : Task.FromException(new IOException("ledger unavailable")));
         var manager=new TestManager(services,clock,bus,new BitcoinExtraNonceProvider("wire",null),recorder){LedgerClock=timer};
         manager.Configure(parent,cluster);

@@ -2,6 +2,11 @@
 
 ## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
 
+Merged LTC/DOGE settlement now checks the round's original commissioned route
+before allocating rewards. A stale SOLO worker cannot bypass a pooled commission.
+Before rollout reconcile old rounds and unversioned refused relay receipts;
+see the [route commissioning procedure](merged-mining-litecoin-dogecoin.md).
+
 For pooled LTC/DOGE, the sender now commits a candidate reservation to the
 shared database together with its accounting projections and any PPS credit
 before submission. Loss of a relay frame or sender restart cannot separate

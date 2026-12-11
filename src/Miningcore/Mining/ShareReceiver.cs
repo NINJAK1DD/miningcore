@@ -465,7 +465,11 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
-        if(share.RouteContract!=null && wireFormat!=ShareRelay.WireFormat.LedgerBound) return;
+        if(share.RouteContract!=null && wireFormat!=ShareRelay.WireFormat.LedgerBound)
+        {
+            ReportLedgerRefusal(topic,false);
+            return;
+        }
         var historical=wireFormat==ShareRelay.WireFormat.LedgerBound && share.PoolId==topic &&
             endpoints.ContainsKey(url) && mergedTopics.Contains(topic) && share.PairedShare is {PoolId:not null} prior &&
             !accountingPools.ContainsKey(prior.PoolId) && routes.For(share)?.Parent==topic;

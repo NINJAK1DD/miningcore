@@ -116,7 +116,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
     // transaction independently verifies the destination before every write.
     internal async ValueTask<bool> MergedIntakeReadyAsync(CancellationToken ct)
     {
-        if(!usesPairedAccounting) return true;
+        if(!MergedMiningEnabled) return true;
         bool Fresh(LedgerProbe probe) => probe != null &&
             LedgerClock.GetElapsedTime(probe.CheckedAt) < TimeSpan.FromSeconds(5);
         var prior = Volatile.Read(ref lastLedgerProbe);
@@ -131,8 +131,9 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             var ready = true;
             try
             {
-                await blockCandidateRecorder.VerifyMergedIntakeAsync(poolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPS ||
-                    auxiliaryPoolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPS, timeout.Token);
+                await blockCandidateRecorder.VerifyMergedIntakeAsync(poolConfig.Id,auxiliaryPoolConfig.Id,
+                    poolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPS ||
+                    auxiliaryPoolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPS,!usesPairedAccounting,timeout.Token);
             }
             catch(Exception ex) when(!ct.IsCancellationRequested)
             {
@@ -713,6 +714,8 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             share.IpAddress, now);
         share.Created = now;
         var hasCandidate = share.IsBlockCandidate || !string.IsNullOrEmpty(result.AuxPowHex);
+        if(hasCandidate && !usesPairedAccounting)
+            await blockCandidateRecorder.VerifyMergedIntakeAsync(poolConfig.Id,auxiliaryPoolConfig.Id,false,true,ct);
         if(usesPairedAccounting)
             share.AccountingId = hasCandidate && ProofHex.IsExact(result.ParentHeaderHex, 160)
                 ? AuxPowBlockConfirmation.WinningProofId(result.ParentHeaderHex).ToString("N")
