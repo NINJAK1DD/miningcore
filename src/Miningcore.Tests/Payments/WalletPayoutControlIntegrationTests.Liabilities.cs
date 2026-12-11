@@ -1407,11 +1407,17 @@ public partial class WalletPayoutControlIntegrationTests
         legacy.AccountingId=legacy.PairedShare.AccountingId=ShareAccounting.CreateId();
         legacy.RouteContract=null; legacy.IsRelayed=true; legacy.RelayLedger=bOrigin; legacy.RecoveryOriginLedger="merged:"+bOrigin;
         var legacyEndpoint=new ShareRelayEndpointConfig{Url=RelayUrl()};
-        Assert.True((await routing.Recorder.PreserveRefusedRelayAsync(legacyEndpoint,[legacy],[legacy])).Stored);
-        var oldPath=ShareRecorder.RefusedRelayJournalPath(route.ShareRecoveryFile,legacyEndpoint.Url,bOrigin);
+        var historical=Config();
+        historical.Pools=[new PoolConfig{Id=ltc.Id,Enabled=true,PaymentProcessing=ltc.PaymentProcessing,
+            Extra=new Dictionary<string,object>{["mergedMining"]=new {enabled=true,auxPoolId=other.Id,requireAuxAddress=true}}},other];
+        await using var oldWriter=new AccountingLab(b,historical);
+        Assert.True((await oldWriter.Recorder.PreserveRefusedRelayAsync(legacyEndpoint,[legacy],[legacy])).Stored);
+        var oldPath=ShareRecorder.RefusedRelayJournalPath(historical.ShareRecoveryFile,legacyEndpoint.Url,bOrigin);
         holdProfile.ShareRecoveryFile=oldPath;
+        holdProfile.ShareRecoveryStateDirectory=historical.ShareRecoveryStateDirectory;
         holdProfile.Pools=[ltc,doge,other];
         var oldBytes=File.ReadAllBytes(oldPath);
+        Assert.DoesNotContain("RelayRouteDisputed",System.Text.Encoding.UTF8.GetString(oldBytes),StringComparison.OrdinalIgnoreCase);
         async Task<(long,long,long,long)> HistoricalCounts()=>await b.Admin.QuerySingleAsync<(long,long,long,long)>(@"SELECT
             (SELECT count(*) FROM shares),(SELECT count(*) FROM balances),(SELECT count(*) FROM pps_share_credits),(SELECT count(*) FROM share_recovery_imports)");
         var counts=await HistoricalCounts();

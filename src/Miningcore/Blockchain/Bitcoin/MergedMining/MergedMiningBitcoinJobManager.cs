@@ -714,7 +714,9 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             share.IpAddress, now);
         share.Created = now;
         var hasCandidate = share.IsBlockCandidate || !string.IsNullOrEmpty(result.AuxPowHex);
-        if(hasCandidate && !usesPairedAccounting && !await MergedIntakeReadyAsync(ct,force:true))
+        // A validated candidate already belongs to the manager, not to the
+        // disconnecting miner. The database probe has its own bounded timeout.
+        if(hasCandidate && !usesPairedAccounting && !await MergedIntakeReadyAsync(CancellationToken.None,force:true))
             throw new MergedIntakePausedException();
         if(usesPairedAccounting)
             share.AccountingId = hasCandidate && ProofHex.IsExact(result.ParentHeaderHex, 160)

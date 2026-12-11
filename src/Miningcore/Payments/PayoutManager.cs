@@ -612,7 +612,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
 
             if(persisted.IsMergedReward)
             {
-                if(persisted.PoolId!=poolConfig.Id) return false;
+                if(!block.IsMergedReward || persisted.PoolId!=poolConfig.Id) return false;
                 if(mergedRoutes.ForSide(persisted.PoolId) is {} localRoute)
                     await localRoute.PinAsync(con,tx,default);
                 await Blockchain.MergedRouteContract.VerifySettlementAsync(con,tx,persisted,poolConfig.PaymentProcessing?.PayoutScheme.ToString());
