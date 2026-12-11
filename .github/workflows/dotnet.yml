@@ -19,7 +19,7 @@ on:
   push:
     branches: [ master, dev, ravencoin-rollback ]
   pull_request:
-    branches: [ master, dev, ravencoin-rollback ]
+    branches: [ master, dev, ravencoin-rollback, feat/stratum-v2, 'feat/stratum-v2-*' ]
 
 # Advance this published servicing SDK in all three workflows together.
 env:
@@ -228,6 +228,9 @@ jobs:
         sudo apt-get -o Acquire::Retries=3 install -y \
           cmake ninja-build build-essential libssl-dev pkg-config \
           libboost-all-dev libsodium-dev libzmq3-dev libgmp-dev qemu-user
+
+    - name: Verify offline SV2 certificates against the released client
+      run: cargo test --release --locked --target-dir "$RUNNER_TEMP/sv2-wire" --manifest-path scripts/test-lab/sv2-wire/Cargo.toml
 
     - name: Install isolated PostgreSQL TLS test dependency
       shell: bash
