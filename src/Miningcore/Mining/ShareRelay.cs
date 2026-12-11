@@ -64,7 +64,10 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
     {
         foreach(var group in ActiveMergedPairs(config).GroupBy(x=>x.Aux.Id,StringComparer.Ordinal))
             if(group.Skip(1).Any() && group.Any(x=>UsesPooledAccounting(x.Parent,x.Aux)))
-                throw new PoolStartupException($"Merged auxiliary pool ID '{group.Key}' is shared by multiple parents with pooled accounting. Drain existing rounds and use a distinct auxiliary pool ID per parent before commissioning; see docs/merged-mining-litecoin-dogecoin.md.",group.Key);
+            {
+                var parents = string.Join(", ", group.Select(x=>x.Parent.Id).OrderBy(id=>id,StringComparer.Ordinal));
+                throw new PoolStartupException($"Merged auxiliary pool ID '{group.Key}' is shared by parent pools [{parents}]. Sharing is safe only when every side is SOLO. Hold affected payouts, reconcile the old ledger and use a distinct auxiliary pool ID per parent before commissioning; see docs/merged-mining-litecoin-dogecoin.md#moving-from-a-shared-pooled-doge-id.",group.Key);
+            }
     }
 
     // Ledger identity specifies the database, not which two rounds share work.

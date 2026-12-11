@@ -158,14 +158,16 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
 
         pools = clusterConfig.Pools.ToDictionary(x => x.Id, x => x);
         mergedRoutes=new(clusterConfig);
-        foreach(var (parent,aux) in ShareRelay.ActiveMergedPairs(clusterConfig))
+        var mergedPairs = ShareRelay.ActiveMergedPairs(clusterConfig).ToArray();
+        soloPairs = mergedPairs.Where(x=>!ShareRelay.UsesPooledAccounting(x.Parent,x.Aux))
+            .SelectMany(x=>new[]{x.Parent.Id,x.Aux.Id}.Select(id=>(Id:id, Pair:(Parent:x.Parent.Id, Auxiliary:x.Aux.Id))))
+            .ToLookup(x=>x.Id,x=>x.Pair,StringComparer.Ordinal);
+        foreach(var (parent,aux) in mergedPairs)
         {
             var sides = aux.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO && parent.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO ?
                 soloMergedSides : pooledMergedSides;
             sides.Add(parent.Id);
             sides.Add(aux.Id);
-            if(sides==soloMergedSides)
-                soloPairs[parent.Id]=soloPairs[aux.Id]=(parent.Id,aux.Id);
         }
 
         BuildFaultHandlingPolicy();
@@ -230,7 +232,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             : StringComparer.Ordinal);
     private readonly RecoveryJournalWriteState recoveryWriteState;
     private readonly ShareRelay.MergedRoutes mergedRoutes;
-    private readonly Dictionary<string,(string Parent,string Auxiliary)> soloPairs=new(StringComparer.Ordinal);
+    private readonly ILookup<string,(string Parent,string Auxiliary)> soloPairs;
     private readonly ShareRecoveryTerminalState recoveryTerminalState;
     private readonly ShareRecoveryImportState recoveryImportState;
     internal string RecoveryTerminalStateFilename => recoveryTerminalState.Filename;
@@ -878,8 +880,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         }
 
         var routesToPin=new HashSet<MergedRouteContract>();
-        foreach(var pair in shares.Where(s=>s.PoolId!=null && soloPairs.ContainsKey(s.PoolId))
-            .Select(s=>soloPairs[s.PoolId]).Distinct().OrderBy(p=>p.Parent,StringComparer.Ordinal))
+        foreach(var pair in shares.Select(s=>s.PoolId).Distinct().SelectMany(id=>soloPairs[id])
+            .Distinct().OrderBy(p=>p.Parent,StringComparer.Ordinal))
             await MergedRouteContract.VerifySoloAsync(con,tx,pair.Parent,pair.Auxiliary,ct);
         foreach(var share in shares)
         {
@@ -990,7 +992,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             var blockEntity = mapper.Map<Block>(share);
             blockEntity.Status = BlockStatus.Pending;
             blockEntity.MergedSoloEntitlement=IsPlainMergedOutcome(share) &&
-                (allowMissingPpsConfiguration ? share.SoloMergedOutcome : soloPairs.ContainsKey(share.PoolId));
+                (allowMissingPpsConfiguration ? share.SoloMergedOutcome : soloPairs.Contains(share.PoolId));
             var inserted = await Insert(blockEntity);
 
             if(!inserted)
@@ -2107,7 +2109,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 else if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial && !IsBeamEnvelope(share))
                 {
                     share = share.SnapshotForBeamReceipt();
-                    share.RecoveryOriginLedger = financial.JournalOrigin==null && soloPairs.ContainsKey(share.PoolId)
+                    share.RecoveryOriginLedger = financial.JournalOrigin==null && soloPairs.Contains(share.PoolId)
                         ? "unverified" : financial.JournalStamp(RecoveryJournalOrigins.FinancialScope(share));
                 }
                 else if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding:false } && RequiresMergedApproval(share,false))

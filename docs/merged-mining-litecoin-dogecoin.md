@@ -238,12 +238,9 @@ address or per-share UUID is a label:
   invalid and temporarily unverifiable auxiliary payout attribution.
 
 Separate parent-pool labels prevent a healthy parent from clearing another parent's degraded state
-when two pure SOLO/SOLO pairs reference the same auxiliary pool. If either pair uses pooled
-accounting, each parent requires a distinct DOGE pool ID: historical shares and commissions for
-one DOGE ID cannot identify two independent payout rounds. Stop accepting new work, drain
-outstanding rewards and journals on the old version, preserve the old ledger and balances, and
-configure separate auxiliary IDs, share partitions and commissions before enabling the new routes.
-Do not split old balances based on today's parent configuration. Separate phase labels keep ten-second startup probes
+when two pure SOLO/SOLO pairs reference the same auxiliary pool. For pooled or mixed pairs,
+see [Moving from a shared pooled DOGE ID](#moving-from-a-shared-pooled-doge-id).
+Separate phase labels keep ten-second startup probes
 out of recurring timeout analysis. Histogram buckets straddle the 500 ms default and extend through
 the ten-second startup deadline.
 
@@ -317,6 +314,42 @@ administrative notification for that outage episode. A successful wallet respons
 active/inactive lookup clears the episode.
 
 ## Database migrations
+
+### Moving from a shared pooled DOGE ID
+
+Sharing a DOGE pool ID between LTC parents is supported **only if every parent and the
+auxiliary use SOLO**: each winning block records its finder. A single parent with its own
+auxiliary ID is unaffected. If any side is not SOLO, startup rejects the shared ID before
+mining or payout processing. This is an intentional financial integrity safeguard, not a
+restriction on the number of miners. A historical pooled DOGE row does not necessarily
+identify which parent earned it. Switching the current scheme to SOLO does not prove that
+historical rewards were SOLO. Parent-bound pooled attribution is a [separate design project](https://github.com/NINJAK1DD/miningcore/issues/325).
+
+1. **Freeze the old routes.** Pause wallet submissions across all payout owners using
+   the [wallet stop and reconciliation procedure](emergency-wallet-stop.md). Stop admission
+   on all affected senders, drain in-flight recorders, and retain every journal. Record all
+   original IDs, configurations, commissions, approved ledgers and the last accepted work.
+   Do not restart a remote payout worker with a partial configuration.
+2. **Preserve and reconcile.** Back up the entire database and private journals and verify a
+   restore on an isolated host. Inventory shares, pending/quarantined blocks, outstanding PPS
+   liabilities, unpaid balances, balance changes, historic payments and in-flight wallet
+   batches for every affected ID. Compare recorded proof, finder, reward, daemon and wallet
+   evidence. A sent but unacknowledged payment must not be sent again. Only drain rewards
+   whose entitlement is independently established. Leave disputed amounts and the affected
+   wallet on hold until an operator explicitly reconciles and records the result.
+3. **Commission new work separately.** For example, route `ltc-east` to a new `doge-east`
+   and `ltc-west` to a new `doge-west`. Retire the shared ID from new work; do not give
+   its balance to either new ID. Create the required share partitions and commission each
+   distinct parent/auxiliary pair as described below, on the same approved ledger used by
+   the senders, recorders and payout owner. Keep historical rows under their original IDs:
+   do not rename, copy, delete or divide them to make the new routes start.
+4. **Verify before resuming payments.** With wallet submissions still paused, check route
+   identity and finder attribution for each pair, verify per-miner credits against independent
+   evidence, and reconcile opening/closing liabilities and payments with the backup. Retain
+   the evidence and explicit approval before releasing the affected wallet. A successful
+   startup validates today's configuration; it cannot detect an old ambiguous mapping that
+   has been removed. On any mismatch, stop admission and keep the original ledger and
+   journals intact. Do not roll back by restoring a pre-send database over later wallet sends.
 
 ### Pooled round cutover
 

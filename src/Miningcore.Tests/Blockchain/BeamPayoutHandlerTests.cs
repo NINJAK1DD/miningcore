@@ -31,11 +31,13 @@ public class BeamPayoutHandlerTests
     [InlineData(true,"offline",0,false,false)]
     [InlineData(false,"offline",2,false,false)]
     [InlineData(true,"regular",0,true,false)]
+    [InlineData(true,"rpc-error",3,false,false)]
     [InlineData(null,null,0,false,false)]
     public async Task ValidatesWalletResponseBeforeSubmission(bool? valid,string type,int tokens,bool sends,bool offline)
     {
         var fixture = CreateFixture();
-        fixture.Handler.Validation = new(valid.HasValue ? new ValidateAddressResponse { IsValid=valid.Value, Type=type, Payments=tokens } : null);
+        fixture.Handler.Validation = new(valid.HasValue ? new ValidateAddressResponse { IsValid=valid.Value, Type=type, Payments=tokens } : null,
+            type=="rpc-error" ? new Miningcore.JsonRpc.JsonRpcError(-500,"unavailable",null) : null);
         SendTransactionRequest sent=null;
         fixture.Handler.EnqueueSubmission((request,_)=>{
             sent=request;

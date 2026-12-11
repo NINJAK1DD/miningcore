@@ -708,10 +708,25 @@ public partial class ProgramPoolTemplateTests
         other.Id="ltc-other"; config.Pools=[..config.Pools,other];
         Program.ValidateMergedMiningDeployment(config);
         Assert.Empty(new ShareRelay.MergedRoutes(config).Contracts);
+        foreach(var scheme in Enum.GetValues<PayoutScheme>().Where(s=>s!=PayoutScheme.SOLO))
+            foreach(var side in config.Pools)
+            {
+                side.PaymentProcessing.PayoutScheme=scheme;
+                var error=Assert.Throws<PoolStartupException>(()=>Program.ValidateMergedMiningDeployment(config));
+                Assert.Equal("doge-solo",error.PoolId);
+                foreach(var id in config.Pools.Select(p=>p.Id)) Assert.Contains(id,error.Message);
+                Assert.Contains("distinct auxiliary pool ID",error.Message);
+                Assert.Throws<PoolStartupException>(()=>new ShareRelay.MergedRoutes(config));
+                side.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
+            }
+        var secondAux=MergedMiningCluster().Pools[1]; secondAux.Id="doge-other";
+        config.Pools=[..config.Pools,secondAux];
+        other.Extra["mergedMining"]=new {enabled=true,auxPoolId=secondAux.Id};
         other.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
-        Assert.Contains("distinct auxiliary pool ID",Assert.Throws<PoolStartupException>(()=>Program.ValidateMergedMiningDeployment(config)).Message);
         config.Pools[0].PaymentProcessing.PayoutScheme=PayoutScheme.PPLNS;
-        Assert.Throws<PoolStartupException>(()=>new ShareRelay.MergedRoutes(config));
+        var routes=new ShareRelay.MergedRoutes(config);
+        Assert.Equal("doge-other",routes.ForParent(other.Id).Auxiliary);
+        Assert.Equal("doge-solo",routes.ForParent(config.Pools[0].Id).Auxiliary);
     }
 
     [Fact]
