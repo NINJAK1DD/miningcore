@@ -655,6 +655,11 @@ public class BlockRepository : IBlockRepository
             WHERE attrelid=to_regclass('blocks') AND attname='mergedsoloentitlement' AND NOT attisdropped
               AND atttypid='boolean'::regtype AND NOT attnotnull AND NOT atthasdef)",cancellationToken:ct));
 
+    public Task<bool> HasUnentitledSoloRoundsAsync(IDbConnection con, string[] poolIds, CancellationToken ct) =>
+        con.ExecuteScalarAsync<bool>(new CommandDefinition($@"SELECT EXISTS (SELECT FROM blocks WHERE poolid=ANY(@poolIds)
+            AND type IN {MergedRoundTypes} AND status IN ('pending','quarantined') AND mergedsoloentitlement IS NOT TRUE)",
+            new {poolIds},cancellationToken:ct));
+
     public Task<bool> LockWinningShareAsync(IDbConnection con, IDbTransaction tx, Block block) =>
         con.ExecuteScalarAsync<bool>(@"SELECT EXISTS (SELECT FROM shares WHERE poolid=@PoolId AND accountingid=@WinningAccountingId
             AND miner=@Miner AND blockheight=@height AND created=@Created AND

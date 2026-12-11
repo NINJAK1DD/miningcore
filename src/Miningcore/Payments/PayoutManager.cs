@@ -442,6 +442,13 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                         }
                     }, handler is IBlockAllocationHoldNotifier notifier ? notifier.NotifyAllocationHold : null);
                 }
+                catch(Blockchain.MergedEntitlementException) when(block.IsMergedReward && block.Status == BlockStatus.Confirmed)
+                {
+                    // This row cannot allocate. The transaction rolled back; independent
+                    // rounds still run their own entitlement and ordering checks.
+                    ReportSharedHold(poolConfig.Id, block, "unverified merged reward entitlement",
+                        $"row {block.Id}", BeamHoldClock.GetTimestamp());
+                }
                 catch(Exception ex) when(block.Status ==
                         BlockStatus.Quarantined &&
                     BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block))
@@ -615,7 +622,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 if(!block.IsMergedReward || persisted.PoolId!=poolConfig.Id) return false;
                 if(mergedRoutes.ForSide(persisted.PoolId) is {} localRoute)
                     await localRoute.PinAsync(con,tx,default);
-                await Blockchain.MergedRouteContract.VerifySettlementAsync(con,tx,persisted,poolConfig.PaymentProcessing?.PayoutScheme.ToString());
+                if(block.Status == BlockStatus.Confirmed)
+                    await Blockchain.MergedRouteContract.VerifySettlementAsync(con,tx,persisted,poolConfig.PaymentProcessing?.PayoutScheme.ToString());
+                else if(await Blockchain.MergedRouteContract.InstalledAsync(con,tx,default))
+                    await Blockchain.MergedRouteContract.VerifyInstallationAsync(con,tx,default);
             }
 
             if(block.CustodialClassificationIdentity is {} input &&

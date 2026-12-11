@@ -701,6 +701,20 @@ public partial class ProgramPoolTemplateTests
     }
 
     [Fact]
+    public void SharedAuxiliaryAllowsOnlyPureSoloPairs()
+    {
+        var config=MergedMiningCluster();
+        var other=MergedMiningCluster().Pools[0];
+        other.Id="ltc-other"; config.Pools=[..config.Pools,other];
+        Program.ValidateMergedMiningDeployment(config);
+        Assert.Empty(new ShareRelay.MergedRoutes(config).Contracts);
+        other.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        Assert.Contains("distinct auxiliary pool ID",Assert.Throws<PoolStartupException>(()=>Program.ValidateMergedMiningDeployment(config)).Message);
+        config.Pools[0].PaymentProcessing.PayoutScheme=PayoutScheme.PPLNS;
+        Assert.Throws<PoolStartupException>(()=>new ShareRelay.MergedRoutes(config));
+    }
+
+    [Fact]
     public void MergedMining_ShareRelaySender_RequiresPostgresForSynchronousBlocks()
     {
         var config = MergedMiningCluster(shareRelaySender: true,
@@ -732,7 +746,10 @@ public partial class ProgramPoolTemplateTests
         Assert.Contains("add_merged_solo_entitlement.sql",missing.Message);
         await Program.EnsureMergedMiningSchemaAsync(config, connectionFactory,
             blockRepository, CancellationToken.None);
-        await connectionFactory.Received(4).OpenConnectionAsync();
+        await connectionFactory.Received(5).OpenConnectionAsync();
+        blockRepository.HasUnentitledSoloRoundsAsync(connection,Arg.Any<string[]>(),default).Returns(true);
+        Assert.Contains("Drain or reconcile", (await Assert.ThrowsAsync<PoolStartupException>(()=>
+            Program.EnsureMergedMiningSchemaAsync(config,connectionFactory,blockRepository,default))).Message);
     }
 
     [Fact]

@@ -191,8 +191,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             return;
 
         auxiliaryCoin = (BitcoinTemplate) auxiliaryPoolConfig.Template;
-        usesPairedAccounting = pc.PaymentProcessing.PayoutScheme != PayoutScheme.SOLO ||
-            auxiliaryPoolConfig.PaymentProcessing.PayoutScheme != PayoutScheme.SOLO;
+        usesPairedAccounting = ShareRelay.UsesPooledAccounting(pc, auxiliaryPoolConfig);
 
         if(auxiliaryPoolConfig.Daemons.Length > 1)
             logger.Warn(() => $"Auxiliary pool '{auxiliaryPoolConfig.Id}' has {auxiliaryPoolConfig.Daemons.Length} daemon endpoints; merged mining uses only the first endpoint");

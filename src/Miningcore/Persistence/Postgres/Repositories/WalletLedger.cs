@@ -34,7 +34,7 @@ internal static class WalletLedger
     private static readonly string[] AccountedIntake = [.. Intake, "share_accounting_groups", "pps_share_credits"];
     private static readonly string[] Pps = [.. Reward, "share_accounting_groups", "pps_credit_remainders", "pps_share_credits", "pps_arithmetic_transitions"];
     private static readonly string[] Pearl = [.. Reward, "pearl_payout_intents", "pearl_payout_holds"];
-    private static readonly string[] Retention = ["payout_manager_ownership", "shares", "balance_changes", "pps_share_credits", "share_accounting_groups", "share_accounting_prune_state"];
+    private static readonly string[] Retention = [.. Intake, "balance_changes", "pps_share_credits", "share_accounting_groups", "share_accounting_prune_state"];
     private static string[] Names(Scope scope) => scope switch
     {
         Scope.Wallet => Common, Scope.BeamWallet => BeamWallet, Scope.MergedWallet => MergedWallet, Scope.Intake => Intake, Scope.AccountedIntake => AccountedIntake,

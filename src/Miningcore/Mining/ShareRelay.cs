@@ -46,16 +46,26 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
 
     internal static IEnumerable<(PoolConfig Parent,PoolConfig Aux)> ActiveMergedPairs(ClusterConfig config)
     {
-        foreach(var parent in config.Pools ?? [])
+        foreach(var parent in config?.Pools ?? [])
         {
             if(!parent.Enabled || MergedMiningConfigLoader.GetNormalizedConfig(parent) is not { Enabled:true } pair) continue;
             if(config.Pools.FirstOrDefault(p=>p.Enabled && string.Equals(p.Id,pair.AuxPoolId,StringComparison.OrdinalIgnoreCase)) is {} aux)
                 yield return (parent,aux);
         }
     }
+    internal static bool UsesPooledAccounting(PoolConfig parent, PoolConfig aux) =>
+        parent.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO || aux.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO;
+
     internal static HashSet<string> GetPooledMergedTopics(ClusterConfig config) => ActiveMergedPairs(config)
-        .Where(x=>x.Parent.PaymentProcessing?.PayoutScheme!=PayoutScheme.SOLO || x.Aux.PaymentProcessing?.PayoutScheme!=PayoutScheme.SOLO)
+        .Where(x=>UsesPooledAccounting(x.Parent,x.Aux))
         .SelectMany(x=>new[]{x.Parent.Id,x.Aux.Id}).ToHashSet(StringComparer.Ordinal);
+
+    internal static void ValidateMergedRouteIdentity(ClusterConfig config)
+    {
+        foreach(var group in ActiveMergedPairs(config).GroupBy(x=>x.Aux.Id,StringComparer.Ordinal))
+            if(group.Skip(1).Any() && group.Any(x=>UsesPooledAccounting(x.Parent,x.Aux)))
+                throw new PoolStartupException($"Merged auxiliary pool ID '{group.Key}' is shared by multiple parents with pooled accounting. Drain existing rounds and use a distinct auxiliary pool ID per parent before commissioning; see docs/merged-mining-litecoin-dogecoin.md.",group.Key);
+    }
 
     // Ledger identity specifies the database, not which two rounds share work.
     internal sealed class MergedRoutes
@@ -67,6 +77,7 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
         internal MergedRouteContract ForSide(string id) => ForParent(id) ?? auxiliaries.GetValueOrDefault(id);
         public MergedRoutes(ClusterConfig config)
         {
+            ValidateMergedRouteIdentity(config);
             foreach(var (parent,aux) in ActiveMergedPairs(config))
             {
                 if(parent.PaymentProcessing?.PayoutScheme==PayoutScheme.SOLO && aux.PaymentProcessing?.PayoutScheme==PayoutScheme.SOLO) continue;

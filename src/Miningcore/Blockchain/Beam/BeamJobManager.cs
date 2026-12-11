@@ -535,10 +535,8 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         // I tried to enable payments for most of them but there could be some margin for errors
         // https://github.com/BeamMW/beam/wiki/Beam-wallet-protocol-API-v7.1#create_address
         ct.ThrowIfCancellationRequested();
-        if(responseWalletRpc.Error != null || responseWalletRpc.Response == null)
-            return null;
-        if(!responseWalletRpc.Response.IsValid)
-            return false;
+        var result = ValidateAddressResponse.Interpret(responseWalletRpc);
+        if(result.Valid != true) return result.Valid;
         
         if (string.Equals(responseWalletRpc.Response.Type, "max_privacy", StringComparison.OrdinalIgnoreCase))
         {
@@ -548,10 +546,9 @@ public class BeamJobManager : JobManagerBase<BeamJob>, IDisposable
         else if (string.Equals(responseWalletRpc.Response.Type, "offline", StringComparison.OrdinalIgnoreCase))
         {
             logger.Info(() => $"Worker (identity withheld) uses an 'Offline' wallet. Number of offline payments left: {responseWalletRpc.Response?.Payments}");
-            return (responseWalletRpc.Response?.Payments > 0);
         }
 
-        return responseWalletRpc.Response?.IsValid == true;
+        return true;
     }
 
     [Obsolete("Use SubmitShareAsync to await the daemon result without blocking a thread.")]

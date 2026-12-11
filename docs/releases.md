@@ -6,13 +6,19 @@ Merged LTC/DOGE settlement now checks the round's original commissioned route
 before allocating rewards. A stale SOLO worker cannot bypass a pooled commission.
 Before rollout reconcile old rounds and unversioned refused relay receipts;
 see the [route commissioning procedure](merged-mining-litecoin-dogecoin.md).
-**Post-RC.3 upgrade, including LTC/DOGE SOLO/SOLO:** stop all merged writers and apply
+**Post-RC.3 upgrade, including LTC/DOGE SOLO/SOLO:** drain open rounds and old journals
+under the previous version using the [cutover inventory](merged-mining-litecoin-dogecoin.md#pooled-round-cutover), then stop all merged writers and apply
 [`add_merged_solo_entitlement.sql`](../src/Miningcore/Persistence/Postgres/Scripts/add_merged_solo_entitlement.sql)
 to their blocks table before starting this revision. Fresh installations include the
 column. The recorder marks new SOLO wins, including verified journal replays, in
 the block insert itself. At maturity a mismatched allocator or an unproven historical
 entitlement holds the round before fees or balances change. Do not blanket-backfill
 old rows from the pool's current scheme.
+An unproven confirmation no longer prevents independent rounds or orphan updates in the same pool.
+Pooled relay senders check both share partitions and the accounting schema before serving miners.
+Use distinct auxiliary pool IDs per pooled route. PPS pruning verifies and locks the blocks
+table it consults. Beam payments validate the recipient before submission; offline addresses
+require an available token and are sent in offline mode.
 Existing route-control installations require the updated installer and runtime grants
 before pooled writers restart. A logical restore with different table identities
 holds settlement until reconciliation. PPS retention cannot discard an unpaid

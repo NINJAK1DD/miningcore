@@ -26,6 +26,27 @@ namespace Miningcore.Tests.Blockchain;
 
 public class BeamPayoutHandlerTests
 {
+    [Theory]
+    [InlineData(true,"OFFLINE",2,true,true)]
+    [InlineData(true,"offline",0,false,false)]
+    [InlineData(false,"offline",2,false,false)]
+    [InlineData(true,"regular",0,true,false)]
+    [InlineData(null,null,0,false,false)]
+    public async Task ValidatesWalletResponseBeforeSubmission(bool? valid,string type,int tokens,bool sends,bool offline)
+    {
+        var fixture = CreateFixture();
+        fixture.Handler.Validation = new(valid.HasValue ? new ValidateAddressResponse { IsValid=valid.Value, Type=type, Payments=tokens } : null);
+        SendTransactionRequest sent=null;
+        fixture.Handler.EnqueueSubmission((request,_)=>{
+            sent=request;
+            return Task.FromResult(new RpcResponse<SendTransactionResponse>(new SendTransactionResponse { TxId="fixture-tx" }));
+        });
+        await fixture.Handler.RunBalancesAsync(default,Balance(fixture.Pool.Id,"recipient",1m));
+        Assert.Equal(sends?1:0,fixture.Handler.SubmissionCalls);
+        if(sends) Assert.Equal(offline,sent.Offline);
+        else Assert.Empty(fixture.PaymentRepo.ReceivedCalls());
+    }
+
     [Fact]
     public async Task PayoutBalance_AlreadyCancelledDoesNotInvokeWalletSubmission()
     {
@@ -147,8 +168,9 @@ public class BeamPayoutHandlerTests
         public Task RunBalancesAsync(CancellationToken ct, params Balance[] balances) =>
             TrackPayoutAsync(balances, () => PayoutTrackedAsync(balances, ct));
 
-        protected override Task<(bool IsValid, bool IsOffline)> ValidateAddress(
-            string address, CancellationToken ct) => Task.FromResult((true, false));
+        public RpcResponse<ValidateAddressResponse> Validation { get; set; } = new(new ValidateAddressResponse { IsValid=true });
+        protected override Task<RpcResponse<ValidateAddressResponse>> ReadWalletAddressAsync(
+            string address, CancellationToken ct) => Task.FromResult(Validation);
 
         protected override Task<RpcResponse<SendTransactionResponse>>
             SubmitTransactionAsync(SendTransactionRequest request,

@@ -761,16 +761,16 @@ public partial class WalletPayoutControlIntegrationTests
         next=Assert.Single((await blocks.GetPendingBlocksForPoolAsync(db.Admin,id)).Where(x=>x.BlockHeight==103));
         next.Status=BlockStatus.Confirmed;
         cfg.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
-        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.RunBlockUpdateTransactionAsync(cfg,next,(_,_)=>throw new InvalidOperationException("stale allocator entered")));
+        await Assert.ThrowsAsync<Miningcore.Blockchain.MergedEntitlementException>(()=>manager.RunBlockUpdateTransactionAsync(cfg,next,(_,_)=>throw new InvalidOperationException("stale allocator entered")));
         cfg.PaymentProcessing.PayoutScheme=PayoutScheme.PPS;
         var staleManager=new PayoutManager(Substitute.For<ILifetimeScope>(),cf,blocks,
             new ShareRepository(AutoMapperFactory.CreateMapper()),Substitute.For<IBalanceRepository>(),config,
             Substitute.For<IMessageBus>(),Substitute.For<IPayoutManagerLease>(),new ProcessStatus());
-        await Assert.ThrowsAsync<LedgerVerificationException>(()=>staleManager.RunBlockUpdateTransactionAsync(cfg,next,(_,_)=>throw new InvalidOperationException("stale PPS allocator entered")));
+        await Assert.ThrowsAsync<Miningcore.Blockchain.MergedEntitlementException>(()=>staleManager.RunBlockUpdateTransactionAsync(cfg,next,(_,_)=>throw new InvalidOperationException("stale PPS allocator entered")));
         await staleManager.ProcessPoolsAsync(default); // includes the independent PPS retention transaction
         cfg.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
         await db.Admin.ExecuteAsync("UPDATE miningcore_route_control.routes SET revision=revision+1 WHERE auxiliary=@id",new{id});
-        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.RunBlockUpdateTransactionAsync(cfg,next,(_,_)=>throw new InvalidOperationException("old round repriced")));
+        await Assert.ThrowsAsync<Miningcore.Blockchain.MergedEntitlementException>(()=>manager.RunBlockUpdateTransactionAsync(cfg,next,(_,_)=>throw new InvalidOperationException("old round repriced")));
         Assert.Equal(("pending",2L,0L),await db.Admin.QuerySingleAsync<(string,long,long)>(@"SELECT status,
             (SELECT count(*) FROM shares WHERE poolid=@id AND blockheight=103),
             (SELECT count(*) FROM balance_changes WHERE poolid=@id AND address IN ('quarter','finder'))
@@ -1050,6 +1050,7 @@ public partial class WalletPayoutControlIntegrationTests
     [PostgresIntegrationFact]
     public async Task MergedEntitlement_UsesRecordedPolicy()
     {
+        await CheckPartitionedRelayWinnerAsync();
         await using var db=await Database.Create();
         await using var offline=new AccountingLab(db,CapacityConfig(),recorderFactory:new PgConnectionFactory(db.ConnectionString,false,true));
         var noLease=await Assert.ThrowsAsync<PostgresConnectionException>(()=>offline.Recorder.VerifyMergedIntakeAsync("ltc","doge",false,true,default));
@@ -1062,10 +1063,11 @@ public partial class WalletPayoutControlIntegrationTests
         var recorded=Assert.Single(await repo.GetPendingBlocksForPoolAsync(db.Admin,solo.PoolId));
         await db.Factory.RunTx(async(c,t)=>{
             await Miningcore.Blockchain.MergedRouteContract.VerifySettlementAsync(c,t,recorded,"SOLO");
-            await Assert.ThrowsAsync<LedgerVerificationException>(()=>Miningcore.Blockchain.MergedRouteContract.VerifySettlementAsync(c,t,recorded,"PPS"));
+            await Assert.ThrowsAsync<Miningcore.Blockchain.MergedEntitlementException>(()=>Miningcore.Blockchain.MergedRouteContract.VerifySettlementAsync(c,t,recorded,"PPS"));
             recorded.MergedSoloEntitlement=false;
-            await Assert.ThrowsAsync<LedgerVerificationException>(()=>Miningcore.Blockchain.MergedRouteContract.VerifySettlementAsync(c,t,recorded,"SOLO"));
+            await Assert.ThrowsAsync<Miningcore.Blockchain.MergedEntitlementException>(()=>Miningcore.Blockchain.MergedRouteContract.VerifySettlementAsync(c,t,recorded,"SOLO"));
         });
+        await CheckLegacySoloProgressAsync(db);
         await InstallTestRouteControlAsync(db);
         await db.Admin.ExecuteAsync(@"CREATE SCHEMA side; CREATE TABLE side.blocks (LIKE public.blocks);
             CREATE TABLE side.shares(poolid text,created timestamptz); INSERT INTO side.shares VALUES('pps',now()-interval '1 month')");
@@ -1116,6 +1118,78 @@ public partial class WalletPayoutControlIntegrationTests
         await InstallTestRouteControlAsync(db);
         await db.Admin.ExecuteAsync(@"INSERT INTO miningcore_route_control.routes VALUES('shares'::regclass,
             'parent-'||@Id,@Id,1,true,'SOLO',@scheme)",new {pool.Id,scheme=pool.PaymentProcessing.PayoutScheme.ToString()});
+    }
+
+    private static async Task CheckPartitionedRelayWinnerAsync()
+    {
+        await using var db=await Database.Create();
+        var cluster=CapacityConfig();
+        var parent=cluster.Pools.Single();
+        parent.Id="ltc-solo"; parent.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
+        var aux=new PoolConfig {Id="doge-solo",Enabled=true,Template=parent.Template,PaymentProcessing=new(){Enabled=true,PayoutScheme=PayoutScheme.PPLNS}};
+        parent.Extra=new Dictionary<string,object>{["mergedMining"]=new {enabled=true,auxPoolId=aux.Id}};
+        cluster.Pools=[parent,aux];
+        cluster.ShareRelay=new ShareRelayConfig();
+        cluster.Persistence=new(){Postgres=new()};
+        var appendix=await File.ReadAllTextAsync(PostgresTestScripts.PathFor("createdb_postgresql_11_appendix.sql"));
+        await db.Admin.ExecuteAsync(appendix.Replace(@"\set ON_ERROR_STOP on","").Replace("SET ROLE miningcore;", $"SET ROLE {db.OwnerRole};"));
+        await db.Admin.ExecuteAsync($@"CREATE TABLE ltc_leaf PARTITION OF shares FOR VALUES IN ('ltc-solo');
+            CREATE TABLE doge_leaf PARTITION OF shares FOR VALUES IN ('doge-solo');
+            GRANT SELECT,INSERT,UPDATE,DELETE ON shares,ltc_leaf,doge_leaf TO {db.AppRole}");
+        var shares=new ShareRepository(AutoMapperFactory.CreateMapper());
+        Assert.True(Program.RequiresShareAccountingPersistence(cluster));
+        foreach(var (leaf,id) in new[]{("ltc_leaf",parent.Id),("doge_leaf",aux.Id)})
+        {
+            await db.Admin.ExecuteAsync($"ALTER TABLE shares DETACH PARTITION {leaf}");
+            var stopped=await Assert.ThrowsAsync<PoolStartupException>(()=>Program.EnsureSharePartitionsAsync(false,cluster,db.Factory,shares,default));
+            Assert.Contains(id,stopped.Message);
+            await db.Admin.ExecuteAsync($"ALTER TABLE shares ATTACH PARTITION {leaf} FOR VALUES IN ('{id}')");
+        }
+        await Program.EnsureSharePartitionsAsync(false,cluster,db.Factory,shares,default);
+        await Program.EnsureShareAccountingSchemaAsync(cluster,db.Factory,shares,default);
+        await ApproveMergedSenderAsync(db,cluster);
+        await using var lab=new AccountingLab(db,cluster);
+        var submissions=0;
+        await Blockchain.Bitcoin.MergedMining.MergedMiningManagerReorgTests.RecordDelayedAuxiliaryAsync(DateTime.UtcNow,false,async ()=>{
+            Assert.Equal((1L,1L,1L),await db.Admin.QuerySingleAsync<(long,long,long)>("SELECT (SELECT count(*) FROM ltc_leaf),(SELECT count(*) FROM doge_leaf),(SELECT count(*) FROM blocks)"));
+            submissions++;
+        },async (rows,envelope)=>{
+            envelope.IpAddress=envelope.PairedShare.IpAddress="127.0.0.1";
+            await lab.Recorder.ReserveMergedCandidatesAsync(rows,envelope,default);
+        });
+        Assert.Equal(1,submissions);
+    }
+
+    private static async Task CheckLegacySoloProgressAsync(Database db)
+    {
+        var cluster=CapacityConfig();
+        var cfg=cluster.Pools.Single(); cfg.Id="legacy-finder"; cfg.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
+        var mapper=AutoMapperFactory.CreateMapper(); var blocks=new BlockRepository(mapper);
+        var shares=new ShareRepository(mapper); var balances=new BalanceRepository(mapper);
+        using var services=new ContainerBuilder().Build();
+        var bus=new MessageBus(); var alerts=new List<AdminNotification>();
+        using var subscription=bus.Listen<AdminNotification>().Subscribe(alerts.Add);
+        var manager=new PayoutManager(services,db.Factory,blocks,shares,balances,cluster,bus,Substitute.For<IPayoutManagerLease>(),new ProcessStatus());
+        await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,type,status,miner,networkdifficulty,created,transactionconfirmationdata,reward,mergedsoloentitlement)
+            VALUES(@Id,1,'auxpow','pending','old',1,now()-interval '2 hours','old-proof',50,NULL),
+                  (@Id,2,'auxpow','pending','new',1,now()-interval '1 hour','new-proof',50,true)",cfg);
+        Assert.True(await blocks.HasUnentitledSoloRoundsAsync(db.Admin,[cfg.Id],default));
+        var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(cfg);
+        var handler=Substitute.For<IPayoutHandler>();
+        var oldStatus=BlockStatus.Confirmed;
+        handler.ClassifyBlocksAsync(pool,Arg.Any<Block[]>(),default).Returns(call=>{
+            var rows=call.Arg<Block[]>(); foreach(var b in rows) b.Status=b.BlockHeight==1?oldStatus:BlockStatus.Confirmed;
+            return rows;
+        });
+        handler.UpdateBlockRewardBalancesAsync(default,default,default,default,default).ReturnsForAnyArgs(50m);
+        Task Cycle()=>manager.UpdatePoolBalancesAsync(pool,cfg,handler,new SOLOPaymentScheme(shares,balances),default);
+        await Cycle(); await Cycle();
+        Assert.Single(alerts.Where(x=>x.Message.Contains("unverified merged reward entitlement")));
+        Assert.Equal(new[]{"pending","confirmed"},await db.Admin.QueryAsync<string>("SELECT status FROM blocks WHERE poolid=@Id ORDER BY id",cfg));
+        oldStatus=BlockStatus.Orphaned; await Cycle();
+        Assert.False(await blocks.HasUnentitledSoloRoundsAsync(db.Admin,[cfg.Id],default));
+        Assert.Equal("orphaned",await db.Admin.QuerySingleAsync<string>("SELECT status FROM blocks WHERE poolid=@Id AND blockheight=1",cfg));
+        Assert.Equal(new[]{("new",50m)},await db.Admin.QueryAsync<(string,decimal)>("SELECT address,amount FROM balance_changes WHERE poolid=@Id",cfg));
     }
 
     private static async Task CheckOwnerRelayLedgerAsync()
@@ -2413,7 +2487,7 @@ public partial class WalletPayoutControlIntegrationTests
         await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
             VALUES(@PoolId,@Miner,'',@height,1,1,@Created)",
             new {winner.PoolId,winner.Miner,height=checked((long)winner.BlockHeight),winner.Created});
-        await Assert.ThrowsAsync<LedgerVerificationException>(()=>restarted.RunBlockUpdateTransactionAsync(stale,winner,
+        await Assert.ThrowsAsync<Miningcore.Blockchain.MergedEntitlementException>(()=>restarted.RunBlockUpdateTransactionAsync(stale,winner,
             (_,_)=>throw new InvalidOperationException("Stale allocator reached fee or share processing")));
         await db.Factory.RunTx(async(c,t)=>Assert.Equal(0,(await shares.PruneSharesBeforeInclusiveAsync(c,t,aux.Id,
             winner.Created.AddDays(1),100,default)).PrunedRows));
@@ -2538,6 +2612,10 @@ public partial class WalletPayoutControlIntegrationTests
             (SELECT count(*) FROM public.shares WHERE miner='old-evidence'),(SELECT count(*) FROM overlay.shares),
             cursoraccountingid IS NOT NULL FROM public.share_accounting_prune_state"));
         await db.Admin.ExecuteAsync("DROP TABLE overlay.shares");
+        await db.Admin.ExecuteAsync($"ALTER TABLE public.blocks RENAME TO original_blocks; CREATE TABLE public.blocks (LIKE public.original_blocks INCLUDING ALL); GRANT SELECT ON public.blocks TO {db.AppRole}");
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.MaintainShareAccountingRetentionAsync(default));
+        Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE miner='old-evidence'"));
+        await db.Admin.ExecuteAsync("DROP TABLE public.blocks; ALTER TABLE public.original_blocks RENAME TO blocks");
         await manager.MaintainShareAccountingRetentionAsync(default);
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE miner='old-evidence'"));
 

@@ -238,7 +238,12 @@ address or per-share UUID is a label:
   invalid and temporarily unverifiable auxiliary payout attribution.
 
 Separate parent-pool labels prevent a healthy parent from clearing another parent's degraded state
-when both reference the same auxiliary pool. Separate phase labels keep ten-second startup probes
+when two pure SOLO/SOLO pairs reference the same auxiliary pool. If either pair uses pooled
+accounting, each parent requires a distinct DOGE pool ID: historical shares and commissions for
+one DOGE ID cannot identify two independent payout rounds. Stop accepting new work, drain
+outstanding rewards and journals on the old version, preserve the old ledger and balances, and
+configure separate auxiliary IDs, share partitions and commissions before enabling the new routes.
+Do not split old balances based on today's parent configuration. Separate phase labels keep ten-second startup probes
 out of recurring timeout analysis. Histogram buckets straddle the 500 ms default and extend through
 the ten-second startup deadline.
 
@@ -452,7 +457,24 @@ redirecting the sender does not transfer approval. Live SOLO/SOLO mining needs n
 Stop senders, receivers and payouts; reconcile the old journals, commissions and
 open rounds first. Every merged deployment upgrading past RC.3 (including pure SOLO)
 needs `add_merged_solo_entitlement.sql` before restarting. No pooled route registration
-is needed for pure SOLO. Never run old and new financial writers together. The fingerprint
+is needed for pure SOLO. **Before a SOLO/SOLO upgrade**, stop new submissions, flush the recorder
+and finish importing old journals. Leave classification and settlement running on the previous
+version. Check the original ledger for both pool IDs (substitute your actual IDs):
+
+```sql
+SELECT poolid,id,blockheight,type,status FROM blocks
+WHERE poolid IN ('ltc-solo','doge-solo') AND status IN ('pending','quarantined')
+  AND type IN ('merged-parent','merged-parent-uncertain','auxpow','auxpow-claim')
+ORDER BY poolid,id;
+```
+
+Wait for pending rows to confirm or orphan; investigate quarantines against original evidence.
+Do not cut over until this returns no rows. Stop all old writers, back up, then migrate.
+Startup refuses unentitled open SOLO rows. If one appears later, its confirmation stays held
+with an operator alert; progress and orphan classification can continue. Independent rewards
+still undergo their own checks. Never stamp historical rows from current config.
+
+Never run old and new financial writers together. The fingerprint
 identifies tables, not beneficiaries. As a separate trusted DBA, install
 [`create-merged-route-control.sql`](../scripts/ops/create-merged-route-control.sql)
 once on that ledger with `psql -X -v ON_ERROR_STOP=1`. In the **same session**

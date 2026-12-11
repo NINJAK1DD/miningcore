@@ -2527,8 +2527,9 @@ public class Program : ProcessStatusBackgroundService
     {
         // Statistical relay senders may have PostgreSQL solely for payouts. PPS
         // senders also record their financial envelopes before acknowledging them.
+        var mergedLocal = ShareRelay.GetPooledMergedTopics(config);
         var writesSharesLocally = recoveryMode || config?.ShareRelay == null || config.ShareRelay.PersistBeamCandidates ||
-            RequiresLocalPpsRecorder(config);
+            RequiresLocalPpsRecorder(config) || mergedLocal.Count != 0;
 
         if(config?.Persistence?.Postgres == null || !writesSharesLocally)
             return;
@@ -2547,16 +2548,7 @@ public class Program : ProcessStatusBackgroundService
             var local = enabled.Where(x => ShareAccounting.UsesPps(x) ||
                     config.ShareRelay.PersistBeamCandidates && x.Template is BeamCoinTemplate)
                 .Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
-            foreach(var parent in enabled)
-            {
-                var pair = MergedMiningConfigLoader.GetNormalizedConfig(parent);
-                if(pair?.Enabled == true && enabled.FirstOrDefault(x => x.Id == pair.AuxPoolId) is {} aux &&
-                    (ShareAccounting.UsesPps(parent) || ShareAccounting.UsesPps(aux)))
-                {
-                    local.Add(parent.Id);
-                    local.Add(aux.Id);
-                }
-            }
+            local.UnionWith(mergedLocal);
             poolIds = poolIds.Where(local.Contains).ToArray();
             if(poolIds.Length == 0) return;
         }
@@ -2673,28 +2665,7 @@ public class Program : ProcessStatusBackgroundService
                pool.PaymentProcessing.PayoutScheme == PayoutScheme.PPS) == true)
             return true;
 
-        if(config?.ShareRelay != null)
-            return false;
-
-        return config.Pools?.Any(pool => pool.Enabled &&
-            (MergedMiningUsesPooledAccounting(config, pool) ||
-             pool.PaymentProcessing?.Enabled == true &&
-             pool.PaymentProcessing.PayoutScheme == PayoutScheme.PPS)) == true;
-    }
-
-    private static bool MergedMiningUsesPooledAccounting(ClusterConfig config,
-        PoolConfig parent)
-    {
-        var merged = MergedMiningConfigLoader.GetNormalizedConfig(parent);
-        if(merged?.Enabled != true)
-            return false;
-
-        var auxiliary = config.Pools?.FirstOrDefault(pool =>
-            string.Equals(pool.Id, merged.AuxPoolId,
-                StringComparison.OrdinalIgnoreCase));
-
-        return parent.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO ||
-            auxiliary?.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO;
+        return ShareRelay.GetPooledMergedTopics(config).Count != 0;
     }
 
     internal static void ValidatePpsDeployment(ClusterConfig config,
@@ -2968,6 +2939,7 @@ public class Program : ProcessStatusBackgroundService
         if(!RequiresMergedMiningPersistence(config))
             return;
 
+        ShareRelay.ValidateMergedRouteIdentity(config);
         if(config.Persistence?.Postgres == null)
             throw new PoolStartupException(
                 "Litecoin-Dogecoin merged mining requires PostgreSQL on every submitting node so accepted and uncertain block candidates are persisted synchronously. Database-free share-relay senders remain supported for non-merged pools.");
@@ -2995,6 +2967,10 @@ public class Program : ProcessStatusBackgroundService
         var mergedSides = ShareRelay.ActiveMergedPairs(config).SelectMany(x=>new[]{x.Parent,x.Aux}).ToArray();
         if(mergedSides.Length!=0 && !await cf.Run(c=>blockRepo.HasMergedSoloEntitlementColumnAsync(c,ct)))
             throw new PoolStartupException("Merged mining requires original finder entitlement evidence. Apply add_merged_solo_entitlement.sql before restarting writers.");
+        var pureSolo = ShareRelay.ActiveMergedPairs(config).Where(x=>!ShareRelay.UsesPooledAccounting(x.Parent,x.Aux))
+            .SelectMany(x=>new[]{x.Parent.Id,x.Aux.Id}).Distinct().ToArray();
+        if(pureSolo.Length != 0 && await cf.Run(c=>blockRepo.HasUnentitledSoloRoundsAsync(c,pureSolo,ct)))
+            throw new PoolStartupException("Unresolved merged SOLO rewards lack original finder entitlement. Drain or reconcile them on the previous release before cutover; see docs/merged-mining-litecoin-dogecoin.md. Do not mark rows paid or backfill from current configuration.");
         if(cf is PgConnectionFactory pg && (!pg.RequiresWalletBinding || config.ShareRelay!=null || config.ShareRelays?.Length>0) &&
             mergedSides.Any(p=>p.PaymentProcessing?.PayoutScheme!=PayoutScheme.SOLO))
             await pg.MergedPreflight().RunTx((c,t)=>WalletLedger.PinMergedApprovalAsync(c,t,

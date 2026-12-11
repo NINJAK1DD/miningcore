@@ -57,41 +57,9 @@ public class BeamPayoutHandler : PayoutHandlerBase,
 
     protected override string LogCategory => "Beam Payout Handler";
     
-    protected virtual async Task<(bool IsValid, bool IsOffline)> ValidateAddress(
-        string address, CancellationToken ct)
-    {
-        if(string.IsNullOrEmpty(address))
-            return (false, false);
-        
-        var IsOffline = false;
-        var request = new ValidateAddressRequest
-        {
-            Address = address
-        };
-        
-        // address validation
-        var responseWalletRpc = await rpcClientWallet.ExecuteAsync<ValidateAddressResponse>(logger, BeamWalletCommands.ValidateAddress, ct, request);
-        
-        // Beam wallets come with a lot of flavors
-        // I tried to enable payments for most of them but there could be some margin for errors
-        // https://github.com/BeamMW/beam/wiki/Beam-wallet-protocol-API-v7.1#create_address
-        if (!responseWalletRpc.Response?.IsValid == false)
-            return (false, IsOffline);
-        
-        if (responseWalletRpc.Response?.Type.ToLower() == "max_privacy")
-        {
-            logger.Warn(() => $"Worker {address} uses a 'Max Privacy' wallet, intended to be used only one time");
-        }
-        
-        else if (responseWalletRpc.Response?.Type.ToLower() == "offline")
-        {
-            IsOffline = true;
-            logger.Info(() => $"Worker {address} uses an 'Offline' wallet. Number of offline payments left: {responseWalletRpc.Response?.Payments}");
-            return (responseWalletRpc.Response?.Payments > 0, IsOffline);
-        }
-
-        return (responseWalletRpc.Response?.IsValid == true, IsOffline);
-    }
+    protected virtual Task<RpcResponse<ValidateAddressResponse>> ReadWalletAddressAsync(string address, CancellationToken ct) =>
+        rpcClientWallet.ExecuteAsync<ValidateAddressResponse>(logger, BeamWalletCommands.ValidateAddress, ct,
+            new ValidateAddressRequest { Address = address });
 
     private async Task<bool> EnsureBalance(decimal requiredAmount, BeamCoinTemplate coin, CancellationToken ct)
     {
@@ -118,19 +86,22 @@ public class BeamPayoutHandler : PayoutHandlerBase,
     protected async Task<string> PayoutBalanceAsync(Balance balance,
         CancellationToken ct)
     {
-        // send transaction
-        logger.Info(() => $"[{LogCategory}] Sending {FormatAmount(balance.Amount)} to {balance.Address}");
-
+        ct.ThrowIfCancellationRequested();
+        if(string.IsNullOrWhiteSpace(balance.Address))
+            throw new InvalidDataException("Missing Beam payout address; no transaction submitted");
+        var validation = ValidateAddressResponse.Interpret(await ReadWalletAddressAsync(balance.Address, ct));
+        ct.ThrowIfCancellationRequested();
+        if(validation.Valid != true)
+            throw new InvalidDataException(validation.Valid == null ? "Beam wallet address validation unavailable; no transaction submitted" :
+                "Beam payout address is invalid or has no offline payments left; no transaction submitted");
         var amount = (ulong) Math.Floor(balance.Amount * BeamConstants.SmallestUnit);
-        
-        var (IsValid, IsOffline) = await ValidateAddress(balance.Address, ct);
 
         var request = new SendTransactionRequest
         {
             From = poolConfig.Address,
             Address = balance.Address,
             Value = amount,
-            Offline = IsOffline
+            Offline = validation.Offline
         };
         
         // send command
