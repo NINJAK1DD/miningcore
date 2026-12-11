@@ -280,6 +280,8 @@ send leaves the outstanding batch for reconciliation, not another send. Custodia
 block credits, combined-node PPS credits, and Pearl payout holds and intents
 also verify their accounting tables. Stop writers before schema migrations
 and restart the payout owner after a table is replaced.
+Beam wallet batches, payment records and balance debits use whole groth (eight
+decimal places). A smaller remainder stays in the miner's balance for a later payout.
 Ordinary shares and block-only candidates on combined mining/payout nodes also
 verify their destination before writing. A mismatch preserves valid work in the
 normal recovery journal, not the malformed-record quarantine. Correct the

@@ -26,6 +26,28 @@ namespace Miningcore.Tests.Blockchain;
 
 public class BeamPayoutHandlerTests
 {
+    [Fact]
+    public async Task FractionalGroth_RetainsDustAcrossNextBatch()
+    {
+        var fixture=CreateFixture();
+        const decimal owed=1.000000019999m, paid=1.00000001m;
+        var remaining=owed;
+        fixture.BalanceRepo.AddAmountAsync(fixture.Connection,fixture.Transaction,fixture.Pool.Id,"finder",
+            Arg.Any<decimal>(),"Balance reset after payment").Returns(call=>{remaining+=call.Arg<decimal>();return 1;});
+        fixture.PaymentRepo.TryBeginPaymentBatchAsync(fixture.Connection,fixture.Transaction,fixture.Pool.Id,"groth",fixture.Now).Returns(true);
+        fixture.Handler.EnqueueSubmission((request,_)=>{
+            Assert.Equal(100000001UL,request.Value);
+            return Task.FromResult(new RpcResponse<SendTransactionResponse>(new SendTransactionResponse {TxId="groth"}));
+        });
+        await fixture.Handler.RunBalancesAsync(default,Balance(fixture.Pool.Id,"finder",remaining));
+        Assert.Equal(owed-paid,remaining);
+        await fixture.Handler.RunBalancesAsync(default,Balance(fixture.Pool.Id,"finder",remaining));
+        Assert.Equal(1,fixture.Handler.SubmissionCalls);
+        await fixture.PaymentRepo.Received(1).InsertAsync(fixture.Connection,fixture.Transaction,
+            Arg.Is<Payment>(p=>p.Address=="finder" && p.Amount==paid));
+        fixture.MessageBus.Received(1).SendMessage(Arg.Is<PaymentNotification>(p=>p.Amount==paid && p.Outcome==PaymentNotificationOutcome.Success),Arg.Any<string>());
+    }
+
     [Theory]
     [InlineData(true,"OFFLINE",2,true,true)]
     [InlineData(true,"offline",0,false,false)]
@@ -123,9 +145,10 @@ public class BeamPayoutHandlerTests
         var now = DateTime.UtcNow;
         clock.Now.Returns(now);
         var messageBus = Substitute.For<IMessageBus>();
+        var balanceRepo = Substitute.For<IBalanceRepository>();
         var handler = new TestBeamPayoutHandler(Substitute.For<IComponentContext>(),
             cf, Substitute.For<IMapper>(), Substitute.For<IShareRepository>(),
-            Substitute.For<IBlockRepository>(), Substitute.For<IBalanceRepository>(),
+            Substitute.For<IBlockRepository>(), balanceRepo,
             paymentRepo, clock, Substitute.For<IHttpClientFactory>(), messageBus);
         var pool = new PoolConfig
         {
@@ -136,7 +159,7 @@ public class BeamPayoutHandlerTests
         handler.Configure(pool);
 
         return new Fixture(handler, pool, connection, transaction, paymentRepo,
-            messageBus, now);
+            messageBus, now,balanceRepo);
     }
 
     internal sealed class TestBeamPayoutHandler : BeamPayoutHandler
@@ -167,8 +190,11 @@ public class BeamPayoutHandlerTests
             Task<RpcResponse<SendTransactionResponse>>> submission) =>
             submissions.Enqueue(submission);
 
-        public Task RunBalancesAsync(CancellationToken ct, params Balance[] balances) =>
-            TrackPayoutAsync(balances, () => PayoutTrackedAsync(balances, ct));
+        public Task RunBalancesAsync(CancellationToken ct, params Balance[] balances)
+        {
+            var payable=WalletBalances(balances);
+            return TrackPayoutAsync(payable, () => PayoutTrackedAsync(payable, ct));
+        }
 
         public RpcResponse<ValidateAddressResponse> Validation { get; set; } = new(new ValidateAddressResponse { IsValid=true });
         protected override Task<RpcResponse<ValidateAddressResponse>> ReadWalletAddressAsync(
@@ -185,5 +211,5 @@ public class BeamPayoutHandlerTests
 
     private sealed record Fixture(TestBeamPayoutHandler Handler, PoolConfig Pool,
         IDbConnection Connection, IDbTransaction Transaction,
-        IPaymentRepository PaymentRepo, IMessageBus MessageBus, DateTime Now);
+        IPaymentRepository PaymentRepo, IMessageBus MessageBus, DateTime Now, IBalanceRepository BalanceRepo);
 }

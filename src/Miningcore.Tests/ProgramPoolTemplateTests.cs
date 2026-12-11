@@ -765,6 +765,10 @@ public partial class ProgramPoolTemplateTests
         blockRepository.HasUnentitledSoloRoundsAsync(connection,Arg.Any<string[]>(),default).Returns(true);
         Assert.Contains("Drain or reconcile", (await Assert.ThrowsAsync<PoolStartupException>(()=>
             Program.EnsureMergedMiningSchemaAsync(config,connectionFactory,blockRepository,default))).Message);
+        blockRepository.ClearReceivedCalls();
+        config.Pools[0].PaymentProcessing.PayoutScheme=PayoutScheme.PPS;
+        await Program.EnsureMergedMiningSchemaAsync(config,connectionFactory,blockRepository,default);
+        await blockRepository.DidNotReceiveWithAnyArgs().HasUnentitledSoloRoundsAsync(default,default,default);
     }
 
     [Fact]

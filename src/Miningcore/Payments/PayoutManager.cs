@@ -447,7 +447,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     // This row cannot allocate. The transaction rolled back; independent
                     // rounds still run their own entitlement and ordering checks.
                     ReportSharedHold(poolConfig.Id, block, "unverified merged reward entitlement",
-                        $"row {block.Id}", BeamHoldClock.GetTimestamp());
+                        $"row {block.Id}", BeamHoldClock.GetTimestamp(), perRow:true);
                 }
                 catch(Exception ex) when(block.Status ==
                         BlockStatus.Quarantined &&
@@ -838,13 +838,13 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             {
                 if(AuxPowBlockConfirmation.IsReservation(persisted.TransactionConfirmationData))
                     return false; // Reconcile the submission before a maturity pass can spend this round.
-                var hold = await blockRepo.GetSharedRoundHoldAsync(con, tx, persisted);
+                var hold = await blockRepo.GetSharedRoundHoldAsync(con, tx, persisted, mergedAllocation);
                 if(hold is { AlreadySettled: true })
                 {
                     // The later round may have consumed this one's work. Keep
                     // original evidence, do not pay fees, and never reconstruct it.
                     persisted.Status = BlockStatus.Quarantined;
-                    if(persisted.IsMergedReward)
+                    if(persisted.IsMergedReward || hold.Merged)
                         persisted.TransactionConfirmationData = AuxPowBlockConfirmation.Conflict(
                             "late-winner", persisted.TransactionConfirmationData, $"settled-row:{hold.Id}");
                     block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
@@ -874,7 +874,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     return false;
                 }
                 var allocated = await Allocate();
-                if(allocated && (await blockRepo.SharedRoundChangedAtCommitAsync(con,tx,persisted) ||
+                if(allocated && (await blockRepo.SharedRoundChangedAtCommitAsync(con,tx,persisted,mergedAllocation) ||
                     mergedAllocation && !persisted.IsMergedReward && await blockRepo.GetAllocatedMergedHeightAsync(con,tx,persisted,false)!=null))
                     throw new SharedRoundChangedException();
                 return allocated;
@@ -1123,9 +1123,9 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         return true;
     }
 
-    private void ReportSharedHold(string poolId, Block block, string reason, string rows, long now, bool terminal = false)
+    private void ReportSharedHold(string poolId, Block block, string reason, string rows, long now, bool terminal = false, bool perRow = false)
     {
-        var key = (poolId,"shared-round:" + reason);
+        var key = (poolId,perRow ? $"shared-round:{reason}:{block.Id}" : "shared-round:" + reason);
         if(!terminal && !beamHoldNotices.TryAdd(key,now) &&
             !(beamHoldNotices.TryGetValue(key,out var last) && BeamHoldClock.GetElapsedTime(last,now)>=TimeSpan.FromMinutes(15)
                 && beamHoldNotices.TryUpdate(key,now,last)))
@@ -1188,6 +1188,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
               },ct:ct) : await cf.Run(con=>balanceRepo.GetPoolBalancesOverThresholdAsync(con,config.Id,config.PaymentProcessing.MinimumPayment)));
         if(handler is Miningcore.Blockchain.Pearl.PearlPayoutHandler pearl)
             poolBalancesOverMinimum = await pearl.PendingRecipientsAsync(ct) ?? poolBalancesOverMinimum;
+        if(beam)
+            poolBalancesOverMinimum = Blockchain.Beam.BeamPayoutHandler.WalletBalances(poolBalancesOverMinimum);
 
         if(poolBalancesOverMinimum.Length > 0)
         {

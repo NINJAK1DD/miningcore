@@ -486,11 +486,9 @@ def main(app, pg):
                          blockType="auxpow", blockHash="a"*64, isBlockCandidate=True, blockOnly=True,
                          networkDifficulty=1, transactionConfirmationData="coinbase")
             count = "SELECT count(*) FROM blocks WHERE miner='pps-finder'"
-            for marked in (True, False):  # New private journals, then legacy unstamped PPS outcomes.
+            for marked in (False, True):  # Ledger identity alone cannot identify old SOLO vs pooled outcomes.
                 if marked:
                     block["requiresMergedLedger"] = True
-                else:
-                    del block["requiresMergedLedger"]
                 content = (json.dumps(block) + "\n").encode()
                 journal.write_bytes(content)
                 recover(dst, False)
@@ -499,10 +497,14 @@ def main(app, pg):
                 recover(dst, False, approval=approval)
                 if journal.read_bytes() != content or sql(dst, "-c", count) != "0":
                     raise RuntimeError("Wrong-ledger PPS outcome inserted or retired")
-                recover(src, True, approval=approval)
+                recover(src, marked, approval=approval)
+                if not marked:
+                    if journal.read_bytes() != content or sql(src, "-c", count) != "0":
+                        raise RuntimeError("Approved ledger consumed an unmarked outcome without entitlement")
+                    continue
                 if journal.exists() or sql(src, "-c", count) != "1":
                     raise RuntimeError("Approved PPS outcome was not recovered exactly once")
-            print("PASS: -rs refuses PPS-side merged outcomes on the copy and recovers on the approved ledger")
+            print("PASS: -rs preserves unmarked legacy outcomes; marked pooled outcomes recover only on the approved ledger")
             journal = work / "sender-restart.txt"
             restart_block = dict(block, miner="merged-restart", blockHash="d"*64, blockHeight=41,
                                  requiresMergedLedger=True, recoveryOriginLedger="merged:"+before_restart)

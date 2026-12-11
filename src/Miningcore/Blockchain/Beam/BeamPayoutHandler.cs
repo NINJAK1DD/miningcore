@@ -94,7 +94,11 @@ public class BeamPayoutHandler : PayoutHandlerBase,
         if(validation.Valid != true)
             throw new InvalidDataException(validation.Valid == null ? "Beam wallet address validation unavailable; no transaction submitted" :
                 "Beam payout address is invalid or has no offline payments left; no transaction submitted");
-        var amount = (ulong) Math.Floor(balance.Amount * BeamConstants.SmallestUnit);
+        // Callers normalize the complete batch before admission and tracking. Never
+        // silently truncate here: payment persistence must debit exactly what was sent.
+        var amount = checked((ulong)(balance.Amount * BeamConstants.SmallestUnit));
+        if(amount == 0 || amount / BeamConstants.SmallestUnit != balance.Amount)
+            throw new InvalidDataException("Beam payout is not a positive whole number of groth");
 
         var request = new SendTransactionRequest
         {
@@ -131,6 +135,11 @@ public class BeamPayoutHandler : PayoutHandlerBase,
             BeamWalletCommands.SendTransaction, ct, request);
 
     #region IPayoutHandler
+
+    internal static Balance[] WalletBalances(Balance[] balances) => balances
+        .Where(b=>b.Amount>0)
+        .Select(b=>b with { Amount=decimal.Round(b.Amount,8,MidpointRounding.ToZero) })
+        .Where(b=>b.Amount>0).ToArray();
 
     public virtual async Task ConfigureAsync(ClusterConfig cc, PoolConfig pc, CancellationToken ct)
     {
@@ -303,6 +312,8 @@ public class BeamPayoutHandler : PayoutHandlerBase,
     {
         Contract.RequiresNonNull(balances);
 
+        balances=WalletBalances(balances);
+        if(balances.Length==0) return;
         var coin = poolConfig.Template.As<BeamCoinTemplate>();
         var infoResponse = await restClient.Get<GetStatusResponse>(BeamExplorerCommands.GetStatus, ct);
 

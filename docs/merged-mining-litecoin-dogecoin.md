@@ -445,14 +445,16 @@ be recalled. Keep payouts paused, compare the exact proofs on synchronized nodes
 all later allocations and wallet history before any manual reconciliation.
 This hold also applies when an older winner is first discovered after a later
 round has paid, even if sender clock skew reverses their timestamp order. Its
-quarantine records the original evidence and the settled row ID. Before upgrading
-from an intermediate build, inspect merged quarantines and pending replacement evidence on the payout database:
+quarantine records the original evidence and the settled row ID. This includes ordinary custodial
+rounds that share an LTC or DOGE pool ID with merged rewards, whichever type settled first;
+direct coinbase payouts do not draw from that share history. Before upgrading
+from an intermediate build, inspect quarantines and pending replacement evidence on the payout database:
 
 ```sql
 SELECT poolid, id, blockheight, created, type FROM blocks
-WHERE (status = 'quarantined' OR
-       (status = 'pending' AND position(':replaced-by:' in transactionconfirmationdata) > 0))
-  AND type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain');
+WHERE (status = 'quarantined' AND type IS DISTINCT FROM 'bitcoin-coinbase-direct')
+   OR (status = 'pending' AND position(':replaced-by:' in transactionconfirmationdata) > 0
+       AND type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain'));
 ```
 
 An unaffected SOLO/SOLO pool should have none. Investigate returned rows;
@@ -503,9 +505,9 @@ ORDER BY poolid,id;
 
 Wait for pending rows to confirm or orphan; investigate quarantines against original evidence.
 Do not cut over until this returns no rows. Stop all old writers, back up, then migrate.
-Startup refuses unentitled open SOLO rows. If one appears later, its confirmation stays held
-with an operator alert; progress and orphan classification can continue. Independent rewards
-still undergo their own checks. Never stamp historical rows from current config.
+Startup refuses unentitled open SOLO rows. If one appears while running, its confirmation stays
+held with a per-row alert; progress and definitive orphan classification can continue, but the
+next normal start will refuse while it remains open. Never stamp historical rows from current config.
 
 Never run old and new financial writers together. The fingerprint
 identifies tables, not beneficiaries. As a separate trusted DBA, install
@@ -609,13 +611,14 @@ A routine notification reports recovery when the same approval verifies. The ser
 deliberately part of the approval: a restarted physical copy can retain catalog IDs.
 Ordinary merged work, including PPS credits, is checked again in the recording
 transaction. Supply the reviewed fingerprint to offline recovery for legacy
-paired shares, unstamped single accounting shares (including PROP/PPLNS work when a Litecoin miner supplies no DOGE address), and for an
-old journal containing only a PPS-side block with no winning-share ID.
-An unmarked legacy block-only record does not establish whether the pair was
-SOLO/SOLO or PPS. To import genuine SOLO records with `-rs`, use the same
-inspection procedure on the known original database and supply its fingerprint
-in the recovery configuration. A SOLO-only schema without the optional pooled
-accounting tables can authorize block-only recovery, not pooled mining.
+paired shares and unstamped single accounting shares (including PROP/PPLNS work when a Litecoin miner supplies no DOGE address).
+Private pooled block-only records marked as requiring the merged ledger still require
+its verified fingerprint. An unmarked legacy block-only record does not establish whether the pair was
+SOLO/SOLO or PPS. If it has no original route or winning-share evidence, offline recovery refuses
+the entire new import before inserting rows, even with a matching ledger fingerprint.
+Import and drain those journals on the previous release **before** cutover. If discovered after
+cutover, preserve the journal and both histories for offline reconciliation; do not downgrade a
+live writer, replay a wallet send or add an entitlement marker by hand.
 New private journals explicitly identifying a pure SOLO/SOLO block outcome need
 no pooled approval. New pooled split-sender records identify the originating
 ledger: another deployment's valid approval cannot import them. After a

@@ -2551,6 +2551,14 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     validationHash.Append(shares);
                     foreach(var s in shares)
                     {
+                        // The recovery profile deliberately omits live payout policies.
+                        // A database fingerprint proves where, not who earned the win.
+                        if(!pendingImportAlreadyCommitted && IsPlainMergedOutcome(s) && !s.SoloMergedOutcome && s.RouteContract == null)
+                        {
+                            const string instruction = "Unmarked legacy merged outcome has no original payout entitlement. Preserve the journal and import and drain it on the previous release before cutover; do not infer SOLO from the current configuration.";
+                            logger.Error(instruction);
+                            throw new InvalidDataException(instruction);
+                        }
                         journalPools.Add(s.PoolId);
                         journalOrigins.Add(s.RecoveryOriginLedger);
                         obligations.Observe(s);

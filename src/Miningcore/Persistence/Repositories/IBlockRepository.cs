@@ -5,7 +5,7 @@ using Miningcore.Blockchain.Bitcoin;
 namespace Miningcore.Persistence.Repositories;
 
 public sealed record BeamSettlementBlocker(long Id, long Height, string Reason);
-public sealed record SharedRoundHold(long Id, bool AlreadySettled, bool EqualTime, bool Quarantined)
+public sealed record SharedRoundHold(long Id, bool AlreadySettled, bool EqualTime, bool Quarantined, bool Merged)
 {
     public bool HeightConflict { get; init; }
 }
@@ -19,14 +19,14 @@ public interface IBlockRepository
     Task<Block> GetBlockByIdForUpdateAsync(IDbConnection con, IDbTransaction tx, long id);
     Task<bool> HasLaterConfirmedCustodialBlockAsync(IDbConnection con, IDbTransaction tx,
         string poolId, DateTime created, long id);
-    Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block);
+    Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block, bool mixedHistory = false);
     Task<long?> GetAllocatedMergedHeightAsync(IDbConnection con,IDbTransaction tx,Block block,bool seal);
     Task<bool> HasWinningShareColumnAsync(IDbConnection con, CancellationToken ct);
     Task<bool> HasMergedSoloEntitlementColumnAsync(IDbConnection con, CancellationToken ct);
     Task<bool> HasUnentitledSoloRoundsAsync(IDbConnection con, string[] poolIds, CancellationToken ct);
     Task<bool> HasUnboundMergedRoundsAsync(IDbConnection con, string[] poolIds, CancellationToken ct);
     Task<bool> LockWinningShareAsync(IDbConnection con, IDbTransaction tx, Block block);
-    Task<bool> SharedRoundChangedAtCommitAsync(IDbConnection con, IDbTransaction tx, Block block);
+    Task<bool> SharedRoundChangedAtCommitAsync(IDbConnection con, IDbTransaction tx, Block block, bool mixedHistory = false);
     Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId);
     Task RecordBeamAllocationAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task LockBeamProofRowsAsync(IDbConnection con, IDbTransaction tx, Block block);

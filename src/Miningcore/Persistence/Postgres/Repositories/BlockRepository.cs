@@ -580,35 +580,37 @@ public class BlockRepository : IBlockRepository
     // Classifications may be absent from this cycle. Consult persisted history
     // through the writer, including merged rewards but not direct coinbases.
     internal const string SharedRoundQuery = @"SELECT id, status='confirmed' AS AlreadySettled,
-            created=@Created AS EqualTime, status='quarantined' AS Quarantined FROM (
-            (SELECT id,status,created,0 AS priority FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+            created=@Created AS EqualTime, status='quarantined' AS Quarantined, coalesce(type IN "+MergedRoundTypes+@",false) AS Merged FROM (
+            (SELECT id,status,created,type,0 AS priority FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
                 AND status='confirmed' AND created>=@Created ORDER BY created,id LIMIT 1)
             UNION ALL
-            (SELECT id,'confirmed' AS status,created,0 AS priority FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+            (SELECT id,'confirmed' AS status,created,type,0 AS priority FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
                 AND status='quarantined' AND created>=@Created AND
                     (starts_with(transactionconfirmationdata,'merged-conflict:allocated:') OR
                      starts_with(transactionconfirmationdata,'merged-conflict:{""previousStatus"":""confirmed"",')) ORDER BY created,id LIMIT 1)
             UNION ALL
-            (SELECT id,status,created,1 AS priority FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+            (SELECT id,status,created,type,1 AS priority FROM blocks WHERE poolid=@PoolId AND id<>@Id AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
                 AND status IN ('pending','quarantined') AND created=@Created ORDER BY id LIMIT 1)
             UNION ALL
-            (SELECT id,status,created,2 AS priority FROM blocks WHERE poolid=@PoolId AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+            (SELECT id,status,created,type,2 AS priority FROM blocks WHERE poolid=@PoolId AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
                 AND status IN ('pending','quarantined') AND created<@Created ORDER BY created,id LIMIT 1)
             ) candidates ORDER BY priority LIMIT 1";
     private const string MergedRoundTypes = "('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain')";
     private const string MergedOrderProbe=@"SELECT id, (status='confirmed' OR (status='quarantined' AND
         (starts_with(coalesce(transactionconfirmationdata,''),'merged-conflict:allocated:') OR
          starts_with(coalesce(transactionconfirmationdata,''),'merged-conflict:{""previousStatus"":""confirmed"",')))) AS AlreadySettled,
-        false AS EqualTime, status='quarantined' AS Quarantined
-        FROM blocks WHERE poolid=@PoolId AND type IN "+MergedRoundTypes+@" AND status IN ('pending','quarantined','confirmed') AND ";
+        false AS EqualTime, status='quarantined' AS Quarantined, coalesce(type IN "+MergedRoundTypes+@",false) AS Merged
+        FROM blocks WHERE poolid=@PoolId AND type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND status IN ('pending','quarantined','confirmed') AND ";
     // Keep the settled and unresolved time ranges separate so each can use its
     // partial index even when there are years of earlier blocks in this pool.
-    private const string TimeInversion="type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND created>@Created AND blockheight<@height ";
+    private const string TimeInversion="created>@Created AND blockheight<@height ";
     private const string PaidMerged="(status='confirmed' OR (status='quarantined' AND (starts_with(transactionconfirmationdata,'merged-conflict:allocated:') OR starts_with(transactionconfirmationdata,'merged-conflict:{\"previousStatus\":\"confirmed\",'))))";
-    internal const string MergedOrderQuery="("+MergedOrderProbe+TimeInversion+"AND status='confirmed' ORDER BY created,id LIMIT 1) UNION ALL ("+
-        MergedOrderProbe+TimeInversion+"AND status IN ('pending','quarantined') ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
-        MergedOrderProbe+"blockheight>@height AND created<@Created ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
-        MergedOrderProbe+"blockheight=@height AND id<>@Id AND "+PaidMerged+" ORDER BY id LIMIT 1) ORDER BY AlreadySettled DESC,id LIMIT 1";
+    internal static readonly string MergedOrderQuery = OrderQuery(MergedOrderProbe);
+    private static readonly string OrdinaryOrderQuery = OrderQuery(MergedOrderProbe+"type IN "+MergedRoundTypes+" AND ");
+    private static string OrderQuery(string probe) => "("+probe+TimeInversion+"AND status='confirmed' ORDER BY created,id LIMIT 1) UNION ALL ("+
+        probe+TimeInversion+"AND status IN ('pending','quarantined') ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
+        probe+"blockheight>@height AND created<@Created ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
+        probe+"blockheight=@height AND id<>@Id AND "+PaidMerged+" ORDER BY id LIMIT 1) ORDER BY AlreadySettled DESC,id LIMIT 1";
 
     public async Task<long?> GetAllocatedMergedHeightAsync(IDbConnection con,IDbTransaction tx,Block block,bool seal)
     {
@@ -621,23 +623,35 @@ public class BlockRepository : IBlockRepository
             new{block.PoolId,block.Id,height=checked((long)block.BlockHeight)},tx);
     }
 
-    public async Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block)
+    public async Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block, bool mixedHistory = false)
     {
         // Sender time bounds the share cursor, but cannot reverse chain order.
         // Check both sides, including already-paid history. Reuse this lookup
         // under the commit gate so a conflicting arrival rolls back the allocation.
-        if(block.RewardHeightLimit is {} height)
+        var args = new {block.PoolId,height=checked((long)block.BlockHeight),block.Created,block.Id};
+        if(block.IsMergedReward || mixedHistory)
         {
-            var conflict = await con.QuerySingleOrDefaultAsync<SharedRoundHold>(MergedOrderQuery,new {block.PoolId,height,block.Created,block.Id}, tx);
+            var conflict = await con.QuerySingleOrDefaultAsync<SharedRoundHold>(block.IsMergedReward ? MergedOrderQuery : OrdinaryOrderQuery,
+                args, tx);
             if(conflict != null)
             {
                 if(!conflict.AlreadySettled && await con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,
                     new {block.PoolId,block.Id,block.Created},tx) is { AlreadySettled:true } settled)
-                    return settled;
+                    return await PreferMergedBoundary(settled);
                 return conflict with { HeightConflict=true };
             }
         }
-        return await con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,new {block.PoolId, block.Id, block.Created}, tx);
+        return await PreferMergedBoundary(await con.QuerySingleOrDefaultAsync<SharedRoundHold>(SharedRoundQuery,args,tx));
+
+        // An ordinary paid row can be nearest in time while a later merged row
+        // has also consumed this history. Retain the wallet-fencing evidence.
+        async Task<SharedRoundHold> PreferMergedBoundary(SharedRoundHold hold)
+        {
+            if(!mixedHistory || block.IsMergedReward || hold is not { AlreadySettled:true, Merged:false })
+                return hold;
+            return await con.QuerySingleOrDefaultAsync<SharedRoundHold>(MergedOrderProbe+
+                "type IN "+MergedRoundTypes+" AND created>=@Created AND id<>@Id AND "+PaidMerged+" ORDER BY created,id LIMIT 1",args,tx) ?? hold;
+        }
     }
 
     public Task<bool> HasUnboundMergedRoundsAsync(IDbConnection con, string[] poolIds, CancellationToken ct) =>
@@ -672,19 +686,22 @@ public class BlockRepository : IBlockRepository
     private const string RoundGate = "1111834963,pg_catalog.hashtext(@poolid)";
     internal const string MergedWalletGate = "1297567564,pg_catalog.hashtext(@poolid)";
     internal const string MergedWalletHold = @"SELECT EXISTS (SELECT FROM blocks q WHERE q.poolid=@poolId
-        AND q.status='quarantined' AND (starts_with(q.transactionconfirmationdata,'merged-conflict:') OR q.type IN "+MergedRoundTypes+@") AND
+        AND q.status='quarantined' AND q.type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND
         (starts_with(q.transactionconfirmationdata,'merged-conflict:') OR EXISTS (
             SELECT FROM blocks paid WHERE paid.poolid=q.poolid AND paid.id<>q.id
               AND paid.type IS DISTINCT FROM 'bitcoin-coinbase-direct'
-              AND paid.status='confirmed' AND (paid.created>=q.created OR
-                  (paid.type IN "+MergedRoundTypes+@" AND paid.blockheight>=q.blockheight)))))";
+              AND (q.type IN "+MergedRoundTypes+@" OR paid.type IN "+MergedRoundTypes+@")
+              AND (paid.status='confirmed' OR (paid.status='quarantined' AND
+                   (starts_with(paid.transactionconfirmationdata,'merged-conflict:allocated:') OR
+                    starts_with(paid.transactionconfirmationdata,'merged-conflict:{""previousStatus"":""confirmed"",'))))
+              AND (paid.created>=q.created OR paid.blockheight>=q.blockheight))))";
     private static Task FenceMergedConflictAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(tx);
         return con.ExecuteAsync(new CommandDefinition("SELECT pg_catalog.pg_advisory_xact_lock_shared("+MergedWalletGate+")",
             new {poolid=poolId},tx,cancellationToken:ct));
     }
-    public async Task<bool> SharedRoundChangedAtCommitAsync(IDbConnection con, IDbTransaction tx, Block block)
+    public async Task<bool> SharedRoundChangedAtCommitAsync(IDbConnection con, IDbTransaction tx, Block block, bool mixedHistory = false)
     {
         ArgumentNullException.ThrowIfNull(tx);
         if(!await con.ExecuteScalarAsync<bool>("SELECT pg_catalog.pg_try_advisory_xact_lock("+RoundGate+")",new {poolid=block.PoolId},tx))
@@ -692,7 +709,7 @@ public class BlockRepository : IBlockRepository
         // Separate READ COMMITTED statement: see candidates that committed before
         // acquisition, not the snapshot taken at the start of the lock statement.
         return block.IsMergedReward && await GetAllocatedMergedHeightAsync(con,tx,block,false)!=null ||
-            await GetSharedRoundHoldAsync(con,tx,block) != null;
+            await GetSharedRoundHoldAsync(con,tx,block,mixedHistory) != null;
     }
 
     internal const int MaximumPublicPageSize = 100;

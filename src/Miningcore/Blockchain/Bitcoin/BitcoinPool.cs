@@ -44,11 +44,22 @@ public class BitcoinPool : PoolBase
     }
 
     protected BitcoinJobManager manager;
-    private async Task NotifyAssignedDifficultyAsync(StratumConnection connection)
+    private async Task<bool> PublicationReadyAsync(StratumConnection connection, CancellationToken ct)
+    {
+        if(await CanIssueWorkAsync(ct)) return true;
+        if(connection.ContextAs<BitcoinWorkerContext>().MergedDifficultyAwaitingWork)
+            CloseRequestPublicationFailure(connection,new MergedIntakePausedException(),reportFailure:false);
+        return false;
+    }
+
+    private async Task<bool> NotifyAssignedDifficultyAsync(StratumConnection connection, bool readinessChecked = false)
     {
         var context = connection.ContextAs<BitcoinWorkerContext>();
+        if(!readinessChecked && !await PublicationReadyAsync(connection,default)) return false;
         await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
         context.AnnouncedDifficulty = context.Difficulty;
+        context.MergedDifficultyAwaitingWork = manager is MergedMiningBitcoinJobManager && context.IsSubscribed;
+        return true;
     }
     private BitcoinTemplate coin;
     private int directJobPipelineFailed;
@@ -359,7 +370,7 @@ public class BitcoinPool : PoolBase
 
             logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
 
-            await NotifyAssignedDifficultyAsync(connection);
+            if(!await NotifyAssignedDifficultyAsync(connection)) return;
             // Direct SOLO publishes after the payout authorization is committed.
             if(!deferJob && !manager.DirectCoinbasePayoutEnabled)
                 await PublishReplacementAssignmentAsync(connection);
@@ -370,8 +381,11 @@ public class BitcoinPool : PoolBase
     {
         var context = connection.ContextAs<BitcoinWorkerContext>();
         if(context.IsSubscribed && (!manager.DirectCoinbasePayoutEnabled || context.IsAuthorized) &&
-            await CanIssueWorkAsync(default))
+            await PublicationReadyAsync(connection,default))
+        {
             await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, false));
+            context.MergedDifficultyAwaitingWork=false;
+        }
     }
 
     protected virtual Task<bool> ValidateWorkerAsync(BitcoinWorkerContext context,
@@ -640,7 +654,7 @@ public class BitcoinPool : PoolBase
         {
             context.RestorePasswordBaseline();
             context.SetDifficulty(requestedDiff.Value);
-            await NotifyAssignedDifficultyAsync(connection);
+            if(!await NotifyAssignedDifficultyAsync(connection)) return;
             await PublishReplacementAssignmentAsync(connection);
 
             logger.Info(() => $"[{connection.ConnectionId}] Difficulty set to {requestedDiff} as requested by miner");
@@ -711,7 +725,7 @@ public class BitcoinPool : PoolBase
     {
         if(!connection.Context.IsSubscribed)
             return;
-        await NotifyAssignedDifficultyAsync(connection);
+        if(!await NotifyAssignedDifficultyAsync(connection)) return;
         await PublishReplacementAssignmentAsync(connection);
     }
 
@@ -906,12 +920,15 @@ public class BitcoinPool : PoolBase
     {
         // The manager can install another template while the worker gate is held.
         // Both difficulty and job construction must use this assignment's source.
+        if(!await PublicationReadyAsync(connection,default)) return;
         EnforceChainDifficultyCeiling(connection, source);
         var context = connection.ContextAs<BitcoinWorkerContext>();
-        if(ApplyBroadcastDifficulty(context) || announceInitialDifficulty)
-            await NotifyAssignedDifficultyAsync(connection);
-        if(!await CanIssueWorkAsync(default)) return;
+        if(ApplyBroadcastDifficulty(context) || announceInitialDifficulty ||
+            manager is MergedMiningBitcoinJobManager && !context.AnnouncedDifficulty.HasValue)
+            await NotifyAssignedDifficultyAsync(connection, readinessChecked:true);
+        if(context.MergedDifficultyAwaitingWork && !await PublicationReadyAsync(connection,default)) return;
         await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, cleanJob, source));
+        context.MergedDifficultyAwaitingWork=false;
     }
 
     protected virtual bool ApplyBroadcastDifficulty(BitcoinWorkerContext context) =>
@@ -1384,13 +1401,10 @@ public class BitcoinPool : PoolBase
                 publishing.BeginMergedRetarget();
             }
             var minerJobParams = CreateWorkerJob(connection, false, source);
-            await NotifyAssignedDifficultyAsync(connection);
-            if(!await CanIssueWorkAsync(ct))
-            {
-                CloseRequestPublicationFailure(connection,new MergedIntakePausedException(),reportFailure:false);
-                return;
-            }
+            await NotifyAssignedDifficultyAsync(connection,readinessChecked:true);
+            if(!await PublicationReadyAsync(connection,ct)) return;
             await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+            connection.ContextAs<BitcoinWorkerContext>().MergedDifficultyAwaitingWork=false;
         }
         catch(OperationCanceledException ex) when(ex is StratumConnectionClosedException or BitcoinJobRegistryClosedException)
         {

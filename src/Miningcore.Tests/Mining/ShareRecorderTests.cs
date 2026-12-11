@@ -2459,6 +2459,7 @@ public class ShareRecorderTests
                     Miner = "committed-before-pool-removal",
                 };
             recoveryRecord.PoolId = "ltc-solo";
+            if(auxPowIndexesRemovedAfterCommit) recoveryRecord.WinningAccountingId=Guid.NewGuid();
             fixture.BlockRepository.HasMergedMiningBlockIndexesAsync(
                     fixture.Connection, Arg.Any<CancellationToken>())
                 .Returns(true);
@@ -3689,6 +3690,7 @@ public class ShareRecorderTests
             },
         };
         var candidate = CreateDurableCandidate("recovered-auxpow", "auxpow");
+        candidate.WinningAccountingId=Guid.NewGuid();
 
         try
         {
@@ -8839,6 +8841,7 @@ public class ShareRecorderTests
             BlockOnly = blockOnly,
             IsBlockCandidate = blockOnly,
             BlockType = blockOnly ? "auxpow" : null,
+            WinningAccountingId = blockOnly ? Guid.NewGuid() : null,
             BlockHash = blockOnly ? $"doge-block-{index}" : null,
             BlockHeight = blockOnly ? index + 1 : 0,
             TransactionConfirmationData = blockOnly

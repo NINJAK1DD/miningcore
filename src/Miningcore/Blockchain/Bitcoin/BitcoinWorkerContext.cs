@@ -23,6 +23,8 @@ public class BitcoinWorkerContext : WorkerContextBase
     private bool jobsClosed;
     private int duplicateSubscribeWarning;
     internal double? AnnouncedDifficulty { get; set; }
+    // Owned by the assignment gate, including authorization with a deferred clean job.
+    internal bool MergedDifficultyAwaitingWork { get; set; }
     internal double? CandidateCreditWarning { get; set; }
     internal double? NegotiatedMinimumDifficulty { get; private set; }
     // Handshake-only input, not a negotiated floor. A later explicit difficulty

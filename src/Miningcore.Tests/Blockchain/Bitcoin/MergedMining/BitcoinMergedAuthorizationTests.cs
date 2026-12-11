@@ -26,8 +26,11 @@ namespace Miningcore.Tests.Blockchain.Bitcoin.MergedMining;
 
 public partial class MergedMiningManagerReorgTests
 {
-    [Fact]
-    public async Task PausedMergedPair_IssuesNoSubscribedOrRetargetedWorkUntilLedgerRecovers()
+    [Theory]
+    [InlineData("vardiff")]
+    [InlineData("template")]
+    [InlineData("suggest")]
+    public async Task PausedMergedPair_IssuesNoSubscribedOrRetargetedWorkUntilLedgerRecovers(string publisher)
     {
         var (parent,aux,cluster)=CreateConfig();
         aux.PaymentProcessing.PayoutScheme=PayoutScheme.PPS;
@@ -53,7 +56,6 @@ public partial class MergedMiningManagerReorgTests
         await using var wire=new BitcoinBlake2bWireSession(services,clock,parent,manager,bus,merged:true,difficulty:8,
             varDiff:new VarDiffConfig { MinDiff=1,TargetTime=10,RetargetTime=30 });
         Assert.NotNull((await wire.RequestAsync("mining.subscribe","regular-miner"))["result"]);
-        Assert.Equal("mining.set_difficulty",(string)(await wire.ReadAsync())["method"]);
         await wire.UpdateVarDiffAsync(16);
         // A later response is an ordered wire barrier: no timing-based negative read.
         await wire.SendRawAsync("{\"id\":99,\"method\":\"mining.extranonce.subscribe\",\"params\":[]}");
@@ -78,10 +80,20 @@ public partial class MergedMiningManagerReorgTests
         wire.BeforeMergedReadiness=async ()=>{
             if(++calls==2) { between.SetResult(); await resume.Task; }
         };
-        var retarget=wire.UpdateVarDiffAsync(4);
+        worker.AuthorizeIdentity("ltc-finder","worker");
+        if(publisher == "template")
+            worker.EnqueueNewDifficulty(4);
+        var retarget=publisher switch
+        {
+            "template" => wire.AnnounceJobAsync(manager.GetJobForStratum().GetJobParams(true)),
+            "suggest" => wire.SendRawAsync("{\"id\":98,\"method\":\"mining.suggest_difficulty\",\"params\":[32]}"),
+            _ => wire.UpdateVarDiffAsync(4)
+        };
         try
         {
             await between.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if(publisher == "suggest")
+                Assert.Equal(98,(int)(await wire.ReadAsync())["id"]);
             Assert.Equal("mining.set_difficulty",(string)(await wire.ReadAsync())["method"]);
             Assert.Same(job,worker.GetJob(job.JobId));
             ready=false;
@@ -91,7 +103,7 @@ public partial class MergedMiningManagerReorgTests
         await retarget;
         await wire.AssertNoMoreMessagesAsync();
         Assert.Equal(0,worker.Stats.InvalidShares);
-        Assert.Empty(bans.ReceivedCalls());
+        bans.DidNotReceiveWithAnyArgs().Ban(default,default);
         Assert.Empty(worker.validJobs);
     }
 
