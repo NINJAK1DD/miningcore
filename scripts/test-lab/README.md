@@ -85,7 +85,12 @@ bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-operator-sc
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-merged-route-restore.py
 ```
 
-The PostgreSQL 15–18 compatibility jobs also run this fixture with each major's
+The full disposable lab and PostgreSQL 15–18 CI lanes pass the restored database to
+`MergedEntitlement_UsesRecordedPolicy`, which settles the restored PROP round
+twice through the payout manager and verifies exactly one 25/75 allocation.
+The standalone Python command checks the SQL restore only.
+
+The PostgreSQL 15–18 compatibility jobs also run the operator provisioning fixture with each major's
 own server and client. To reproduce one lane with Docker, run
 `bash scripts/test-lab/test-operator-schema-matrix.sh 15` (or 16, 17, 18).
 It uses pinned official PostgreSQL image digests and the host's Python 3; the test

@@ -1402,6 +1402,11 @@
     },
     {
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "MergedEntitlement_UsesRecordedPolicy",
+      "case": "MergedEntitlement_UsesRecordedPolicy"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "NonOwnerRuntime_PreflightAdmissionMetadataAndApiContract",
       "case": "NonOwnerRuntime_PreflightAdmissionMetadataAndApiContract"
     },

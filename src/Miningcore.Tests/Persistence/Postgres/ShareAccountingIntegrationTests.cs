@@ -254,6 +254,7 @@ public class ShareAccountingIntegrationTests
                     miner text NOT NULL, worker text NULL, useragent text NULL,
                     ipaddress text NOT NULL, source text NULL, sessionid text NULL,
                     created timestamptz NOT NULL);
+                CREATE TABLE blocks(poolid text NOT NULL, status text NOT NULL, type text);
                 CREATE TABLE balances(
                     poolid text NOT NULL, address text NOT NULL,
                     amount decimal(28,12) NOT NULL DEFAULT 0,

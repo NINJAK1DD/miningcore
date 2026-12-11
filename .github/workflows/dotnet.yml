@@ -566,11 +566,20 @@ jobs:
         MININGCORE_TEST_POSTGRES_BIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
         MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
       run: |
+        set -euo pipefail
         mkdir -p build/test-lab
         python3 scripts/test-lab/test-merged-route-restore.py | tee build/test-lab/merged-route-restore.log
         export MININGCORE_TEST_RESTORED_DATABASE
         MININGCORE_TEST_RESTORED_DATABASE=$(tail -1 build/test-lab/merged-route-restore.log)
-        dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build --no-restore --filter FullyQualifiedName~MergedEntitlement_UsesRecordedPolicy
+        [[ "$MININGCORE_TEST_RESTORED_DATABASE" =~ ^route_[0-9a-f]{32}$ ]]
+        dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build --no-restore --filter FullyQualifiedName~MergedEntitlement_UsesRecordedPolicy \
+          --logger 'trx;LogFileName=restored.trx' --results-directory build/test-lab
+        python3 - <<'PY'
+        import xml.etree.ElementTree as ET
+        rows = ET.parse('build/test-lab/restored.trx').findall('.//{*}UnitTestResult')
+        if [(r.get('testName'), r.get('outcome')) for r in rows] != [('MergedEntitlement_UsesRecordedPolicy', 'Passed')]:
+            raise SystemExit('Restored payout test must execute and pass without a skip')
+        PY
     - name: Test non-superuser wallet-control owners
       env:
         MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests

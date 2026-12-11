@@ -1045,7 +1045,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
     }
 
-    [WalletControlFact]
+    [PostgresIntegrationFact]
     public async Task MergedEntitlement_UsesRecordedPolicy()
     {
         await using var db=await Database.Create();
@@ -2402,12 +2402,21 @@ public partial class WalletPayoutControlIntegrationTests
         winner.Status=BlockStatus.Confirmed; winner.Reward=50;
         var pool=Substitute.For<IMiningPool>(); pool.Config.Returns(aux);
         Assert.True(winner.MergedSoloEntitlement);
-        aux.PaymentProcessing.PayoutScheme=PayoutScheme.PPS;
-        await Assert.ThrowsAsync<LedgerVerificationException>(()=>manager.RunBlockUpdateTransactionAsync(aux,winner,
+        var staleCluster=CapacityConfig();
+        var stale=staleCluster.Pools.Single();
+        stale.Id=aux.Id; stale.PaymentProcessing.PayoutScheme=PayoutScheme.PPS; stale.Extra=null;
+        using var services=new ContainerBuilder().Build();
+        var restarted=new PayoutManager(services,db.Factory,blocks,shares,balances,staleCluster,new MessageBus(),
+            Substitute.For<IPayoutManagerLease>(),new ProcessStatus());
+        await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+            VALUES(@PoolId,@Miner,'',@BlockHeight,1,1,@Created)",winner);
+        await Assert.ThrowsAsync<LedgerVerificationException>(()=>restarted.RunBlockUpdateTransactionAsync(stale,winner,
             (_,_)=>throw new InvalidOperationException("Stale allocator reached fee or share processing")));
+        await db.Factory.RunTx(async(c,t)=>Assert.Equal(0,(await shares.PruneSharesBeforeInclusiveAsync(c,t,aux.Id,
+            winner.Created.AddDays(1),100,default)).PrunedRows));
+        Assert.True(await db.Admin.ExecuteScalarAsync<bool>("SELECT EXISTS(SELECT FROM shares WHERE poolid=@PoolId AND miner=@Miner)",winner));
         Assert.Equal("pending",await db.Admin.QuerySingleAsync<string>("SELECT status FROM blocks WHERE id=@Id",winner));
         Assert.Equal(counts.Item3,await db.Admin.QuerySingleAsync<long>("SELECT count(*) FROM balance_changes"));
-        aux.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
         for(var pass=0;pass<2;pass++)
             await manager.RunBlockUpdateTransactionAsync(aux,winner,(c,t)=>manager.ApplyConfirmedBlockAsync(c,t,pool,winner,handler,
                 new SOLOPaymentScheme(shares,balances),default));

@@ -71,6 +71,12 @@ def main():
     rejected(lambda: apply(installer))
     check(sql(source,"SELECT to_regnamespace('miningcore_route_control') IS NULL"),"t")
     sql(source,f"ALTER DEFAULT PRIVILEGES REVOKE UPDATE ON TABLES FROM {runtime}")
+    # The login must not be able to assume the installer even without a direct table grant.
+    check(sql(source,"SELECT current_user"),"miningcore")
+    sql(source,f"GRANT miningcore TO {runtime}")
+    rejected(lambda: apply(installer))
+    check(sql(source,"SELECT to_regnamespace('miningcore_route_control') IS NULL"),"t")
+    sql(source,f"REVOKE miningcore FROM {runtime}")
     run("psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", source, "-f", root / "scripts/test-lab/fixtures/merged-route-control-v1.sql")
     schema = "miningcore_route_control."
     sql(source, f"INSERT INTO {schema}routes VALUES ('shares'::regclass,'ltc','doge',1,true,'SOLO','PROP'),"

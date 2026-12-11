@@ -735,14 +735,6 @@ public class BlockRepository : IBlockRepository
         if(block.IsMergedReward && block.WinningAccountingId.HasValue &&
             !AuxPowBlockConfirmation.IsReservation(block.TransactionConfirmationData))
         {
-            if(tx == null)
-            {
-                using var local = con.BeginTransaction();
-                var insertedHere = await InsertCoreAsync(con,local,block,recoveryFenced,ct);
-                local.Commit();
-                return insertedHere;
-            }
-
             // The sender and journal importer complete the same pending row. Once a
             // classifier has advanced it, replay must not recreate or rewind it.
             await con.ExecuteAsync(new CommandDefinition("SELECT pg_catalog.pg_advisory_xact_lock_shared("+RoundGate+")",
