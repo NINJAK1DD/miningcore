@@ -28,7 +28,7 @@ public interface IBlockRepository
     Task<bool> LockWinningShareAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task<bool> SharedRoundChangedAtCommitAsync(IDbConnection con, IDbTransaction tx, Block block, bool mixedHistory = false);
     Task LockBeamSettlementAsync(IDbConnection con, IDbTransaction tx, string poolId);
-    Task RecordBeamAllocationAsync(IDbConnection con, IDbTransaction tx, Block block);
+    Task RecordBeamAllocationAsync(IDbConnection con, IDbTransaction tx, Block block, bool solo = false);
     Task LockBeamProofRowsAsync(IDbConnection con, IDbTransaction tx, Block block);
     Task BeginBeamRecoveryAsync(IDbConnection con, IDbTransaction tx, string poolId);
     Task<bool> InsertFencedRecoveryBlockAsync(IDbConnection con, IDbTransaction tx, Block block, CancellationToken ct);
@@ -79,7 +79,7 @@ public interface IBlockRepository
         BitcoinDirectSubmissionOutcome outcome, DateTime attemptedAt,
         int minimumDefinitiveMisses, DateTime rejectBefore,
         CancellationToken ct = default);
-    Task<Block> GetBlockBeforeAsync(IDbConnection con, string poolId, BlockStatus[] status, DateTime before, IDbTransaction tx = null, CancellationToken ct = default);
+    Task<Block> GetBlockBeforeAsync(IDbConnection con, string poolId, BlockStatus[] status, DateTime before, IDbTransaction tx = null, CancellationToken ct = default, long? maxHeight = null);
     Task<uint> GetBlockBeforeCountAsync(IDbConnection con, string poolId, BlockStatus[] status, DateTime before);
     Task<uint> GetPoolBlockCountAsync(IDbConnection con, string poolId, CancellationToken ct);
     Task<uint> GetTotalConfirmedBlocksAsync(IDbConnection con, string poolId, CancellationToken ct);

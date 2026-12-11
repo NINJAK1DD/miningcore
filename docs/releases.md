@@ -90,6 +90,28 @@ writer checks for overlapping intake again; a retry rolls back the block update,
 fees, miner credits and pruning together. Do not insert blocks with ad hoc SQL
 while a payout writer is running.
 
+Ordinary LTC and DOGE custodial rounds now check chain order against each
+other as well as against merged rounds. An inverted pair waits for evidence;
+a late winner conflicting with booked work is quarantined and holds that
+pool's wallet. Direct coinbases remain separate. SOLO cleanup preserves
+unresolved lower-height effort even if its timestamp is later than the win.
+
+Beam operators upgrading from intermediate builds must rerun the matching
+`add_beam_receipts.sql` with writers stopped. Historical shared or unknown
+allocations still fence wallet payments on conflicting history after switching
+to SOLO. See [Beam ledger procedures](database.md).
+
+**Log consumers:** PROP, PPLNS (including finder bonus) and SOLO credit logs
+now withhold miner identities, as do PPLNS discarded-share logs. Use restricted
+access to `blocks.miner` for the finder and `balance_changes.address` for
+credited recipients; do not copy private addresses into support logs.
+
+**Stable qualification gate:** do not sign off Alephium, CryptoNote, Conceal
+or Zano until [#319](https://github.com/NINJAK1DD/miningcore/issues/319)
+verifies that the automatic difficulty ceiling, advertised target, worker job
+and retained assignment use one template across concurrent template changes.
+Credit caps cannot recover proofs a miner never submitted.
+
 Equal recorded timestamps do not prove which round earned a share. A confirmed
 classification meeting an unresolved equal-time candidate is quarantined, not
 paid. The financial alert identifies both database row IDs. Stop the payout

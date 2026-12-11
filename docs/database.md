@@ -39,6 +39,11 @@ Use the migration from the same revision as the new executable, not from an
 RC.3 archive. Connect to the intended database with `psql -X -v ON_ERROR_STOP=1`
 as a separate, trusted database administrator, then `SET ROLE` to the non-superuser
 owner of `shares` and run `\i /absolute/path/to/add_beam_receipts.sql` in that session.
+Repeat this step for earlier development schemas too. The nullable
+`beam_receipt_windows.soloallocation` records whether each new allocation was
+independent of shared history, in the same transaction as the reward. A NULL
+on a booked height means the old policy is unknown, not SOLO. Never infer
+it from the current configuration or backfill it to bypass a hold.
 The migration switches back to the administrator inside its transaction to create
 the decision store. Grant the runtime schema USAGE, SELECT on decisions and
 SELECT, INSERT on holds. Registration is append-only; do not grant TRIGGER,
@@ -294,7 +299,8 @@ delete the claim, or use the lost-reply override to choose between the notes.
 Use [report-beam-holds.sql](../scripts/ops/report-beam-holds.sql) with
 `psql -X -v ON_ERROR_STOP=1 -f /absolute/path/to/scripts/ops/report-beam-holds.sql`
 on the wallet's database, login and ledger search path. It counts blocking
-claims, including stale decisions, after verifying hold visibility and ledger
+claims, including stale decisions and round conflicts for registered Beam pools,
+after verifying hold visibility and ledger
 identity. An error is not an all-clear. A zero-row report means no Beam
 outcome hold at that snapshot, not permission to send. For additional context:
 
@@ -304,6 +310,15 @@ WHERE withheldweight IS NOT NULL GROUP BY poolid;
 SELECT relname,n_live_tup AS estimated_rows,pg_size_pretty(pg_total_relation_size(relid)) AS storage
 FROM pg_stat_user_tables WHERE schemaname='public' AND relname IN ('beam_proof_claims','beam_receipt_windows');
 ```
+
+Changing schemes, restarting, or moving the payout writer does not release a
+shared-history dispute. A pending or quarantined lower winner, a different
+height recorded no later than the paid round, or an unbounded receipt can
+hold admission. A recorded SOLO allocation alone does not impose shared
+ordering. On restore preserve the windows, receipts, blocks and decisions
+together. Pause all payout writers, verify the real chain order and receipts
+against the affected credits, fees and wallet batches, and independently
+review the reconciliation before resuming. Do not delete disputed rows.
 
 Keep the evidence for manual reconciliation; the importer never reverses
 posted balances. Proof claims and per-height revision windows are durable

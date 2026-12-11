@@ -37,6 +37,18 @@ UNION ALL SELECT w.poolid FROM beam_receipt_windows w LEFT JOIN blocks b
         HAVING count(b.id)<>1 OR NOT bool_and(w.allocatedmarker=CASE
             WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
             ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END)
+UNION ALL SELECT disputed.poolid FROM (
+    SELECT poolid,blockheight,created FROM blocks WHERE status IN ('pending','quarantined')
+    UNION ALL SELECT poolid,height,observed FROM beam_journal_receipts
+) disputed
+WHERE NOT EXISTS (SELECT FROM blocks original WHERE original.poolid=disputed.poolid
+    AND original.status='confirmed' AND original.blockheight=disputed.blockheight)
+  AND EXISTS (SELECT FROM blocks paid JOIN beam_receipt_gate gate USING(poolid)
+    WHERE paid.poolid=disputed.poolid AND paid.status='confirmed'
+      AND NOT EXISTS (SELECT FROM beam_receipt_windows allocation WHERE allocation.poolid=paid.poolid
+        AND allocation.height=paid.blockheight AND allocation.allocatedmarker IS NOT NULL AND allocation.soloallocation IS TRUE)
+      AND (disputed.blockheight IS NULL OR paid.blockheight>disputed.blockheight
+           OR (paid.blockheight<>disputed.blockheight AND paid.created>=disputed.created)))
 UNION ALL SELECT poolid FROM blocks WHERE status IN ('pending','quarantined') AND type IS DISTINCT FROM 'beam-submission-uncertain'
     AND (starts_with(transactionconfirmationdata,'beam-late-credit-v1:') OR starts_with(transactionconfirmationdata,'beam-ready-v1:')))
 SELECT poolid,count(*) AS blocking_claims FROM blocking GROUP BY poolid ORDER BY poolid;

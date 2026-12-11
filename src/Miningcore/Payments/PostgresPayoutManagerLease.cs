@@ -76,10 +76,10 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 }
                 if(batch.CheckBeamOutcomes && (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
                     @"SELECT pg_try_advisory_xact_lock_shared(@ns,hashtext(@PoolId))
-                        AND (NOT @shared OR pg_try_advisory_xact_lock_shared(1111834958,hashtext(@PoolId)))",
-                    new { ns=BlockRepository.BeamWalletFence,batch.PoolId,shared=batch.CheckBeamRoundOrder },tx,cancellationToken:ct)) ||
+                        AND pg_try_advisory_xact_lock_shared(@gate,hashtext(@PoolId))",
+                    new { ns=BlockRepository.BeamWalletFence,batch.PoolId,gate=BlockRepository.BeamIntakeGate },tx,cancellationToken:ct)) ||
                     await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.BeamConflictSql+
-                        (batch.CheckBeamRoundOrder ? BlockRepository.BeamRoundWalletHold : "") +
+                        BlockRepository.BeamRoundWalletHold +
                         " OR CAST(@ledger AS text) IS NULL OR CAST(@ledger AS text) IS DISTINCT FROM "+BalanceRepository.BeamBalanceLedger,
                         new { batch.PoolId,ledger=batch.BeamBalanceLedger },tx,cancellationToken:ct))))
                 {

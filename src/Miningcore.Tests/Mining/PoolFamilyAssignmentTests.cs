@@ -533,6 +533,33 @@ public class PoolFamilyAssignmentTests : TestBase
     [InlineData("Nexa")]
     [InlineData("Progpow")]
     [InlineData("Satoshicash")]
+    public async Task PreSubscribeLogin_WireIdentityChangeRestoresPortPolicy(string family)
+    {
+        await using var fixture = await Fixture.Create(this, family);
+        await fixture.PrepareFreshLogin("mining.authorize");
+        var worker = fixture.Connection.Context;
+        var automatic = worker.VarDiff;
+        Assert.NotNull(automatic);
+        await fixture.DispatchRequest(new JsonRpcRequest("mining.authorize", new[] { "fixture.first", "d=128" }, 1));
+        fixture.AssertOneSuccess(1);
+        Assert.Equal(128, worker.Difficulty);
+        Assert.Null(worker.VarDiff);
+        await fixture.DispatchRequest(new JsonRpcRequest("mining.authorize", new[] { "fixture.second", "x" }, 2));
+        fixture.AssertOneSuccess(2);
+        Assert.Same(automatic, worker.VarDiff);
+        Assert.Equal(10, worker.Difficulty);
+        Assert.Null(worker.ExplicitDifficultyFloor);
+        Assert.True(worker.IsAuthorized);
+        Assert.False(worker.IsSubscribed);
+    }
+
+    [Theory]
+    [InlineData("Equihash")]
+    [InlineData("Ergo")]
+    [InlineData("Handshake")]
+    [InlineData("Nexa")]
+    [InlineData("Progpow")]
+    [InlineData("Satoshicash")]
     public async Task PreSubscribeLogin_RestoresPortAndDevicePolicy(string family)
     {
         await using var fixture = await Fixture.Create(this, family);

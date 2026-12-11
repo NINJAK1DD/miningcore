@@ -446,7 +446,7 @@ all later allocations and wallet history before any manual reconciliation.
 This hold also applies when an older winner is first discovered after a later
 round has paid, even if sender clock skew reverses their timestamp order. Its
 quarantine records the original evidence and the settled row ID. This includes ordinary custodial
-rounds that share an LTC or DOGE pool ID with merged rewards, whichever type settled first;
+rounds in an LTC or DOGE pool even when neither block is a merged reward;
 direct coinbase payouts do not draw from that share history. Before upgrading
 from an intermediate build, inspect quarantines and pending replacement evidence on the payout database:
 
@@ -695,9 +695,7 @@ WHERE b.status IN ('pending','quarantined')
   AND (c.status='confirmed' OR (c.status='quarantined' AND
        (starts_with(c.transactionconfirmationdata,'merged-conflict:allocated:') OR
         starts_with(c.transactionconfirmationdata,'merged-conflict:{"previousStatus":"confirmed",'))))
-  AND 'bitcoin-coinbase-direct' IS DISTINCT FROM b.type AND 'bitcoin-coinbase-direct' IS DISTINCT FROM c.type
-  AND (b.type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain') OR
-       c.type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain'));
+  AND 'bitcoin-coinbase-direct' IS DISTINCT FROM b.type AND 'bitcoin-coinbase-direct' IS DISTINCT FROM c.type;
 ```
 
 Expect no rows. If any appear, keep the wallet paused and reconcile the block and

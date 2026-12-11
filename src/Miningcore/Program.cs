@@ -693,6 +693,9 @@ public class Program : ProcessStatusBackgroundService
                     AND to_regclass('beam_receipt_windows') IS NOT NULL
                     AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_receipt_windows')
                         AND attname='allocatedmarker' AND atttypid='text'::regtype AND NOT attisdropped)
+                    AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_receipt_windows')
+                        AND attname='soloallocation' AND atttypid='boolean'::regtype AND NOT attisdropped
+                        AND NOT atthasdef AND NOT attnotnull)
                     AND to_regclass('beam_proof_claims') IS NOT NULL
                     AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('beam_proof_claims')
                         AND attname IN ('blockid','withheldweight','ordinaryposted') AND NOT attisdropped)=3

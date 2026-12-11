@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS beam_receipt_windows (
     earliest timestamptz, revision bigint NOT NULL, PRIMARY KEY(poolid,height)
 );
 ALTER TABLE beam_receipt_windows ADD COLUMN IF NOT EXISTS allocatedmarker text;
+-- NULL means unknown historical policy, never infer SOLO from current settings.
+ALTER TABLE beam_receipt_windows ADD COLUMN IF NOT EXISTS soloallocation boolean;
 CREATE INDEX IF NOT EXISTS idx_beam_allocated_heights ON beam_receipt_windows(poolid,height) WHERE allocatedmarker IS NOT NULL;
 -- Previously released weights may already have been consumed. Preserve the
 -- financial fact by height independently of mutable block and share rows.

@@ -127,12 +127,14 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         {
             await CheckMergedWalletConflictAsync(lateOnly:true,inverted:inverted,ordinaryPaid:true);
             await CheckMergedWalletConflictAsync(lateOnly:true,inverted:inverted,ordinaryPending:true);
+            await CheckMergedWalletConflictAsync(lateOnly:true,inverted:inverted,ordinaryPending:true,ordinaryPaid:true);
         }
         await CheckMergedWalletConflictAsync(lateOnly:true,inverted:true,sameHeight:true);
         await CheckMergedWalletConflictAsync(inverted:true,sameHeight:true);
         await CheckSoloMergedReplacementAsync();
         await CheckOwnerRelayLedgerAsync();
         await CheckAllocatedHeightCardinalityAsync();
+        await CheckHistoricalBeamPoliciesAsync();
         await CheckRestrictedJournalResumeAsync();
         await CheckRenamedBeamLedgerAsync();
         await CheckPartialBeamLedgerAsync();
@@ -165,6 +167,63 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         await CheckBeamWalletHoldAsync(db,lease);
     }
 
+    private static async Task CheckHistoricalBeamPoliciesAsync()
+    {
+        await using var db = await Database.Create();
+        await db.SetPaused(false);
+        var mapper = AutoMapperFactory.CreateMapper();
+        var blocks = new BlockRepository(mapper);
+        var balances = new BalanceRepository(mapper);
+        var report = (await File.ReadAllTextAsync(PostgresTestScripts.OperatorPathFor("report-beam-holds.sql")))
+            .Replace("\\set ON_ERROR_STOP on","");
+        using var services = new ContainerBuilder().Build();
+        PayoutManager Writer(IPayoutManagerLease owner) => new(services,db.Factory,blocks,new ShareRepository(mapper),
+            balances,new ClusterConfig {PaymentProcessing=new()},new MessageBus(),owner,new ProcessStatus());
+        foreach(var mode in new[]{PayoutScheme.PROP,PayoutScheme.PPLNS,PayoutScheme.PPLNSBF,PayoutScheme.SOLO})
+        {
+            var cfg = new PoolConfig {Id="historical-"+mode,Template=new BeamCoinTemplate(),
+                PaymentProcessing=new() {PayoutScheme=mode,MinimumPayment=1}};
+            var pool = Substitute.For<IMiningPool>();
+            pool.Config.Returns(cfg);
+            var handler = Substitute.For<IPayoutHandler>();
+            await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,transactionconfirmationdata,networkdifficulty,miner,reward)
+                VALUES(@Id,102,now(),'pending','paid',1,'alice',3)",cfg);
+            var winner = Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Admin,cfg.Id));
+            winner.Status = BlockStatus.Confirmed;
+            await using(var first = new PostgresPayoutManagerLease(db.Factory))
+            {
+                Assert.True(await first.TryAcquireAsync(default));
+                await Writer(first).RunBlockUpdateTransactionAsync(cfg,winner,async (c,t)=>{
+                    await balances.AddAmountAsync(c,t,cfg.Id,"alice",3m,"reward");
+                    return await blocks.UpdateBlockAsync(c,t,winner);
+                });
+            }
+            Assert.Equal(mode==PayoutScheme.SOLO,await db.Admin.QuerySingleAsync<bool>(
+                "SELECT soloallocation FROM beam_receipt_windows WHERE poolid=@Id AND height=102",cfg));
+            await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,transactionconfirmationdata,networkdifficulty)
+                VALUES(@Id,101,now()+interval '1 minute','quarantined','lower',1)",cfg);
+            cfg.PaymentProcessing.PayoutScheme = PayoutScheme.SOLO;
+            await using var remote = new PostgresPayoutManagerLease(db.Factory);
+            Assert.True(await remote.TryAcquireAsync(default));
+            var writer = Writer(remote);
+            if(mode!=PayoutScheme.SOLO)
+            {
+                Assert.Contains(cfg.Id,await db.Admin.QueryAsync<string>(report));
+                await writer.PayoutPoolBalancesAsync(pool,cfg,handler,default);
+                await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
+                Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>(
+                    "SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@Id",cfg));
+                Assert.Equal(3m,await balances.GetBalanceAsync(db.Admin,cfg.Id,"alice"));
+                // Retain one dispute as an isolation control for the subsequent pools.
+                if(mode==PayoutScheme.PROP) continue;
+                await db.Admin.ExecuteAsync("UPDATE blocks SET status='orphaned' WHERE poolid=@Id AND blockheight=101",cfg);
+            }
+            Assert.DoesNotContain(cfg.Id,await db.Admin.QueryAsync<string>(report));
+            await writer.PayoutPoolBalancesAsync(pool,cfg,handler,default);
+            await handler.ReceivedWithAnyArgs(1).PayoutAsync(default,default,default);
+        }
+    }
+
     private static async Task CheckBeamWalletHoldAsync(Database db, PostgresPayoutManagerLease lease)
     {
         var mapper=AutoMapperFactory.CreateMapper();
@@ -189,6 +248,15 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             new ClusterConfig {PaymentProcessing=new ClusterPaymentProcessingConfig()},new MessageBus(),lease,new ProcessStatus());
         Task Pay() => manager.PayoutPoolBalancesAsync(pool,config,handler,default);
         config.PaymentProcessing.PayoutScheme = PayoutScheme.PROP;
+        await db.Factory.RunTx((c,t)=>blocks.FenceBeamJournalAsync(c,t,config.Id,"unknown-height","fixture",null));
+        await Pay();
+        await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
+        await db.Factory.RunTx((c,t)=>blocks.ClearBeamJournalAsync(c,t,config.Id,"unknown-height"));
+        await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,transactionconfirmationdata,networkdifficulty)
+            VALUES(@Id,13,now()-interval '1 hour','pending','inverted-higher',1)",config);
+        await Pay();
+        await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
+        await db.Admin.ExecuteAsync("UPDATE blocks SET status='orphaned' WHERE poolid=@Id AND blockheight=13",config);
         var late = new Block { PoolId=config.Id, BlockHeight=11, Created=DateTime.UtcNow.AddMinutes(1), Miner="late",
             Hash=new string('b',BeamConstants.NonceSize+BeamConstants.SolutionSize), NetworkDifficulty=1,
             TransactionConfirmationData=BeamDeferredCredit.Encode(1) };
@@ -199,6 +267,8 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,transactionconfirmationdata,networkdifficulty)
             VALUES(@Id,11,now()+interval '1 minute','quarantined','late-lower',1)",config);
         await Pay();
+        config.PaymentProcessing.PayoutScheme = PayoutScheme.SOLO;
+        await Pay(); // NULL historical policy must not inherit today's SOLO setting.
         await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default,default,default);
         Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@Id",config));
         await db.Admin.ExecuteAsync("UPDATE blocks SET status='orphaned' WHERE poolid=@Id AND blockheight=11",config);

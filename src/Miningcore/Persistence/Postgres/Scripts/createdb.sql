@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS beam_receipt_windows (
     earliest timestamptz, revision bigint NOT NULL, PRIMARY KEY(poolid,height)
 );
 ALTER TABLE beam_receipt_windows ADD COLUMN IF NOT EXISTS allocatedmarker text;
+-- NULL means unknown historical policy, never infer SOLO from current settings.
+ALTER TABLE beam_receipt_windows ADD COLUMN IF NOT EXISTS soloallocation boolean;
 CREATE INDEX IF NOT EXISTS idx_beam_allocated_heights ON beam_receipt_windows(poolid,height) WHERE allocatedmarker IS NOT NULL;
 ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS height bigint;
 ALTER TABLE beam_journal_receipts ADD COLUMN IF NOT EXISTS observed timestamptz;

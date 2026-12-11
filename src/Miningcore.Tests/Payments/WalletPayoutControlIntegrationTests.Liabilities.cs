@@ -624,6 +624,8 @@ public partial class WalletPayoutControlIntegrationTests
             }
             await CheckAuxiliaryCutoffAsync(db,cf,manager,cfg,pool,scheme,blocks,shares,balances);
             await CheckOrdinaryCutoffAsync(db,cf,cfg,scheme,blocks,shares,balances);
+            foreach(var coin in new[]{"litecoin","dogecoin"})
+                await CheckOrdinaryOrderAsync(db,cf,cfg,coin,scheme,blocks,shares,balances);
             if(mode!=PayoutScheme.PPLNS) continue;
 
             // A long, partial window; independently compute earned units in SQL at
@@ -1071,6 +1073,7 @@ public partial class WalletPayoutControlIntegrationTests
         });
         await CheckLegacySoloProgressAsync(db);
         await CheckSharedSoloFindersAsync(db);
+        await CheckInvertedSoloEvidenceAsync(db);
         await InstallTestRouteControlAsync(db);
         await db.Admin.ExecuteAsync(@"CREATE SCHEMA side; CREATE TABLE side.blocks (LIKE public.blocks);
             CREATE TABLE side.shares(poolid text,created timestamptz); INSERT INTO side.shares VALUES('pps',now()-interval '1 month')");
@@ -1161,6 +1164,44 @@ public partial class WalletPayoutControlIntegrationTests
             await lab.Recorder.ReserveMergedCandidatesAsync(rows,envelope,default);
         });
         Assert.Equal(1,submissions);
+    }
+
+    private static async Task CheckInvertedSoloEvidenceAsync(Database db)
+    {
+        var mapper = AutoMapperFactory.CreateMapper();
+        var shares = new ShareRepository(mapper);
+        var blocks = new BlockRepository(mapper);
+        foreach(var status in new[]{"pending","quarantined"})
+        {
+            var id="solo-evidence-"+status;
+            var other=id+"-other-parent";
+            var time=new DateTime(2026,1,1,0,0,0,DateTimeKind.Utc);
+            await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,miner,networkdifficulty,transactionconfirmationdata)
+                VALUES(@id,99,@time-interval '1 minute','confirmed','alice',1,'old'),
+                      (@id,101,@time+interval '300 milliseconds',@status,'alice',1,'lower'),
+                      (@id,102,@time,'confirmed','alice',1,'higher');
+                INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+                VALUES(@id,'alice','',99,1,1,@time-interval '2 minutes'),
+                      (@id,'alice','',100,1,1,@time-interval '3 seconds'),
+                      (@id,'alice','',101,2,1,@time-interval '2 seconds'),
+                      (@id,'dan','',101,3,1,@time-interval '1 second'),
+                      (@other,'alice','',101,1,1,@time)",new{id,other,time,status});
+            Task Clean(string pool,string miner) => db.Factory.RunTx((c,t)=>
+                shares.DeleteSettledSoloSharesAsync(c,t,pool,miner,102,time,default));
+            await Clean(id,"alice");
+            await Clean(id,"dan");
+            await Clean(other,"alice");
+            Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@other",new{other}));
+            Assert.Equal(new long[]{100,101,101},await db.Admin.QueryAsync<long>(
+                "SELECT blockheight FROM shares WHERE poolid=@id ORDER BY blockheight",new{id}));
+            var end=time.AddMilliseconds(300);
+            var previous=await blocks.GetBlockBeforeAsync(db.Admin,id,[BlockStatus.Confirmed],end,maxHeight:101);
+            Assert.Equal(99UL,previous.BlockHeight);
+            Assert.Equal((6d,3d),await shares.GetRoundEffortAsync(db.Admin,null,id,"alice",previous.Created,end,default,101,99));
+            await db.Admin.ExecuteAsync("UPDATE blocks SET status='orphaned' WHERE poolid=@id AND blockheight=101",new{id});
+            await Clean(id,"alice");
+            Assert.Equal("dan",await db.Admin.QuerySingleAsync<string>("SELECT miner FROM shares WHERE poolid=@id",new{id}));
+        }
     }
 
     private static async Task CheckSharedSoloFindersAsync(Database db)
@@ -2191,6 +2232,72 @@ public partial class WalletPayoutControlIntegrationTests
         foreach(var table in new[]{"balances","balance_changes"})
             Assert.Equal(150m,await db.Admin.ExecuteScalarAsync<decimal>($"SELECT sum(amount) FROM {table} WHERE poolid=@id",new{id}));
 
+    }
+
+    private static async Task CheckOrdinaryOrderAsync(Database db,IConnectionFactory cf,PoolConfig prototype,
+        string coin,IPayoutScheme scheme,IBlockRepository blocks,IShareRepository shares,IBalanceRepository balances)
+    {
+        var id = $"ordinary-inverted-{coin}-{prototype.PaymentProcessing.PayoutScheme}";
+        var cfg = new PoolConfig {Id=id,Template=ModuleInitializer.CoinTemplates[coin],
+            PaymentProcessing=prototype.PaymentProcessing,RewardRecipients=[]};
+        var pool = Substitute.For<IMiningPool>();
+        pool.Config.Returns(cfg);
+        var handler = Substitute.For<IPayoutHandler>();
+        handler.AdjustShareDifficulty(Arg.Any<double>()).Returns(c=>c.Arg<double>());
+        handler.AdjustBlockEffort(Arg.Any<double>()).Returns(c=>c.Arg<double>());
+        var omitLower = true;
+        handler.ClassifyBlocksAsync(pool,Arg.Any<Block[]>(),default).Returns(call=>{
+            var rows = call.Arg<Block[]>().Where(b=>!omitLower || b.BlockHeight==102).ToArray();
+            foreach(var row in rows) row.Status=BlockStatus.Confirmed;
+            return rows;
+        });
+        var time = DateTime.UtcNow.AddMinutes(-10);
+        var concurrent = true;
+        handler.UpdateBlockRewardBalancesAsync(default,default,default,default,default).ReturnsForAnyArgs(async call=>{
+            await balances.AddAmountAsync(call.Arg<IDbConnection>(),call.Arg<IDbTransaction>(),id,"fee",2m,"fee");
+            if(concurrent)
+            {
+                concurrent=false;
+                // Independent recorder commits after the initial check. The final seal
+                // must roll back fees and share consumption despite the later timestamp.
+                Assert.True(await blocks.InsertAsync(db.Admin,null,new Block {PoolId=id,BlockHeight=101,
+                    Created=time.AddMilliseconds(300),Status=BlockStatus.Pending,NetworkDifficulty=2,
+                    Miner="alice",Reward=32,TransactionConfirmationData="lower"}));
+            }
+            return 30m;
+        });
+        using var services = new ContainerBuilder().Build();
+        Task Cycle() => new PayoutManager(services,cf,blocks,shares,balances,
+            new ClusterConfig {Pools=[cfg],PaymentProcessing=new()},new MessageBus(),
+            Substitute.For<IPayoutManagerLease>(),new ProcessStatus()).UpdatePoolBalancesAsync(pool,cfg,handler,scheme,default);
+        await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,miner,reward,transactionconfirmationdata)
+            VALUES(@id,102,@time,'pending',1,'bob',32,'higher');
+            INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+            VALUES(@id,'dan','',101,1,2,@time-interval '2 seconds'),(@id,'alice','',101,1,2,@time-interval '1 second'),
+                  (@id,'bob','',102,1,1,@time)",new{id,time});
+        await Cycle();
+        Assert.False(concurrent);
+        await Cycle(); // Omitted lower candidate remains visible in the persisted history.
+        omitLower=false;
+        await Cycle(); // Both directions of the inversion must defer.
+        Assert.Equal((2L,3L,0L,0L),await db.Admin.QuerySingleAsync<(long,long,long,long)>(@"SELECT
+            (SELECT count(*) FROM blocks WHERE poolid=@id AND status='pending'),(SELECT count(*) FROM shares WHERE poolid=@id),
+            (SELECT count(*) FROM balances WHERE poolid=@id),(SELECT count(*) FROM balance_changes WHERE poolid=@id)",new{id}));
+        // Simulate independent evidence resolving the lower timestamp. Direct settlement
+        // must not be a custodial boundary, even with an otherwise conflicting height.
+        await db.Admin.ExecuteAsync(@"UPDATE blocks SET created=@time-interval '1 second' WHERE poolid=@id AND blockheight=101;
+            INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,transactionconfirmationdata,type,
+                settlementmode,grossrewardsatoshis,directminerrewardsatoshis,directminerscriptpubkey,directrecipientoutputs,
+                directsubmissionstate,directsubmissionattempts,directsubmissiondefinitivemisses)
+            VALUES(@id,103,@time+interval '1 second','confirmed',1,'direct','bitcoin-coinbase-direct',
+                'coinbase-direct',1,1,'51','[]','legacy-observed',0,0)",new{id,time});
+        await Cycle();
+        await Cycle();
+        foreach(var table in new[]{"balances","balance_changes"})
+            Assert.Equal(new[]{("alice",15m),("bob",30m),("dan",15m),("fee",4m)},
+                await db.Admin.QueryAsync<(string,decimal)>($"SELECT address,sum(amount) FROM {table} WHERE poolid=@id GROUP BY address ORDER BY address",new{id}));
+        Assert.Equal(scheme is PROPPaymentScheme ? 0 : 1,
+            await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id",new{id}));
     }
 
     private static async Task CheckOrdinaryCutoffAsync(Database db,IConnectionFactory cf,PoolConfig prototype,

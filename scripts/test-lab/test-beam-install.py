@@ -48,6 +48,28 @@ try:
     if psql(fresh, "SELECT to_regclass('pps_arithmetic_transitions') IS NOT NULL") != "t":
         raise RuntimeError("Fresh retry did not complete")
 
+    # Restore the affected data into a freshly registered ledger, not the
+    # original control tables (physical object IDs belong to one database).
+    restored = "restored_" + suffix
+    psql(base, f"CREATE DATABASE {restored}")
+    try:
+        psql(restored, args=install)
+        psql(fresh, """INSERT INTO beam_receipt_gate(poolid) VALUES ('shared'),('solo'),('unknown');
+            INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,transactionconfirmationdata)
+                SELECT poolid,102,now(),'confirmed',1,'paid' FROM beam_receipt_gate;
+            INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,transactionconfirmationdata)
+                SELECT poolid,101,now()+interval '1 minute','quarantined',1,'late' FROM beam_receipt_gate;
+            INSERT INTO beam_receipt_windows(poolid,height,revision,allocatedmarker,soloallocation)
+                SELECT poolid,blockheight,0,jsonb_build_array('ordinary-v1',id,lower(hash),transactionconfirmationdata)::text,
+                    CASE WHEN poolid<>'unknown' THEN poolid='solo' END FROM blocks WHERE status='confirmed'""")
+        dump = subprocess.check_output(["pg_dump", "--data-only", "-t", "public.blocks",
+            "-t", "public.beam_receipt_gate", "-t", "public.beam_receipt_windows", fresh], env=env, text=True)
+        psql(restored, dump)
+        if psql(restored, args=("-f", str(root / "scripts/ops/report-beam-holds.sql"))).splitlines() != ["shared|1", "unknown|1"]:
+            raise RuntimeError("Beam shared/unknown holds or SOLO exemption lost on logical restore")
+    finally:
+        psql(base, f"DROP DATABASE {restored}")
+
     psql(legacy, f"SET ROLE {role}; CREATE TABLE shares(poolid text,blockheight bigint,miner text,"
          "created timestamptz,source text,networkdifficulty float8,difficulty float8,ipaddress text,sharedifficulty float8,"
          "actualdifficulty float8,accountingid uuid,accountingrole smallint,rewardbasissatoshis bigint);")
@@ -55,6 +77,13 @@ try:
     def report():
         return psql(legacy, f"SET ROLE {role};\n\\i {root / 'scripts/ops/report-beam-holds.sql'}\n").splitlines()
     psql(legacy, migration)
+    # Upgrade the pre-policy layout with no defaults or invented historical policy.
+    psql(legacy, """ALTER TABLE beam_receipt_windows DROP COLUMN soloallocation;
+        INSERT INTO beam_receipt_gate(poolid) VALUES ('pre-policy');
+        INSERT INTO beam_receipt_windows(poolid,height,revision) VALUES ('pre-policy',1,1)""")
+    psql(legacy, migration)
+    if psql(legacy, "SELECT soloallocation IS NULL FROM beam_receipt_windows WHERE poolid='pre-policy'") != "t":
+        raise RuntimeError("Legacy migration invented an allocation policy")
     # A rejected ordinary share and a released deferred winner at the SAME
     # height. Only the latter can have rejected deferred weight.
     def digest(data):

@@ -17,6 +17,7 @@ public class BlockRepository : IBlockRepository
     }
 
     private readonly IMapper mapper;
+    internal const int BeamIntakeGate = 1111834958;
 
     // Admission writers only serialize with each other and the final commit
     // check, never the expensive payout window scan. Use READ COMMITTED.
@@ -44,9 +45,9 @@ public class BlockRepository : IBlockRepository
             await RequireBeamStorageAsync(con,tx);
         // Same lock as FenceBeamJournalAsync. Order by actual key (including
         // hash collisions), not by the journal's or a particular client's ID order.
-        await con.ExecuteAsync(@"SELECT pg_catalog.pg_advisory_xact_lock(1111834958,k)
+        await con.ExecuteAsync(@"SELECT pg_catalog.pg_advisory_xact_lock(@gate,k)
             FROM (SELECT DISTINCT pg_catalog.hashtext(p) AS k FROM pg_catalog.unnest(@poolIds) p ORDER BY k) keys",
-            new {poolIds},tx);
+            new {poolIds,gate=BeamIntakeGate},tx);
     }
 
     public async Task<bool> HasBeamJournalAsync(IDbConnection con, IDbTransaction tx)
@@ -138,7 +139,7 @@ public class BlockRepository : IBlockRepository
     private static async Task LockIntakeAsync(IDbConnection con,IDbTransaction tx,string poolId)
     {
         await RequireBeamStorageAsync(con,tx);
-        await con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834958,hashtext(@poolId))",new {poolId},tx);
+        await con.ExecuteAsync("SELECT pg_advisory_xact_lock(@gate,hashtext(@poolId))",new {poolId,gate=BeamIntakeGate},tx);
     }
 
     // Cover [0, cutoff] with disjoint power-of-two intervals. A receipt takes shared
@@ -301,6 +302,11 @@ public class BlockRepository : IBlockRepository
         OR EXISTS(" + OpenHolds + ") OR EXISTS(SELECT FROM beam_proof_claims c" +
         DecisionJoin + "WHERE c.poolid=@poolId AND c.outcomes=3 AND d.resolution IS NULL)";
     internal const int BeamWalletFence = 1111834959;
+    // Unknown legacy policy is not proof of SOLO. Only an explicit independent
+    // allocation can be exempted, never a change to the current payout config.
+    private const string IndependentBeamAllocation = @"EXISTS (SELECT FROM beam_receipt_windows allocation
+        WHERE allocation.poolid=candidate.poolid AND allocation.height=candidate.blockheight
+          AND allocation.allocatedmarker IS NOT NULL AND allocation.soloallocation IS TRUE)";
     // Admission only: don't prevent the classifier from resolving a genuine orphan.
     internal const string BeamRoundWalletHold = @" OR EXISTS (
         SELECT FROM (
@@ -311,9 +317,10 @@ public class BlockRepository : IBlockRepository
         ) disputed
         WHERE NOT EXISTS (SELECT FROM blocks original WHERE original.poolid=disputed.poolid
               AND original.status='confirmed' AND original.blockheight=disputed.blockheight)
-          AND EXISTS (SELECT FROM blocks paid WHERE paid.poolid=disputed.poolid
-              AND paid.status='confirmed' AND (disputed.blockheight IS NULL OR paid.blockheight>disputed.blockheight
-                  OR (paid.blockheight<>disputed.blockheight AND paid.created>=disputed.created))))";
+          AND EXISTS (SELECT FROM blocks candidate WHERE candidate.poolid=disputed.poolid
+              AND candidate.status='confirmed' AND NOT " + IndependentBeamAllocation + @"
+              AND (disputed.blockheight IS NULL OR candidate.blockheight>disputed.blockheight
+                  OR (candidate.blockheight<>disputed.blockheight AND candidate.created>=disputed.created))))";
     public Task<bool> HasBeamOutcomeConflictAsync(IDbConnection con, IDbTransaction tx,string poolId) =>
         con.ExecuteScalarAsync<bool>(BeamConflictSql,new {poolId},tx);
 
@@ -457,16 +464,17 @@ public class BlockRepository : IBlockRepository
         await con.ExecuteAsync("SELECT pg_advisory_xact_lock(1111834957, hashtext(@poolId))", new { poolId }, tx);
     }
 
-    public async Task RecordBeamAllocationAsync(IDbConnection con, IDbTransaction tx, Block block)
+    public async Task RecordBeamAllocationAsync(IDbConnection con, IDbTransaction tx, Block block, bool solo = false)
     {
         await con.ExecuteAsync("INSERT INTO beam_receipt_gate(poolid) VALUES(@PoolId) ON CONFLICT DO NOTHING",new {block.PoolId},tx);
-        if(await con.ExecuteAsync(@"INSERT INTO beam_receipt_windows(poolid,height,revision,allocatedmarker)
+        if(await con.ExecuteAsync(@"INSERT INTO beam_receipt_windows(poolid,height,revision,allocatedmarker,soloallocation)
             SELECT @PoolId,@height,0,CASE WHEN starts_with(b.transactionconfirmationdata,'beam-released-v1:') THEN b.transactionconfirmationdata
-                ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END
+                ELSE jsonb_build_array('ordinary-v1',b.id,lower(b.hash),b.transactionconfirmationdata)::text END,@solo
             FROM blocks b WHERE b.id=@Id AND b.poolid=@PoolId AND b.blockheight=@height AND b.status='confirmed'
             ON CONFLICT(poolid,height) DO UPDATE
-            SET allocatedmarker=excluded.allocatedmarker WHERE beam_receipt_windows.allocatedmarker IS NULL",
-            new {block.PoolId,height=checked((long)block.BlockHeight),block.Id},tx)!=1)
+            SET allocatedmarker=excluded.allocatedmarker,soloallocation=excluded.soloallocation
+            WHERE beam_receipt_windows.allocatedmarker IS NULL",
+            new {block.PoolId,height=checked((long)block.BlockHeight),block.Id,solo},tx)!=1)
             throw new InvalidDataException("Beam reward allocation cannot be proved unique; retain for reconciliation");
     }
 
@@ -569,7 +577,8 @@ public class BlockRepository : IBlockRepository
                        ELSE hash IS NULL OR length(hash) <> length(@winningProof)
                          OR hash !~ '^[0-9A-Fa-f]+$' OR lower(hash) = @winningProof END AS conflict) claim
             WHERE poolid = @poolId AND id <> @id AND
-              ((status = 'confirmed' AND (blockheight = @height OR (@shared AND (created >= @created OR blockheight > @height))))
+              ((status = 'confirmed' AND (blockheight = @height OR ((created >= @created OR blockheight > @height)
+                    AND (@shared OR NOT " + IndependentBeamAllocation + @"))))
                OR (@shared AND status IN ('pending','quarantined') AND (created <= @created OR
                    (blockheight < @height AND NOT EXISTS (
                        SELECT FROM blocks original WHERE original.poolid=candidate.poolid
@@ -581,7 +590,7 @@ public class BlockRepository : IBlockRepository
                 pendingPrefix = BeamDeferredCredit.Prefix, releasedPrefix = BeamDeferredCredit.ReleasedPrefix,
                 readyPrefix = BeamDeferredCredit.ReadyPrefix, acceptedPrefix = BeamDeferredCredit.AcceptedPrefix,
                 solutionSize = (int) Miningcore.Blockchain.Beam.BeamConstants.SolutionSize }, tx);
-        if(shared && blocker?.Reason == "later-round-settled")
+        if(blocker?.Reason == "later-round-settled")
             await con.ExecuteAsync("SELECT pg_advisory_xact_lock(@ns,hashtext(@PoolId))",
                 new { ns = BeamWalletFence, block.PoolId }, tx);
         return blocker;
@@ -598,7 +607,8 @@ public class BlockRepository : IBlockRepository
               AND (type IS NULL OR type = 'block') AND created >= @created AND id <> @id)";
         return con.ExecuteScalarAsync<bool>(query, new { poolId, created, id }, tx);
     }
-    // Shares are selected by pool and timestamp, not height, miner, or type.
+    // Time bounds every shared cursor. Height-bounded histories must also
+    // agree with chain order, even when both observations are ordinary.
     // Classifications may be absent from this cycle. Consult persisted history
     // through the writer, including merged rewards but not direct coinbases.
     internal const string SharedRoundQuery = @"SELECT id, status='confirmed' AS AlreadySettled,
@@ -628,7 +638,6 @@ public class BlockRepository : IBlockRepository
     private const string TimeInversion="created>@Created AND blockheight<@height ";
     private const string PaidMerged="(status='confirmed' OR (status='quarantined' AND (starts_with(transactionconfirmationdata,'merged-conflict:allocated:') OR starts_with(transactionconfirmationdata,'merged-conflict:{\"previousStatus\":\"confirmed\",'))))";
     internal static readonly string MergedOrderQuery = OrderQuery(MergedOrderProbe);
-    private static readonly string OrdinaryOrderQuery = OrderQuery(MergedOrderProbe+"type IN "+MergedRoundTypes+" AND ");
     private static string OrderQuery(string probe) => "("+probe+TimeInversion+"AND status='confirmed' ORDER BY created,id LIMIT 1) UNION ALL ("+
         probe+TimeInversion+"AND status IN ('pending','quarantined') ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
         probe+"blockheight>@height AND created<@Created ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
@@ -653,7 +662,7 @@ public class BlockRepository : IBlockRepository
         var args = new {block.PoolId,height=checked((long)block.BlockHeight),block.Created,block.Id};
         if(block.IsMergedReward || mixedHistory)
         {
-            var conflict = await con.QuerySingleOrDefaultAsync<SharedRoundHold>(block.IsMergedReward ? MergedOrderQuery : OrdinaryOrderQuery,
+            var conflict = await con.QuerySingleOrDefaultAsync<SharedRoundHold>(MergedOrderQuery,
                 args, tx);
             if(conflict != null)
             {
@@ -712,7 +721,6 @@ public class BlockRepository : IBlockRepository
         (starts_with(q.transactionconfirmationdata,'merged-conflict:') OR EXISTS (
             SELECT FROM blocks paid WHERE paid.poolid=q.poolid AND paid.id<>q.id
               AND paid.type IS DISTINCT FROM 'bitcoin-coinbase-direct'
-              AND (q.type IN "+MergedRoundTypes+@" OR paid.type IN "+MergedRoundTypes+@")
               AND (paid.status='confirmed' OR (paid.status='quarantined' AND
                    (starts_with(paid.transactionconfirmationdata,'merged-conflict:allocated:') OR
                     starts_with(paid.transactionconfirmationdata,'merged-conflict:{""previousStatus"":""confirmed"",'))))
@@ -957,8 +965,8 @@ public class BlockRepository : IBlockRepository
     public async Task<bool> UpdateBlockAsync(IDbConnection con, IDbTransaction tx, Block block)
     {
         var mapped = mapper.Map<Entities.Block>(block);
-        if(block.Status==BlockStatus.Quarantined && (block.IsMergedReward ||
-            block.TransactionConfirmationData?.StartsWith("merged-conflict:",StringComparison.Ordinal)==true))
+        // Even a legacy ordinary quarantine can fence a custodial LTC/DOGE wallet.
+        if(block.Status==BlockStatus.Quarantined)
             await FenceMergedConflictAsync(con,tx,block.PoolId,default);
 
         if(string.Equals(block.SettlementMode,
@@ -1293,17 +1301,17 @@ public class BlockRepository : IBlockRepository
     }
 
     public async Task<Block> GetBlockBeforeAsync(IDbConnection con, string poolId, BlockStatus[] status, DateTime before,
-        IDbTransaction tx = null, CancellationToken ct = default)
+        IDbTransaction tx = null, CancellationToken ct = default, long? maxHeight = null)
     {
         var query = $@"SELECT created,blockheight,type FROM blocks WHERE poolid = @poolid AND status = ANY(@status) AND created < @before
-            AND {PublicBlockTypesFilter}
-            ORDER BY created DESC FETCH NEXT 1 ROWS ONLY";
+            AND {PublicBlockTypesFilter} {(maxHeight.HasValue ? "AND blockheight<=@maxHeight" : "")}
+            ORDER BY created DESC,blockheight DESC FETCH NEXT 1 ROWS ONLY";
 
         return (await con.QueryAsync<Entities.Block>(new CommandDefinition(query, new
         {
             poolId,
             status = status.Select(x => x.ToString().ToLower()).ToArray(),
-            before
+            before, maxHeight
         }, tx, cancellationToken: ct)))
             .Select(mapper.Map<Block>)
             .FirstOrDefault();

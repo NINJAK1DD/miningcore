@@ -399,7 +399,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
 
         if(updatedBlocks.Any())
         {
-            var orderByHeight = poolConfig.Template is BeamCoinTemplate && RewardHistory.IsShared(poolConfig);
+            var orderByHeight = RewardHistory.IsShared(poolConfig) &&
+                (poolConfig.Template is BeamCoinTemplate || RewardHistory.IsMergedCurrency(poolConfig));
             foreach(var block in updatedBlocks.OrderBy(x => orderByHeight ? x.BlockHeight : 0UL).ThenBy(x => x.Created))
             {
                 if(!observed.TryGetValue(block.Id, out var identity))
@@ -608,7 +609,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     await blockRepo.BeamRevisionAsync(con,tx,block,true,solo) != revision.Value)
                     throw new BeamAdmissionChangedException();
                 if(applied && revision.HasValue)
-                    await blockRepo.RecordBeamAllocationAsync(con,tx,block);
+                    await blockRepo.RecordBeamAllocationAsync(con,tx,block,solo);
                 return applied;
             }
             var persisted = await blockRepo.GetBlockByIdForUpdateAsync(con, tx, block.Id);
@@ -843,7 +844,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     // The later round may have consumed this one's work. Keep
                     // original evidence, do not pay fees, and never reconstruct it.
                     persisted.Status = BlockStatus.Quarantined;
-                    if(persisted.IsMergedReward || hold.Merged)
+                    if(mergedAllocation || hold.Merged)
                         persisted.TransactionConfirmationData = AuxPowBlockConfirmation.Conflict(
                             "late-winner", persisted.TransactionConfirmationData, $"settled-row:{hold.Id}");
                     block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;
@@ -1201,7 +1202,6 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 return;
             }
             var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam,
-                CheckBeamRoundOrder = beam && RewardHistory.IsShared(config),
                 CheckMergedOutcomes=mergedCurrency, BeamBalanceLedger=balanceLedger, CheckWalletTables=bindWallet, WalletScope=scope };
             if(!await payoutLease.TryBeginWalletPayoutAsync(ct, batch))
                 return;
@@ -1344,11 +1344,11 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
     private async Task CalculateMissingEffortAsync(PoolConfig config, Block block, IPayoutHandler handler,
         IDbConnection writer, IDbTransaction tx, CancellationToken ct)
     {
+        var height = RewardHistory.HeightLimit(config, block);
         var previous = await blockRepo.GetBlockBeforeAsync(writer, config.Id,
             [BlockStatus.Confirmed, BlockStatus.Orphaned, BlockStatus.Pending, BlockStatus.Quarantined],
-            block.Created, tx, ct);
+            block.Created, tx, ct, height);
         var from = previous?.Created ?? DateTime.MinValue;
-        var height = RewardHistory.HeightLimit(config, block);
         var effort = await shareRepo.GetRoundEffortAsync(writer, tx, config.Id, block.Miner, from, block.Created, ct,
             height, height.HasValue ? RewardHistory.HeightLimit(config, previous) : null);
         if(height.HasValue)

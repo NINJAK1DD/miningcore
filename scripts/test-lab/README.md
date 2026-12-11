@@ -720,6 +720,10 @@ synthetic rows per run and removes each container and its volumes on exit. It me
 the production deletion predicate, not end-to-end allocator throughput. Check TID pages,
 buffers, temporary writes, transaction time and the concurrent insert; compare runs on
 the same hardware. The separate managed suite verifies actual payouts and rollback.
+The cursor drill runs separately on plain and partitioned tables. It consumes
+100,000 locked rows, commits an eligible insert from a second connection,
+then consumes only the final two original rows. The late insert, higher
+height and unrelated pool must survive COMMIT on all four PostgreSQL versions.
 
 After building the Ubuntu lab, run the Beam proof-history contention probe with
 `TMPDIR=/proc DOTNET_EnableDiagnostics=0 dotnet src/Miningcore.Tests.ProcessHost/bin/Debug/net10.0/Miningcore.Tests.ProcessHost.dll beam-history`.
