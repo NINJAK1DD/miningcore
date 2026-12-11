@@ -254,7 +254,6 @@ public class ShareAccountingIntegrationTests
                     miner text NOT NULL, worker text NULL, useragent text NULL,
                     ipaddress text NOT NULL, source text NULL, sessionid text NULL,
                     created timestamptz NOT NULL);
-                CREATE TABLE blocks(poolid text NOT NULL, status text NOT NULL, type text);
                 CREATE TABLE balances(
                     poolid text NOT NULL, address text NOT NULL,
                     amount decimal(28,12) NOT NULL DEFAULT 0,
@@ -665,6 +664,9 @@ public class ShareAccountingIntegrationTests
             Assert.Equal(0.25m, await connection.ExecuteScalarAsync<decimal>(
                 "SELECT amount FROM balances WHERE poolid='ltc' AND address='load-miner'"));
 
+            // The standalone migration above must not create blocks. Model the
+            // existing pool ledger only for the runtime PPS retention checks.
+            await connection.ExecuteAsync("CREATE TABLE blocks(poolid text NOT NULL, status text NOT NULL, type text)");
             await connection.ExecuteAsync(@"
                 INSERT INTO shares(poolid, blockheight, difficulty,
                     networkdifficulty, miner, ipaddress, created)
