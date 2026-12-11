@@ -1209,10 +1209,10 @@ public partial class WalletPayoutControlIntegrationTests
         // A stale sender must check both parents, not just the last one in its config.
         await InstallTestRouteControlAsync(db);
         await db.Admin.ExecuteAsync(@"INSERT INTO miningcore_route_control.routes VALUES
-            ('shares'::regclass,@Id,'separate-doge',1,true,'PROP','PROP')",right);
+            ('shares'::regclass,@Id,'separate-doge',1,true,'PROP','PROP')",new {right.Id});
         await using var stale=new AccountingLab(db,cluster);
         await Assert.ThrowsAsync<LedgerVerificationException>(()=>stale.Recorder.PersistSharesCoreAsync([Win(3,"held")]));
-        Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id",aux));
+        Assert.Equal(2,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks WHERE poolid=@Id",new {aux.Id}));
     }
 
     private static async Task CheckLegacySoloProgressAsync(Database db)
