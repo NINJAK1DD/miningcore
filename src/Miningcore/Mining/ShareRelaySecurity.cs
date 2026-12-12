@@ -18,7 +18,8 @@ internal static class ShareRelaySecurity
     {
         // The installed policy also covers database-free edges that do not
         // execute payments. Check it after template assignment, before admission.
-        var custodial = config?.Pools?.Any(pool => pool.Enabled && pool.OrdinaryRewardPolicy != null) == true;
+        var custodial = config?.Pools?.Any(pool => pool.Enabled &&
+            (pool.OrdinaryRewardPolicy != null || Payments.OrdinaryRewardPolicy.IsCustodialCoin(pool))) == true;
         if(!custodial && config?.Pools?.Any(pool => pool.Enabled &&
             pool.PaymentProcessing?.PayoutScheme == PayoutScheme.PPS) != true)
         {
@@ -27,7 +28,7 @@ internal static class ShareRelaySecurity
                 warn("Share relay sharedEncryptionKey looks like an example placeholder; replace it on both ends with a randomly generated secret");
             return;
         }
-        var kind = custodial ? "Custodial" : "PPS";
+        var kind = custodial ? "protected Bitcoin-family (including mining-only and PPS)" : "PPS";
         if(config.ShareRelay is { } sender && (sender.Connect || !HasKey(sender.SharedEncryptionKey)))
             throw new PoolStartupException($"{kind} relay senders require bind mode and a sharedEncryptionKey of at least 32 characters; use a randomly generated secret, not an example placeholder");
         if(config.ShareRelays?.Any(endpoint => endpoint == null || !HasKey(endpoint.SharedEncryptionKey)) == true)

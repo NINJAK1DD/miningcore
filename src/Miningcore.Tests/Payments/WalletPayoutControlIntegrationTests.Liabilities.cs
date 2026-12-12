@@ -1612,7 +1612,7 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(new[]{("one",25m),("three",75m)},await b.Admin.QueryAsync<(string,decimal)>(
             "SELECT address,amount FROM balances WHERE poolid=@Id ORDER BY address",parent));
 
-        var route=Config(); route.ShareRelays=[new(){Url=url}];
+        var route=Config(); route.ShareRelays=[new(){Url=url,SharedEncryptionKey=RelayTestKey}];
         var ltc=route.Pools[0]; ltc.Id="ltc-route"; ltc.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
         var doge=route.Pools[1]; doge.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
         var other=new PoolConfig {Id="doge-other",Enabled=true,PaymentProcessing=new(){PayoutScheme=PayoutScheme.PROP}};
@@ -1693,6 +1693,27 @@ public partial class WalletPayoutControlIntegrationTests
                 Assert.Equal(i<failAt-1,File.Exists(journal));
                 Assert.Equal(i<failAt-1,File.Exists(new ShareRecoveryTerminalState(journal,cfg.ShareRecoveryStateDirectory).Filename));
             }
+        }
+        // A single drain can include an ordinary winner and a refused bound
+        // envelope. Their holds and distinct journals precede either alert.
+        var mixed = Config();
+        mixed.Persistence = dst.Persistence;
+        var ordinary = RelayReviewConfig(1).Pools.Single();
+        mixed.Pools = [..mixed.Pools, ordinary];
+        mixed.ShareRelays = [new(){ Url=url, SharedEncryptionKey=RelayTestKey }];
+        await using(var both = new AccountingLab(b,mixed))
+        using(var consume = new ShareReceiver(mixed,new StandardClock(),both.Bus,both.Recorder,b.Factory))
+        {
+            var queue = new System.Threading.Tasks.Dataflow.BufferBlock<(string Url,ZeroMQ.ZMessage Message)>();
+            Assert.True(await System.Threading.Tasks.Dataflow.DataflowBlock.SendAsync(queue,(url,DisputeFrame(ordinary,201))));
+            var bound = ShareRecorder.RefusedRelayJournalPath(mixed.ShareRecoveryFile,url,aOrigin);
+            var plain = ShareRecorder.RewardConflictPath(mixed.ShareRecoveryFile,url);
+            var completeAtNotification = new List<bool>();
+            using var observer = both.Bus.Listen<AdminNotification>().Subscribe(_ =>
+                completeAtNotification.Add(File.Exists(bound) && File.Exists(plain)));
+            await consume.ProcessReadyFramesAsync((url,Frame(PpsShare(mixed.Pools[0]),aOrigin)),queue);
+            Assert.Equal(new[]{true,true},completeAtNotification);
+            Assert.True(await BlockRepository.HasMergedWalletHoldAsync(b.Admin,null,ordinary.Id,default));
         }
         var hotConfig=Config(); hotConfig.Persistence=dst.Persistence;
         hotConfig.ShareRelays=[new(){Url=url},new(){Url=url+"/healthy"}];

@@ -1153,8 +1153,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     private readonly Dictionary<string,Dictionary<string,RecoveryJournalWriteState>> refusedTails=new(StringComparer.Ordinal);
     internal bool RelayPaused(string endpoint) => File.Exists(Path.Combine(RelayInbox(recoveryFilename,endpoint),"admission.paused"));
 
-    internal async Task<(bool Stored,int Slots,long Bytes)> PreserveRefusedRelayAsync(ShareRelayEndpointConfig endpoint,IList<Share> batch,
-        IReadOnlyCollection<Share> outstanding)
+    internal async Task<(bool Stored,int Slots,long Bytes)> PreserveRefusedRelayAsync(ShareRelayEndpointConfig endpoint,IList<Share> batch)
     {
         var first=batch[0];
         var path=RefusedRelayJournalPath(recoveryFilename,endpoint.Url,first.RelayLedger,first.RelayRouteDisputed);
@@ -1165,52 +1164,41 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 throw new InvalidDataException("Refused relay receipt lacks its original ledger stamp");
             share.RefusedRelayReceipt=true;
         }
-        return await AppendRefusalAsync(endpoint, batch, outstanding, path);
+        return await AppendRefusalAsync(endpoint, batch, path);
     }
 
     internal static string RewardConflictPath(string filename, string endpoint) =>
         Path.Combine(RelayInbox(filename, endpoint), "reward-held.relay-" + RelayEndpointId(endpoint));
 
-    internal async Task PreserveRewardConflictAsync(ShareRelayEndpointConfig endpoint, IList<Share> batch,
-        IReadOnlyCollection<Share> outstanding)
+    internal Task HoldRewardAsync(Share first, string origin) =>
+        cf.RunTx(async (con, tx) =>
+        {
+            if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial)
+                await financial.PinWalletLedgerAsync(con, tx, default, WalletLedger.Scope.Intake);
+            await BlockRepository.HoldRelayRewardAsync(con, tx, first, origin);
+        });
+
+    internal Task FailRefusalsAsync(IReadOnlyCollection<Share> outstanding, string url, Share first, Exception holds, Exception storage) =>
+        recoveryFailureHandler.StopClusterAsync(outstanding, first.RelayLedger == null
+            ? RewardConflictPath(recoveryFilename, url)
+            : RefusedRelayJournalPath(recoveryFilename, url, first.RelayLedger, first.RelayRouteDisputed), holds, storage);
+
+    internal async Task PreserveRewardConflictAsync(ShareRelayEndpointConfig endpoint, IList<Share> batch)
     {
         var path = RewardConflictPath(recoveryFilename, endpoint.Url);
         var origin = RelayEndpointId(endpoint.Url);
-        if(batch.Any(s => !s.IsRelayed || !s.RefusedRelayReceipt || !s.RelayRouteDisputed ||
-            !s.IsBlockCandidate || s.RelayLedger != null || s.RecoveryOriginLedger != null ||
-            s.RecoveryRelayEndpoint != origin))
+        if(!ShareRelaySecurity.HasKey(endpoint.SharedEncryptionKey) ||
+            batch.Any(s => !s.IsRelayed || !s.RefusedRelayReceipt || !s.RelayRouteDisputed ||
+                !s.IsBlockCandidate || s.RelayLedger != null || s.RecoveryOriginLedger != null ||
+                s.RecoveryRelayEndpoint != origin))
             throw new InvalidDataException("Invalid ordinary relay quarantine envelope");
 
-        // Only a configured CURVE publisher can affect availability. The
-        // endpoint, not the untrusted Source or a claimed ledger, selects the
-        // bounded evidence file. Commit the hold before doing filesystem I/O.
-        Exception holdError = null;
-        if(ShareRelaySecurity.HasKey(endpoint.SharedEncryptionKey))
-        {
-            try
-            {
-                foreach(var group in batch.GroupBy(s => s.PoolId))
-                    await cf.RunTx(async (con, tx) =>
-                    {
-                        if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial)
-                            await financial.PinWalletLedgerAsync(con, tx, default, WalletLedger.Scope.Intake);
-                        await BlockRepository.HoldRelayRewardAsync(con, tx, group.First(), origin);
-                    });
-            }
-            catch(Exception ex) { holdError = ex; }
-        }
-
-        var result = await AppendRefusalAsync(endpoint, batch, outstanding, path);
-        if(!result.Stored || holdError != null)
-        {
-            var failure = new LedgerVerificationException("Relay reward dispute: stop all writers and reconcile the inbox and ledger");
-            await recoveryFailureHandler.StopClusterAsync(outstanding, path, holdError, failure);
-            throw failure;
-        }
+        if(!(await AppendRefusalAsync(endpoint, batch, path)).Stored)
+            throw new LedgerVerificationException("Relay reward dispute inbox full: stop all writers and reconcile the inbox and ledger");
     }
 
     private async Task<(bool Stored,int Slots,long Bytes)> AppendRefusalAsync(ShareRelayEndpointConfig endpoint,
-        IList<Share> batch, IReadOnlyCollection<Share> outstanding, string path)
+        IList<Share> batch, string path)
     {
         var dir = Path.GetDirectoryName(path)!;
         await refusedWriteGate.WaitAsync();
@@ -1257,12 +1245,6 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             await AppendJournalBatchAsync(batch,path,ownership,new ShareRecoveryImportState(path,stateDir),terminal,
                 hot,terminal.Write,acquire:true);
             return (true,slots,bytes);
-        }
-        catch(Exception ex)
-        {
-            await recoveryFailureHandler.StopClusterAsync(outstanding,path,
-                new LedgerVerificationException("Merged relay ledger mismatch"),ex);
-            throw;
         }
         finally { refusedWriteGate.Release(); }
     }

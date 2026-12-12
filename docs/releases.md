@@ -747,7 +747,10 @@ of the wallet pause:
   disabled. PPS connect mode is rejected; external transport protection does not bypass this check.
   Even an existing long key is refused if it starts with `CHANGE_ME` or `REPLACE_`
   after trimming, regardless of case. Rotate matching keys on both ends before restarting.
-  Non-PPS relays warn about those prefixes at startup without refusing the configuration.
+  Enabled BTC/BCH/LTC/DOGE relays now require these same protections even on
+  mining-only deployments. Other non-PPS relays warn about those prefixes at startup.
+  See [resolving a relay reward hold](share-relays.md#resolving-a-relay-reward-hold)
+  before resuming after a dispute. Internal markers no longer count as discoveries.
 - **Every relay sender, including PPLNS/PROP, fail-stops** on oversized/invalid serialization,
   local queue saturation or publisher failure. Limits are 4,096 messages / 16 MiB queued payload,
   1 MiB per frame, 128-message native PUB/SUB high-water marks and a 128-message receiver queue.

@@ -44,9 +44,10 @@ PUB/SUB has no settings handshake: compare the effective configuration on
 with writers stopped and follow the [reward cutover](database.md#ordinary-reward-cutover).
 If both ends are deliberately mining-only, keep both pool settings off.
 
-Use bind mode and a distinct private CURVE secret per publisher. Payment-enabled
-custodial pools require the same transport protection as PPS on **all** endpoints,
-even with root payments disabled. Never share an endpoint URL between different
+Use bind mode and a distinct private CURVE secret per publisher. Enabled
+BTC/BCH/LTC/DOGE pools require the same transport protection as PPS on **all**
+endpoints, including mining-only pools, even with root payments disabled.
+Never share an endpoint URL between different
 publishers. A valid key proves publisher identity, not agreement on fees or terms.
 
 ### When a relay reward is held
@@ -62,10 +63,19 @@ configured URL. These files share the endpoint's `recoveryMaxOrigins` and
 For an authenticated ordinary publisher the first disputed proof also creates
 a nonpayable quarantined row per pool (`merged-conflict:relay-terms:`). This
 blocks automatic allocation and new wallet batches even on another host.
-Subsequent evidence stays in the inbox. Ordinary statistics can still arrive.
+Subsequent evidence stays in the inbox and changes the review revision.
+These internal markers (including preview rows with no type) do not represent
+discoveries or change public block counts, history or effort. Genuine quarantined
+blocks remain visible. Ordinary statistics can still arrive.
 If the database hold cannot be recorded, or the inbox is full or cannot be
 flushed, the recorder requests fail-stop. **Pause remote writers immediately**:
 a local journal or process stop cannot fence a disconnected database.
+
+The receiver attempts independent holds across the batch before flushing
+evidence or publishing alerts. A failed alert is not a failed write. A pool
+logged as **remote payout protection unconfirmed** may have no database marker.
+Inspect the fatal incident as well as every endpoint, including paused and
+disconnected senders. A missing marker is not evidence that a pool is safe.
 
 Stop the sender, preserve all inboxes, terminal state and backups, and compare
 the proof, finder, chain outcome and original terms with both hosts. Check all
@@ -73,6 +83,83 @@ intervening rounds, credits, batches and wallet sends. Use the
 [independent reconciliation procedure](database.md#historical-credit-reconciliation).
 Never import a disputed inbox with `-rs`, edit the fingerprint, delete the hold
 to restart, or resend a payout. Recommission with sends paused.
+
+### Resolving a relay reward hold
+
+This is a manual, independently reviewed operation on the original PostgreSQL
+ledger, not a bulk import. The marker covers the **whole pool**, not just the
+first proof shown. A successful command does not establish entitlement.
+
+1. Pause the shared wallet control, finish or reconcile open batches, then
+   stop **all** producers, recorders, importers and payment writers. Preserve a
+   restorable snapshot. Rehearse on an isolated copy with its own approvals.
+   Verify the original server, ledger and table identities independently;
+   physical copies can share identifiers. Use a trusted database administrator
+   and a private working directory. Do not grant the service or relay login
+   administrative rights.
+2. Inventory every endpoint for this pool, including retired ones, all fatal
+   sidecars and partial writes. Verify terminal anchors and journal continuity
+   against backups. Archive the files read-only. Create a private case manifest
+   listing their hashes, every receipt, original sender and receiver terms,
+   finder, receipt time, chain and coinbase verification, intervening rounds,
+   ledger entries, payment batches, wallet evidence and a disposition per proof.
+   Stop if any evidence is missing, any entitlement is uncertain, more than one
+   winner needs restoration or a shared round could change. Use historical
+   reconciliation instead; never infer terms from the current configuration.
+3. Correct the sender. Independently confirm the authorized original terms
+   against commissioning records. With writers still stopped, export the one
+   open marker in UTC (supply `pool_id` as a psql variable):
+
+```sql
+SET TIME ZONE 'UTC';
+SELECT jsonb_build_object(
+  'database', current_database(), 'system', (SELECT system_identifier::text FROM pg_control_system()),
+  'database_oid', (SELECT oid::text FROM pg_database WHERE datname=current_database()),
+  'blocks_oid', 'public.blocks'::regclass::oid::text, 'original', to_jsonb(b))
+FROM public.blocks b
+WHERE poolid=:'pool_id' AND status='quarantined'
+  AND starts_with(transactionconfirmationdata,'merged-conflict:relay-terms:');
+```
+
+4. Keep that JSON object intact and add top-level fields: `approved_by`
+   (independent reviewer), `reason` (case reference and justification),
+   `evidence_sha256` (lowercase SHA-256 of the completed manifest), `inventory`
+   (exactly `all endpoints reconciled`) and **one** `decision`:
+
+   - `duplicate`: supply the existing `candidate_id`, independently verified
+     `policy` (full ordinary-v2 SOLO fingerprint) and `coinbase_txid`. No new
+     candidate is created. Check any previous payment separately.
+   - `restore-solo`: only for a proven, absent ordinary custodial SOLO winner
+     matching the marker, with no prior allocation. Supply the verified
+     `policy`, `coinbase_txid` and original `received_utc` (ISO 8601 with Z).
+     This inserts **one pending block**, not shares, balances or payments.
+     Do not use for PPS, direct, merged or pooled rewards, or to turn a
+     mining-only stamp into proof of entitlement.
+   - `no-entitlement`: only when **every** disputed receipt has independently
+     been established not to represent an award and there is no corresponding
+     block. A missing reply or a fee mismatch alone is insufficient.
+
+5. Keep the final approval as one UTF-8 line without a trailing newline in
+   `review.json`. Have the independent reviewer authorize its exact SHA-256
+   separately. The digest checks integrity, not the reviewer's identity.
+   Keep both approvals and the original evidence outside the application.
+   Run from the repository or release root with the approved connection
+   selected, using a secure administrator session (not a shared shell):
+
+```bash
+psql -X -1 -v ON_ERROR_STOP=1 -v approved_sha256="${APPROVED_SHA256:?}" \
+  -c '\set review `cat review.json`' -f scripts/ops/resolve-relay-reward-hold.sql
+```
+
+6. On error or uncertain acknowledgement inspect the database before acting.
+   Do not retry a send. Verify that the exact original ID is now an internal
+   orphaned marker with `relay-resolved:` audit data, operator, approval digest
+   and candidate reference. Recheck all unrelated holds. Preserve the inbox and
+   anchors unchanged. Resolve any fatal incident separately before restart.
+   Start with sends paused, verify policy and ledger checks, then under supervised
+   resumption verify one classification, one finder allocation if confirmed,
+   the commissioned fees and matching wallet receipts. Any discrepancy requires
+   another freeze and review, not a second import.
 
 ## Durability boundary
 
@@ -201,8 +288,8 @@ Curve setup assumes that the sender is the Curve server. If a broker topology is
 and authenticate that transport outside this built-in bind-mode arrangement and validate it in the
 actual deployment lab.
 
-This connect-mode option is unavailable for PPS and payment-enabled custodial
-BTC/BCH/LTC/DOGE routes. Use the protected bind-mode arrangement above.
+This connect-mode option is unavailable for PPS and all BTC/BCH/LTC/DOGE
+routes, including mining-only. Use the protected bind-mode arrangement above.
 
 ## Bounded transport, fail-stop and monitoring
 

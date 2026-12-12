@@ -636,6 +636,8 @@ jobs:
             'CustodialPolicy_ForeignMergedStampHoldsOnlyDependentRewards',
             'CustodialPolicy_ValidatesIndexAndPaidHistory',
             'CustodialPolicy_ExampleRelayPreservesDisputes',
+            'CustodialPolicy_RelayFailureIsolation',
+            'CustodialPolicy_RelayReviewAndPublicHistory',
             'CustodialPolicy_SharedHistoryUsesBothBounds',
             'CustodialPolicy_DuplicateHeightCannotPayTwice',
             'CustodialPolicy_RecoveryRejectsUnknownAndChangedTermsBeforeWriting',

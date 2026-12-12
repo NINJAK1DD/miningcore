@@ -24,7 +24,7 @@ namespace Miningcore.Mining;
 /// <summary>
 /// Receives external shares from relays and re-publishes for consumption
 /// </summary>
-public class ShareReceiver : BackgroundService
+public partial class ShareReceiver : BackgroundService
 {
     public ShareReceiver(
         ClusterConfig clusterConfig,
@@ -128,7 +128,7 @@ public class ShareReceiver : BackgroundService
         if(clusterConfig.ShareRelays != null)
         {
             foreach(var endpoint in paused.Keys)
-                NotifyPaused(endpoint,"Retained pause marker found at startup",null);
+                PublishSafely(() => NotifyPaused(endpoint,"Retained pause marker found at startup",null));
             if(clusterConfig.ShareRelays.Length>0 && mergedTopics.Count!=0)
                 await ShareRelay.VerifyBindingBeforeStartAsync(clusterConfig,connectionFactory,ct);
             // .NET 10 runs BackgroundService.ExecuteAsync entirely on a background thread.
@@ -318,62 +318,37 @@ public class ShareReceiver : BackgroundService
     internal async Task ProcessMessageAsync(string url, ZMessage msg)
     {
         var pending=new List<(string Url,Share Receipt)>();
-        DecodeFrame(url,msg,pending);
-        await FlushRefusalsAsync(pending);
+        var notices = new List<Action>();
+        DecodeFrame(url, msg, pending, notices);
+        await FlushRefusalsAsync(pending, notices);
     }
 
     internal async Task ProcessReadyFramesAsync((string Url,ZMessage Message) frame,
         IReceivableSourceBlock<(string Url,ZMessage Message)> source)
     {
         var pending=new List<(string Url,Share Receipt)>();
+        var notices = new List<Action>();
         for(var i=1;;i++)
         {
             using(frame.Message)
             {
-                try { DecodeFrame(frame.Url,frame.Message,pending); }
+                try { DecodeFrame(frame.Url, frame.Message, pending, notices); }
                 catch(Exception ex) { logger.Error(ex); }
             }
             if(i>=16 || !source.TryReceive(out frame)) break;
         }
-        await FlushRefusalsAsync(pending);
+        await FlushRefusalsAsync(pending, notices);
     }
 
-    private async Task FlushRefusalsAsync(List<(string Url,Share Receipt)> pending)
+    private void PublishSafely(Action publish)
     {
-        foreach(var group in pending.GroupBy(x=>(x.Url,x.Receipt.RelayLedger,x.Receipt.RelayRouteDisputed)).ToArray())
+        try { publish(); }
+        catch(Exception)
         {
-            var (url,_,disputed)=group.Key;
-            var batch=group.Select(x=>x.Receipt).ToList();
-            if(disputed && group.Key.RelayLedger == null)
-            {
-                await recorder.PreserveRewardConflictAsync(endpoints[url], batch, pending.Select(x => x.Receipt).ToArray());
-                foreach(var topic in batch.Select(x => x.PoolId).Distinct())
-                {
-                    if(!ShouldReportRefusal("reward:" + topic)) continue;
-                    const string message = "Candidate retained in the reward-held relay inbox without credit. " +
-                        "Pause remote payouts, stop the sender and reconcile both ends before resuming.";
-                    logger.Error(() => $"[{topic}] Relay reward terms mismatch. {message}");
-                    messageBus.SendMessage(new AdminNotification("Relay reward terms mismatch", message,
-                        AdminNotificationImportance.FinancialOrSecurity, topic));
-                }
-            }
-            else if(paused.ContainsKey(url))
-            {
-                foreach(var topic in batch.Select(x=>x.PoolId).Distinct()) ReportLedgerRefusal(topic,false);
-            }
-            else
-            {
-                var usage=await recorder.PreserveRefusedRelayAsync(endpoints[url],batch,pending.Select(x=>x.Receipt).ToArray());
-                if(!usage.Stored)
-                {
-                    paused.TryAdd(url,0);
-                    NotifyPaused(url,$"{usage.Slots} retained slots, {usage.Bytes} bytes",batch[0].PoolId);
-                }
-                else foreach(var topic in batch.Select(x=>x.PoolId).Distinct()) ReportLedgerRefusal(topic,true,disputed);
-            }
-            pending.RemoveAll(x=>x.Url==url && x.Receipt.RelayLedger==group.Key.RelayLedger && x.Receipt.RelayRouteDisputed==disputed);
+            // Subscribers may throw synchronously. Do not retry a publication
+            // that another subscriber may have received or expose its payload.
+            logger.Error("Relay refusal notification failed; inspect the retained evidence and ledger holds");
         }
-        pending.Clear();
     }
 
     private void NotifyPaused(string endpoint,string detail,string topic)
@@ -384,8 +359,10 @@ public class ShareReceiver : BackgroundService
         messageBus.SendMessage(new AdminNotification("Merged relay admission paused",text,AdminNotificationImportance.FinancialOrSecurity,topic));
     }
 
-    private void DecodeFrame(string url,ZMessage msg,List<(string Url,Share Receipt)> pending)
+    private void DecodeFrame(string url,ZMessage msg,List<(string Url,Share Receipt)> pending, List<Action> notices)
     {
+        void ReportLedgerRefusal(string pool, bool retained, bool disputed = false) =>
+            notices.Add(() => this.ReportLedgerRefusal(pool, retained, disputed));
         if(msg.Count != 3 || msg[1].Length != sizeof(uint))
             throw new InvalidDataException("Invalid share relay frame count or flags");
         // extract frames
@@ -407,9 +384,11 @@ public class ShareReceiver : BackgroundService
         var wireFormat = (ShareRelay.WireFormat) (flags & ShareRelay.WireFormatMask);
 
         // A commissioned accounting route is valid before its pool-online notification.
-        // Only a fully validated bound envelope may use this path; never admit unknown topics.
+        // Commissioned custodial topics on keyed endpoints also accept plain
+        // frames here. Bound envelopes still require full route validation below.
         if(string.IsNullOrEmpty(topic) || !pools.TryGetValue(topic,out var poolContext) &&
-            !(accountingPools.TryGetValue(topic, out var commissioned) && commissioned.OrdinaryRewardPolicy != null &&
+            !(accountingPools.TryGetValue(topic, out var commissioned) && commissioned.Enabled &&
+                Payments.OrdinaryRewardPolicy.IsCustodialCoin(commissioned) &&
                 endpoints.TryGetValue(url, out var peer) && ShareRelaySecurity.HasKey(peer.SharedEncryptionKey)) &&
             !(wireFormat==ShareRelay.WireFormat.LedgerBound && mergedTopics.Contains(topic) && accountingPools.ContainsKey(topic)))
         {
@@ -567,7 +546,8 @@ public class ShareReceiver : BackgroundService
         var policyConflict=accountingPools.TryGetValue(topic,out var receiver) &&
             !Payments.OrdinaryRewardPolicy.MatchesLiveCandidate(receiver,share);
         if(policyConflict && wireFormat != ShareRelay.WireFormat.LedgerBound &&
-            share.RelayLedger == null && recorder != null && endpoints.ContainsKey(url) &&
+            share.RelayLedger == null && recorder != null && endpoints.TryGetValue(url, out var publisher) &&
+            ShareRelaySecurity.HasKey(publisher.SharedEncryptionKey) &&
             Payments.OrdinaryRewardPolicy.IsCustodialCoin(receiver))
         {
             // A plain frame has no ledger identity. Never manufacture one from

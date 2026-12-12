@@ -124,6 +124,10 @@ historical terms. Reconcile any such unallocated rows before enabling payments.
 
 ### Historical credit reconciliation
 
+For `merged-conflict:relay-terms:` markers, first consult the
+[offline relay hold procedure](share-relays.md#resolving-a-relay-reward-hold).
+It applies only to reviewed nonpayable markers, not historical double credits.
+
 Startup and the per-pool inventory count confirmed credits **and** quarantines
 that retain an allocated outcome, including unstamped history. A successful
 schema migration alone cannot clear these checks: the global unique index only

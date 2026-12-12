@@ -752,12 +752,19 @@ public class BlockRepository : IBlockRepository
     {
         ArgumentNullException.ThrowIfNull(tx);
         var args = new { first.PoolId, first.BlockHeight, first.Miner, first.BlockHash, first.NetworkDifficulty,
+            revision = "relay-review:" + Guid.NewGuid().ToString("N"),
             marker = "merged-conflict:relay-terms:" + origin };
         await con.ExecuteAsync("SELECT pg_catalog.pg_advisory_xact_lock(" + RoundGate + ")", args, tx);
-        await con.ExecuteAsync(@"INSERT INTO blocks(poolid, blockheight, miner, hash, status, networkdifficulty, created, transactionconfirmationdata)
-            SELECT @poolId, @BlockHeight, @Miner, @BlockHash, 'quarantined', @NetworkDifficulty, now(), @marker
-            WHERE NOT EXISTS (SELECT FROM blocks WHERE poolid=@poolId AND status='quarantined'
-                AND starts_with(transactionconfirmationdata, 'merged-conflict:relay-terms:'))", args, tx);
+        // A later batch invalidates any offline review of this pool, even
+        // when the first proof did not change. Never overwrite that proof.
+        await con.ExecuteAsync(@"WITH refreshed AS (
+                UPDATE blocks SET source=@revision WHERE poolid=@poolId AND status='quarantined'
+                    AND starts_with(transactionconfirmationdata, 'merged-conflict:relay-terms:')
+                RETURNING id)
+            INSERT INTO blocks(poolid, blockheight, miner, hash, status, type, networkdifficulty, created, transactionconfirmationdata, source)
+            SELECT @poolId, @BlockHeight, @Miner, @BlockHash, 'quarantined', 'relay-reward-hold',
+                @NetworkDifficulty, now(), @marker, @revision
+            WHERE NOT EXISTS (SELECT FROM refreshed)", args, tx);
     }
     internal const string MergedWalletGate = "1297567564,pg_catalog.hashtext(@poolid)";
     private static Task<(bool Merged,bool Ordinary)> PolicyColumnsAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct) =>
@@ -822,7 +829,9 @@ public class BlockRepository : IBlockRepository
 
     internal const int MaximumPublicPageSize = 100;
     internal const string PublicBlockTypesFilter =
-        "(type IS NULL OR type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain', 'beam-submission-uncertain'))";
+        "(type IS NULL OR type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain', 'beam-submission-uncertain', 'relay-reward-hold'))" +
+        // Older preview writers used NULL type. Do not hide real quarantines.
+        " AND (type IS NULL AND status='quarantined' AND starts_with(transactionconfirmationdata,'merged-conflict:relay-terms:')) IS NOT TRUE";
     private const string BlockMetadataColumns = @"id, poolid, blockheight,
         networkdifficulty, status, type, confirmationprogress, effort,
         minereffort, transactionconfirmationdata, miner, reward, source,

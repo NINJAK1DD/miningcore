@@ -1462,6 +1462,16 @@
     },
     {
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_RelayFailureIsolation",
+      "case": "CustodialPolicy_RelayFailureIsolation"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_RelayReviewAndPublicHistory",
+      "case": "CustodialPolicy_RelayReviewAndPublicHistory"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "CustodialPolicy_SharedHistoryUsesBothBounds",
       "case": "CustodialPolicy_SharedHistoryUsesBothBounds"
     },
