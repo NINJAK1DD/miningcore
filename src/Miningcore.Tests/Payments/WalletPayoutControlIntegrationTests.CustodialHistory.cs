@@ -13,6 +13,7 @@ using Miningcore.Payments;
 using Miningcore.Payments.PaymentSchemes;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Postgres.Repositories;
+using Miningcore.Tests.Persistence.Postgres;
 using Miningcore.Extensions;
 using NSubstitute;
 using Xunit;
@@ -123,7 +124,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
     }
 
-    [WalletControlFact]
+    [PostgresIntegrationFact]
     public async Task CustodialPolicy_PendingTransitionSurvivesRestart()
     {
         await using var db=await Database.Create();
@@ -225,7 +226,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
     }
 
-    [WalletControlFact]
+    [PostgresIntegrationFact]
     public async Task CustodialPolicy_RetryCannotStrandEarlierWinner()
     {
         await using var db=await Database.Create();
@@ -285,7 +286,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
     }
 
-    [WalletControlFact]
+    [PostgresIntegrationFact]
     public async Task CustodialPolicy_DuplicateHeightCannotPayTwice()
     {
         await using var db=await Database.Create();
@@ -385,7 +386,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
     }
 
-    [WalletControlFact]
+    [PostgresIntegrationFact]
     public async Task CustodialPolicy_RecoveryRejectsUnknownAndChangedTermsBeforeWriting()
     {
         await using var db=await Database.Create();
@@ -432,7 +433,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
     }
 
-    [WalletControlFact]
+    [PostgresIntegrationFact]
     public async Task CustodialPolicy_MergedPairBindsBothSidesAndWallet()
     {
         await using var db=await Database.Create();

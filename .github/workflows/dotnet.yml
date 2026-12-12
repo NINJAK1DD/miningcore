@@ -547,6 +547,26 @@ jobs:
         dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj
         -p:MiningcoreStratumListenerSmoke=true
         --filter "FullyQualifiedName~PpsArithmeticSchema|FullyQualifiedName~ShareAccountingIntegrationTests|FullyQualifiedName~PayoutOwnershipRecoveryIntegrationTests"
+    - name: Verify custodial settlement and journal terms on this PostgreSQL major
+      env:
+        MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
+      run: |
+        dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build --no-restore \
+          --filter FullyQualifiedName~CustodialPolicy_ \
+          --logger 'trx;LogFileName=custodial.trx' --results-directory build/test-lab
+        python3 - <<'PY'
+        import xml.etree.ElementTree as ET
+        rows = ET.parse('build/test-lab/custodial.trx').findall('.//{*}UnitTestResult')
+        expected = {
+            'CustodialPolicy_PendingTransitionSurvivesRestart',
+            'CustodialPolicy_RetryCannotStrandEarlierWinner',
+            'CustodialPolicy_DuplicateHeightCannotPayTwice',
+            'CustodialPolicy_RecoveryRejectsUnknownAndChangedTermsBeforeWriting',
+            'CustodialPolicy_MergedPairBindsBothSidesAndWallet',
+        }
+        if not expected.issubset({r.get('testName') for r in rows}) or any(r.get('outcome') != 'Passed' for r in rows):
+            raise SystemExit('Custodial settlement and recovery tests must execute and pass without skips')
+        PY
     - name: Verify socket-bound journal recovery on this PostgreSQL major
       env:
         SERVICE_ID: ${{ job.services.postgres.id }}

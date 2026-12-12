@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise -rs with two private socket-only physical copies at the same port."""
 import base64
+import hashlib
 from datetime import datetime, timezone
 import json
 import re
@@ -131,12 +132,33 @@ def main(app, pg):
                                            "-h", sock, "-p", port, "-U", "postgres", "-d", "postgres",
                                            *args], text=True, env=admin_env, input=input).strip()
 
+        # Build independent wire-format fixtures. A ledger approval alone
+        # cannot prove which reward terms applied to a candidate.
+        def policy(side, scheme="PPS"):
+            def digest(fields):
+                return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest().upper()
+
+            def terms(pool, coin):
+                return f"ordinary-v2:{scheme}:" + digest(dict(
+                    Id=pool, Coin=coin, Scheme=scheme, Factor="0", Finder="0", Recipients=[]))
+
+            return f"merged-v2:{side}:" + digest(dict(
+                Parent=terms("ltc-solo", "LTC"), Auxiliary=terms("doge-solo", "DOGE"),
+                RouteRevision=1, RequireAuxAddress=True))
+
         def write_config(sock, approval=None):
             pools = [("test", "bitcoin"), ("beam-journal", "beam"), ("ltc-solo", "litecoin"),
                      ("doge-solo", "dogecoin"), ("prop-recovery","litecoin")]
             if journal.name == "pearl-single.txt":  # Offline attribution only; other commands use live-schema profiles.
                 pools.append(("pearl-recovery","pearl"))
-            cfg.write_text(json.dumps({"pools": [{"id": name, "coin": coin, "daemons": [], "ports": {}} for name, coin in pools],
+            entries = [{"id": name, "coin": coin, "daemons": [], "ports": {}} for name, coin in pools]
+            scheme = "SOLO" if journal.name in ("solo-schema.txt", "marked-solo.txt") else "PPS"
+            for entry in entries:
+                if entry["id"] in ("ltc-solo", "doge-solo"):
+                    entry["paymentProcessing"] = dict(enabled=True, payoutScheme=scheme)
+                if entry["id"] == "ltc-solo":
+                    entry["mergedMining"] = dict(enabled=True, auxPoolId="doge-solo", routeRevision=1, requireAuxAddress=True)
+            cfg.write_text(json.dumps({"pools": entries,
                 "shareRecoveryFile": str(work / "active.txt"), "shareRecoveryStateDirectory": str(work / "state"),
                 "persistence": {"postgres": {"host": str(sock), "port": int(port), "database": "postgres",
                                             "user": "miningcore", "password": password,
@@ -438,9 +460,9 @@ def main(app, pg):
             sql(src, "-c", f"""INSERT INTO share_accounting_groups VALUES('{winner}',1,repeat('A',64),'{created}');
                 INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created,accountingid,accountingrole,rewardbasissatoshis)
                 VALUES('ltc-solo','reserved','',42,1,1,'{created}','{winner}',1,5000000000);
-                INSERT INTO blocks(poolid,miner,status,type,blockheight,networkdifficulty,created,transactionconfirmationdata,hash,winningaccountingid)
+                INSERT INTO blocks(poolid,miner,status,type,blockheight,networkdifficulty,created,transactionconfirmationdata,hash,winningaccountingid,ordinaryrewardpolicy)
                 VALUES('ltc-solo','reserved','pending','merged-parent-uncertain',42,1,'{created}',
-                'merged-intake:parent-uncertain:{reservation_hash}:0','{reservation_hash}','{winner}')""")
+                'merged-intake:parent-uncertain:{reservation_hash}:0','{reservation_hash}','{winner}','{policy("P")}')""")
         with server(original, src), server(copy, dst):
             new_origin = origin_on_original()
             if new_origin == origin:
@@ -482,13 +504,14 @@ def main(app, pg):
             output = subprocess.check_output(["dotnet", str(app), "-c", str(cfg), "--inspect-merged-ledger"],
                                              cwd=root, text=True, timeout=30)
             approval, = re.findall(r"(?m)^[0-9a-f]{64}$", output)
-            block = dict(poolId="test", miner="pps-finder", created="2026-01-02T00:00:00Z", blockHeight=8,
+            block = dict(poolId="doge-solo", miner="pps-finder", created="2026-01-02T00:00:00Z", blockHeight=8,
                          blockType="auxpow", blockHash="a"*64, isBlockCandidate=True, blockOnly=True,
                          networkDifficulty=1, transactionConfirmationData="coinbase")
             count = "SELECT count(*) FROM blocks WHERE miner='pps-finder'"
             for marked in (False, True):  # Ledger identity alone cannot identify old SOLO vs pooled outcomes.
                 if marked:
                     block["requiresMergedLedger"] = True
+                    block["ordinaryRewardPolicy"] = policy("A")
                 content = (json.dumps(block) + "\n").encode()
                 journal.write_bytes(content)
                 recover(dst, False)
@@ -521,6 +544,7 @@ def main(app, pg):
             journal = work / "reserved-outcome.txt"
             outcome = dict(restart_block, poolId="ltc-solo", miner="reserved", created=created, blockHeight=42,
                            blockType="merged-parent", blockHash=reservation_hash, winningAccountingId=winner,
+                           ordinaryRewardPolicy=policy("P"),
                            transactionConfirmationData="f"*64)
             markers = work / "state" / "share-recovery-import"
             def marker_state():
@@ -652,6 +676,7 @@ def main(app, pg):
             if solo_approval == approval:
                 raise RuntimeError("Block-only approval reused the original pooled approval")
             block.pop("requiresMergedLedger")
+            block.pop("ordinaryRewardPolicy")
             block.update(miner="solo-finder", blockHash="c"*64, blockHeight=9)
             legacy = (json.dumps(block) + "\n").encode()
             journal.write_bytes(legacy)
@@ -660,7 +685,8 @@ def main(app, pg):
             if journal.read_bytes() != legacy or sql(src, "-c", "SELECT count(*) FROM blocks WHERE miner='solo-finder'") != "0":
                 raise RuntimeError("SOLO-only schema inferred entitlement from an unmarked outcome")
             journal = work / "marked-solo.txt"  # Preserve the refused evidence.
-            block.update(miner="new-solo-finder", blockHash="b"*64, blockHeight=10, soloMergedOutcome=True)
+            block.update(miner="new-solo-finder", blockHash="b"*64, blockHeight=10, soloMergedOutcome=True,
+                         ordinaryRewardPolicy=policy("A", "SOLO"))
             journal.write_text(json.dumps(block) + "\n")
             recover(src, True)
             if journal.exists() or sql(src, "-c", "SELECT count(*) FROM blocks WHERE miner='new-solo-finder' AND mergedsoloentitlement") != "1":
