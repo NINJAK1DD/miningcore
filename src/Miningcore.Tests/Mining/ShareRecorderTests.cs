@@ -3710,7 +3710,14 @@ public class ShareRecorderTests
             await File.WriteAllTextAsync(recoveryFilename,
                 JsonConvert.SerializeObject(candidate) + Environment.NewLine);
             var config = Program.ReadAndValidateConfig(configFilename, true);
-            Program.AssignRecoveryPoolTemplates(config,ModuleInitializer.CoinTemplates);
+            // This recorder test must also run before native mining fixtures
+            // have initialized the process-wide coin registry.
+            var pair=RecoveryRewardPair();
+            Program.AssignRecoveryPoolTemplates(config,new Dictionary<string,CoinTemplate>
+            {
+                ["litecoin"]=pair[0].Template,
+                ["dogecoin"]=pair[1].Template
+            });
             var recoveredPool = config.Pools.Single(x=>x.Id=="doge-solo");
             Assert.False(recoveredPool.Enabled);
             Assert.Null(recoveredPool.Extra);

@@ -104,6 +104,7 @@ public partial class MergedMiningPayoutRegtestTests
                 cluster.Pools[0].PaymentProcessing.PayoutScheme = scheme;
                 cluster.Pools[1].PaymentProcessing.PayoutScheme = scheme == PayoutScheme.SOLO ? PayoutScheme.SOLO : PayoutScheme.PROP;
                 Program.ValidateMergedMiningDeployment(cluster, requireAssignedTemplates: true);
+                OrdinaryRewardPolicy.Install(cluster);
                 await WalletPayoutControlIntegrationTests.CommissionTestRoutesAsync(control,cluster);
                 Program.ValidatePpsDeployment(cluster, requireAssignedTemplates: true);
                 await Program.EnsureMergedMiningSchemaAsync(cluster, database, blocks, CancellationToken.None);
@@ -200,6 +201,12 @@ public partial class MergedMiningPayoutRegtestTests
 
             cluster.Pools = pausedPools.ToArray();
             cluster.PaymentProcessing.Paused = false;
+            // This harness starts the payment service directly. Rebuild and
+            // verify both sides as Program.PreFlightChecks does on restart.
+            OrdinaryRewardPolicy.Install(cluster);
+            foreach(var pool in cluster.Pools)
+                await OrdinaryRewardPolicy.VerifyAsync(connection,pool.Id,pool.OrdinaryRewardPolicy,
+                    CancellationToken.None,pool.MergedRewardPolicies);
             await control.SetPaused(false);
             Assert.True(Program.ShouldRunPaymentProcessor(cluster));
             await using(var stale = new PostgresPayoutManagerLease(database))
