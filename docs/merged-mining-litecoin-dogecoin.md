@@ -722,7 +722,11 @@ for one proof, and different hashes at the same height after a reorganisation.
 Both block histories are retained and new wallet batches for the affected pool are held.
 An earlier orphan that was never credited does not prevent paying its genuine replacement.
 Before changing terms, run the [ordinary reward inventory](database.md#ordinary-reward-cutover)
-even if this report is empty. A verified ordinary SOLO allocation, like a
+even if this report is empty. Both sides of a merged win bind the full parent and
+auxiliary reward policies. Even with the same route revision, changing a fee,
+window or finder bonus on either side can hold both pools. For a shared SOLO
+auxiliary keep every original parent configured until its wins have drained.
+A verified ordinary SOLO allocation, like a
 recorded independent merged SOLO win, exempts only a different height.
 Before upgrading or disabling merged mining, check for existing conflicting heights
 on the affected custodial pool IDs. This read-only report includes ordinary replacements:
@@ -735,7 +739,7 @@ WHERE b.status IN ('pending','quarantined')
        ((c.blockheight>b.blockheight OR c.created>=b.created) AND
         CASE WHEN c.type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain')
              THEN (to_jsonb(c)->>'mergedsoloentitlement')::boolean IS NOT TRUE
-             ELSE (c.status='confirmed' AND (to_jsonb(c)->>'ordinaryrewardpolicy') ~ '^ordinary-v1:SOLO:[0-9A-F]{64}$') IS NOT TRUE END))
+             ELSE (c.status='confirmed' AND (to_jsonb(c)->>'ordinaryrewardpolicy') ~ '^ordinary-v[12]:SOLO:[0-9A-F]{64}$') IS NOT TRUE END))
   AND (c.status='confirmed' OR (c.status='quarantined' AND
        (starts_with(c.transactionconfirmationdata,'merged-conflict:allocated:') OR
         starts_with(c.transactionconfirmationdata,'merged-conflict:{"previousStatus":"confirmed",'))))

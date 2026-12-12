@@ -57,10 +57,20 @@ try:
         VALUES ('ordinary',101,now(),'pending',NULL,'dan',1,'proof'),
                ('ordinary',102,now(),'quarantined','bitcoin-direct','alice',1,'other')""")
     for attempt in range(3):
-        rows = psql(fresh, args=inventory, failure="Unresolved ordinary rewards")
+        rows = psql(fresh, args=inventory, failure="Unresolved ordinary or merged rewards")
         if rows.count("UNKNOWN") != 2 or "pending" not in rows or "quarantined" not in rows:
             raise RuntimeError("Cutover check missed ordinary liabilities or inferred historical terms")
         psql(fresh, args=("-f", str(sql / "add_ordinary_reward_policy.sql")))
+
+    psql(fresh, """INSERT INTO blocks(poolid,blockheight,created,status,type,miner,networkdifficulty,transactionconfirmationdata)
+        VALUES ('ordinary',103,now(),'confirmed',NULL,'dan',1,'proof'),
+               ('ordinary',103,now(),'confirmed','bitcoin-direct','alice',1,'other')""")
+    psql(fresh, args=inventory, failure="Duplicate custodial credits")
+    stamped = """INSERT INTO blocks(poolid,blockheight,created,status,type,miner,networkdifficulty,
+                 transactionconfirmationdata,ordinaryrewardpolicy)
+                 VALUES ('ordinary',104,now(),'confirmed',NULL,'dan',1,'proof','ordinary-v2:SOLO:'||repeat('A',64))"""
+    psql(fresh, stamped)
+    psql(fresh, stamped.replace("NULL", "'bitcoin-direct'"), failure="idx_blocks_custodial_credit")
 
     # Restore the affected data into a freshly registered ledger, not the
     # original control tables (physical object IDs belong to one database).
@@ -77,7 +87,8 @@ try:
                 SELECT poolid,'future','fixture',103,NULL FROM beam_receipt_gate;
             INSERT INTO beam_receipt_windows(poolid,height,revision,allocatedmarker,soloallocation)
                 SELECT poolid,blockheight,0,jsonb_build_array('ordinary-v1',id,lower(hash),transactionconfirmationdata)::text,
-                    CASE WHEN poolid<>'unknown' THEN poolid='solo' END FROM blocks WHERE status='confirmed'""")
+                    CASE WHEN poolid<>'unknown' THEN poolid='solo' END FROM blocks
+                WHERE status='confirmed' AND poolid IN (SELECT poolid FROM beam_receipt_gate)""")
         dump = subprocess.check_output(["pg_dump", "--data-only", "-t", "public.blocks",
             "-t", "public.beam_receipt_gate", "-t", "public.beam_receipt_windows",
             "-t", "public.beam_journal_receipts", fresh], env=env, text=True)

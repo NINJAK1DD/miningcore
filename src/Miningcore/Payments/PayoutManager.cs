@@ -608,7 +608,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             async Task<bool> Allocate()
             {
                 var applied = await action(con,tx);
-                if(applied && verifyTerms && !await OrdinaryRewardPolicy.SealAsync(con,tx,poolConfig.Id,poolConfig.OrdinaryRewardPolicy))
+                if(applied && verifyTerms && !await OrdinaryRewardPolicy.SealAsync(con,tx,poolConfig.Id,poolConfig.OrdinaryRewardPolicy,poolConfig.MergedRewardPolicies))
                     throw new SharedRoundChangedException();
                 // Roll back balances, share cleanup and the block transition if
                 // intake committed during the scan. Hold this short gate to COMMIT.
@@ -627,15 +627,18 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             var ordinary=!persisted.IsMergedReward && !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
             if((ordinary && (poolConfig.OrdinaryRewardPolicy!=null || persisted.OrdinaryRewardPolicy!=null) &&
                 (persisted.OrdinaryRewardPolicy==null || persisted.OrdinaryRewardPolicy!=OrdinaryRewardPolicy.Capture(poolConfig))) ||
-                (verifyTerms && await OrdinaryRewardPolicy.HasMismatchAsync(con,tx,poolConfig.Id,poolConfig.OrdinaryRewardPolicy,default)))
+                (verifyTerms && await OrdinaryRewardPolicy.HasMismatchAsync(con,tx,poolConfig.Id,poolConfig.OrdinaryRewardPolicy,default,poolConfig.MergedRewardPolicies)))
             {
-                missingWinner="ordinary reward has different or unknown payout terms; restore the original policy";
+                missingWinner="custodial reward has different or unknown payout terms; restore the original policies";
                 return false;
             }
 
             if(persisted.IsMergedReward)
             {
                 if(!block.IsMergedReward || persisted.PoolId!=poolConfig.Id) return false;
+                if((poolConfig.OrdinaryRewardPolicy!=null || persisted.OrdinaryRewardPolicy!=null) &&
+                    !poolConfig.MergedRewardPolicies.Contains(persisted.OrdinaryRewardPolicy,StringComparer.Ordinal))
+                    throw new Blockchain.MergedEntitlementException("Restore original merged reward terms on both sides before settlement");
                 if(mergedRoutes.ForSide(persisted.PoolId) is {} localRoute)
                     await localRoute.PinAsync(con,tx,default);
                 if(block.Status == BlockStatus.Confirmed)
@@ -838,10 +841,12 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             }
             var mergedAllocation=block.Status==BlockStatus.Confirmed && (persisted.IsMergedReward || RewardHistory.IsMergedCurrency(poolConfig)) &&
                 !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
+            var protectHeight=mergedAllocation || (block.Status==BlockStatus.Confirmed && ordinary &&
+                OrdinaryRewardPolicy.IsCustodialCoin(poolConfig));
             // Shared allocators already run the full round-order checks below.
             // Changing to a finder-only allocator cannot discharge an old shared boundary.
             var sharedScheme=poolConfig.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF;
-            if(mergedAllocation && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,false,!sharedScheme) is {} paid)
+            if(protectHeight && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,false,mergedAllocation && !sharedScheme) is {} paid)
             {
                 persisted.Status=BlockStatus.Quarantined;
                 persisted.TransactionConfirmationData=AuxPowBlockConfirmation.Conflict("late-winner",
@@ -894,7 +899,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 }
                 var allocated = await Allocate();
                 if(allocated && (await blockRepo.SharedRoundChangedAtCommitAsync(con,tx,persisted,mergedAllocation) ||
-                    mergedAllocation && !persisted.IsMergedReward && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,false,false)!=null))
+                    protectHeight && !persisted.IsMergedReward && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,true,false)!=null))
                     throw new SharedRoundChangedException();
                 return allocated;
             }
@@ -909,12 +914,18 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             if(applied && protectEffort && (before==null || window!=SoloCleanupWindow.Capture(poolConfig.Id,block) ||
                 await blockRepo.GetSoloProtectionAsync(con,tx,window,true) is not {} after || !before.SequenceEqual(after)))
                 throw new SharedRoundChangedException();
-            if(applied && mergedAllocation && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,true,true)!=null)
+            if(applied && protectHeight && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,true,mergedAllocation)!=null)
                 throw new SharedRoundChangedException();
             return applied;
         });
         bool updated;
         try { updated = await UpdateAsync(); }
+        catch(Npgsql.PostgresException ex) when(ex.SqlState==Npgsql.PostgresErrorCodes.UniqueViolation &&
+            ex.ConstraintName=="idx_blocks_custodial_credit")
+        {
+            logger.Warn(() => $"[{poolConfig.Id}] Another settlement won height {block.BlockHeight}; rolled back and will reclassify");
+            return true;
+        }
         catch(PaymentSchemes.MissingPropWorkException)
         {
             ReportSharedHold(poolConfig.Id, block, "missing PROP work",
@@ -1233,6 +1244,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             }
             var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam,
                 OrdinaryRewardPolicy=config.OrdinaryRewardPolicy,
+                MergedRewardPolicies=config.MergedRewardPolicies,
                 CheckMergedOutcomes=mergedCurrency, BeamBalanceLedger=balanceLedger, CheckWalletTables=bindWallet, WalletScope=scope };
             if(!await payoutLease.TryBeginWalletPayoutAsync(ct, batch))
                 return;

@@ -562,6 +562,7 @@ public class Program : ProcessStatusBackgroundService
 
     private static IHost host;
     private readonly IComponentContext container;
+    private static Dictionary<string, CoinTemplate> liveTemplates;
     private readonly IHostApplicationLifetime hal;
     private readonly Func<CancellationToken, Task> executeOverride;
     private static ILogger logger;
@@ -633,10 +634,9 @@ public class Program : ProcessStatusBackgroundService
                 () => RecoverSharesWithBestEffortTemplatesAsync(
                     () =>
                     {
-                        // Recovery can commit block-only records and emits their block-found
-                        // notification after the transaction succeeds. Coin metadata improves
-                        // those notifications, but it must never prevent the journal import.
-                        var recoveryCoinTemplates = LoadCoinTemplates();
+                        // Template failures alone must not block share-only recovery.
+                        // First-pass validation requires evidence for new custodial blocks.
+                        var recoveryCoinTemplates = LoadCoinTemplates(container);
                         AssignRecoveryPoolTemplates(clusterConfig,
                             recoveryCoinTemplates);
                     },
@@ -651,7 +651,7 @@ public class Program : ProcessStatusBackgroundService
         if(clusterConfig.InstanceId.HasValue)
             logger.Info($"This is cluster node {clusterConfig.InstanceId.Value}{(!string.IsNullOrEmpty(clusterConfig.ClusterName) ? $" [{clusterConfig.ClusterName}]" : string.Empty)}");
 
-        var coinTemplates = LoadCoinTemplates();
+        var coinTemplates = liveTemplates ?? LoadCoinTemplates(container);
         logger.Info($"{coinTemplates.Keys.Count} coins loaded from '{string.Join(", ", clusterConfig.CoinTemplates)}'");
 
         var enabledPools = clusterConfig.Pools
@@ -1731,8 +1731,13 @@ public class Program : ProcessStatusBackgroundService
                     // startup mode and invalid in another.
                     ValidateBitcoinDirectSoloSyntax(document);
                     ValidateBitcoinBip54CoinbaseSyntax(document);
+                    JObject[] recoveryTerms=null;
                     if(skipApiListenerSettings)
                     {
+                        // Keep only the inputs needed to verify a custodial block.
+                        // Never populate the live service settings in recovery mode.
+                        recoveryTerms=(document.GetValue("pools",StringComparison.OrdinalIgnoreCase) as JArray)?
+                            .OfType<JObject>().Select(OrdinaryRewardPolicy.RecoveryTerms).ToArray();
                         // Recovery configuration policy:
                         // - cluster: stream-rebuilt from the explicit recovery allowlist;
                         // - logging: rebuilt from console settings consumed by recovery;
@@ -1753,8 +1758,11 @@ public class Program : ProcessStatusBackgroundService
                         Schema = LoadSchema(quiet,skipApiListenerSettings)
                     })
                     {
-                        return serializer.Deserialize<ClusterConfig>(
-                            validatingReader);
+                        var result=serializer.Deserialize<ClusterConfig>(validatingReader);
+                        if(recoveryTerms!=null && result?.Pools?.Length==recoveryTerms.Length)
+                            for(var i=0;i<recoveryTerms.Length;i++)
+                                result.Pools[i].RecoveryRewardTerms=recoveryTerms[i];
+                        return result;
                     }
                 }
             }
@@ -2398,12 +2406,17 @@ public class Program : ProcessStatusBackgroundService
         if(isShareRecoveryMode)
             return;
 
+        // Hosted writers can start before ExecuteAsync. Pin the same templates
+        // here and at listener startup; never reload a different policy in between.
+        liveTemplates = LoadCoinTemplates(services.GetRequiredService<IComponentContext>());
+        AssignPoolTemplates(clusterConfig.Pools.Where(x=>x.Enabled),liveTemplates);
+        ValidateMergedMiningDeployment(clusterConfig, requireAssignedTemplates: true);
+        OrdinaryRewardPolicy.Install(clusterConfig);
         foreach(var pool in clusterConfig.Pools.Where(x=>x.Enabled))
         {
-            pool.OrdinaryRewardPolicy=OrdinaryRewardPolicy.Capture(pool);
             if(pool.OrdinaryRewardPolicy!=null && clusterConfig.Persistence?.Postgres!=null)
                 await services.GetRequiredService<IConnectionFactory>().Run(con=>
-                    OrdinaryRewardPolicy.VerifyAsync(con,pool.Id,pool.OrdinaryRewardPolicy,CancellationToken.None));
+                    OrdinaryRewardPolicy.VerifyAsync(con,pool.Id,pool.OrdinaryRewardPolicy,CancellationToken.None,pool.MergedRewardPolicies));
         }
 
         if(RequiresSynchronousBlockCandidatePersistence(clusterConfig))
@@ -3099,7 +3112,7 @@ public class Program : ProcessStatusBackgroundService
             .SingleInstance();
     }
 
-    private Dictionary<string, CoinTemplate> LoadCoinTemplates()
+    private static Dictionary<string, CoinTemplate> LoadCoinTemplates(IComponentContext container)
     {
         var basePath = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
         var defaultTemplates = Path.Combine(basePath, "coins.json");

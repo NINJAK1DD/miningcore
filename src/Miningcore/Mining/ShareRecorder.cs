@@ -2551,7 +2551,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     validationHash.Append(shares);
                     foreach(var s in shares)
                     {
-                        // The recovery profile deliberately omits live payout policies.
+                        // The recovery profile does not start live payment services.
                         // A database fingerprint proves where, not who earned the win.
                         if(!pendingImportAlreadyCommitted && IsPlainMergedOutcome(s) && !s.SoloMergedOutcome && s.RouteContract == null)
                         {
@@ -2559,6 +2559,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                             logger.Error(instruction);
                             throw new InvalidDataException(instruction);
                         }
+                        if(!pendingImportAlreadyCommitted)
+                            Payments.OrdinaryRewardPolicy.CheckRecovery(s,pools[s.PoolId],pools.Values,message=>logger.Error(message));
                         journalPools.Add(s.PoolId);
                         journalOrigins.Add(s.RecoveryOriginLedger);
                         obligations.Observe(s);

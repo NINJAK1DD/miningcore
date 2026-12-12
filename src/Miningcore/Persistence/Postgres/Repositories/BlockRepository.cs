@@ -758,19 +758,19 @@ public class BlockRepository : IBlockRepository
     private static string HistoricalBoundary(bool typed,bool ordinary) =>
         (typed ? "(type IN "+MergedRoundTypes+" AND mergedsoloentitlement) IS NOT TRUE" : "true") +
         (ordinary ? " AND (status='confirmed' AND (type IS NULL OR type NOT IN "+MergedRoundTypes+
-            ") AND ordinaryrewardpolicy ~ '^ordinary-v1:SOLO:[0-9A-F]{64}$') IS NOT TRUE" : "");
+            ") AND ordinaryrewardpolicy ~ '^ordinary-v[12]:SOLO:[0-9A-F]{64}$') IS NOT TRUE" : "");
 
-    internal static async Task<bool> HasMergedWalletHoldAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
+    internal static async Task<bool> HasMergedWalletHoldAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct,bool includeHistory=true)
     {
         var columns=await PolicyColumnsAsync(con,tx,ct);
-        return await con.ExecuteScalarAsync<bool>(new CommandDefinition(WalletHoldQuery(columns.Merged,columns.Ordinary),
+        return await con.ExecuteScalarAsync<bool>(new CommandDefinition(WalletHoldQuery(columns.Merged,columns.Ordinary,includeHistory),
             new {poolId},tx,cancellationToken:ct));
     }
 
     // A paid quarantine always has an explicit conflict marker. For confirmed
     // history compare each axis to its earliest unresolved boundary separately,
     // avoiding a history scan per pending row while the intake gate is held.
-    internal static string WalletHoldQuery(bool typed,bool ordinary) => @"WITH unresolved AS MATERIALIZED (
+    internal static string WalletHoldQuery(bool typed,bool ordinary,bool includeHistory=true) => @"WITH unresolved AS MATERIALIZED (
         SELECT blockheight,created,starts_with(transactionconfirmationdata,'merged-conflict:') AS conflict
         FROM blocks WHERE poolid=@poolId AND status IN ('pending','quarantined')
           AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
@@ -780,10 +780,10 @@ public class BlockRepository : IBlockRepository
     )
     SELECT CASE WHEN NOT EXISTS (SELECT FROM unresolved) THEN false ELSE
         EXISTS (SELECT FROM unresolved WHERE conflict)
-        OR EXISTS (SELECT FROM unresolved JOIN paid USING(blockheight))
+        OR EXISTS (SELECT FROM unresolved JOIN paid USING(blockheight))"+(includeHistory ? @"
         OR EXISTS (SELECT FROM paid WHERE blockheight>(SELECT min(blockheight) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+@")
-        OR EXISTS (SELECT FROM paid WHERE created>=(SELECT min(created) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+@")
-        END";
+        OR EXISTS (SELECT FROM paid WHERE created>=(SELECT min(created) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+")" : "")+
+        " END";
     private static Task FenceMergedConflictAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(tx);
@@ -851,11 +851,13 @@ public class BlockRepository : IBlockRepository
             await con.ExecuteAsync(new CommandDefinition("SELECT pg_catalog.pg_advisory_xact_lock_shared("+RoundGate+")",
                 mapped,tx,cancellationToken:ct));
             var previous = await con.QuerySingleOrDefaultAsync<Entities.Block>(new CommandDefinition(
-                @"SELECT id,status,type,transactionconfirmationdata FROM blocks
+                @"SELECT id,status,type,transactionconfirmationdata,to_jsonb(blocks)->>'ordinaryrewardpolicy' AS ordinaryrewardpolicy FROM blocks
                   WHERE poolid=@PoolId AND blockheight=@BlockHeight AND winningaccountingid=@WinningAccountingId
                     AND hash=@Hash AND miner=@Miner AND created=@Created FOR UPDATE",mapped,tx,cancellationToken:ct));
             if(previous != null)
             {
+                if(previous.OrdinaryRewardPolicy!=block.OrdinaryRewardPolicy)
+                    throw new InvalidDataException("Merged outcome differs from the original reservation terms; retain and reconcile both records");
                 var accepted = block.Type is "auxpow" or "merged-parent";
                 // A replay of acceptance after an ordinary pre-maturity reorg is not
                 // new evidence. Distinguish it from a new positive outcome for an
@@ -927,7 +929,12 @@ public class BlockRepository : IBlockRepository
         var winningValue = block.WinningAccountingId.HasValue ? ",@WinningAccountingId" : "";
         if(block.OrdinaryRewardPolicy!=null)
         {
-            if(block.IsMergedReward || block.SettlementMode!=null || block.OrdinaryRewardPolicy.Length>96)
+            if(block.SettlementMode!=null || block.OrdinaryRewardPolicy.Length>96 ||
+                !block.OrdinaryRewardPolicy.StartsWith(block.Type switch {
+                    "auxpow" or "auxpow-claim"=>"merged-v2:A:",
+                    "merged-parent" or "merged-parent-uncertain"=>"merged-v2:P:",
+                    _=>"ordinary-v2:"
+                },StringComparison.Ordinal))
                 throw new InvalidDataException("Invalid ordinary block reward policy envelope");
             winningColumn+=",ordinaryrewardpolicy";
             winningValue+=",@OrdinaryRewardPolicy";

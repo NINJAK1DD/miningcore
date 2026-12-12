@@ -106,6 +106,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
     private bool candidateOperationsQuiescing;
     private TaskCompletionSource<bool> candidateQuiescence;
     private bool usesPairedAccounting;
+    private (string Parent,string Auxiliary) rewardTerms;
     private sealed record LedgerProbe(long CheckedAt, bool Ready, bool Unreachable);
     private readonly SemaphoreSlim ledgerProbeGate = new(1,1);
     private LedgerProbe lastLedgerProbe;
@@ -192,6 +193,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
 
         auxiliaryCoin = (BitcoinTemplate) auxiliaryPoolConfig.Template;
         usesPairedAccounting = ShareRelay.UsesPooledAccounting(pc, auxiliaryPoolConfig);
+        rewardTerms = Payments.OrdinaryRewardPolicy.Merged(pc, auxiliaryPoolConfig);
 
         if(auxiliaryPoolConfig.Daemons.Length > 1)
             logger.Warn(() => $"Auxiliary pool '{auxiliaryPoolConfig.Id}' has {auxiliaryPoolConfig.Daemons.Length} daemon endpoints; merged mining uses only the first endpoint");
@@ -807,6 +809,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
                     {
                         BlockOnly = true, IsBlockCandidate = true, PoolId = auxiliaryPoolConfig.Id,
                         BlockType = "auxpow-claim", BlockHeight = template.Height, BlockHash = template.Hash,
+                        OrdinaryRewardPolicy = rewardTerms.Auxiliary,
                         Created = now, Miner = context.AuxiliaryMiner, Source = share.Source,
                         NetworkDifficulty = result.AuxiliaryDifficulty,
                         WinningAccountingId = ShareAccounting.ParseCanonicalId(share.AccountingId),
@@ -1287,6 +1290,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             BlockRewardDouble = share.BlockRewardDouble,
             BlockHash = share.BlockHash,
             BlockType = share.BlockType,
+            OrdinaryRewardPolicy = rewardTerms.Parent,
             IsBlockCandidate = true,
             TransactionConfirmationData = share.TransactionConfirmationData,
             NetworkDifficulty = share.NetworkDifficulty,
@@ -1399,6 +1403,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             BlockHeight = template.Height,
             BlockHash = template.Hash,
             BlockType = uncertain ? "auxpow-claim" : "auxpow",
+            OrdinaryRewardPolicy = rewardTerms.Auxiliary,
             WinningAccountingId = RequiresWinningShare(auxiliaryPoolConfig) && result.Share.AccountingId != null ?
                 ShareAccounting.ParseCanonicalId(result.Share.AccountingId) : null,
             IsBlockCandidate = true,

@@ -1407,6 +1407,21 @@
     },
     {
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_DuplicateHeightCannotPayTwice",
+      "case": "CustodialPolicy_DuplicateHeightCannotPayTwice"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_RecoveryRejectsUnknownAndChangedTermsBeforeWriting",
+      "case": "CustodialPolicy_RecoveryRejectsUnknownAndChangedTermsBeforeWriting"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_MergedPairBindsBothSidesAndWallet",
+      "case": "CustodialPolicy_MergedPairBindsBothSidesAndWallet"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "CustodialPolicy_PendingTransitionSurvivesRestart",
       "case": "CustodialPolicy_PendingTransitionSurvivesRestart"
     },

@@ -480,14 +480,14 @@ a whole, Miningcore synthesizes the default informational, non-coloured console 
 the one-shot command remains visible. Other allowlisted settings retain strict duplicate, schema
 and CLR-binding validation because recovery consumes them.
 
-After strict duplicate and case-variant checks, recovery rebuilds every pool object from the only
-pool fields it consumes: required `id` and optional string `coin` metadata. It discards every
-live-only field, including cluster instance identity, enabled state, Stratum listeners, wallet and
-daemon settings, payout and banning policy, reward recipients, timing values and extension data.
+After strict duplicate and case-variant checks, recovery rebuilds the inactive pool objects from
+required `id` and optional string `coin` metadata. It keeps a separate projection for
+[custodial reward verification](database.md#ordinary-reward-cutover): pool address, recipients,
+payment enablement, scheme and settings, plus merged route identity and revision. Supply the
+original settings on both sides. Recovery never starts a live wallet, daemon or listener.
 Empty `ports` and `daemons` placeholders satisfy the configuration schema without starting those
-services. Damaged or stale live-pool values therefore cannot block recovery, while ambiguous names
-and missing or malformed
-pool identity remain errors.
+services. Unrelated live settings do not block recovery. Ambiguous names and missing or
+malformed pool identity remain errors.
 
 Pools may all be disabled during import. A non-empty pool collection
 with unique, non-empty IDs and complete `persistence.postgres` settings remains mandatory. Those
@@ -502,11 +502,12 @@ complete journal, it also checks the AuxPoW block-idempotency indexes when any r
 inserted uses a declared merged-mining block type. This evidence-driven check does not depend on the
 discarded live `mergedMining` extension and runs before the import transaction or pending marker.
 
-Optional template metadata is best-effort notification enrichment. Valid custom `coinTemplates`
+For a fresh block import the coin template must establish whether custodial terms apply.
+For shares alone template metadata is best-effort notification enrichment. Valid custom `coinTemplates`
 paths are retained, non-string array entries are removed, and a malformed non-array value is
 discarded. Miningcore attempts to assign loaded templates to every configured pool, including
 disabled pools. Missing template files, missing pool coin metadata and undefined coins warn without
-blocking the import; recovered block notifications may be skipped when no template is available.
+blocking share-only imports; an unverifiable block candidate stops the import before writing.
 Normal startup remains strict and rejects stale live-pool or template configuration.
 
 ### Containers and reverse proxies

@@ -31,9 +31,10 @@ Start with [Troubleshooting](troubleshooting.md) when the failing boundary is no
 
 **After RC.3:** existing PostgreSQL deployments with pool-level payment processing
 enabled for BTC, BCH, LTC or DOGE need the new nullable `blocks.ordinaryrewardpolicy`
-column, even if the cluster wallet is paused or runs separately. Fresh databases
-created from this revision already include it. Earlier release matrices do not
-cover this change. Direct coinbases and merged rewards retain their own evidence.
+column and the custodial credit and unresolved-round indexes, even if the cluster
+wallet is paused or runs separately. Fresh databases created from this revision
+already include them. Reapply the migration even if a preview added the column.
+Earlier release matrices do not cover this change. Direct coinbases are excluded.
 
 1. Before scheduling downtime, inventory **every affected pool ID**, including
    retired IDs and ordinary pools that later enabled merged mining. Use the actual
@@ -46,7 +47,8 @@ cover this change. Direct coinbases and merged rewards retain their own evidence
    ```
 
 2. The [read-only inventory](../scripts/ops/check-ordinary-reward-cutover.sql)
-   lists ordinary pending and quarantined rows even without any prior payment.
+   lists duplicate credited heights and ordinary and merged pending and quarantined
+   rows even without any prior payment.
    A nonzero exit is a **stop**, not permission to change schemes. Pause wallet
    sends, stop new work and relay producers, drain transport and journals under
    the original configuration, and let the original payout writer classify and
@@ -68,13 +70,28 @@ cover this change. Direct coinbases and merged rewards retain their own evidence
    ```
 
 5. Upgrade senders, recorders, recovery tools and payout writers together.
-   Verify pool ID, coin, scheme, window factor, finder bonus and ordered fee
-   recipients match on all hosts. Restart with sends paused. Unknown or
+   Verify pool ID, coin, scheme, window factor, finder bonus and fee recipients
+   match on all hosts. Version 2 fingerprints include recipient address, type,
+   percentage and whether the pool retains that fee. Reordering the same entries
+   is harmless; changing the pool address so a recipient becomes external is not.
+   Both merged stamps bind both pools' terms, route revision and auxiliary address
+   requirement, even for SOLO/SOLO. Restart with sends paused. Unknown or
    mismatched outstanding terms block startup; later imports also prevent
    automatic allocation of that reward and new wallet batches. Restore the
    original verified terms to drain stamped candidates. Recheck the inventory
    and reconcile balances before resuming. After restore preserve stamps exactly;
    never downgrade to an unaware writer with unresolved rewards.
+
+**If journal import stops:** keep the journal, terminal state and backups intact.
+For a version 2 mismatch restore the original coin templates and payment settings
+for every involved pool, including both sides of each merged route, before retrying
+`-rs`. The offline reader checks these terms before importing; it does not start
+wallets. Missing or version 1 terms cannot establish the effective fees. Drain
+those journals on the previous compatible release **before** cutover. If already
+upgraded, use an isolated pre-upgrade restore and reconcile against the active
+ledger, including any intervening credits and sends. Never replay a send, edit
+the journal or backfill a fingerprint to bypass a hold. Existing paid history
+is retained and still protects the credited height.
 
 ### Beam receipt storage
 
@@ -1037,10 +1054,10 @@ ownership, terminal anchors and interrupted retirement markers, even when `-rs` 
 copy.
 
 Live mining settings do not need to be repaired before an emergency import. After ambiguity checks,
-recovery rebuilds every pool object from its required `id` and optional string `coin` metadata. All
-other pool fields are discarded, including cluster instance identity, enabled state, wallet and
-daemon settings, API/Stratum listeners, payout and banning policy, reward recipients, timing values
-and extension data. Normal startup restores strict validation for live configuration, so correct it
+recovery rebuilds inactive pools from required `id` and optional string `coin` metadata.
+A separate [reward projection](#ordinary-reward-cutover) checks the original address, recipients,
+payment settings and merged route for new custodial block imports before any records are applied.
+It does not enable wallet, daemon or listener settings. Normal startup restores strict validation for live configuration, so correct it
 before restarting the pool.
 
 Recovery checks a partition for every configured pool ID even though all sanitized pools are
@@ -1050,11 +1067,12 @@ requires `add_auxpow_block_idempotency.sql` when an unpersisted block candidate 
 recovery evidence itself rather than discarded live merged-mining settings, and it is checked before
 the import transaction begins.
 
-Coin definitions are notification enrichment, not an import prerequisite. Recovery retains valid
+Coin definitions are required to classify new custodial candidates. Recovery retains valid
 custom template paths and attempts to load and assign templates to every configured pool, including
 disabled pools. A missing or malformed path, missing coin metadata, or undefined coin logs a warning
-and import continues; a recovered block-found notification may be skipped when no template could be
-assigned. Database persistence and journal integrity failures remain fatal.
+and share-only import continues. Stop and restore original metadata if a candidate cannot be
+classified or its terms verified. Already committed retirement does not reinterpret rewards.
+Database persistence and journal integrity failures remain fatal.
 
 #### What the importer verifies
 

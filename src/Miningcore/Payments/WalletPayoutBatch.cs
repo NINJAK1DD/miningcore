@@ -13,6 +13,7 @@ public sealed record WalletPayoutBatch(string PoolId, string Digest)
     internal bool CheckBeamOutcomes { get; init; }
     internal bool CheckMergedOutcomes { get; init; }
     internal string OrdinaryRewardPolicy { get; init; }
+    internal string[] MergedRewardPolicies { get; init; } = [];
     internal string BeamBalanceLedger { get; init; }
     public static WalletPayoutBatch Create(string poolId, Balance[] balances)
     {

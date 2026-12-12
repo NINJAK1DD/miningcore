@@ -1549,6 +1549,8 @@ public partial class PoolConfig
 {
     // Installed from the validated configuration before starting producers.
     internal string OrdinaryRewardPolicy { get; set; }
+    internal string[] MergedRewardPolicies { get; set; } = [];
+    internal Newtonsoft.Json.Linq.JObject RecoveryRewardTerms { get; set; }
     /// <summary>
     /// unique id
     /// </summary>

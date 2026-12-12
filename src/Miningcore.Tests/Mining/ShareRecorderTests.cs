@@ -2447,6 +2447,7 @@ public class ShareRecorderTests
             ShareRecoveryFile = recoveryFilename,
             ShareRecoveryStateDirectory = stateDirectory,
         };
+        if(auxPowIndexesRemovedAfterCommit) importConfig.Pools=RecoveryRewardPair();
         var fixture = CreateConfiguredRecoveryFixture(importConfig);
 
         try
@@ -2459,7 +2460,12 @@ public class ShareRecorderTests
                     Miner = "committed-before-pool-removal",
                 };
             recoveryRecord.PoolId = "ltc-solo";
-            if(auxPowIndexesRemovedAfterCommit) recoveryRecord.WinningAccountingId=Guid.NewGuid();
+            if(auxPowIndexesRemovedAfterCommit)
+            {
+                recoveryRecord.PoolId="doge-solo";
+                recoveryRecord.WinningAccountingId=Guid.NewGuid();
+                recoveryRecord.OrdinaryRewardPolicy=RecoveryAuxTerms();
+            }
             fixture.BlockRepository.HasMergedMiningBlockIndexesAsync(
                     fixture.Connection, Arg.Any<CancellationToken>())
                 .Returns(true);
@@ -3564,7 +3570,7 @@ public class ShareRecorderTests
     [Fact]
     public async Task RecoverSharesAsync_BlockOnlyReplay_IsRetiredWithoutDuplicateBlock()
     {
-        var fixture = CreateRecoveryFixture();
+        var fixture = CreateConfiguredRecoveryFixture(new ClusterConfig { Pools=RecoveryRewardPair() });
         var filename = await WriteRecoveryFileAsync(new[]
         {
             RecoveryShareJson(1, true),
@@ -3672,13 +3678,17 @@ public class ShareRecorderTests
             },
             shareRecoveryFile = activeRecoveryFilename,
             shareRecoveryStateDirectory = stateDirectory,
-            pools = new[]
+            pools = new object[]
             {
+                new { id="ltc-solo",coin="litecoin",enabled=true,
+                    paymentProcessing=new{enabled=true,payoutScheme="SOLO"},
+                    mergedMining=new{enabled=true,auxPoolId="doge-solo"} },
                 new
                 {
                     id = "doge-solo",
                     coin = "dogecoin",
                     enabled = true,
+                    paymentProcessing=new{enabled=true,payoutScheme="PROP"},
                     extra = new
                     {
                         mergedMining = new
@@ -3691,6 +3701,7 @@ public class ShareRecorderTests
         };
         var candidate = CreateDurableCandidate("recovered-auxpow", "auxpow");
         candidate.WinningAccountingId=Guid.NewGuid();
+        candidate.OrdinaryRewardPolicy=RecoveryAuxTerms();
 
         try
         {
@@ -3699,7 +3710,8 @@ public class ShareRecorderTests
             await File.WriteAllTextAsync(recoveryFilename,
                 JsonConvert.SerializeObject(candidate) + Environment.NewLine);
             var config = Program.ReadAndValidateConfig(configFilename, true);
-            var recoveredPool = Assert.Single(config.Pools);
+            Program.AssignRecoveryPoolTemplates(config,ModuleInitializer.CoinTemplates);
+            var recoveredPool = config.Pools.Single(x=>x.Id=="doge-solo");
             Assert.False(recoveredPool.Enabled);
             Assert.Null(recoveredPool.Extra);
             Assert.Null(config.InstanceId);
@@ -8830,6 +8842,21 @@ public class ShareRecorderTests
         finally { dir.Delete(true); }
     }
 
+    private static PoolConfig[] RecoveryRewardPair() =>
+    [
+        new() { Id="ltc-solo", Template=new BitcoinTemplate {Symbol="LTC"},
+            PaymentProcessing=new(){Enabled=true,PayoutScheme=PayoutScheme.SOLO},
+            Extra=new Dictionary<string,object>{["mergedMining"]=new{enabled=true,auxPoolId="doge-solo"}} },
+        new() { Id="doge-solo", Template=new BitcoinTemplate {Symbol="DOGE"},
+            PaymentProcessing=new(){Enabled=true,PayoutScheme=PayoutScheme.PROP} }
+    ];
+
+    private static string RecoveryAuxTerms()
+    {
+        var pair=RecoveryRewardPair();
+        return Miningcore.Payments.OrdinaryRewardPolicy.Merged(pair[0],pair[1]).Auxiliary;
+    }
+
     private static string RecoveryShareJson(int index, bool blockOnly = false)
     {
         return JsonConvert.SerializeObject(new Share
@@ -8841,6 +8868,7 @@ public class ShareRecorderTests
             BlockOnly = blockOnly,
             IsBlockCandidate = blockOnly,
             BlockType = blockOnly ? "auxpow" : null,
+            OrdinaryRewardPolicy = blockOnly ? RecoveryAuxTerms() : null,
             WinningAccountingId = blockOnly ? Guid.NewGuid() : null,
             BlockHash = blockOnly ? $"doge-block-{index}" : null,
             BlockHeight = blockOnly ? index + 1 : 0,

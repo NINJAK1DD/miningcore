@@ -285,6 +285,219 @@ public partial class WalletPayoutControlIntegrationTests
         }
     }
 
+    [WalletControlFact]
+    public async Task CustodialPolicy_DuplicateHeightCannotPayTwice()
+    {
+        await using var db=await Database.Create();
+        await db.SetPaused(false);
+        using var services=new ContainerBuilder().Build();
+        var mapper=AutoMapperFactory.CreateMapper();
+        var blocks=new BlockRepository(mapper);
+        var balances=new BalanceRepository(mapper);
+        var shares=new ShareRepository(mapper);
+        foreach(var coin in new[]{"bitcoin","bitcoin-cash"})
+        foreach(var mode in new[]{"concurrent","writers","replay","replacement","mixed"})
+        {
+            var config=CapacityConfig();
+            var cfg=config.Pools.Single();
+            var id=cfg.Id=coin+"-"+mode;
+            cfg.Coin=coin;
+            cfg.Template=ModuleInitializer.CoinTemplates[coin];
+            cfg.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
+            cfg.RewardRecipients=[new(){Address="fee",Percentage=4}];
+            OrdinaryRewardPolicy.Install(config);
+            var pool=Substitute.For<IMiningPool>();
+            pool.Config.Returns(cfg);
+            var handler=Substitute.For<IPayoutHandler>();
+            handler.UpdateBlockRewardBalancesAsync(default,default,default,default,default).ReturnsForAnyArgs(async call=>{
+                await balances.AddAmountAsync(call.Arg<IDbConnection>(),call.Arg<IDbTransaction>(),id,"fee",0.125m,"fee");
+                return 3m;
+            });
+            var time=DateTime.UtcNow.AddMinutes(-1);
+            Block Candidate(bool second) => new() {PoolId=id,BlockHeight=110,Created=time,Status=BlockStatus.Pending,
+                Hash=new string(second && mode=="replacement"?'b':'a',64),Miner=second && mode=="replacement"?"dan":"alice",
+                Reward=3.125m,NetworkDifficulty=1,Type=second && mode=="mixed"?"bitcoin-direct":null,
+                TransactionConfirmationData="coinbase",OrdinaryRewardPolicy=cfg.OrdinaryRewardPolicy};
+            Assert.True(await blocks.InsertAsync(db.Admin,null,Candidate(false)));
+            async Task Pass(bool inject=false)
+            {
+                await using var owner=new PostgresPayoutManagerLease(db.Factory);
+                Assert.True(await owner.TryAcquireAsync(default));
+                var manager=new PayoutManager(services,db.Factory,blocks,shares,balances,config,new MessageBus(),owner,new ProcessStatus());
+                foreach(var pending in (await blocks.GetPendingBlocksForPoolAsync(db.Admin,id)).OrderBy(x=>x.Id))
+                {
+                    pending.Status=BlockStatus.Confirmed;
+                    var retry=await manager.RunBlockUpdateTransactionAsync(cfg,pending,async(c,t)=>{
+                        var result=await manager.ApplyConfirmedBlockAsync(c,t,pool,pending,handler,new SOLOPaymentScheme(shares,balances),default);
+                        if(inject) Assert.True(await blocks.InsertAsync(db.Admin,null,Candidate(true)));
+                        return result;
+                    });
+                    Assert.Equal(inject,retry);
+                }
+                if(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,id,default))
+                    await manager.PayoutPoolBalancesAsync(pool,cfg,handler,default);
+            }
+            if(mode=="writers")
+            {
+                Assert.True(await blocks.InsertAsync(db.Admin,null,Candidate(true)));
+                await using var owner=new PostgresPayoutManagerLease(db.Factory);
+                Assert.True(await owner.TryAcquireAsync(default));
+                var manager=new PayoutManager(services,db.Factory,blocks,shares,balances,config,new MessageBus(),owner,new ProcessStatus());
+                var contenders=await blocks.GetPendingBlocksForPoolAsync(db.Admin,id);
+                Assert.Equal(2,contenders.Count());
+                await Task.WhenAll(contenders.Select(pending=>{
+                    pending.Status=BlockStatus.Confirmed;
+                    return manager.RunBlockUpdateTransactionAsync(cfg,pending,(c,t)=>
+                        manager.ApplyConfirmedBlockAsync(c,t,pool,pending,handler,new SOLOPaymentScheme(shares,balances),default));
+                })).WaitAsync(TimeSpan.FromSeconds(20));
+            }
+            else if(mode=="concurrent")
+            {
+                await Pass(true);
+                Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes WHERE poolid=@id",new{id}));
+            }
+            else
+            {
+                await Pass();
+                if(mode=="replay")
+                {
+                    await using var lab=new AccountingLab(db,config);
+                    var replay=new Miningcore.Blockchain.Share {PoolId=id,BlockHeight=110,Created=time,Miner="alice",
+                        IsBlockCandidate=true,BlockHash=new string('a',64),IpAddress="127.0.0.1",NetworkDifficulty=1,Difficulty=1,
+                        TransactionConfirmationData="coinbase",BlockReward=3.125m,OrdinaryRewardPolicy=cfg.OrdinaryRewardPolicy};
+                    await lab.Recorder.WriteRecoveryJournalAsync([replay]);
+                    await lab.Recorder.RecoverSharesAsync(config.ShareRecoveryFile);
+                }
+                else Assert.True(await blocks.InsertAsync(db.Admin,null,Candidate(true)));
+                Assert.True(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,id,default));
+            }
+            await Pass();
+            await Pass();
+            Assert.Equal(new[]{"confirmed","quarantined"},await db.Admin.QueryAsync<string>(
+                "SELECT status FROM blocks WHERE poolid=@id ORDER BY status",new{id}));
+            Assert.True(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,id,default));
+            foreach(var table in new[]{"balances","balance_changes"})
+                Assert.Equal(new[]{("alice",3m),("fee",0.125m)},await db.Admin.QueryAsync<(string,decimal)>(
+                    $"SELECT address,amount FROM {table} WHERE poolid=@id ORDER BY address",new{id}));
+            await handler.ReceivedWithAnyArgs(0).PayoutAsync(default,default,default);
+            Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>(@"SELECT (SELECT count(*) FROM payments WHERE poolid=@id)
+                +(SELECT count(*) FROM miningcore_payout_control.batches WHERE pool_id=@id)",new{id}));
+        }
+    }
+
+    [WalletControlFact]
+    public async Task CustodialPolicy_RecoveryRejectsUnknownAndChangedTermsBeforeWriting()
+    {
+        await using var db=await Database.Create();
+        foreach(var mode in new[]{"legacy","v1","fee","self","retained","rotation"})
+        {
+            var config=CapacityConfig();
+            var cfg=config.Pools.Single();
+            var id=cfg.Id="ordinary-recovery-"+mode;
+            cfg.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
+            cfg.Address=mode=="self"?"alice":"original";
+            cfg.RewardRecipients=[new(){Address="alice",Percentage=2},new(){Address="bob",Percentage=1}];
+            var policy=OrdinaryRewardPolicy.Capture(cfg);
+            Array.Reverse(cfg.RewardRecipients);
+            Assert.Equal(policy,OrdinaryRewardPolicy.Capture(cfg));
+            cfg.Address=mode=="retained"?"alice":"another";
+            if(mode=="fee") cfg.RewardRecipients[0].Percentage=4;
+            if(mode is "self" or "retained") Assert.NotEqual(policy,OrdinaryRewardPolicy.Capture(cfg));
+            if(mode=="rotation") Assert.Equal(policy,OrdinaryRewardPolicy.Capture(cfg));
+            await using var lab=new AccountingLab(db,config);
+            var share=new Miningcore.Blockchain.Share {PoolId=id,BlockHeight=120,Created=DateTime.UtcNow,Miner="dan",
+                NetworkDifficulty=1,Difficulty=1,IpAddress="127.0.0.1"};
+            var candidate=share.SnapshotForBeamReceipt();
+            candidate.IsBlockCandidate=true;
+            candidate.BlockHash=new string('a',64);
+            candidate.BlockReward=30;
+            candidate.TransactionConfirmationData="proof";
+            candidate.OrdinaryRewardPolicy=mode switch { "legacy"=>null,"v1"=>policy.Replace("v2","v1"),_=>policy };
+            await lab.Recorder.WriteRecoveryJournalAsync([share,candidate]);
+            var original=await System.IO.File.ReadAllBytesAsync(config.ShareRecoveryFile);
+            if(mode=="rotation")
+            {
+                await ImportWithRecoveryCli(db,config,cfg,journal:config.ShareRecoveryFile);
+                Assert.Equal(policy,await db.Admin.QuerySingleAsync<string>("SELECT ordinaryrewardpolicy FROM blocks WHERE poolid=@id",new{id}));
+                continue;
+            }
+            await ImportWithRecoveryCli(db,config,cfg,false,config.ShareRecoveryFile,
+                error:mode is "legacy" or "v1"?"previous release":"restore the original terms");
+            Assert.Equal(original,await System.IO.File.ReadAllBytesAsync(config.ShareRecoveryFile));
+            Assert.False(System.IO.File.Exists(lab.Recorder.RecoveryImportStateFilename));
+            Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>(@"SELECT (SELECT count(*) FROM shares WHERE poolid=@id)
+                +(SELECT count(*) FROM blocks WHERE poolid=@id)+(SELECT count(*) FROM balance_changes WHERE poolid=@id)
+                +(SELECT count(*) FROM balances WHERE poolid=@id)+(SELECT count(*) FROM share_recovery_imports)",new{id}));
+            await OrdinaryRewardPolicy.VerifyAsync(db.Admin,id,OrdinaryRewardPolicy.Capture(cfg),default);
+        }
+    }
+
+    [WalletControlFact]
+    public async Task CustodialPolicy_MergedPairBindsBothSidesAndWallet()
+    {
+        await using var db=await Database.Create();
+        await db.SetPaused(false);
+        var config=CapacityConfig();
+        var parent=config.Pools.Single();
+        parent.Id="bound-ltc";
+        parent.Template=ModuleInitializer.CoinTemplates["litecoin"];
+        parent.Coin="litecoin";
+        parent.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
+        parent.Address="parent-address";
+        parent.RewardRecipients=[new(){Address="fee",Percentage=1}];
+        var aux=new PoolConfig { Id="bound-doge",Enabled=true,Coin="dogecoin",Template=ModuleInitializer.CoinTemplates["dogecoin"],
+            Address="aux-address",PaymentProcessing=new(){Enabled=true,PayoutScheme=PayoutScheme.PPLNS},
+            RewardRecipients=[new(){Address="aux-fee",Percentage=1}] };
+        parent.Extra=new System.Collections.Generic.Dictionary<string,object>{["mergedMining"]=new{enabled=true,auxPoolId=aux.Id,routeRevision=7}};
+        config.Pools=[parent,aux];
+        OrdinaryRewardPolicy.Install(config);
+        var pair=OrdinaryRewardPolicy.Merged(parent,aux);
+        await using var owner=new PostgresPayoutManagerLease(db.Factory);
+        Assert.True(await owner.TryAcquireAsync(default));
+        foreach(var side in config.Pools)
+        {
+            var id=side.Id;
+            await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,type,status,miner,networkdifficulty,created,transactionconfirmationdata,reward,ordinaryrewardpolicy)
+                VALUES(@id,101,@type,'pending','alice',1,now(),'proof',50,@stamp)",
+                new{id,type=side==parent?"merged-parent":"auxpow",stamp=side.MergedRewardPolicies.Single()});
+            await OrdinaryRewardPolicy.VerifyAsync(db.Admin,id,side.OrdinaryRewardPolicy,default,side.MergedRewardPolicies);
+        }
+        foreach(var mode in new[]{"factor","increase","decrease","replace","self","revision","solo"})
+        {
+            aux.PaymentProcessing.PayoutSchemeConfig=mode=="factor"?Newtonsoft.Json.Linq.JObject.Parse("{'factor':1}"):null;
+            aux.RewardRecipients[0].Percentage=mode=="increase"?5m:mode=="decrease"?0.5m:1m;
+            parent.RewardRecipients[0].Address=mode=="replace"?"new":"fee";
+            parent.Address=mode=="self"?"fee":"parent-address";
+            parent.Extra["mergedMining"]=new{enabled=true,auxPoolId=aux.Id,routeRevision=mode=="revision"?8:7};
+            if(mode=="solo")
+            {
+                parent.Id="independent-ltc";
+                aux.Id="independent-doge";
+                parent.Extra["mergedMining"]=new{enabled=true,auxPoolId=aux.Id,routeRevision=7};
+                aux.PaymentProcessing.PayoutScheme=PayoutScheme.SOLO;
+                OrdinaryRewardPolicy.Install(config);
+                pair=OrdinaryRewardPolicy.Merged(parent,aux);
+                foreach(var side in config.Pools)
+                    await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,type,status,miner,networkdifficulty,created,
+                        transactionconfirmationdata,reward,ordinaryrewardpolicy,mergedsoloentitlement)
+                        VALUES(@Id,102,@type,'pending','alice',1,now(),'solo-proof',50,@stamp,true)",
+                        new {side.Id,type=side==parent?"merged-parent":"auxpow",stamp=side.MergedRewardPolicies.Single()});
+                parent.RewardRecipients[0].Percentage=2m;
+            }
+            OrdinaryRewardPolicy.Install(config);
+            foreach(var side in config.Pools)
+            {
+                Assert.DoesNotContain(side==parent?pair.Parent:pair.Auxiliary,side.MergedRewardPolicies);
+                await Assert.ThrowsAsync<PoolStartupException>(()=>OrdinaryRewardPolicy.VerifyAsync(
+                    db.Admin,side.Id,side.OrdinaryRewardPolicy,default,side.MergedRewardPolicies));
+                var batch=WalletPayoutBatch.Create(side.Id,[new Balance {Address="alice",Amount=50}]) with {
+                    OrdinaryRewardPolicy=side.OrdinaryRewardPolicy, MergedRewardPolicies=side.MergedRewardPolicies,CheckMergedOutcomes=true };
+                Assert.False(await owner.TryBeginWalletPayoutAsync(default,batch));
+            }
+        }
+        Assert.Equal(0,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches"));
+    }
+
     private static async Task CheckHistoricalCustodialPolicyAsync()
     {
         await using var db=await Database.Create();

@@ -92,8 +92,11 @@ while a payout writer is running.
 
 **Database action after RC.3:** follow [ordinary reward cutover](database.md#ordinary-reward-cutover)
 for BTC, BCH, LTC and DOGE before upgrading. Existing payment-enabled ledgers
-need `add_ordinary_reward_policy.sql`. New ordinary candidates carry a fingerprint
-of the scheme and reward terms through relay, recovery and settlement. Drain or
+need the latest `add_ordinary_reward_policy.sql`, including the unique index for
+stamped custodial credits. Ordinary and merged candidates carry version 2 terms
+through relay, recovery and settlement. This includes pool-retained fees and, for
+merged rewards, both pools' terms even without a route revision change. Import
+unstamped and version 1 journals on the original release before upgrading. Drain or
 reconcile outstanding legacy rewards first, even if no later block was paid.
 BTC/BCH custodial SOLO now replaces stale effort estimates using height bounds.
 

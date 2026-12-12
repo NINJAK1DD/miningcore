@@ -476,6 +476,8 @@ CREATE INDEX idx_blocks_round_settled ON blocks(poolid, created, id)
     WHERE status='confirmed' AND type IS DISTINCT FROM 'bitcoin-coinbase-direct';
 CREATE INDEX idx_blocks_round_unresolved ON blocks(poolid, created, id)
     WHERE status IN ('pending','quarantined') AND type IS DISTINCT FROM 'bitcoin-coinbase-direct';
+CREATE UNIQUE INDEX idx_blocks_custodial_credit ON blocks(poolid, blockheight)
+    WHERE status='confirmed' AND ordinaryrewardpolicy IS NOT NULL AND type IS DISTINCT FROM 'bitcoin-coinbase-direct';
 CREATE UNIQUE INDEX IDX_BLOCKS_AUXPOW_POOL_HASH on blocks(poolid, hash) WHERE type = 'auxpow';
 CREATE UNIQUE INDEX IDX_BLOCKS_AUXPOW_CLAIM on blocks(poolid, hash, (regexp_replace(transactionconfirmationdata, ':[0-9]+$', ''))) WHERE type = 'auxpow-claim';
 CREATE UNIQUE INDEX IDX_BLOCKS_MERGED_PARENT_POOL_HASH on blocks(poolid, hash) WHERE type IN ('merged-parent', 'merged-parent-uncertain');
