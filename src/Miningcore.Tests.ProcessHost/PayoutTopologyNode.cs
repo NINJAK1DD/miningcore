@@ -32,6 +32,7 @@ internal static class PayoutTopologyNode
         await using var core = coreBuilder.Build();
         var templates = CoinTemplateLoader.Load(core, new[] { Path.Combine(AppContext.BaseDirectory, "coins.json") });
         Miningcore.Program.AssignPoolTemplates(config.Pools, templates);
+        OrdinaryRewardPolicy.Install(config);
         var database = new PgConnectionFactory(Environment.GetEnvironmentVariable("MININGCORE_TEST_POSTGRES"));
         var mapper = AutoMapperFactory.CreateMapper();
         var blocks = new BlockRepository(mapper);
