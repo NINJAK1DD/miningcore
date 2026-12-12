@@ -190,6 +190,13 @@ GRANT EXECUTE ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,
 
 The recorder, wallet login and hold report must see unfiltered shares, blocks,
 claims, receipt inbox, gate and windows in the same registered schema.
+For custodial LTC/DOGE, check [historical round conflicts](merged-mining-litecoin-dogecoin.md)
+before changing payout schemes or restoring a journal. Preserve the blocks,
+shares, balances, balance changes, fees and payment history together. Late
+confirmed wins can require reconciliation even after moving to SOLO. A
+concurrent candidate that changes a protected SOLO effort window causes
+the allocation and pruning transaction to retry, not a second payment.
+
 Reward allocation, wallet admission and post-send persistence must agree on
 the claims, balance, miner settings, balance history, payment and payment-batch
 tables. If a wallet send succeeded but its ledger cannot be verified for the

@@ -61,6 +61,15 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 // share one transaction. Never hold an intake lock across a wallet RPC.
                 var bindWallet=batch.CheckBeamOutcomes || batch.CheckMergedOutcomes || batch.CheckWalletTables;
                 using var tx = bindWallet ? connection.BeginTransaction(IsolationLevel.ReadCommitted) : null;
+                if(batch.CheckMergedOutcomes)
+                {
+                    // Bound recorder contention through admission COMMIT. set_config(...,true)
+                    // is transaction-local; never relax a shorter operator timeout.
+                    await connection.ExecuteAsync(new CommandDefinition(@"SELECT pg_catalog.set_config(name,
+                        least(nullif(setting::int,0),CASE name WHEN 'lock_timeout' THEN 1500 ELSE 3000 END)::text || 'ms',true)
+                        FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout','statement_timeout')",
+                        transaction:tx,cancellationToken:ct));
+                }
                 if(batch.CheckBeamOutcomes && cf is PgConnectionFactory beamFactory)
                 {
                     // Pin the original lease's entire conflict-query route, before examining
@@ -98,8 +107,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                         "SELECT pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.RoundGate+") "+
                         "AND pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.MergedWalletGate+")",
                         new {poolid=batch.PoolId},tx,cancellationToken:ct)) ||
-                     await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.MergedWalletHold,
-                        new {poolId=batch.PoolId},tx,cancellationToken:ct))))
+                     await BlockRepository.HasMergedWalletHoldAsync(connection,tx,batch.PoolId,ct)))
                 {
                     tx.Rollback();
                     CompleteFinancialOperation();

@@ -459,6 +459,23 @@ same-height disputes and explicit conflict markers still hold. A normal later
 height with a later time does not block admission. If recording overlaps the
 batch decision, the writer defers that attempt and checks again next cycle.
 A genuinely orphaned, never-paid row no longer imposes an ordering hold.
+
+**Changing to SOLO is not reconciliation.** An ordinary or merged late win
+that conflicts with paid shared or unknown history remains held even when
+the daemon confirms it after a restart. The writer checks before allocation
+and again at commit. A confirmed conflict is quarantined with the original
+evidence and the paid row ID; neither finder credit nor a fee is posted.
+Treat a missing entitlement column, NULL, or false as unknown or shared,
+never as standalone SOLO. Do not set a flag by hand to bypass a hold.
+Only a recorded standalone merged SOLO reward is independent at other heights.
+
+An insertion can briefly wait for the admission decision. The LTC/DOGE
+writer caps local lock waits at 1.5 seconds and individual statements at
+3 seconds during batch admission, respecting shorter operator limits. These
+are not end-to-end deadlines. A PostgreSQL admission timeout defers the
+batch without a wallet call. Inspect lock contention and long transactions
+if this repeats; do not retry an uncertain wallet send.
+
 Before upgrading
 from an intermediate build, inspect quarantines and pending replacement evidence on the payout database:
 

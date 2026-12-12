@@ -99,6 +99,16 @@ original allocation policy is unknown. A custodial height pays only once,
 even across ordinary proof formats or a reorganisation. Direct coinbases
 remain separate. SOLO cleanup (including Beam) preserves every contributor's
 unresolved lower-height effort even if its timestamp is later than the win.
+If candidate recording overlaps SOLO pruning, a settlement retry rolls back
+the fee, credit, block transition and deletion together. A switch to SOLO
+cannot release an LTC/DOGE historical hold: a valid late winner overlapping
+shared or unknown paid history is quarantined before allocation. Follow the
+[custodial reconciliation procedure](merged-mining-litecoin-dogecoin.md)
+before resuming payouts. No historical policy is inferred or backfilled.
+Custom block repositories must implement `GetCustodialConflictAsync` (replacing
+`GetAllocatedMergedHeightAsync`) and `GetSoloProtectionAsync`. The latter
+compares relevant unresolved row versions before cleanup and under the
+transaction gate through commit. A busy gate must defer settlement.
 
 Beam operators upgrading from intermediate builds must rerun the matching
 `add_beam_receipts.sql` with writers stopped. Historical shared or unknown

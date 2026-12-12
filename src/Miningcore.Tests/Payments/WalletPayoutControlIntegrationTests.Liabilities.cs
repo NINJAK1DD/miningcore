@@ -1909,7 +1909,7 @@ public partial class WalletPayoutControlIntegrationTests
                     using var tx=db.Admin.BeginTransaction();
                     await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,transactionconfirmationdata)
                         VALUES(@Id,99,now(),'pending',1,'independent')",cfg,tx);
-                    Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.MergedWalletHold,new{poolId=cfg.Id},tx));
+                    Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true),new{poolId=cfg.Id},tx));
                     tx.Rollback();
                 }
                 Assert.True(await blocks.InsertAsync(db.Admin,null,b));
@@ -2327,15 +2327,33 @@ public partial class WalletPayoutControlIntegrationTests
         }
         const string backlog="wallet-backlog";
         await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,miner,status,blockheight,networkdifficulty,created,transactionconfirmationdata)
-            SELECT @backlog,'finder',CASE WHEN i<=100000 THEN 'confirmed' ELSE 'pending' END,i,1,
-                @t+i*interval '1 second',i::text FROM generate_series(1,102000)i;
+            SELECT @backlog,'finder','confirmed',i,1,@t+i*interval '1 second',i::text FROM generate_series(1,100000)i;
             ANALYZE blocks",new{backlog,t});
         var walletArgs=new {poolId=backlog};
+        var emptyPlan=string.Join("\n",await db.Admin.QueryAsync<string>(
+            "EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.WalletHoldQuery(true),walletArgs));
+        output.WriteLine(emptyPlan);
+        Assert.Contains("never executed",emptyPlan);
+        Assert.False(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,backlog,default));
+        await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,miner,status,blockheight,networkdifficulty,created,transactionconfirmationdata)
+            SELECT @backlog,'finder','pending',i,1,@t+i*interval '1 second',i::text FROM generate_series(100001,102000)i;
+            ANALYZE blocks",new{backlog,t});
         output.WriteLine(string.Join("\n",await db.Admin.QueryAsync<string>(
-            "EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.MergedWalletHold,walletArgs)));
-        Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.MergedWalletHold,walletArgs));
+            "EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.WalletHoldQuery(true),walletArgs)));
+        Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true),walletArgs));
         await db.Admin.ExecuteAsync("UPDATE blocks SET created=@t WHERE poolid=@backlog AND blockheight=102000",new{t,backlog});
-        Assert.True(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.MergedWalletHold,walletArgs));
+        Assert.True(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true),walletArgs));
+        await db.Admin.ExecuteAsync(@"DELETE FROM blocks WHERE poolid=@backlog AND status='pending' AND blockheight<>102000;
+            UPDATE blocks SET type='merged-parent',hash=lpad(to_hex(blockheight),64,'0'),mergedsoloentitlement=true
+            WHERE poolid=@backlog AND status='confirmed';
+            ANALYZE blocks",new{backlog});
+        Assert.DoesNotContain("to_jsonb",BlockRepository.WalletHoldQuery(true));
+        output.WriteLine(string.Join("\n",await db.Admin.QueryAsync<string>(
+            "EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.WalletHoldQuery(true),walletArgs)));
+        Assert.False(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,backlog,default));
+        Assert.True(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(false),walletArgs));
+        await db.Admin.ExecuteAsync("UPDATE blocks SET mergedsoloentitlement=NULL WHERE poolid=@backlog AND blockheight=100000",new{backlog});
+        Assert.True(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,backlog,default));
         const string history="merged-effort-history";
         await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
             SELECT @history,'finder','',i,1,1,@t+i*interval '1 second' FROM generate_series(1,50000)i;
@@ -2460,19 +2478,34 @@ public partial class WalletPayoutControlIntegrationTests
         {
             var next=new Block {PoolId=id,BlockHeight=103,Created=time.AddMinutes(1),Status=BlockStatus.Pending,
                 NetworkDifficulty=1,Miner="next",TransactionConfirmationData="custodial"};
-            Assert.Null(await blocks.GetAllocatedMergedHeightAsync(db.Admin,tx,next,false));
+            Assert.Null(await blocks.GetCustodialConflictAsync(db.Admin,tx,next,false,true));
             Assert.True(await blocks.InsertAsync(db.Admin,tx,next));
-            Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.MergedWalletHold,new {poolId=id},tx));
+            Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true),new {poolId=id},tx));
             tx.Rollback();
         }
+        // The real shared allocator just consumed this history. A restarted
+        // owner with a different scheme cannot undo that fact by confirming a late proof.
         var late = new Block {PoolId=id,BlockHeight=100,Created=time.AddMinutes(1),Status=BlockStatus.Pending,
-            NetworkDifficulty=1,Miner="late",TransactionConfirmationData="legacy"};
+            NetworkDifficulty=1,Miner="late",Reward=32,TransactionConfirmationData="legacy"};
         Assert.True(await blocks.InsertAsync(db.Admin,null,late));
         late=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Admin,id));
+        Assert.True(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,id,default));
+        cfg.PaymentProcessing=new() { Enabled=true, PayoutScheme=PayoutScheme.SOLO };
+        var remaining=await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id",new{id});
+        scheme=new SOLOPaymentScheme(shares,balances);
+        await Cycle();
+        await Cycle();
+        var evidence=await db.Admin.QuerySingleAsync<string>(
+            "SELECT transactionconfirmationdata FROM blocks WHERE id=@Id AND status='quarantined'",late);
+        Assert.StartsWith("merged-conflict:",evidence);
+        Assert.Contains("legacy",evidence);
+        Assert.True(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,id,default));
+        Assert.Equal(remaining,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id",new{id}));
+        foreach(var table in new[]{"balances","balance_changes"})
+            Assert.Equal(new[]{("alice",15m),("bob",30m),("dan",15m),("fee",4m)},
+                await db.Admin.QueryAsync<(string,decimal)>($"SELECT address,sum(amount) FROM {table} WHERE poolid=@id GROUP BY address ORDER BY address",new{id}));
         late.Status=BlockStatus.Quarantined;
         await Assert.ThrowsAsync<ArgumentNullException>(()=>blocks.UpdateBlockAsync(db.Admin,null,late));
-        Assert.True(await cf.RunTx((c,t)=>blocks.UpdateBlockAsync(c,t,late)));
-        Assert.True(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.MergedWalletHold,new {poolId=id}));
     }
 
     private static async Task CheckOrdinaryCutoffAsync(Database db,IConnectionFactory cf,PoolConfig prototype,

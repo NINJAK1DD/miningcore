@@ -822,19 +822,22 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             }
             var mergedAllocation=block.Status==BlockStatus.Confirmed && (persisted.IsMergedReward || RewardHistory.IsMergedCurrency(poolConfig)) &&
                 !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
-            if(mergedAllocation && await blockRepo.GetAllocatedMergedHeightAsync(con,tx,persisted,false) is {} paid)
+            // Shared allocators already run the full round-order checks below.
+            // Changing to a finder-only allocator cannot discharge an old shared boundary.
+            var sharedScheme=poolConfig.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF;
+            if(mergedAllocation && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,false,!sharedScheme) is {} paid)
             {
                 persisted.Status=BlockStatus.Quarantined;
                 persisted.TransactionConfirmationData=AuxPowBlockConfirmation.Conflict("late-winner",
-                    persisted.TransactionConfirmationData,$"allocated-height-row:{paid}");
+                    persisted.TransactionConfirmationData,$"allocated-row:{paid}");
                 block.NotifyBlockFoundOnUpdate=block.NotifyBlockUnlockedOnUpdate=block.NotifyBlockConfirmationProgressOnUpdate=false;
                 allocationHeld=await blockRepo.UpdateBlockAsync(con,tx,persisted);
-                if(allocationHeld) missingWinner=$"merged height already allocated to row {paid}; reconcile before wallet payout";
+                if(allocationHeld) missingWinner=$"custodial allocation conflicts with paid row {paid}; reconcile before wallet payout";
                 return allocationHeld;
             }
             if(block.Status == BlockStatus.Confirmed && poolConfig.Template is not BeamCoinTemplate &&
                 !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted) &&
-                poolConfig.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
+                sharedScheme)
             {
                 if(AuxPowBlockConfirmation.IsReservation(persisted.TransactionConfirmationData))
                     return false; // Reconcile the submission before a maturity pass can spend this round.
@@ -875,12 +878,18 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 }
                 var allocated = await Allocate();
                 if(allocated && (await blockRepo.SharedRoundChangedAtCommitAsync(con,tx,persisted,mergedAllocation) ||
-                    mergedAllocation && !persisted.IsMergedReward && await blockRepo.GetAllocatedMergedHeightAsync(con,tx,persisted,false)!=null))
+                    mergedAllocation && !persisted.IsMergedReward && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,false,false)!=null))
                     throw new SharedRoundChangedException();
                 return allocated;
             }
+            var protectEffort=solo && block.Status==BlockStatus.Confirmed && !revision.HasValue &&
+                !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
+            var before=protectEffort ? await blockRepo.GetSoloProtectionAsync(con,tx,persisted,false) : null;
             var applied=await Allocate();
-            if(applied && mergedAllocation && await blockRepo.GetAllocatedMergedHeightAsync(con,tx,persisted,true)!=null)
+            if(applied && protectEffort && (before==null ||
+                await blockRepo.GetSoloProtectionAsync(con,tx,persisted,true) is not {} after || !before.SequenceEqual(after)))
+                throw new SharedRoundChangedException();
+            if(applied && mergedAllocation && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,true,true)!=null)
                 throw new SharedRoundChangedException();
             return applied;
         });

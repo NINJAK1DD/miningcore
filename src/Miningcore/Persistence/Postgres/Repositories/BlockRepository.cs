@@ -643,16 +643,41 @@ public class BlockRepository : IBlockRepository
         probe+"blockheight>@height AND created<@Created ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
         probe+"blockheight=@height AND id<>@Id AND "+PaidMerged+" ORDER BY id LIMIT 1) ORDER BY AlreadySettled DESC,id LIMIT 1";
 
-    public async Task<long?> GetAllocatedMergedHeightAsync(IDbConnection con,IDbTransaction tx,Block block,bool seal)
+    // Compare the exact set of relevant row versions, not a count or max(id):
+    // sequence order is not commit order. The winner itself changes in this tx.
+    public async Task<string[]> GetSoloProtectionAsync(IDbConnection con,IDbTransaction tx,Block block,bool seal)
+    {
+        ArgumentNullException.ThrowIfNull(tx);
+        var args=new {block.PoolId,block.Id,block.Created,height=checked((long)block.BlockHeight)};
+        if(seal && !await con.ExecuteScalarAsync<bool>("SELECT pg_catalog.pg_try_advisory_xact_lock("+RoundGate+")",args,tx))
+            return null;
+        // A separate READ COMMITTED statement sees inserts that finished during pruning.
+        return (await con.QueryAsync<string>(@"SELECT id::text || ':' || xmin::text FROM blocks
+            WHERE poolid=@PoolId AND id<>@Id AND status IN ('pending','quarantined')
+              AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+              AND (blockheight<=@height OR created<=@Created) ORDER BY id",args,tx)).ToArray();
+    }
+
+    public async Task<long?> GetCustodialConflictAsync(IDbConnection con,IDbTransaction tx,Block block,bool seal,bool includeHistory)
     {
         ArgumentNullException.ThrowIfNull(tx);
         if(seal && !await con.ExecuteScalarAsync<bool>("SELECT pg_catalog.pg_try_advisory_xact_lock("+RoundGate+")",new {poolid=block.PoolId},tx))
             return block.Id; // Concurrent writer: roll back, then classify again with a fresh snapshot.
         // The financial identity is pool + custodial height, not proof, route or
         // representation (including legacy NULL and ordinary bitcoin-direct).
-        return await con.QueryFirstOrDefaultAsync<long?>("SELECT id FROM blocks WHERE poolid=@PoolId AND blockheight=@height AND id<>@Id "+
+        var args=new{block.PoolId,block.Id,height=checked((long)block.BlockHeight),block.Created};
+        var same=await con.QueryFirstOrDefaultAsync<long?>("SELECT id FROM blocks WHERE poolid=@PoolId AND blockheight=@height AND id<>@Id "+
             "AND type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND "+PaidMerged+" ORDER BY id LIMIT 1",
-            new{block.PoolId,block.Id,height=checked((long)block.BlockHeight)},tx);
+            args,tx);
+        if(same.HasValue || !includeHistory) return same;
+
+        var policy=HistoricalBoundary(await HasSoloPolicyAsync(con,tx,default));
+        // Each range can use its own index. Avoid sorting all paid history
+        // under the commit gate just to identify one conflicting boundary.
+        var probe=@"SELECT id FROM blocks WHERE poolid=@PoolId AND id<>@Id
+            AND type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND "+PaidMerged+" AND "+policy+" AND ";
+        return await con.QueryFirstOrDefaultAsync<long?>("("+probe+"blockheight>@height LIMIT 1) UNION ALL ("+
+            probe+"created>=@Created LIMIT 1) ORDER BY id LIMIT 1",args,tx);
     }
 
     public async Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block, bool mixedHistory = false)
@@ -697,9 +722,12 @@ public class BlockRepository : IBlockRepository
               AND atttypid='uuid'::regtype AND NOT attnotnull)",cancellationToken:ct));
 
     public Task<bool> HasMergedSoloEntitlementColumnAsync(IDbConnection con, CancellationToken ct) =>
+        HasSoloPolicyAsync(con,null,ct);
+
+    private static Task<bool> HasSoloPolicyAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct) =>
         con.ExecuteScalarAsync<bool>(new CommandDefinition(@"SELECT EXISTS (SELECT FROM pg_catalog.pg_attribute
             WHERE attrelid=to_regclass('blocks') AND attname='mergedsoloentitlement' AND NOT attisdropped
-              AND atttypid='boolean'::regtype AND NOT attnotnull AND NOT atthasdef)",cancellationToken:ct));
+              AND atttypid='boolean'::regtype AND NOT attnotnull AND NOT atthasdef)",transaction:tx,cancellationToken:ct));
 
     public Task<bool> HasUnentitledSoloRoundsAsync(IDbConnection con, string[] poolIds, CancellationToken ct) =>
         con.ExecuteScalarAsync<bool>(new CommandDefinition($@"SELECT EXISTS (SELECT FROM blocks WHERE poolid=ANY(@poolIds)
@@ -720,10 +748,18 @@ public class BlockRepository : IBlockRepository
     // Unknown historical policy (including ordinary SOLO) is not evidence of
     // independent work. Only a captured standalone SOLO entitlement can exempt
     // a different height. Older ordinary ledgers may lack the optional column.
+    private static string HistoricalBoundary(bool typed) => typed
+        ? "(type IN "+MergedRoundTypes+" AND mergedsoloentitlement) IS NOT TRUE"
+        : "true";
+
+    internal static async Task<bool> HasMergedWalletHoldAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct) =>
+        await con.ExecuteScalarAsync<bool>(new CommandDefinition(WalletHoldQuery(await HasSoloPolicyAsync(con,tx,ct)),
+            new {poolId},tx,cancellationToken:ct));
+
     // A paid quarantine always has an explicit conflict marker. For confirmed
     // history compare each axis to its earliest unresolved boundary separately,
     // avoiding a history scan per pending row while the intake gate is held.
-    internal const string MergedWalletHold = @"WITH unresolved AS MATERIALIZED (
+    internal static string WalletHoldQuery(bool typed) => @"WITH unresolved AS MATERIALIZED (
         SELECT blockheight,created,starts_with(transactionconfirmationdata,'merged-conflict:') AS conflict
         FROM blocks WHERE poolid=@poolId AND status IN ('pending','quarantined')
           AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
@@ -731,12 +767,12 @@ public class BlockRepository : IBlockRepository
         SELECT * FROM blocks WHERE poolid=@poolId AND status='confirmed'
           AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
     )
-    SELECT EXISTS (SELECT FROM unresolved WHERE conflict)
+    SELECT CASE WHEN NOT EXISTS (SELECT FROM unresolved) THEN false ELSE
+        EXISTS (SELECT FROM unresolved WHERE conflict)
         OR EXISTS (SELECT FROM unresolved JOIN paid USING(blockheight))
-        OR EXISTS (SELECT FROM paid WHERE (blockheight>(SELECT min(blockheight) FROM unresolved)
-                OR created>=(SELECT min(created) FROM unresolved))
-            AND CASE WHEN type IN "+MergedRoundTypes+@"
-                THEN (to_jsonb(paid)->>'mergedsoloentitlement')::boolean IS NOT TRUE ELSE true END)";
+        OR EXISTS (SELECT FROM paid WHERE blockheight>(SELECT min(blockheight) FROM unresolved) AND "+HistoricalBoundary(typed)+@")
+        OR EXISTS (SELECT FROM paid WHERE created>=(SELECT min(created) FROM unresolved) AND "+HistoricalBoundary(typed)+@")
+        END";
     private static Task FenceMergedConflictAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(tx);
@@ -750,7 +786,7 @@ public class BlockRepository : IBlockRepository
             return true;
         // Separate READ COMMITTED statement: see candidates that committed before
         // acquisition, not the snapshot taken at the start of the lock statement.
-        return block.IsMergedReward && await GetAllocatedMergedHeightAsync(con,tx,block,false)!=null ||
+        return block.IsMergedReward && await GetCustodialConflictAsync(con,tx,block,false,false)!=null ||
             await GetSharedRoundHoldAsync(con,tx,block,mixedHistory) != null;
     }
 
