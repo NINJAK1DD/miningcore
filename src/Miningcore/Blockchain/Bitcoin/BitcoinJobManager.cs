@@ -638,7 +638,10 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
                 // persist the coinbase transaction-hash to allow the payment processor
                 // to verify later on that the pool has received the reward for the block
                 if(!isDirectCoinbase)
+                {
+                    share.OrdinaryRewardPolicy = poolConfig.OrdinaryRewardPolicy;
                     share.TransactionConfirmationData = acceptResponse.CoinbaseTx;
+                }
 
                 // Direct candidates cross their durable database/journal boundary
                 // before refresh observers or other telemetry can fail.
@@ -842,6 +845,7 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
             ActualDifficulty = share.ActualDifficulty,
             SessionId = share.SessionId,
             BlockHeight = share.BlockHeight,
+            OrdinaryRewardPolicy = share.OrdinaryRewardPolicy,
             BlockReward = share.BlockReward,
             BlockRewardDouble = share.BlockRewardDouble,
             BlockHash = share.BlockHash,

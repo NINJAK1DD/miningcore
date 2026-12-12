@@ -399,8 +399,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
 
         if(updatedBlocks.Any())
         {
-            var orderByHeight = RewardHistory.IsShared(poolConfig) &&
-                (poolConfig.Template is BeamCoinTemplate || RewardHistory.IsMergedCurrency(poolConfig));
+            var custodialCurrency=RewardHistory.IsMergedCurrency(poolConfig);
+            var orderByHeight = custodialCurrency || (RewardHistory.IsShared(poolConfig) && poolConfig.Template is BeamCoinTemplate);
             foreach(var block in updatedBlocks.OrderBy(x => orderByHeight ? x.BlockHeight : 0UL).ThenBy(x => x.Created))
             {
                 if(!observed.TryGetValue(block.Id, out var identity))
@@ -419,7 +419,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
 
                 try
                 {
-                    await RunBlockUpdateTransactionAsync(poolConfig, block, async (con, tx) =>
+                    var retry=await RunBlockUpdateTransactionAsync(poolConfig, block, async (con, tx) =>
                     {
                         if(block.Status == BlockStatus.Quarantined)
                             return await blockRepo.UpdateBlockAsync(con, tx, block);
@@ -441,6 +441,9 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                                 return false;
                         }
                     }, handler is IBlockAllocationHoldNotifier notifier ? notifier.NotifyAllocationHold : null);
+                    // Never let a higher custodial win overtake an allocation
+                    // that rolled back. Reclassify the pool on the next pass.
+                    if(retry && custodialCurrency) break;
                 }
                 catch(Blockchain.MergedEntitlementException) when(block.IsMergedReward && block.Status == BlockStatus.Confirmed)
                 {
@@ -567,7 +570,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
     private sealed class SharedRoundChangedException : Exception { }
     private readonly ConcurrentDictionary<string,(long Id,long Since)> observedRoundHolds = new();
 
-    internal async Task RunBlockUpdateTransactionAsync(PoolConfig poolConfig, Block block,
+    internal async Task<bool> RunBlockUpdateTransactionAsync(PoolConfig poolConfig, Block block,
         Func<IDbConnection, IDbTransaction, Task<bool>> action, Action<Block> notifyAllocationHold = null)
     {
         var allocationHeld = false;
@@ -589,6 +592,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             // process that classified the same pending block must wait, then observes the
             // committed terminal status and performs no balance changes or notifications.
             long? revision = null;
+            var verifyTerms=poolConfig.OrdinaryRewardPolicy!=null && block.Status==BlockStatus.Confirmed &&
+                !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block);
             var solo = poolConfig.PaymentProcessing?.PayoutScheme == PayoutScheme.SOLO;
             if(poolConfig.Template is BeamCoinTemplate && block.Status == BlockStatus.Confirmed)
             {
@@ -603,6 +608,8 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             async Task<bool> Allocate()
             {
                 var applied = await action(con,tx);
+                if(applied && verifyTerms && !await OrdinaryRewardPolicy.SealAsync(con,tx,poolConfig.Id,poolConfig.OrdinaryRewardPolicy))
+                    throw new SharedRoundChangedException();
                 // Roll back balances, share cleanup and the block transition if
                 // intake committed during the scan. Hold this short gate to COMMIT.
                 if(applied && revision.HasValue &&
@@ -616,6 +623,15 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
 
             if(persisted == null)
                 return false;
+
+            var ordinary=!persisted.IsMergedReward && !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
+            if((ordinary && (poolConfig.OrdinaryRewardPolicy!=null || persisted.OrdinaryRewardPolicy!=null) &&
+                (persisted.OrdinaryRewardPolicy==null || persisted.OrdinaryRewardPolicy!=OrdinaryRewardPolicy.Capture(poolConfig))) ||
+                (verifyTerms && await OrdinaryRewardPolicy.HasMismatchAsync(con,tx,poolConfig.Id,poolConfig.OrdinaryRewardPolicy,default)))
+            {
+                missingWinner="ordinary reward has different or unknown payout terms; restore the original policy";
+                return false;
+            }
 
             if(persisted.IsMergedReward)
             {
@@ -884,10 +900,14 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             }
             var protectEffort=solo && block.Status==BlockStatus.Confirmed && !revision.HasValue &&
                 !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
-            var before=protectEffort ? await blockRepo.GetSoloProtectionAsync(con,tx,persisted,false) : null;
+            // Classifiers can legitimately adjust height (e.g. an uncle). Use
+            // one immutable classified interval through cleanup and the seal.
+            var window=protectEffort ? SoloCleanupWindow.Capture(poolConfig.Id,block) : default;
+            if(protectEffort) block.CleanupWindow=window;
+            var before=protectEffort ? await blockRepo.GetSoloProtectionAsync(con,tx,window,false) : null;
             var applied=await Allocate();
-            if(applied && protectEffort && (before==null ||
-                await blockRepo.GetSoloProtectionAsync(con,tx,persisted,true) is not {} after || !before.SequenceEqual(after)))
+            if(applied && protectEffort && (before==null || window!=SoloCleanupWindow.Capture(poolConfig.Id,block) ||
+                await blockRepo.GetSoloProtectionAsync(con,tx,window,true) is not {} after || !before.SequenceEqual(after)))
                 throw new SharedRoundChangedException();
             if(applied && mergedAllocation && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,true,true)!=null)
                 throw new SharedRoundChangedException();
@@ -899,17 +919,17 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         {
             ReportSharedHold(poolConfig.Id, block, "missing PROP work",
                 $"row {block.Id}", BeamHoldClock.GetTimestamp());
-            return;
+            return false;
         }
         catch(SharedRoundChangedException)
         {
             logger.Info(() => $"[{poolConfig.Id}] Candidate intake overlapped settlement of row {block.Id}; rolled back and will reclassify");
-            return;
+            return true;
         }
         catch(BeamAdmissionChangedException)
         {
             logger.Info(() => $"Beam pool {poolConfig.Id}: receipt intake changed during settlement; allocation rolled back for reclassification");
-            return;
+            return true;
         }
 
         if(updated && block.Status is BlockStatus.Confirmed or BlockStatus.Orphaned &&
@@ -986,6 +1006,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             TryNotifyPostCommit(poolConfig.Id, block, "block-unlocked",
                 () => messageBus.NotifyBlockUnlocked(poolConfig.Id, block, poolConfig.Template));
         }
+        return false;
     }
 
     internal static bool CanApplyBlake2bCustodialClassification(PoolConfig pool,
@@ -1181,7 +1202,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
              (handler is PayoutHandlerBase real && !ReferenceEquals(real.FinancialFactory,cf))))
             throw new InvalidDataException("Wallet selection, admission and debit must use the same payout owner");
         var bindWallet=financial?.RequiresWalletBinding==true;
-        var scope=beam ? WalletLedger.Scope.BeamWallet : mergedCurrency ? WalletLedger.Scope.MergedWallet :
+        var scope=beam ? WalletLedger.Scope.BeamWallet : mergedCurrency || config.OrdinaryRewardPolicy!=null ? WalletLedger.Scope.MergedWallet :
             handler is Miningcore.Blockchain.Pearl.PearlPayoutHandler ? WalletLedger.Scope.Pearl : WalletLedger.Scope.Wallet;
         var (balanceLedger,poolBalancesOverMinimum)=beam
             ? (bindWallet ? await cf.RunTx(async (con,tx) =>
@@ -1211,6 +1232,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 return;
             }
             var batch = WalletPayoutBatch.Create(config.Id, poolBalancesOverMinimum) with { CheckBeamOutcomes=beam,
+                OrdinaryRewardPolicy=config.OrdinaryRewardPolicy,
                 CheckMergedOutcomes=mergedCurrency, BeamBalanceLedger=balanceLedger, CheckWalletTables=bindWallet, WalletScope=scope };
             if(!await payoutLease.TryBeginWalletPayoutAsync(ct, batch))
                 return;
@@ -1353,13 +1375,13 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
     private async Task CalculateMissingEffortAsync(PoolConfig config, Block block, IPayoutHandler handler,
         IDbConnection writer, IDbTransaction tx, CancellationToken ct)
     {
-        var height = RewardHistory.HeightLimit(config, block);
+        var height = RewardHistory.EffortHeight(config, block);
         var previous = await blockRepo.GetBlockBeforeAsync(writer, config.Id,
             [BlockStatus.Confirmed, BlockStatus.Orphaned, BlockStatus.Pending, BlockStatus.Quarantined],
             block.Created, tx, ct, height);
         var from = previous?.Created ?? DateTime.MinValue;
         var effort = await shareRepo.GetRoundEffortAsync(writer, tx, config.Id, block.Miner, from, block.Created, ct,
-            height, height.HasValue ? RewardHistory.HeightLimit(config, previous) : null);
+            height, height.HasValue ? RewardHistory.EffortHeight(config, previous) : null);
         if(height.HasValue)
         {
             // A pending marker may already contain an unbounded estimate from a

@@ -16,6 +16,7 @@ do not improvise SQL from another section during an incident.
 | Create a database | [New installation](#new-installation) |
 | Back up or restore | [Back up and restore](#back-up-and-restore) |
 | Apply release migrations | [Upgrade an existing database](#upgrade-an-existing-database) |
+| Change ordinary reward terms or upgrade from RC.3 | [Ordinary reward cutover](#ordinary-reward-cutover) |
 | Recover after disk exhaustion | [Recover after disk exhaustion](#recover-after-disk-exhaustion) |
 | Import a recovery journal | [Inspect and import a recovery journal](#inspect-and-import-a-recovery-journal) |
 | Reconcile a fatal recovery latch | [Reconcile fatal share-recovery state](#reconcile-fatal-share-recovery-state) |
@@ -25,6 +26,55 @@ do not improvise SQL from another section during an incident.
 | Partition a large shares table | [Advanced share-table partitioning](#advanced-share-table-partitioning) |
 
 Start with [Troubleshooting](troubleshooting.md) when the failing boundary is not yet known.
+
+## Ordinary reward cutover
+
+**After RC.3:** existing PostgreSQL deployments with pool-level payment processing
+enabled for BTC, BCH, LTC or DOGE need the new nullable `blocks.ordinaryrewardpolicy`
+column, even if the cluster wallet is paused or runs separately. Fresh databases
+created from this revision already include it. Earlier release matrices do not
+cover this change. Direct coinbases and merged rewards retain their own evidence.
+
+1. Before scheduling downtime, inventory **every affected pool ID**, including
+   retired IDs and ordinary pools that later enabled merged mining. Use the actual
+   ledger, original schema and a role with unfiltered visibility. Confirm database,
+   search path and exact pool ID against configuration and backups; a typo or
+   empty copy can also return zero rows. From the verified archive or source root:
+
+   ```console
+   psql -X -v ON_ERROR_STOP=1 -d miningcore -v expected_database=miningcore -v pool_id=ltc -f scripts/ops/check-ordinary-reward-cutover.sql
+   ```
+
+2. The [read-only inventory](../scripts/ops/check-ordinary-reward-cutover.sql)
+   lists ordinary pending and quarantined rows even without any prior payment.
+   A nonzero exit is a **stop**, not permission to change schemes. Pause wallet
+   sends, stop new work and relay producers, drain transport and journals under
+   the original configuration, and let the original payout writer classify and
+   allocate outstanding wins. For unknown or disputed terms reconcile the proof,
+   miner work, fees, balances, balance changes, payment batches and wallet receipts
+   against independent records. Do not copy today's fingerprint into historical
+   rows, delete evidence or pay again. Keep disputed pools stopped.
+3. Before upgrading or changing terms, stop all writers, repeat the inventory,
+   check [merged conflicts](merged-mining-litecoin-dogecoin.md) separately, and
+   verify a restorable backup. A clean block inventory does not discharge PPS
+   liabilities or unallocated work in an open PROP or PPLNS window. Reconcile
+   those separately; use a distinct pool ID for new work if necessary, preserving
+   the old ledger and outstanding entitlements.
+4. As the table owner on the approved database, apply the additive migration
+   from the new archive (source: `src/Miningcore/Persistence/Postgres/Scripts/`):
+
+   ```console
+   psql -X -1 -v ON_ERROR_STOP=1 -d miningcore -f migrations/add_ordinary_reward_policy.sql
+   ```
+
+5. Upgrade senders, recorders, recovery tools and payout writers together.
+   Verify pool ID, coin, scheme, window factor, finder bonus and ordered fee
+   recipients match on all hosts. Restart with sends paused. Unknown or
+   mismatched outstanding terms block startup; later imports also prevent
+   automatic allocation of that reward and new wallet batches. Restore the
+   original verified terms to drain stamped candidates. Recheck the inventory
+   and reconcile balances before resuming. After restore preserve stamps exactly;
+   never downgrade to an unaware writer with unresolved rewards.
 
 ### Beam receipt storage
 
@@ -627,6 +677,9 @@ A backup is not proven until it has been restored and checked. For guided payout
 [the post-restore audit steps](#payout-recovery-after-a-logical-restore) in every backup drill.
 
 ## Upgrade an existing database
+
+For revisions after RC.3, also follow [ordinary reward cutover](#ordinary-reward-cutover)
+before switching binaries. The older version-specific instructions below are not sufficient.
 
 For the v0.3.0-to-v0.4.0-rc.1 transition, first use the
 [release-specific migration matrix](upgrade-v0.4.0-rc.1.md#database-migration-matrix).

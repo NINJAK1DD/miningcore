@@ -452,9 +452,10 @@ direct coinbase payouts do not draw from that share history.
 The wallet checks **pending** evidence before classification, including during
 a daemon outage. A lower or equal height, or an earlier or equal observation
 time, can already contradict a paid boundary. This also fences plain LTC/DOGE
-SOLO pools: ordinary records do not prove which payout scheme consumed that
-work. Today's configuration is not historical evidence. A paid merged round
-with a recorded standalone SOLO entitlement is independent at other heights;
+SOLO pools: unstamped ordinary records do not prove which scheme consumed
+that work. Today's configuration is not historical evidence. A confirmed
+ordinary SOLO allocation with a recorded policy or a paid merged round with
+a recorded standalone SOLO entitlement is independent at other heights;
 same-height disputes and explicit conflict markers still hold. A normal later
 height with a later time does not block admission. If recording overlaps the
 batch decision, the writer defers that attempt and checks again next cycle.
@@ -467,7 +468,10 @@ and again at commit. A confirmed conflict is quarantined with the original
 evidence and the paid row ID; neither finder credit nor a fee is posted.
 Treat a missing entitlement column, NULL, or false as unknown or shared,
 never as standalone SOLO. Do not set a flag by hand to bypass a hold.
-Only a recorded standalone merged SOLO reward is independent at other heights.
+For ordinary candidates, check the [original reward terms](database.md#ordinary-reward-cutover)
+before switching schemes. The payout writer orders LTC/DOGE by height, even
+under SOLO or PPS. If intake forces a rollback, later wins in that pool wait
+until the next classification pass.
 
 An insertion can briefly wait for the admission decision. The LTC/DOGE
 writer caps caller-side lock waits at 1.5 seconds and individual statements
@@ -717,6 +721,9 @@ This includes ordinary replacements, legacy NULL and `bitcoin-direct` records
 for one proof, and different hashes at the same height after a reorganisation.
 Both block histories are retained and new wallet batches for the affected pool are held.
 An earlier orphan that was never credited does not prevent paying its genuine replacement.
+Before changing terms, run the [ordinary reward inventory](database.md#ordinary-reward-cutover)
+even if this report is empty. A verified ordinary SOLO allocation, like a
+recorded independent merged SOLO win, exempts only a different height.
 Before upgrading or disabling merged mining, check for existing conflicting heights
 on the affected custodial pool IDs. This read-only report includes ordinary replacements:
 
@@ -727,7 +734,8 @@ WHERE b.status IN ('pending','quarantined')
   AND (c.blockheight=b.blockheight OR
        ((c.blockheight>b.blockheight OR c.created>=b.created) AND
         CASE WHEN c.type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain')
-             THEN (to_jsonb(c)->>'mergedsoloentitlement')::boolean IS NOT TRUE ELSE true END))
+             THEN (to_jsonb(c)->>'mergedsoloentitlement')::boolean IS NOT TRUE
+             ELSE (c.status='confirmed' AND (to_jsonb(c)->>'ordinaryrewardpolicy') ~ '^ordinary-v1:SOLO:[0-9A-F]{64}$') IS NOT TRUE END))
   AND (c.status='confirmed' OR (c.status='quarantined' AND
        (starts_with(c.transactionconfirmationdata,'merged-conflict:allocated:') OR
         starts_with(c.transactionconfirmationdata,'merged-conflict:{"previousStatus":"confirmed",'))))

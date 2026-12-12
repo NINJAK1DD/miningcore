@@ -28,6 +28,7 @@ public class AutoMapperProfile : Profile
             .ForMember(dest => dest.RewardBasisSatoshis, opt => opt.Ignore());
 
         CreateMap<Blockchain.Share, Block>()
+            .ForMember(dest => dest.OrdinaryRewardPolicy, opt => opt.MapFrom(src => src.OrdinaryRewardPolicy))
             .ForMember(dest => dest.MergedSoloEntitlement, opt => opt.Ignore()) // Recorder decision, never miner/relay input.
             .ForMember(dest => dest.Reward, opt => opt.MapFrom(src => src.BlockReward))
             .ForMember(dest => dest.Hash, opt => opt.MapFrom(src => src.BlockHash))

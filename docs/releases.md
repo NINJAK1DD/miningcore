@@ -90,12 +90,22 @@ writer checks for overlapping intake again; a retry rolls back the block update,
 fees, miner credits and pruning together. Do not insert blocks with ad hoc SQL
 while a payout writer is running.
 
+**Database action after RC.3:** follow [ordinary reward cutover](database.md#ordinary-reward-cutover)
+for BTC, BCH, LTC and DOGE before upgrading. Existing payment-enabled ledgers
+need `add_ordinary_reward_policy.sql`. New ordinary candidates carry a fingerprint
+of the scheme and reward terms through relay, recovery and settlement. Drain or
+reconcile outstanding legacy rewards first, even if no later block was paid.
+BTC/BCH custodial SOLO now replaces stale effort estimates using height bounds.
+
 Ordinary LTC and DOGE custodial rounds now check chain order against each
 other as well as against merged rounds. An inverted pair waits for evidence;
 a late winner conflicting with booked work is quarantined and holds that
 pool's wallet. The hold starts while contradictory evidence is still pending,
 even before daemon classification. This includes plain SOLO pools where the
-original allocation policy is unknown. A custodial height pays only once,
+original allocation policy is unknown. Recorded independent SOLO wins at
+different heights do not consume each other's work. LTC/DOGE process lower
+heights first and retry an overlapping settlement before advancing to later wins.
+A custodial height pays only once,
 even across ordinary proof formats or a reorganisation. Direct coinbases
 remain separate. SOLO cleanup (including Beam) preserves every contributor's
 unresolved lower-height effort even if its timestamp is later than the win.
@@ -107,6 +117,7 @@ shared or unknown paid history is quarantined before allocation. Follow the
 before resuming payouts. No historical policy is inferred or backfilled.
 Custom block repositories must implement `GetCustodialConflictAsync` (replacing
 `GetAllocatedMergedHeightAsync`) and `GetSoloProtectionAsync`. The latter
+uses the same immutable classified `SoloCleanupWindow` as pruning and
 compares relevant unresolved row versions before cleanup and under the
 transaction gate through commit. A busy gate must defer settlement.
 

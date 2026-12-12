@@ -2398,6 +2398,14 @@ public class Program : ProcessStatusBackgroundService
         if(isShareRecoveryMode)
             return;
 
+        foreach(var pool in clusterConfig.Pools.Where(x=>x.Enabled))
+        {
+            pool.OrdinaryRewardPolicy=OrdinaryRewardPolicy.Capture(pool);
+            if(pool.OrdinaryRewardPolicy!=null && clusterConfig.Persistence?.Postgres!=null)
+                await services.GetRequiredService<IConnectionFactory>().Run(con=>
+                    OrdinaryRewardPolicy.VerifyAsync(con,pool.Id,pool.OrdinaryRewardPolicy,CancellationToken.None));
+        }
+
         if(RequiresSynchronousBlockCandidatePersistence(clusterConfig))
         {
             await EnsureMergedMiningSchemaAsync(clusterConfig,

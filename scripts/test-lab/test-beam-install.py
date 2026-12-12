@@ -48,6 +48,20 @@ try:
     if psql(fresh, "SELECT to_regclass('pps_arithmetic_transitions') IS NOT NULL") != "t":
         raise RuntimeError("Fresh retry did not complete")
 
+    check = ("-f", str(root / "scripts/ops/check-ordinary-reward-cutover.sql"))
+    inventory = ("-v", f"expected_database={fresh}", "-v", "pool_id=ordinary", *check)
+    psql(fresh, args=check, failure="expected_database")
+    psql(fresh, args=inventory)
+    psql(fresh, """ALTER TABLE blocks DROP COLUMN ordinaryrewardpolicy;
+        INSERT INTO blocks(poolid,blockheight,created,status,type,miner,networkdifficulty,transactionconfirmationdata)
+        VALUES ('ordinary',101,now(),'pending',NULL,'dan',1,'proof'),
+               ('ordinary',102,now(),'quarantined','bitcoin-direct','alice',1,'other')""")
+    for attempt in range(3):
+        rows = psql(fresh, args=inventory, failure="Unresolved ordinary rewards")
+        if rows.count("UNKNOWN") != 2 or "pending" not in rows or "quarantined" not in rows:
+            raise RuntimeError("Cutover check missed ordinary liabilities or inferred historical terms")
+        psql(fresh, args=("-f", str(sql / "add_ordinary_reward_policy.sql")))
+
     # Restore the affected data into a freshly registered ledger, not the
     # original control tables (physical object IDs belong to one database).
     restored = "restored_" + suffix

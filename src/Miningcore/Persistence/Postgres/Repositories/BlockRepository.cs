@@ -645,10 +645,10 @@ public class BlockRepository : IBlockRepository
 
     // Compare the exact set of relevant row versions, not a count or max(id):
     // sequence order is not commit order. The winner itself changes in this tx.
-    public async Task<string[]> GetSoloProtectionAsync(IDbConnection con,IDbTransaction tx,Block block,bool seal)
+    public async Task<string[]> GetSoloProtectionAsync(IDbConnection con,IDbTransaction tx,SoloCleanupWindow window,bool seal)
     {
         ArgumentNullException.ThrowIfNull(tx);
-        var args=new {block.PoolId,block.Id,block.Created,height=checked((long)block.BlockHeight)};
+        var args=new {window.PoolId,window.Id,window.Created,window.Height};
         if(seal && !await con.ExecuteScalarAsync<bool>("SELECT pg_catalog.pg_try_advisory_xact_lock("+RoundGate+")",args,tx))
             return null;
         // A separate READ COMMITTED statement sees inserts that finished during pruning.
@@ -671,7 +671,8 @@ public class BlockRepository : IBlockRepository
             args,tx);
         if(same.HasValue || !includeHistory) return same;
 
-        var policy=HistoricalBoundary(await HasSoloPolicyAsync(con,tx,default));
+        var columns=await PolicyColumnsAsync(con,tx,default);
+        var policy=HistoricalBoundary(columns.Merged,columns.Ordinary);
         // Each range can use its own index. Avoid sorting all paid history
         // under the commit gate just to identify one conflicting boundary.
         var probe=@"SELECT id FROM blocks WHERE poolid=@PoolId AND id<>@Id
@@ -745,21 +746,31 @@ public class BlockRepository : IBlockRepository
     // autocommit inserts; settlement and batch admission seal their own commits.
     internal const string RoundGate = "1111834963,pg_catalog.hashtext(@poolid)";
     internal const string MergedWalletGate = "1297567564,pg_catalog.hashtext(@poolid)";
-    // Unknown historical policy (including ordinary SOLO) is not evidence of
-    // independent work. Only a captured standalone SOLO entitlement can exempt
-    // a different height. Older ordinary ledgers may lack the optional column.
-    private static string HistoricalBoundary(bool typed) => typed
-        ? "(type IN "+MergedRoundTypes+" AND mergedsoloentitlement) IS NOT TRUE"
-        : "true";
+    private static Task<(bool Merged,bool Ordinary)> PolicyColumnsAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct) =>
+        con.QuerySingleAsync<(bool,bool)>(new CommandDefinition(@"SELECT
+            count(*) FILTER (WHERE attname='mergedsoloentitlement' AND atttypid='boolean'::regtype)=1,
+            count(*) FILTER (WHERE attname='ordinaryrewardpolicy' AND atttypid='text'::regtype)=1
+            FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('blocks')
+            AND NOT attisdropped AND NOT attnotnull AND NOT atthasdef",transaction:tx,cancellationToken:ct));
 
-    internal static async Task<bool> HasMergedWalletHoldAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct) =>
-        await con.ExecuteScalarAsync<bool>(new CommandDefinition(WalletHoldQuery(await HasSoloPolicyAsync(con,tx,ct)),
+    // Only confirmed, independently allocated SOLO can exempt another height.
+    // Missing columns, paid quarantines and unknown terms remain boundaries.
+    private static string HistoricalBoundary(bool typed,bool ordinary) =>
+        (typed ? "(type IN "+MergedRoundTypes+" AND mergedsoloentitlement) IS NOT TRUE" : "true") +
+        (ordinary ? " AND (status='confirmed' AND (type IS NULL OR type NOT IN "+MergedRoundTypes+
+            ") AND ordinaryrewardpolicy ~ '^ordinary-v1:SOLO:[0-9A-F]{64}$') IS NOT TRUE" : "");
+
+    internal static async Task<bool> HasMergedWalletHoldAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
+    {
+        var columns=await PolicyColumnsAsync(con,tx,ct);
+        return await con.ExecuteScalarAsync<bool>(new CommandDefinition(WalletHoldQuery(columns.Merged,columns.Ordinary),
             new {poolId},tx,cancellationToken:ct));
+    }
 
     // A paid quarantine always has an explicit conflict marker. For confirmed
     // history compare each axis to its earliest unresolved boundary separately,
     // avoiding a history scan per pending row while the intake gate is held.
-    internal static string WalletHoldQuery(bool typed) => @"WITH unresolved AS MATERIALIZED (
+    internal static string WalletHoldQuery(bool typed,bool ordinary) => @"WITH unresolved AS MATERIALIZED (
         SELECT blockheight,created,starts_with(transactionconfirmationdata,'merged-conflict:') AS conflict
         FROM blocks WHERE poolid=@poolId AND status IN ('pending','quarantined')
           AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
@@ -770,8 +781,8 @@ public class BlockRepository : IBlockRepository
     SELECT CASE WHEN NOT EXISTS (SELECT FROM unresolved) THEN false ELSE
         EXISTS (SELECT FROM unresolved WHERE conflict)
         OR EXISTS (SELECT FROM unresolved JOIN paid USING(blockheight))
-        OR EXISTS (SELECT FROM paid WHERE blockheight>(SELECT min(blockheight) FROM unresolved) AND "+HistoricalBoundary(typed)+@")
-        OR EXISTS (SELECT FROM paid WHERE created>=(SELECT min(created) FROM unresolved) AND "+HistoricalBoundary(typed)+@")
+        OR EXISTS (SELECT FROM paid WHERE blockheight>(SELECT min(blockheight) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+@")
+        OR EXISTS (SELECT FROM paid WHERE created>=(SELECT min(created) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+@")
         END";
     private static Task FenceMergedConflictAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
     {
@@ -914,6 +925,13 @@ public class BlockRepository : IBlockRepository
 
         var winningColumn = block.WinningAccountingId.HasValue ? ",winningaccountingid" : "";
         var winningValue = block.WinningAccountingId.HasValue ? ",@WinningAccountingId" : "";
+        if(block.OrdinaryRewardPolicy!=null)
+        {
+            if(block.IsMergedReward || block.SettlementMode!=null || block.OrdinaryRewardPolicy.Length>96)
+                throw new InvalidDataException("Invalid ordinary block reward policy envelope");
+            winningColumn+=",ordinaryrewardpolicy";
+            winningValue+=",@OrdinaryRewardPolicy";
+        }
         if(block.MergedSoloEntitlement)
         {
             if(!block.IsMergedReward || block.WinningAccountingId.HasValue)
@@ -1148,6 +1166,8 @@ public class BlockRepository : IBlockRepository
     public async Task<Block[]> GetPendingBlocksForPoolAsync(IDbConnection con, string poolId)
     {
         var query = $@"SELECT {BlockMetadataColumns},
+            CASE WHEN type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+                THEN to_jsonb(blocks)->>'ordinaryrewardpolicy' END AS ordinaryrewardpolicy,
             CASE WHEN type IN {MergedRoundTypes}
                 THEN (to_jsonb(blocks)->>'mergedsoloentitlement')::boolean END AS mergedsoloentitlement,
             CASE WHEN type IN {MergedRoundTypes}

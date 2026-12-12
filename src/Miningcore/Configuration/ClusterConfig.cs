@@ -1547,6 +1547,8 @@ public class ClusterMemoryConfig
 
 public partial class PoolConfig
 {
+    // Installed from the validated configuration before starting producers.
+    internal string OrdinaryRewardPolicy { get; set; }
     /// <summary>
     /// unique id
     /// </summary>

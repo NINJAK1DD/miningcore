@@ -59,9 +59,10 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
             {
                 // The lock, fresh READ COMMITTED snapshot and durable batch admission
                 // share one transaction. Never hold an intake lock across a wallet RPC.
-                var bindWallet=batch.CheckBeamOutcomes || batch.CheckMergedOutcomes || batch.CheckWalletTables;
+                var checkRounds=batch.CheckMergedOutcomes || batch.OrdinaryRewardPolicy!=null;
+                var bindWallet=batch.CheckBeamOutcomes || checkRounds || batch.CheckWalletTables;
                 using var tx = bindWallet ? connection.BeginTransaction(IsolationLevel.ReadCommitted) : null;
-                if(batch.CheckMergedOutcomes)
+                if(checkRounds)
                 {
                     // Bound recorder contention through admission COMMIT. set_config(...,true)
                     // is transaction-local; never relax a shorter operator timeout.
@@ -102,16 +103,17 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 // Separate READ COMMITTED statements: if a conflict was recorded
                 // after balance selection we must see it. Seal the decision through
                 // begin_batch COMMIT, never across the wallet RPC itself.
-                if(batch.CheckMergedOutcomes &&
+                if(checkRounds &&
                     (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
                         "SELECT pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.RoundGate+") "+
                         "AND pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.MergedWalletGate+")",
                         new {poolid=batch.PoolId},tx,cancellationToken:ct)) ||
-                     await BlockRepository.HasMergedWalletHoldAsync(connection,tx,batch.PoolId,ct)))
+                     batch.OrdinaryRewardPolicy!=null && await OrdinaryRewardPolicy.HasMismatchAsync(connection,tx,batch.PoolId,batch.OrdinaryRewardPolicy,ct) ||
+                     batch.CheckMergedOutcomes && await BlockRepository.HasMergedWalletHoldAsync(connection,tx,batch.PoolId,ct)))
                 {
                     tx.Rollback();
                     CompleteFinancialOperation();
-                    logger.Warn("Merged wallet batch not admitted: a reward conflict is being recorded or needs reconciliation");
+                    logger.Warn("Custodial wallet batch not admitted: concurrent intake, unknown payout terms or a reward conflict requires rechecking");
                     return false;
                 }
                 ct.ThrowIfCancellationRequested();

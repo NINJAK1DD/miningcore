@@ -1909,7 +1909,7 @@ public partial class WalletPayoutControlIntegrationTests
                     using var tx=db.Admin.BeginTransaction();
                     await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,transactionconfirmationdata)
                         VALUES(@Id,99,now(),'pending',1,'independent')",cfg,tx);
-                    Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true),new{poolId=cfg.Id},tx));
+                    Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true,true),new{poolId=cfg.Id},tx));
                     tx.Rollback();
                 }
                 Assert.True(await blocks.InsertAsync(db.Admin,null,b));
@@ -2331,7 +2331,7 @@ public partial class WalletPayoutControlIntegrationTests
             ANALYZE blocks",new{backlog,t});
         var walletArgs=new {poolId=backlog};
         var emptyPlan=string.Join("\n",await db.Admin.QueryAsync<string>(
-            "EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.WalletHoldQuery(true),walletArgs));
+            "EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.WalletHoldQuery(true,true),walletArgs));
         output.WriteLine(emptyPlan);
         Assert.Contains("never executed",emptyPlan);
         Assert.False(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,backlog,default));
@@ -2339,19 +2339,19 @@ public partial class WalletPayoutControlIntegrationTests
             SELECT @backlog,'finder','pending',i,1,@t+i*interval '1 second',i::text FROM generate_series(100001,102000)i;
             ANALYZE blocks",new{backlog,t});
         output.WriteLine(string.Join("\n",await db.Admin.QueryAsync<string>(
-            "EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.WalletHoldQuery(true),walletArgs)));
-        Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true),walletArgs));
+            "EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.WalletHoldQuery(true,true),walletArgs)));
+        Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true,true),walletArgs));
         await db.Admin.ExecuteAsync("UPDATE blocks SET created=@t WHERE poolid=@backlog AND blockheight=102000",new{t,backlog});
-        Assert.True(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true),walletArgs));
+        Assert.True(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true,true),walletArgs));
         await db.Admin.ExecuteAsync(@"DELETE FROM blocks WHERE poolid=@backlog AND status='pending' AND blockheight<>102000;
             UPDATE blocks SET type='merged-parent',hash=lpad(to_hex(blockheight),64,'0'),mergedsoloentitlement=true
             WHERE poolid=@backlog AND status='confirmed';
             ANALYZE blocks",new{backlog});
-        Assert.DoesNotContain("to_jsonb",BlockRepository.WalletHoldQuery(true));
+        Assert.DoesNotContain("to_jsonb",BlockRepository.WalletHoldQuery(true,true));
         output.WriteLine(string.Join("\n",await db.Admin.QueryAsync<string>(
-            "EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.WalletHoldQuery(true),walletArgs)));
+            "EXPLAIN (ANALYZE,BUFFERS) "+BlockRepository.WalletHoldQuery(true,true),walletArgs)));
         Assert.False(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,backlog,default));
-        Assert.True(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(false),walletArgs));
+        Assert.True(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(false,false),walletArgs));
         await db.Admin.ExecuteAsync("UPDATE blocks SET mergedsoloentitlement=NULL WHERE poolid=@backlog AND blockheight=100000",new{backlog});
         Assert.True(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,backlog,default));
         const string history="merged-effort-history";
@@ -2480,7 +2480,7 @@ public partial class WalletPayoutControlIntegrationTests
                 NetworkDifficulty=1,Miner="next",TransactionConfirmationData="custodial"};
             Assert.Null(await blocks.GetCustodialConflictAsync(db.Admin,tx,next,false,true));
             Assert.True(await blocks.InsertAsync(db.Admin,tx,next));
-            Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true),new {poolId=id},tx));
+            Assert.False(await db.Admin.ExecuteScalarAsync<bool>(BlockRepository.WalletHoldQuery(true,true),new {poolId=id},tx));
             tx.Rollback();
         }
         // The real shared allocator just consumed this history. A restarted

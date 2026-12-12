@@ -61,7 +61,8 @@ public class SOLOPaymentScheme : IPayoutScheme
                 await shareRepo.DeleteSettledBeamSoloSharesAsync(con, tx, poolConfig.Id, block.Miner, checked((long)block.BlockHeight), block.Created, ct);
                 return;
             }
-            await shareRepo.DeleteSettledSoloSharesAsync(con, tx, poolConfig.Id, block.Miner, checked((long) block.BlockHeight), block.Created, ct);
+            var window=block.CleanupWindow ?? SoloCleanupWindow.Capture(poolConfig.Id,block);
+            await shareRepo.DeleteSettledSoloSharesAsync(con,tx,window.PoolId,window.Miner,window.Height,window.Created,ct);
         }
     }
 

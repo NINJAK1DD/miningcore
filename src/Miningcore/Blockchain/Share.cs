@@ -159,6 +159,9 @@ public class Share
     [ProtoMember(36), Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
     internal MergedRouteContract RouteContract { get; set; }
 
+    [ProtoMember(37), Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    internal string OrdinaryRewardPolicy { get; set; }
+
     /// <summary>
     /// The block record was emitted independently as a block-only message. The original share is
     /// still persisted for statistics, but must not create a duplicate block row.

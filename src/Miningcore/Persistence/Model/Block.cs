@@ -21,6 +21,7 @@ public class Block
     public DateTime Created { get; set; }
     public string SettlementMode { get; set; }
     public bool MergedSoloEntitlement { get; set; }
+    public string OrdinaryRewardPolicy { get; set; }
     public long? GrossRewardSatoshis { get; set; }
     public long? DirectMinerRewardSatoshis { get; set; }
     public string DirectMinerScriptPubKey { get; set; }
@@ -67,11 +68,18 @@ public class Block
     internal ulong? BeamObservedTip { get; set; }
     internal string BeamWinningProof { get; set; }
     internal double? BeamReceiptWeight { get; set; }
+    internal SoloCleanupWindow? CleanupWindow { get; set; }
+}
+
+public readonly record struct SoloCleanupWindow(string PoolId,long Id,string Miner,long Height,DateTime Created)
+{
+    internal static SoloCleanupWindow Capture(string poolId,Block classified) =>
+        new(poolId,classified.Id,classified.Miner,checked((long)classified.BlockHeight),classified.Created);
 }
 
 internal sealed record CustodialBlockIdentity(long Id, string PoolId, ulong Height,
     string Hash, string Coinbase, string Type, string Miner, DateTime Created,
-    string Source, double NetworkDifficulty, string SettlementMode, Guid? WinningAccountingId)
+    string Source, double NetworkDifficulty, string SettlementMode, Guid? WinningAccountingId, string OrdinaryRewardPolicy)
 {
     // Report field names, never miner identities or proof contents.
     public string FirstChangedField(CustodialBlockIdentity other) =>
@@ -86,11 +94,12 @@ internal sealed record CustodialBlockIdentity(long Id, string PoolId, ulong Heig
         Source != other.Source ? nameof(Source) :
         NetworkDifficulty != other.NetworkDifficulty ? nameof(NetworkDifficulty) :
         SettlementMode != other.SettlementMode ? nameof(SettlementMode) :
+        OrdinaryRewardPolicy != other.OrdinaryRewardPolicy ? nameof(OrdinaryRewardPolicy) :
         WinningAccountingId != other.WinningAccountingId ? nameof(WinningAccountingId) :
         "identity";
 
     public static CustodialBlockIdentity Capture(Block block) => new(block.Id,
         block.PoolId, block.BlockHeight, block.Hash, block.TransactionConfirmationData,
         block.Type, block.Miner, block.Created, block.Source, block.NetworkDifficulty,
-        block.SettlementMode,block.IsMergedReward ? block.WinningAccountingId : null);
+        block.SettlementMode,block.IsMergedReward ? block.WinningAccountingId : null,block.OrdinaryRewardPolicy);
 }

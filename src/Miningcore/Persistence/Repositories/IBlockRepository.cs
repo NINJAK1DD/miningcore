@@ -21,7 +21,7 @@ public interface IBlockRepository
         string poolId, DateTime created, long id);
     Task<SharedRoundHold> GetSharedRoundHoldAsync(IDbConnection con, IDbTransaction tx, Block block, bool mixedHistory = false);
     Task<long?> GetCustodialConflictAsync(IDbConnection con,IDbTransaction tx,Block block,bool seal,bool includeHistory);
-    Task<string[]> GetSoloProtectionAsync(IDbConnection con,IDbTransaction tx,Block block,bool seal);
+    Task<string[]> GetSoloProtectionAsync(IDbConnection con,IDbTransaction tx,SoloCleanupWindow window,bool seal);
     Task<bool> HasWinningShareColumnAsync(IDbConnection con, CancellationToken ct);
     Task<bool> HasMergedSoloEntitlementColumnAsync(IDbConnection con, CancellationToken ct);
     Task<bool> HasUnentitledSoloRoundsAsync(IDbConnection con, string[] poolIds, CancellationToken ct);
