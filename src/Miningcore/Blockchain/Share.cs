@@ -162,6 +162,11 @@ public class Share
     [ProtoMember(37), Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
     internal string OrdinaryRewardPolicy { get; set; }
 
+    // Transport-only evidence. It must never authorize a custodial payment
+    // or require the reward-policy database migration on a mining-only host.
+    [ProtoMember(38), Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    internal string MiningOnlyPolicy { get; set; }
+
     /// <summary>
     /// The block record was emitted independently as a block-only message. The original share is
     /// still persisted for statistics, but must not create a duplicate block row.

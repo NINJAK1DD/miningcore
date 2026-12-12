@@ -639,7 +639,7 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
                 // to verify later on that the pool has received the reward for the block
                 if(!isDirectCoinbase)
                 {
-                    share.OrdinaryRewardPolicy = poolConfig.OrdinaryRewardPolicy;
+                    Payments.OrdinaryRewardPolicy.StampCandidate(poolConfig,share);
                     share.TransactionConfirmationData = acceptResponse.CoinbaseTx;
                 }
 
@@ -846,6 +846,7 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
             SessionId = share.SessionId,
             BlockHeight = share.BlockHeight,
             OrdinaryRewardPolicy = share.OrdinaryRewardPolicy,
+            MiningOnlyPolicy = share.MiningOnlyPolicy,
             BlockReward = share.BlockReward,
             BlockRewardDouble = share.BlockRewardDouble,
             BlockHash = share.BlockHash,

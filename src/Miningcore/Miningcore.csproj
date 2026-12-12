@@ -261,6 +261,7 @@
     </Target>
     <ItemGroup>
         <EmbeddedResource Include="Persistence/Postgres/Scripts/add_pps_arithmetic_version.sql" />
+        <EmbeddedResource Include="Persistence/Postgres/Scripts/add_ordinary_reward_policy.sql" />
     </ItemGroup>
     <Target Name="InstallPearlWorkerBundle" AfterTargets="Publish" Condition="'$(PearlWorkerBundle)' != ''">
         <Error Condition="'$(IsLinux)' != 'true'" Text="Pearl worker packages require Linux glibc x64." />

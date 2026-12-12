@@ -485,6 +485,11 @@ required `id` and optional string `coin` metadata. It keeps a separate projectio
 [custodial reward verification](database.md#ordinary-reward-cutover): pool address, recipients,
 payment enablement, scheme and settings, plus merged route identity and revision. Supply the
 original settings on both sides. Recovery never starts a live wallet, daemon or listener.
+For auxiliary candidates the importer first selects routes by auxiliary ID,
+then verifies financial settings for every matching parent and the auxiliary.
+An unrelated malformed recipient list is not a reason to edit a journal;
+malformed terms on a matching route still stop import. Keep every legitimate
+shared SOLO parent in the recovery configuration.
 Empty `ports` and `daemons` placeholders satisfy the configuration schema without starting those
 services. Unrelated live settings do not block recovery. Ambiguous names and missing or
 malformed pool identity remain errors.

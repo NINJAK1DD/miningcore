@@ -543,7 +543,9 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
-        var routeConflict=wireFormat==ShareRelay.WireFormat.LedgerBound && (share.RouteContract==null || !routes.Accepts(share));
+        var policyConflict=accountingPools.TryGetValue(topic,out var receiver) &&
+            !Payments.OrdinaryRewardPolicy.MatchesLiveCandidate(receiver,share);
+        var routeConflict=policyConflict || wireFormat==ShareRelay.WireFormat.LedgerBound && (share.RouteContract==null || !routes.Accepts(share));
         if(routeConflict || !BindRelayOrigin(share,topic,wireFormat,mergedTopics.Contains(topic) ||
             mergedTopics.Contains(share.PairedShare?.PoolId),clusterConfig.Persistence?.Postgres?.MergedMiningLedger))
         {
@@ -563,7 +565,7 @@ public class ShareReceiver : BackgroundService
                 share.RecoveryRelayEndpoint=ShareRecorder.RelayEndpointId(url);
                 pending.Add((url,share));
             }
-            else ReportLedgerRefusal(topic,false);
+            else ReportLedgerRefusal(topic,false,policyConflict);
             return;
         }
 
@@ -622,7 +624,9 @@ public class ShareReceiver : BackgroundService
             var prior=refusalAlerts[key];
             if(now-prior<TimeSpan.FromMinutes(5).TotalMilliseconds || !refusalAlerts.TryUpdate(key,now,prior)) return;
         }
-        var text=disputed ? "Commissioned parent and auxiliary route mismatch. Evidence retained separately; do not import or post credit before reconciliation." :
+        var text=disputed ? "Relay route or reward terms mismatch. " +
+            (retained ? "Evidence retained separately; " : "Preserve the sender evidence; ") +
+            "do not import or post credit before reconciliation." :
             retained ? "Receipt retained in the sender-specific .relay- journal; no credit posted. Reconcile on its original ledger." :
             "Unbound or invalid relay frame was not admitted; verify sender format and approval.";
         logger.Error(()=> $"[{topic}] Merged relay ledger mismatch. {text}");

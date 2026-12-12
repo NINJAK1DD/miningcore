@@ -560,6 +560,11 @@ jobs:
         expected = {
             'CustodialPolicy_PendingTransitionSurvivesRestart',
             'CustodialPolicy_RetryCannotStrandEarlierWinner',
+            'CustodialPolicy_LateSharedCreditBlocksWallet',
+            'CustodialPolicy_ProducerJournalRoundTrip',
+            'CustodialPolicy_RecoveryIsolatesForeignRoutes',
+            'CustodialPolicy_ForeignMergedStampHoldsOnlyDependentRewards',
+            'CustodialPolicy_ValidatesIndexAndPaidHistory',
             'CustodialPolicy_DuplicateHeightCannotPayTwice',
             'CustodialPolicy_RecoveryRejectsUnknownAndChangedTermsBeforeWriting',
             'CustodialPolicy_MergedPairBindsBothSidesAndWallet',

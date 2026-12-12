@@ -726,6 +726,10 @@ even if this report is empty. Both sides of a merged win bind the full parent an
 auxiliary reward policies. Even with the same route revision, changing a fee,
 window or finder bonus on either side can hold both pools. For a shared SOLO
 auxiliary keep every original parent configured until its wins have drained.
+Receivers reject mismatched reward terms. If a foreign stamp is already
+pending, that row cannot progress or be orphaned automatically. An earlier
+independent ordinary SOLO win may still settle, but wallet admission remains
+blocked. Stop the inconsistent sender and reconcile both sides before restart.
 A verified ordinary SOLO allocation, like a
 recorded independent merged SOLO win, exempts only a different height.
 Before upgrading or disabling merged mining, check for existing conflicting heights

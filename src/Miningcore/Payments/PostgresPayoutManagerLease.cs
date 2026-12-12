@@ -109,7 +109,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                         "AND pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.MergedWalletGate+")",
                         new {poolid=batch.PoolId},tx,cancellationToken:ct)) ||
                      batch.OrdinaryRewardPolicy!=null && await OrdinaryRewardPolicy.HasMismatchAsync(connection,tx,batch.PoolId,batch.OrdinaryRewardPolicy,ct,batch.MergedRewardPolicies) ||
-                     await BlockRepository.HasMergedWalletHoldAsync(connection,tx,batch.PoolId,ct,batch.CheckMergedOutcomes)))
+                     await BlockRepository.HasMergedWalletHoldAsync(connection,tx,batch.PoolId,ct)))
                 {
                     tx.Rollback();
                     CompleteFinancialOperation();

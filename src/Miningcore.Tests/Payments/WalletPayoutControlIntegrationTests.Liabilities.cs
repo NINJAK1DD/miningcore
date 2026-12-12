@@ -2995,7 +2995,7 @@ public partial class WalletPayoutControlIntegrationTests
         await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
             VALUES(@PoolId,@Miner,'',@height,1,1,@Created)",
             new {winner.PoolId,winner.Miner,height=checked((long)winner.BlockHeight),winner.Created});
-        await Assert.ThrowsAsync<Miningcore.Blockchain.MergedEntitlementException>(()=>restarted.RunBlockUpdateTransactionAsync(stale,winner,
+        Assert.False(await restarted.RunBlockUpdateTransactionAsync(stale,winner,
             (_,_)=>throw new InvalidOperationException("Stale allocator reached fee or share processing")));
         await db.Factory.RunTx(async(c,t)=>Assert.Equal(0,(await shares.PruneSharesBeforeInclusiveAsync(c,t,aux.Id,
             winner.Created.AddDays(1),100,default)).PrunedRows));
@@ -3009,13 +3009,14 @@ public partial class WalletPayoutControlIntegrationTests
     }
 
     private static async Task ImportWithRecoveryCli(Database db, ClusterConfig cluster, PoolConfig pool,bool expectSuccess=true,
-        string journal=null,string approval=null,string error="recorder's payout ledger")
+        string journal=null,string approval=null,string error="recorder's payout ledger",string malformedRecipientsFor=null)
     {
         var pg = new NpgsqlConnectionStringBuilder(db.ConnectionString);
         var directory = Path.GetDirectoryName(cluster.ShareRecoveryFile)!;
         var file = Path.Combine(directory,"import.json");
         var cfg = new { pools=(journal==null ? new[]{pool} : cluster.Pools).Select(p=>new{
-            id=p.Id,coin=p.Coin??"litecoin",address=p.Address,rewardRecipients=p.RewardRecipients,
+            id=p.Id,coin=p.Coin??"litecoin",address=p.Address,
+            rewardRecipients=p.Id==malformedRecipientsFor?(object)"invalid":p.RewardRecipients,
             paymentProcessing=new {enabled=p.PaymentProcessing?.Enabled,payoutScheme=p.PaymentProcessing?.PayoutScheme.ToString()},
             mergedMining=p.Extra?.TryGetValue("mergedMining",out var route)==true ? route:null}), shareRecoveryFile=cluster.ShareRecoveryFile,
             shareRecoveryStateDirectory=cluster.ShareRecoveryStateDirectory, persistence=new { postgres=new {

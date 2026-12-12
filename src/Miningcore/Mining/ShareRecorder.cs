@@ -2544,6 +2544,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 var journalOrigins = new RecoveryJournalOrigins();
                 var obligations = new RecoveryJournalOrigins.Obligations();
                 var mergedApprovalRequired = false;
+                var rewardChecks = new Payments.OrdinaryRewardPolicy.RecoveryChecks(pools.Values,message=>logger.Error(message));
                 validatedCount = await ProcessRecoveryRecordsAsync(reader, shares =>
                 {
                     if(shares.Any(s=>s.RefusedRelayReceipt) && (!relayShard || !configuredSource || configuredTail?.IsChainedFormat!=true))
@@ -2560,7 +2561,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                             throw new InvalidDataException(instruction);
                         }
                         if(!pendingImportAlreadyCommitted)
-                            Payments.OrdinaryRewardPolicy.CheckRecovery(s,pools[s.PoolId],pools.Values,message=>logger.Error(message));
+                            rewardChecks.Check(s,pools[s.PoolId]);
                         journalPools.Add(s.PoolId);
                         journalOrigins.Add(s.RecoveryOriginLedger);
                         obligations.Observe(s);

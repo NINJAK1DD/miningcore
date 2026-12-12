@@ -636,7 +636,7 @@ public class BlockRepository : IBlockRepository
     // Keep the settled and unresolved time ranges separate so each can use its
     // partial index even when there are years of earlier blocks in this pool.
     private const string TimeInversion="created>@Created AND blockheight<@height ";
-    private const string PaidMerged="(status='confirmed' OR (status='quarantined' AND (starts_with(transactionconfirmationdata,'merged-conflict:allocated:') OR starts_with(transactionconfirmationdata,'merged-conflict:{\"previousStatus\":\"confirmed\",'))))";
+    internal const string PaidMerged="(status='confirmed' OR (status='quarantined' AND (starts_with(transactionconfirmationdata,'merged-conflict:allocated:') OR starts_with(transactionconfirmationdata,'merged-conflict:{\"previousStatus\":\"confirmed\",'))))";
     internal static readonly string MergedOrderQuery = OrderQuery(MergedOrderProbe);
     private static string OrderQuery(string probe) => "("+probe+TimeInversion+"AND status='confirmed' ORDER BY created,id LIMIT 1) UNION ALL ("+
         probe+TimeInversion+"AND status IN ('pending','quarantined') ORDER BY AlreadySettled DESC,id LIMIT 1) UNION ALL ("+
@@ -760,17 +760,17 @@ public class BlockRepository : IBlockRepository
         (ordinary ? " AND (status='confirmed' AND (type IS NULL OR type NOT IN "+MergedRoundTypes+
             ") AND ordinaryrewardpolicy ~ '^ordinary-v[12]:SOLO:[0-9A-F]{64}$') IS NOT TRUE" : "");
 
-    internal static async Task<bool> HasMergedWalletHoldAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct,bool includeHistory=true)
+    internal static async Task<bool> HasMergedWalletHoldAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
     {
         var columns=await PolicyColumnsAsync(con,tx,ct);
-        return await con.ExecuteScalarAsync<bool>(new CommandDefinition(WalletHoldQuery(columns.Merged,columns.Ordinary,includeHistory),
+        return await con.ExecuteScalarAsync<bool>(new CommandDefinition(WalletHoldQuery(columns.Merged,columns.Ordinary),
             new {poolId},tx,cancellationToken:ct));
     }
 
     // A paid quarantine always has an explicit conflict marker. For confirmed
     // history compare each axis to its earliest unresolved boundary separately,
     // avoiding a history scan per pending row while the intake gate is held.
-    internal static string WalletHoldQuery(bool typed,bool ordinary,bool includeHistory=true) => @"WITH unresolved AS MATERIALIZED (
+    internal static string WalletHoldQuery(bool typed,bool ordinary) => @"WITH unresolved AS MATERIALIZED (
         SELECT blockheight,created,starts_with(transactionconfirmationdata,'merged-conflict:') AS conflict
         FROM blocks WHERE poolid=@poolId AND status IN ('pending','quarantined')
           AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
@@ -780,10 +780,10 @@ public class BlockRepository : IBlockRepository
     )
     SELECT CASE WHEN NOT EXISTS (SELECT FROM unresolved) THEN false ELSE
         EXISTS (SELECT FROM unresolved WHERE conflict)
-        OR EXISTS (SELECT FROM unresolved JOIN paid USING(blockheight))"+(includeHistory ? @"
+        OR EXISTS (SELECT FROM unresolved JOIN paid USING(blockheight))
         OR EXISTS (SELECT FROM paid WHERE blockheight>(SELECT min(blockheight) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+@")
-        OR EXISTS (SELECT FROM paid WHERE created>=(SELECT min(created) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+")" : "")+
-        " END";
+        OR EXISTS (SELECT FROM paid WHERE created>=(SELECT min(created) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+@")
+        END";
     private static Task FenceMergedConflictAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(tx);

@@ -1432,6 +1432,31 @@
     },
     {
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_LateSharedCreditBlocksWallet",
+      "case": "CustodialPolicy_LateSharedCreditBlocksWallet"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_ProducerJournalRoundTrip",
+      "case": "CustodialPolicy_ProducerJournalRoundTrip"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_RecoveryIsolatesForeignRoutes",
+      "case": "CustodialPolicy_RecoveryIsolatesForeignRoutes"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_ForeignMergedStampHoldsOnlyDependentRewards",
+      "case": "CustodialPolicy_ForeignMergedStampHoldsOnlyDependentRewards"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_ValidatesIndexAndPaidHistory",
+      "case": "CustodialPolicy_ValidatesIndexAndPaidHistory"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "SoloCleanup_ProductionEffortMatchesRetentionWindow",
       "case": "SoloCleanup_ProductionEffortMatchesRetentionWindow"
     },

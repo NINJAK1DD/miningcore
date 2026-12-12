@@ -17,11 +17,37 @@ internal static class OrdinaryRewardPolicy
     internal static bool IsCustodialCoin(PoolConfig pool) => pool.Template is BitcoinTemplate coin &&
         coin.Symbol?.ToUpperInvariant() is "BTC" or "BCH" or "LTC" or "DOGE";
 
+    private static bool RequiresTerms(PoolConfig pool) =>
+        IsCustodialCoin(pool) && pool.PaymentProcessing?.Enabled == true;
+
+    private static string MiningOnly(PoolConfig pool) =>
+        IsCustodialCoin(pool) && !RequiresTerms(pool)
+            ? "mining-only-v1:" + Convert.ToHexString(SHA256.HashData(
+                System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {pool.Id,Coin=pool.Template.Symbol.ToUpperInvariant()})))
+            : null;
+
+    internal static void StampCandidate(PoolConfig pool, Blockchain.Share share)
+    {
+        share.OrdinaryRewardPolicy = pool.OrdinaryRewardPolicy;
+        share.MiningOnlyPolicy = MiningOnly(pool);
+    }
+
+    internal static bool MatchesLiveCandidate(PoolConfig pool, Blockchain.Share share)
+    {
+        if(!share.IsBlockCandidate || share.BlockRecordEmitted || share.BlockType=="bitcoin-coinbase-direct")
+            return true;
+        if(share.BlockType is "merged-parent" or "merged-parent-uncertain" or "auxpow" or "auxpow-claim")
+            return share.MiningOnlyPolicy==null && pool.MergedRewardPolicies.Contains(share.OrdinaryRewardPolicy,StringComparer.Ordinal);
+        return share.OrdinaryRewardPolicy == pool.OrdinaryRewardPolicy && share.MiningOnlyPolicy == MiningOnly(pool)
+            && (!RequiresTerms(pool) || share.OrdinaryRewardPolicy!=null);
+    }
+
     internal static string Capture(PoolConfig pool)
     {
-        if(!IsCustodialCoin(pool) || pool.PaymentProcessing is not { Enabled:true } payment)
+        if(!RequiresTerms(pool))
             return null;
 
+        var payment=pool.PaymentProcessing;
         var settings=payment.PayoutScheme is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF
             ? PplnsSettings.Resolve(payment) : null;
         static string Number(decimal value) => value.ToString("G29",CultureInfo.InvariantCulture);
@@ -86,81 +112,134 @@ internal static class OrdinaryRewardPolicy
         return terms;
     }
 
-    internal static void CheckRecovery(Blockchain.Share share,PoolConfig pool,IEnumerable<PoolConfig> pools,Action<string> report)
+    internal sealed class RecoveryChecks(IEnumerable<PoolConfig> pools, Action<string> report)
     {
-        InvalidDataException Refuse(string message)
+        private readonly Dictionary<PoolConfig,PoolConfig> projections = new();
+        private readonly Dictionary<PoolConfig,HashSet<string>> mergedPolicies = new();
+
+        private InvalidDataException Refuse(string message)
         {
             report(message);
             return new InvalidDataException(message);
         }
-        if(!share.IsBlockCandidate || share.BlockRecordEmitted || share.BlockType=="bitcoin-coinbase-direct")
-            return;
-        var merged=share.BlockType is "merged-parent" or "merged-parent-uncertain" or "auxpow" or "auxpow-claim";
-        if(!merged && share.OrdinaryRewardPolicy==null && !IsCustodialCoin(pool) &&
-            share.BlockType!="bitcoin-direct" && !(pool.RecoveryRewardTerms!=null && pool.Template==null))
-            return;
-        if(string.IsNullOrEmpty(share.OrdinaryRewardPolicy) || share.OrdinaryRewardPolicy.StartsWith("ordinary-v1:",StringComparison.Ordinal))
-            throw Refuse("Missing or legacy reward terms. Preserve the journal and import and drain it on the previous release before cutover; do not infer payment terms.");
 
-        static PoolConfig Terms(PoolConfig p)
+        private PoolConfig Terms(PoolConfig pool)
         {
-            if(p.RecoveryRewardTerms==null) return p;
-            var projected=p.RecoveryRewardTerms.ToObject<PoolConfig>(
+            if(pool.RecoveryRewardTerms==null) return pool;
+            if(projections.TryGetValue(pool,out var cached)) return cached;
+            var projected=pool.RecoveryRewardTerms.ToObject<PoolConfig>(
                 Newtonsoft.Json.JsonSerializer.Create(ConfigurationJson.CreateSerializerSettings()));
-            projected.Template=p.Template;
-            return projected;
+            projected.Template=pool.Template;
+            return projections[pool]=projected;
         }
-        var target=Terms(pool);
-        if(!merged && Capture(target)==share.OrdinaryRewardPolicy) return;
-        if(merged)
+
+        private static string AuxiliaryId(PoolConfig pool)
         {
-            var parentSide=share.BlockType is "merged-parent" or "merged-parent-uncertain";
+            // Do not bind a retired pool's recipient or payment fields just
+            // to discover whether it belongs to this recovery operation.
+            if(pool.RecoveryRewardTerms is {} raw)
+                return raw["mergedMining"] is JObject route && route["enabled"]?.Type==JTokenType.Boolean &&
+                    route["enabled"].Value<bool>() && route["auxPoolId"]?.Type==JTokenType.String
+                    ? route["auxPoolId"].Value<string>() : null;
+            var live=MergedMiningConfigLoader.GetNormalizedConfig(pool);
+            return live is { Enabled:true } ? live.AuxPoolId : null;
+        }
+
+        private HashSet<string> Routes(PoolConfig pool)
+        {
+            if(mergedPolicies.TryGetValue(pool,out var cached)) return cached;
+            var result=new HashSet<string>(StringComparer.Ordinal);
             foreach(var source in pools)
             {
-                if(parentSide && source.Id!=pool.Id) continue;
-                var parent=Terms(source);
-                var route=MergedMiningConfigLoader.GetNormalizedConfig(parent);
-                if(route is not { Enabled:true }) continue;
-                var aux=pools.SingleOrDefault(x=>string.Equals(x.Id,route.AuxPoolId,StringComparison.OrdinalIgnoreCase));
-                if(aux==null || (!parentSide && aux.Id!=pool.Id)) continue;
-                var pair=Merged(parent,Terms(aux));
-                if((parentSide?pair.Parent:pair.Auxiliary)==share.OrdinaryRewardPolicy) return;
+                var auxId=AuxiliaryId(source);
+                if(auxId==null || source!=pool && !string.Equals(auxId,pool.Id,StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var aux=pools.SingleOrDefault(x=>string.Equals(x.Id,auxId,StringComparison.OrdinalIgnoreCase));
+                if(aux==null) continue;
+                var pair=Merged(Terms(source),Terms(aux));
+                result.Add(source==pool ? pair.Parent : pair.Auxiliary);
             }
+            return mergedPolicies[pool]=result;
         }
-        throw Refuse("Reward policy mismatch. Preserve the journal and restore the original terms, including both sides of any merged route, before retrying.");
+
+        internal void Check(Blockchain.Share share,PoolConfig pool)
+        {
+            if(!share.IsBlockCandidate || share.BlockRecordEmitted || share.BlockType=="bitcoin-coinbase-direct")
+                return;
+            var merged=share.BlockType is "merged-parent" or "merged-parent-uncertain" or "auxpow" or "auxpow-claim";
+            if(pool.Template==null && pool.RecoveryRewardTerms!=null)
+                throw Refuse("Cannot verify block terms. Restore the original coin template before retrying journal import.");
+            if(!merged && share.OrdinaryRewardPolicy==null && share.MiningOnlyPolicy==null && !IsCustodialCoin(pool) &&
+                (share.BlockType!="bitcoin-direct" || pool.Template is BitcoinTemplate))
+                return; // Includes ordinary BTCB2B and BTRE PPS candidates.
+            if(share.MiningOnlyPolicy==null && (string.IsNullOrEmpty(share.OrdinaryRewardPolicy) ||
+                share.OrdinaryRewardPolicy.StartsWith("ordinary-v1:",StringComparison.Ordinal)))
+                throw Refuse("Missing or legacy reward terms. Preserve the journal and import and drain it on the previous release before cutover; do not infer payment terms.");
+            try
+            {
+                if(merged)
+                {
+                    if(share.MiningOnlyPolicy==null && Routes(pool).Contains(share.OrdinaryRewardPolicy)) return;
+                }
+                else
+                {
+                    var target=Terms(pool);
+                    if(Capture(target)==share.OrdinaryRewardPolicy && MiningOnly(target)==share.MiningOnlyPolicy) return;
+                }
+            }
+            catch(Exception ex) when(ex is Newtonsoft.Json.JsonException or InvalidDataException or InvalidOperationException or ArgumentException or PoolStartupException)
+            {
+                // Invalid fields can contain secrets. Report the remedy, not the raw input.
+                throw Refuse("Invalid reward policy. Preserve the journal and restore the original terms and relevant merged route before retrying.");
+            }
+            throw Refuse("Reward policy mismatch. Preserve the journal and restore the original terms, including both sides of any merged route, before retrying.");
+        }
     }
 
     // Keep the unresolved-index predicate literal, including NULL block types.
-    internal const string Mismatch=@"SELECT EXISTS(SELECT FROM blocks WHERE poolid=@poolId
+    private const string Unresolved=@"SELECT EXISTS(SELECT FROM blocks WHERE poolid=@poolId
         AND status IN ('pending','quarantined')
-        AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
-        AND CASE WHEN type IN ('merged-parent','merged-parent-uncertain','auxpow','auxpow-claim')
+        AND type IS DISTINCT FROM 'bitcoin-coinbase-direct' ";
+    private const string WrongPolicy=@"AND CASE WHEN type IN ('merged-parent','merged-parent-uncertain','auxpow','auxpow-claim')
             THEN (ordinaryrewardpolicy COLLATE ""C"" = ANY(@merged)) IS NOT TRUE
             ELSE ordinaryrewardpolicy COLLATE ""C"" IS DISTINCT FROM @policy END)";
+    internal const string Mismatch=Unresolved+WrongPolicy;
+    private const string IndependentMismatch=Unresolved+@"AND (type IN ('merged-parent','merged-parent-uncertain','auxpow','auxpow-claim')
+        AND status='pending' AND blockheight>@height AND created>@created
+        AND NOT starts_with(transactionconfirmationdata,'merged-conflict:')) IS NOT TRUE "+WrongPolicy;
 
     // Include late journal imports. Take the gate only after the allocation,
     // then use a new READ COMMITTED statement while holding it through commit.
-    internal static async Task<bool> SealAsync(IDbConnection con,IDbTransaction tx,string poolId,string policy,string[] merged) =>
+    internal static async Task<bool> SealAsync(IDbConnection con,IDbTransaction tx,string poolId,string policy,string[] merged,Persistence.Model.Block independent) =>
         await con.ExecuteScalarAsync<bool>("SELECT pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.RoundGate+")",new {poolId},tx)
-        && !await HasMismatchAsync(con,tx,poolId,policy,default,merged);
+        && !await HasMismatchAsync(con,tx,poolId,policy,default,merged,independent);
 
-    internal static Task<bool> HasMismatchAsync(IDbConnection con,IDbTransaction tx,string poolId,string policy,CancellationToken ct,string[] merged) =>
-        con.ExecuteScalarAsync<bool>(new CommandDefinition(Mismatch,new {poolId,policy,merged},tx,cancellationToken:ct));
+    internal static Task<bool> HasMismatchAsync(IDbConnection con,IDbTransaction tx,string poolId,string policy,CancellationToken ct,
+        string[] merged,Persistence.Model.Block independent=null) =>
+        con.ExecuteScalarAsync<bool>(new CommandDefinition(independent==null ? Mismatch : IndependentMismatch,
+            new {poolId,policy,merged,height=checked((long?)independent?.BlockHeight),created=independent?.Created},tx,cancellationToken:ct));
+
+    internal static readonly string IndexProbe = ReadIndexProbe();
+
+    private static string ReadIndexProbe()
+    {
+        using var stream=typeof(OrdinaryRewardPolicy).Assembly.GetManifestResourceStream(
+            "Miningcore.Persistence.Postgres.Scripts.add_ordinary_reward_policy.sql");
+        using var reader=new StreamReader(stream);
+        var sections=reader.ReadToEnd().Split(["-- BEGIN REWARD INDEX PROBE","-- END REWARD INDEX PROBE"],StringSplitOptions.None);
+        return sections.Length==3 ? sections[1] : throw new InvalidDataException("Missing reward index probe");
+    }
 
     internal static async Task VerifyAsync(IDbConnection con,string poolId,string policy,CancellationToken ct,string[] merged=null)
     {
         if(!await con.ExecuteScalarAsync<bool>(new CommandDefinition(@"SELECT EXISTS(SELECT FROM pg_catalog.pg_attribute
             WHERE attrelid=to_regclass('blocks') AND attname='ordinaryrewardpolicy' AND NOT attisdropped
             AND atttypid='text'::regtype AND NOT attnotnull AND NOT atthasdef)
-            AND EXISTS(SELECT FROM pg_index i JOIN pg_class x ON x.oid=i.indexrelid
-                WHERE i.indrelid='blocks'::regclass AND x.relname='idx_blocks_custodial_credit'
-                AND i.indisvalid AND i.indisunique AND i.indimmediate AND i.indnkeyatts=2
-                AND pg_get_indexdef(i.indexrelid,1,true)='poolid' AND pg_get_indexdef(i.indexrelid,2,true)='blockheight'
-                AND i.indpred IS NOT NULL)",cancellationToken:ct)))
-            throw new PoolStartupException("Ordinary rewards require add_ordinary_reward_policy.sql. Stop writers and follow docs/database.md before upgrading.",poolId);
+            AND ("+IndexProbe+")",cancellationToken:ct)))
+            throw new PoolStartupException("Missing reward column or incompatible idx_blocks_custodial_credit or idx_blocks_round_unresolved. Stop writers and verify add_ordinary_reward_policy.sql per docs/database.md.",poolId);
         if(await con.ExecuteScalarAsync<bool>(new CommandDefinition(@"SELECT EXISTS(SELECT FROM blocks WHERE poolid=@poolId
-            AND type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND status='confirmed'
-            GROUP BY blockheight HAVING count(*)>1)",new {poolId},cancellationToken:ct)))
+            AND type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND "+BlockRepository.PaidMerged+
+            " GROUP BY blockheight HAVING count(*)>1)",new {poolId},cancellationToken:ct)))
             throw new PoolStartupException($"Pool '{poolId}' has duplicate paid heights. Keep payouts paused and reconcile with check-ordinary-reward-cutover.sql.",poolId);
         if(await HasMismatchAsync(con,null,poolId,policy,ct,merged ?? []))
             throw new PoolStartupException($"Pool '{poolId}' has unresolved custodial rewards with different or unknown payout terms. Restore both original route policies and drain or reconcile before cutover. See docs/database.md.",poolId);

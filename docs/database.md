@@ -55,7 +55,9 @@ Earlier release matrices do not cover this change. Direct coinbases are excluded
    allocate outstanding wins. For unknown or disputed terms reconcile the proof,
    miner work, fees, balances, balance changes, payment batches and wallet receipts
    against independent records. Do not copy today's fingerprint into historical
-   rows, delete evidence or pay again. Keep disputed pools stopped.
+   rows, delete evidence or pay again. Keep disputed pools stopped. For duplicate
+   paid heights, follow [historical credit reconciliation](#historical-credit-reconciliation)
+   before allowing any further classification or allocation.
 3. Before upgrading or changing terms, stop all writers, repeat the inventory,
    check [merged conflicts](merged-mining-litecoin-dogecoin.md) separately, and
    verify a restorable backup. A clean block inventory does not discharge PPS
@@ -69,6 +71,23 @@ Earlier release matrices do not cover this change. Direct coinbases are excluded
    psql -X -1 -v ON_ERROR_STOP=1 -d miningcore -f migrations/add_ordinary_reward_policy.sql
    ```
 
+   If migration or startup reports incompatible indexes, keep writers stopped.
+   On the approved schema inspect both definitions and their build state:
+
+   ```sql
+   SELECT indexrelid::regclass, indisvalid, indisready, indimmediate,
+          pg_catalog.pg_get_indexdef(indexrelid)
+   FROM pg_catalog.pg_index
+   WHERE indrelid='blocks'::regclass;
+   ```
+
+   Compare `idx_blocks_custodial_credit` and `idx_blocks_round_unresolved` with
+   the shipped migration, including key order and partial predicates. A name
+   match alone is insufficient. Have the table owner review conflicting names,
+   dependencies and duplicate rows, then rebuild only incompatible indexes
+   using the exact migration definitions in a tested maintenance transaction.
+   Reapply the migration and verify startup while still paused. Never drop
+   unrelated objects or relax a predicate to make the check pass.
 5. Upgrade senders, recorders, recovery tools and payout writers together.
    Verify pool ID, coin, scheme, window factor, finder bonus and fee recipients
    match on all hosts. Version 2 fingerprints include recipient address, type,
@@ -92,6 +111,48 @@ upgraded, use an isolated pre-upgrade restore and reconcile against the active
 ledger, including any intervening credits and sends. Never replay a send, edit
 the journal or backfill a fingerprint to bypass a hold. Existing paid history
 is retained and still protects the credited height.
+
+BTCB2B and BTRE PPS block-only records (`bitcoin-direct`) are not custodial
+BTC/BCH/LTC/DOGE stamps. For those four protected coins, new candidates mined
+with pool payments disabled carry explicit mining-only evidence through relay
+and journal import. Recover with the same pool ID, coin and disabled settings.
+That evidence never authorizes payment. It is not a substitute for missing
+historical terms. Reconcile any such unallocated rows before enabling payments.
+
+### Historical credit reconciliation
+
+Startup and the per-pool inventory count confirmed credits **and** quarantines
+that retain an allocated outcome, including unstamped history. A successful
+schema migration alone cannot clear these checks: the global unique index only
+covers stamped confirmed rewards. A duplicate is not evidence that a specific
+miner was overpaid, or that a transfer failed.
+
+1. Freeze intake, recovery, accounting and sends for affected ledgers, including
+   remote writers. Preserve immutable backups, journals, control state, wallet
+   receipts and the inventory for each ID on both sides of any route. Work on
+   an isolated restore with no wallet send access.
+2. For each height match every proof and daemon outcome to the original terms,
+   shares and round boundaries. Trace miner and fee allocations through balance
+   changes, balances, batches, payments and independent on-chain confirmations.
+   Include later rounds that may have consumed the same work. Record every
+   outstanding entitlement and every prior debit. An uncertain send is not a
+   failed send. Do not retry it.
+3. Require an independent accounting review of the evidence and repair plan.
+   Where a verified pre-incident backup exists, rehearse reconstruction in
+   isolation, accounting for all subsequent legitimate work, credits and
+   confirmed debits without broadcasting transactions. Compare per-miner
+   totals, fees and wallet liabilities with the reviewed ledger. Preserve the
+   original history separately. Never orphan a paid row, edit stamps, delete
+   a quarantine or invent a waiver to get past startup.
+4. If exact reconstruction is impossible, keep the old ledger frozen read-only.
+   There is no automatic override. Reconcile all obligations independently
+   before a separately approved fresh deployment on an empty verified ledger
+   with distinct pool IDs. Do not silently transfer or discard balances.
+5. Before reopening, require signed-off reconciliation, a tested rollback
+   backup, clean inventories on the target, verified ledger bindings and a
+   paused startup. Recheck outstanding batches against the wallet. If any
+   evidence disagrees, stop and retain both copies; never run two writers or
+   roll back past a send without accounting for it.
 
 ### Beam receipt storage
 

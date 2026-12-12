@@ -605,10 +605,17 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 }
                 revision = await blockRepo.BeamRevisionAsync(con,tx,block,false,solo);
             }
+            var persisted = await blockRepo.GetBlockByIdForUpdateAsync(con, tx, block.Id);
+            if(persisted == null)
+                return false;
+            var ordinary=!persisted.IsMergedReward && !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
+            // An independent finder allocation cannot consume a strictly future
+            // merged round. Never narrow startup or wallet checks this way.
+            var independent=ordinary && solo ? persisted : null;
             async Task<bool> Allocate()
             {
                 var applied = await action(con,tx);
-                if(applied && verifyTerms && !await OrdinaryRewardPolicy.SealAsync(con,tx,poolConfig.Id,poolConfig.OrdinaryRewardPolicy,poolConfig.MergedRewardPolicies))
+                if(applied && verifyTerms && !await OrdinaryRewardPolicy.SealAsync(con,tx,poolConfig.Id,poolConfig.OrdinaryRewardPolicy,poolConfig.MergedRewardPolicies,independent))
                     throw new SharedRoundChangedException();
                 // Roll back balances, share cleanup and the block transition if
                 // intake committed during the scan. Hold this short gate to COMMIT.
@@ -619,15 +626,11 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     await blockRepo.RecordBeamAllocationAsync(con,tx,block,solo);
                 return applied;
             }
-            var persisted = await blockRepo.GetBlockByIdForUpdateAsync(con, tx, block.Id);
-
-            if(persisted == null)
-                return false;
-
-            var ordinary=!persisted.IsMergedReward && !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
             if((ordinary && (poolConfig.OrdinaryRewardPolicy!=null || persisted.OrdinaryRewardPolicy!=null) &&
                 (persisted.OrdinaryRewardPolicy==null || persisted.OrdinaryRewardPolicy!=OrdinaryRewardPolicy.Capture(poolConfig))) ||
-                (verifyTerms && await OrdinaryRewardPolicy.HasMismatchAsync(con,tx,poolConfig.Id,poolConfig.OrdinaryRewardPolicy,default,poolConfig.MergedRewardPolicies)))
+                (persisted.IsMergedReward && (poolConfig.OrdinaryRewardPolicy!=null || persisted.OrdinaryRewardPolicy!=null) &&
+                    !poolConfig.MergedRewardPolicies.Contains(persisted.OrdinaryRewardPolicy,StringComparer.Ordinal)) ||
+                (verifyTerms && await OrdinaryRewardPolicy.HasMismatchAsync(con,tx,poolConfig.Id,poolConfig.OrdinaryRewardPolicy,default,poolConfig.MergedRewardPolicies,independent)))
             {
                 missingWinner="custodial reward has different or unknown payout terms; restore the original policies";
                 return false;
@@ -636,9 +639,6 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             if(persisted.IsMergedReward)
             {
                 if(!block.IsMergedReward || persisted.PoolId!=poolConfig.Id) return false;
-                if((poolConfig.OrdinaryRewardPolicy!=null || persisted.OrdinaryRewardPolicy!=null) &&
-                    !poolConfig.MergedRewardPolicies.Contains(persisted.OrdinaryRewardPolicy,StringComparer.Ordinal))
-                    throw new Blockchain.MergedEntitlementException("Restore original merged reward terms on both sides before settlement");
                 if(mergedRoutes.ForSide(persisted.PoolId) is {} localRoute)
                     await localRoute.PinAsync(con,tx,default);
                 if(block.Status == BlockStatus.Confirmed)
@@ -868,7 +868,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     // The later round may have consumed this one's work. Keep
                     // original evidence, do not pay fees, and never reconstruct it.
                     persisted.Status = BlockStatus.Quarantined;
-                    if(mergedAllocation || hold.Merged)
+                    if(protectHeight || hold.Merged)
                         persisted.TransactionConfirmationData = AuxPowBlockConfirmation.Conflict(
                             "late-winner", persisted.TransactionConfirmationData, $"settled-row:{hold.Id}");
                     block.NotifyBlockFoundOnUpdate = block.NotifyBlockUnlockedOnUpdate = block.NotifyBlockConfirmationProgressOnUpdate = false;

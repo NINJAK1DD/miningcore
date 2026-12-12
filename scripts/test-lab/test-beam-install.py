@@ -52,6 +52,17 @@ try:
     inventory = ("-v", f"expected_database={fresh}", "-v", "pool_id=ordinary", *check)
     psql(fresh, args=check, failure="expected_database")
     psql(fresh, args=inventory)
+    migration = ("-f", str(sql / "add_ordinary_reward_policy.sql"))
+    for name, definition in (
+        ("custodial_credit", "UNIQUE INDEX idx_blocks_custodial_credit ON blocks(poolid,blockheight) WHERE status='confirmed' AND type='bitcoin-direct'"),
+        ("custodial_credit", "UNIQUE INDEX idx_blocks_custodial_credit ON blocks(blockheight,poolid) WHERE status='confirmed' AND ordinaryrewardpolicy IS NOT NULL AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'"),
+        ("round_unresolved", "INDEX idx_blocks_round_unresolved ON blocks(poolid,created,id) WHERE status='pending'"),
+    ):
+        psql(fresh, f"DROP INDEX idx_blocks_{name}; CREATE {definition}")
+        for _ in range(2):
+            psql(fresh, args=migration, failure="Incompatible idx_blocks")
+        psql(fresh, f"DROP INDEX idx_blocks_{name}")
+        psql(fresh, args=migration)
     psql(fresh, """ALTER TABLE blocks DROP COLUMN ordinaryrewardpolicy;
         INSERT INTO blocks(poolid,blockheight,created,status,type,miner,networkdifficulty,transactionconfirmationdata)
         VALUES ('ordinary',101,now(),'pending',NULL,'dan',1,'proof'),

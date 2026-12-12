@@ -98,6 +98,13 @@ through relay, recovery and settlement. This includes pool-retained fees and, fo
 merged rewards, both pools' terms even without a route revision change. Import
 unstamped and version 1 journals on the original release before upgrading. Drain or
 reconcile outstanding legacy rewards first, even if no later block was paid.
+For BTC and BCH as well as LTC and DOGE, a late candidate that overlaps a
+settled shared round blocks new wallet batches even before classification.
+The conflict survives quarantine, restart and scheme changes. Independent
+SOLO wins at different heights remain payable. Duplicate paid history requires
+[reviewed reconciliation](database.md#historical-credit-reconciliation).
+Keep the original coin and payment settings for recovery, including new
+mining-only records and BTCB2B/BTRE PPS candidates.
 BTC/BCH custodial SOLO now replaces stale effort estimates using height bounds.
 
 Ordinary LTC and DOGE custodial rounds now check chain order against each
