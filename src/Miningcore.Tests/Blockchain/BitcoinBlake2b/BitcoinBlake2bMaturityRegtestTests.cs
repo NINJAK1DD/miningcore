@@ -581,27 +581,27 @@ public class BitcoinBlake2bMaturityRegtestTests : TestBase
     public async Task AllocationHistoryQuery_ScopesPoolStatusTypeAndTimeWithoutOptionalDirectSchema()
     {
         await using var db = await BitcoinBlake2bLedgerProbe.CreateAsync();
-        await db.Observer.ExecuteAsync(@"INSERT INTO blocks(id,poolid,status,type,created) VALUES
-            (1, 'review', 'confirmed', NULL, '2026-01-02T00:00:00Z'),
-            (2, 'review', 'confirmed', NULL, '2026-01-01T00:00:00Z'),
-            (3, 'other', 'confirmed', NULL, '2026-01-03T00:00:00Z'),
-            (4, 'review', 'confirmed', 'auxpow', '2026-01-03T00:00:00Z'),
-            (5, 'review', 'orphaned', NULL, '2026-01-03T00:00:00Z'),
-            (6, 'review', 'pending', 'block', '2026-01-03T00:00:00Z'),
-            (7, 'review', 'confirmed', 'bitcoin-coinbase-direct', '2026-01-03T00:00:00Z')");
+        await db.Observer.ExecuteAsync(@"INSERT INTO blocks(id,poolid,status,type,blockheight,created) VALUES
+            (1, 'review', 'confirmed', NULL, 101, '2026-01-02T00:00:00Z'),
+            (2, 'review', 'confirmed', NULL, 100, '2026-01-01T00:00:00Z'),
+            (3, 'other', 'confirmed', NULL, 102, '2026-01-03T00:00:00Z'),
+            (4, 'review', 'confirmed', 'auxpow', 102, '2026-01-03T00:00:00Z'),
+            (5, 'review', 'orphaned', NULL, 102, '2026-01-03T00:00:00Z'),
+            (6, 'review', 'pending', 'block', 102, '2026-01-03T00:00:00Z'),
+            (7, 'review', 'confirmed', 'bitcoin-coinbase-direct', 102, '2026-01-03T00:00:00Z')");
         var repository = new BlockRepository(AutoMapperFactory.CreateMapper());
         var created = new DateTime(2026, 1, 2, 0, 0, 0, DateTimeKind.Utc);
         Task<bool> Read() => db.Factory.RunTx((con, tx) =>
             repository.HasLaterConfirmedCustodialBlockAsync(con, tx, "review", created, 1));
         Assert.False(await Read());
-        await db.Observer.ExecuteAsync("INSERT INTO blocks VALUES (8, 'review', 'confirmed', NULL, '2026-01-02T00:00:00Z')");
+        await db.Observer.ExecuteAsync("INSERT INTO blocks(id,poolid,status,type,blockheight,created) VALUES (8, 'review', 'confirmed', NULL, 102, '2026-01-02T00:00:00Z')");
         Assert.True(await Read()); // Equal timestamps cannot establish allocation order.
-        await db.Observer.ExecuteAsync("DELETE FROM blocks WHERE id=8; INSERT INTO blocks VALUES (9, 'review', 'confirmed', 'block', '2026-01-03T00:00:00Z')");
+        await db.Observer.ExecuteAsync("DELETE FROM blocks WHERE id=8; INSERT INTO blocks(id,poolid,status,type,blockheight,created) VALUES (9, 'review', 'confirmed', 'block', 102, '2026-01-03T00:00:00Z')");
         Assert.True(await Read());
         // Multi-node clock skew can reverse Created order relative to chain height.
         // The confirmed row may already have consumed this share window: retain
         // the conservative guard even when the candidate has the higher height.
-        await db.Observer.ExecuteAsync("ALTER TABLE blocks ADD COLUMN blockheight bigint; UPDATE blocks SET blockheight=101 WHERE id=1; UPDATE blocks SET blockheight=100 WHERE id=9");
+        await db.Observer.ExecuteAsync("UPDATE blocks SET blockheight=100 WHERE id=9");
         Assert.True(await Read());
     }
 
