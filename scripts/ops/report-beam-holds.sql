@@ -47,7 +47,7 @@ WHERE NOT EXISTS (SELECT FROM blocks original WHERE original.poolid=disputed.poo
     WHERE paid.poolid=disputed.poolid AND paid.status='confirmed'
       AND NOT EXISTS (SELECT FROM beam_receipt_windows allocation WHERE allocation.poolid=paid.poolid
         AND allocation.height=paid.blockheight AND allocation.allocatedmarker IS NOT NULL AND allocation.soloallocation IS TRUE)
-      AND (disputed.blockheight IS NULL OR paid.blockheight>disputed.blockheight
+      AND (disputed.blockheight IS NULL OR disputed.created IS NULL OR paid.blockheight>disputed.blockheight
            OR (paid.blockheight<>disputed.blockheight AND paid.created>=disputed.created)))
 UNION ALL SELECT poolid FROM blocks WHERE status IN ('pending','quarantined') AND type IS DISTINCT FROM 'beam-submission-uncertain'
     AND (starts_with(transactionconfirmationdata,'beam-late-credit-v1:') OR starts_with(transactionconfirmationdata,'beam-ready-v1:')))

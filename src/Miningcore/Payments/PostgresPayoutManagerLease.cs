@@ -95,7 +95,8 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                 // begin_batch COMMIT, never across the wallet RPC itself.
                 if(batch.CheckMergedOutcomes &&
                     (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
-                        "SELECT pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.MergedWalletGate+")",
+                        "SELECT pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.RoundGate+") "+
+                        "AND pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.MergedWalletGate+")",
                         new {poolid=batch.PoolId},tx,cancellationToken:ct)) ||
                      await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.MergedWalletHold,
                         new {poolId=batch.PoolId},tx,cancellationToken:ct))))

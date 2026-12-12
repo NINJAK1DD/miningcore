@@ -447,7 +447,19 @@ This hold also applies when an older winner is first discovered after a later
 round has paid, even if sender clock skew reverses their timestamp order. Its
 quarantine records the original evidence and the settled row ID. This includes ordinary custodial
 rounds in an LTC or DOGE pool even when neither block is a merged reward;
-direct coinbase payouts do not draw from that share history. Before upgrading
+direct coinbase payouts do not draw from that share history.
+
+The wallet checks **pending** evidence before classification, including during
+a daemon outage. A lower or equal height, or an earlier or equal observation
+time, can already contradict a paid boundary. This also fences plain LTC/DOGE
+SOLO pools: ordinary records do not prove which payout scheme consumed that
+work. Today's configuration is not historical evidence. A paid merged round
+with a recorded standalone SOLO entitlement is independent at other heights;
+same-height disputes and explicit conflict markers still hold. A normal later
+height with a later time does not block admission. If recording overlaps the
+batch decision, the writer defers that attempt and checks again next cycle.
+A genuinely orphaned, never-paid row no longer imposes an ordering hold.
+Before upgrading
 from an intermediate build, inspect quarantines and pending replacement evidence on the payout database:
 
 ```sql
@@ -682,7 +694,9 @@ verify recovered manifests and balances, and free capacity or raise the limit. O
 then remove the pause marker and restart. Never remove an active ownership file or
 an unimported journal to make room.
 
-A second custodial merged reward at an already credited height is quarantined even under SOLO.
+A second custodial reward at an already credited height is quarantined even under SOLO.
+This includes ordinary replacements, legacy NULL and `bitcoin-direct` records
+for one proof, and different hashes at the same height after a reorganisation.
 Both block histories are retained and new wallet batches for the affected pool are held.
 An earlier orphan that was never credited does not prevent paying its genuine replacement.
 Before upgrading or disabling merged mining, check for existing conflicting heights
@@ -690,8 +704,12 @@ on the affected custodial pool IDs. This read-only report includes ordinary repl
 
 ```sql
 SELECT b.poolid, b.blockheight, b.id AS unresolved_row, c.id AS credited_row
-FROM blocks b JOIN blocks c ON c.poolid=b.poolid AND c.blockheight=b.blockheight AND c.id<>b.id
+FROM blocks b JOIN blocks c ON c.poolid=b.poolid AND c.id<>b.id
 WHERE b.status IN ('pending','quarantined')
+  AND (c.blockheight=b.blockheight OR
+       ((c.blockheight>b.blockheight OR c.created>=b.created) AND
+        CASE WHEN c.type IN ('auxpow','auxpow-claim','merged-parent','merged-parent-uncertain')
+             THEN (to_jsonb(c)->>'mergedsoloentitlement')::boolean IS NOT TRUE ELSE true END))
   AND (c.status='confirmed' OR (c.status='quarantined' AND
        (starts_with(c.transactionconfirmationdata,'merged-conflict:allocated:') OR
         starts_with(c.transactionconfirmationdata,'merged-conflict:{"previousStatus":"confirmed",'))))

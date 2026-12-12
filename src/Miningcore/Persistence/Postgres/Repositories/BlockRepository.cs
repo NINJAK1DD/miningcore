@@ -319,7 +319,7 @@ public class BlockRepository : IBlockRepository
               AND original.status='confirmed' AND original.blockheight=disputed.blockheight)
           AND EXISTS (SELECT FROM blocks candidate WHERE candidate.poolid=disputed.poolid
               AND candidate.status='confirmed' AND NOT " + IndependentBeamAllocation + @"
-              AND (disputed.blockheight IS NULL OR candidate.blockheight>disputed.blockheight
+              AND (disputed.blockheight IS NULL OR disputed.created IS NULL OR candidate.blockheight>disputed.blockheight
                   OR (candidate.blockheight<>disputed.blockheight AND candidate.created>=disputed.created))))";
     public Task<bool> HasBeamOutcomeConflictAsync(IDbConnection con, IDbTransaction tx,string poolId) =>
         con.ExecuteScalarAsync<bool>(BeamConflictSql,new {poolId},tx);
@@ -648,9 +648,10 @@ public class BlockRepository : IBlockRepository
         ArgumentNullException.ThrowIfNull(tx);
         if(seal && !await con.ExecuteScalarAsync<bool>("SELECT pg_catalog.pg_try_advisory_xact_lock("+RoundGate+")",new {poolid=block.PoolId},tx))
             return block.Id; // Concurrent writer: roll back, then classify again with a fresh snapshot.
+        // The financial identity is pool + custodial height, not proof, route or
+        // representation (including legacy NULL and ordinary bitcoin-direct).
         return await con.QueryFirstOrDefaultAsync<long?>("SELECT id FROM blocks WHERE poolid=@PoolId AND blockheight=@height AND id<>@Id "+
-            (block.IsMergedReward ? "AND type IS DISTINCT FROM 'bitcoin-coinbase-direct' " : "AND type IN "+MergedRoundTypes+" ")+
-            "AND "+PaidMerged+" ORDER BY id LIMIT 1",
+            "AND type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND "+PaidMerged+" ORDER BY id LIMIT 1",
             new{block.PoolId,block.Id,height=checked((long)block.BlockHeight)},tx);
     }
 
@@ -713,18 +714,29 @@ public class BlockRepository : IBlockRepository
                 aux=block.Type is "auxpow" or "auxpow-claim"},tx);
 
     // Independent of the Beam locks. Recorders share the gate, including
-    // autocommit inserts; the financial writer takes it only to seal COMMIT.
-    private const string RoundGate = "1111834963,pg_catalog.hashtext(@poolid)";
+    // autocommit inserts; settlement and batch admission seal their own commits.
+    internal const string RoundGate = "1111834963,pg_catalog.hashtext(@poolid)";
     internal const string MergedWalletGate = "1297567564,pg_catalog.hashtext(@poolid)";
-    internal const string MergedWalletHold = @"SELECT EXISTS (SELECT FROM blocks q WHERE q.poolid=@poolId
-        AND q.status='quarantined' AND q.type IS DISTINCT FROM 'bitcoin-coinbase-direct' AND
-        (starts_with(q.transactionconfirmationdata,'merged-conflict:') OR EXISTS (
-            SELECT FROM blocks paid WHERE paid.poolid=q.poolid AND paid.id<>q.id
-              AND paid.type IS DISTINCT FROM 'bitcoin-coinbase-direct'
-              AND (paid.status='confirmed' OR (paid.status='quarantined' AND
-                   (starts_with(paid.transactionconfirmationdata,'merged-conflict:allocated:') OR
-                    starts_with(paid.transactionconfirmationdata,'merged-conflict:{""previousStatus"":""confirmed"",'))))
-              AND (paid.created>=q.created OR paid.blockheight>=q.blockheight))))";
+    // Unknown historical policy (including ordinary SOLO) is not evidence of
+    // independent work. Only a captured standalone SOLO entitlement can exempt
+    // a different height. Older ordinary ledgers may lack the optional column.
+    // A paid quarantine always has an explicit conflict marker. For confirmed
+    // history compare each axis to its earliest unresolved boundary separately,
+    // avoiding a history scan per pending row while the intake gate is held.
+    internal const string MergedWalletHold = @"WITH unresolved AS MATERIALIZED (
+        SELECT blockheight,created,starts_with(transactionconfirmationdata,'merged-conflict:') AS conflict
+        FROM blocks WHERE poolid=@poolId AND status IN ('pending','quarantined')
+          AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+    ), paid AS NOT MATERIALIZED (
+        SELECT * FROM blocks WHERE poolid=@poolId AND status='confirmed'
+          AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+    )
+    SELECT EXISTS (SELECT FROM unresolved WHERE conflict)
+        OR EXISTS (SELECT FROM unresolved JOIN paid USING(blockheight))
+        OR EXISTS (SELECT FROM paid WHERE (blockheight>(SELECT min(blockheight) FROM unresolved)
+                OR created>=(SELECT min(created) FROM unresolved))
+            AND CASE WHEN type IN "+MergedRoundTypes+@"
+                THEN (to_jsonb(paid)->>'mergedsoloentitlement')::boolean IS NOT TRUE ELSE true END)";
     private static Task FenceMergedConflictAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(tx);
@@ -970,15 +982,8 @@ public class BlockRepository : IBlockRepository
             BitcoinDirectSubmission.ValidatePersistedProjection(block);
         else if(block.Status==BlockStatus.Quarantined)
         {
-            // Only custodial evidence fences wallet admission. Keep the lock and
-            // update atomic even when a legacy caller did not supply a transaction.
-            if(tx==null)
-            {
-                using var local=con.BeginTransaction();
-                var updated=await UpdateBlockAsync(con,local,block);
-                local.Commit();
-                return updated;
-            }
+            // The caller must own the transaction through the guarded update.
+            ArgumentNullException.ThrowIfNull(tx);
             await FenceMergedConflictAsync(con,tx,block.PoolId,default);
         }
 

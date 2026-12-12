@@ -314,8 +314,13 @@ FROM pg_stat_user_tables WHERE schemaname='public' AND relname IN ('beam_proof_c
 Changing schemes, restarting, or moving the payout writer does not release a
 shared-history dispute. A pending or quarantined lower winner, a different
 height recorded no later than the paid round, or an unbounded receipt can
-hold admission. A recorded SOLO allocation alone does not impose shared
-ordering. On restore preserve the windows, receipts, blocks and decisions
+hold admission. A journal receipt with a missing or invalidated observation
+time is unbounded even at a known higher height. An already confirmed height
+uses the separate proof and allocation checks, not a second round boundary.
+A recorded SOLO allocation alone does not impose shared ordering. Beam SOLO
+cleanup preserves all miners' contributions to unresolved lower effort windows,
+including work between the preceding height and the disputed height.
+On restore preserve the windows, receipts, blocks and decisions
 together. Pause all payout writers, verify the real chain order and receipts
 against the affected credits, fees and wallet batches, and independently
 review the reconciliation before resuming. Do not delete disputed rows.

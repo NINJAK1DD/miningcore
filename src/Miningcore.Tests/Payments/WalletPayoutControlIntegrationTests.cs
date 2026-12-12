@@ -132,6 +132,8 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
         await CheckMergedWalletConflictAsync(lateOnly:true,inverted:true,sameHeight:true);
         await CheckMergedWalletConflictAsync(inverted:true,sameHeight:true);
         await CheckSoloMergedReplacementAsync();
+        await CheckConcurrentSoloHeightAsync();
+        await CheckPendingWalletAdmissionAsync();
         await CheckOwnerRelayLedgerAsync();
         await CheckAllocatedHeightCardinalityAsync();
         await CheckHistoricalBeamPoliciesAsync();
@@ -200,12 +202,31 @@ public partial class WalletPayoutControlIntegrationTests : TestBase
             }
             Assert.Equal(mode==PayoutScheme.SOLO,await db.Admin.QuerySingleAsync<bool>(
                 "SELECT soloallocation FROM beam_receipt_windows WHERE poolid=@Id AND height=102",cfg));
-            await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,transactionconfirmationdata,networkdifficulty)
-                VALUES(@Id,101,now()+interval '1 minute','quarantined','lower',1)",cfg);
+            // A second observation invalidates the timestamp, but not the
+            // known higher height. A fresh owner must use the recorded policy.
+            var future = new Block { PoolId=cfg.Id,BlockHeight=103,Created=DateTime.UtcNow.AddMinutes(2),
+                Miner="bob",NetworkDifficulty=1,Hash=new string('b',BeamConstants.NonceSize+BeamConstants.SolutionSize),
+                TransactionConfirmationData=BeamDeferredCredit.Encode(1) };
+            Task Fence(Block claim) => db.Factory.RunTx((c,t)=>blocks.FenceBeamJournalAsync(c,t,cfg.Id,"future","fixture",claim));
+            await Fence(future);
+            Assert.DoesNotContain(cfg.Id,await db.Admin.QueryAsync<string>(report));
+            await Fence(null);
+            Assert.True(await db.Admin.QuerySingleAsync<bool>(
+                "SELECT height=103 AND observed IS NULL FROM beam_journal_receipts WHERE poolid=@Id",cfg));
+            if(mode==PayoutScheme.PPLNSBF)
+                await db.Admin.ExecuteAsync("UPDATE beam_receipt_windows SET soloallocation=NULL WHERE poolid=@Id",cfg);
             cfg.PaymentProcessing.PayoutScheme = PayoutScheme.SOLO;
             await using var remote = new PostgresPayoutManagerLease(db.Factory);
             Assert.True(await remote.TryAcquireAsync(default));
             var writer = Writer(remote);
+            Assert.Equal(mode!=PayoutScheme.SOLO,(await db.Admin.QueryAsync<string>(report)).Contains(cfg.Id));
+            await writer.PayoutPoolBalancesAsync(pool,cfg,handler,default);
+            await handler.ReceivedWithAnyArgs(mode==PayoutScheme.SOLO ? 1 : 0).PayoutAsync(default,default,default);
+            handler.ClearReceivedCalls();
+            await db.Factory.RunTx((c,t)=>blocks.ClearBeamJournalAsync(c,t,cfg.Id,"future"));
+            Assert.DoesNotContain(cfg.Id,await db.Admin.QueryAsync<string>(report));
+            await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,transactionconfirmationdata,networkdifficulty)
+                VALUES(@Id,101,now()+interval '1 minute','quarantined','lower',1)",cfg);
             if(mode!=PayoutScheme.SOLO)
             {
                 Assert.Contains(cfg.Id,await db.Admin.QueryAsync<string>(report));

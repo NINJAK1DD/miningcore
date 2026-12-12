@@ -93,13 +93,18 @@ while a payout writer is running.
 Ordinary LTC and DOGE custodial rounds now check chain order against each
 other as well as against merged rounds. An inverted pair waits for evidence;
 a late winner conflicting with booked work is quarantined and holds that
-pool's wallet. Direct coinbases remain separate. SOLO cleanup preserves
+pool's wallet. The hold starts while contradictory evidence is still pending,
+even before daemon classification. This includes plain SOLO pools where the
+original allocation policy is unknown. A custodial height pays only once,
+even across ordinary proof formats or a reorganisation. Direct coinbases
+remain separate. SOLO cleanup (including Beam) preserves every contributor's
 unresolved lower-height effort even if its timestamp is later than the win.
 
 Beam operators upgrading from intermediate builds must rerun the matching
 `add_beam_receipts.sql` with writers stopped. Historical shared or unknown
 allocations still fence wallet payments on conflicting history after switching
-to SOLO. See [Beam ledger procedures](database.md).
+to SOLO. A known higher Beam height without a reliable receipt time can
+also hold the wallet. See [Beam ledger procedures](database.md).
 
 **Log consumers:** PROP, PPLNS (including finder bonus) and SOLO credit logs
 now withhold miner identities, as do PPLNS discarded-share logs. Use restricted

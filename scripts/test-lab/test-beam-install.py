@@ -59,13 +59,16 @@ try:
                 SELECT poolid,102,now(),'confirmed',1,'paid' FROM beam_receipt_gate;
             INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,transactionconfirmationdata)
                 SELECT poolid,101,now()+interval '1 minute','quarantined',1,'late' FROM beam_receipt_gate;
+            INSERT INTO beam_journal_receipts(poolid,receipt,record,height,observed)
+                SELECT poolid,'future','fixture',103,NULL FROM beam_receipt_gate;
             INSERT INTO beam_receipt_windows(poolid,height,revision,allocatedmarker,soloallocation)
                 SELECT poolid,blockheight,0,jsonb_build_array('ordinary-v1',id,lower(hash),transactionconfirmationdata)::text,
                     CASE WHEN poolid<>'unknown' THEN poolid='solo' END FROM blocks WHERE status='confirmed'""")
         dump = subprocess.check_output(["pg_dump", "--data-only", "-t", "public.blocks",
-            "-t", "public.beam_receipt_gate", "-t", "public.beam_receipt_windows", fresh], env=env, text=True)
+            "-t", "public.beam_receipt_gate", "-t", "public.beam_receipt_windows",
+            "-t", "public.beam_journal_receipts", fresh], env=env, text=True)
         psql(restored, dump)
-        if psql(restored, args=("-f", str(root / "scripts/ops/report-beam-holds.sql"))).splitlines() != ["shared|1", "unknown|1"]:
+        if psql(restored, args=("-f", str(root / "scripts/ops/report-beam-holds.sql"))).splitlines() != ["shared|2", "unknown|2"]:
             raise RuntimeError("Beam shared/unknown holds or SOLO exemption lost on logical restore")
     finally:
         psql(base, f"DROP DATABASE {restored}")

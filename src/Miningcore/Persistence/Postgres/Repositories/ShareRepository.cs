@@ -1196,7 +1196,17 @@ public class ShareRepository : IShareRepository
     }
 
     public Task DeleteSettledSoloSharesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
-        long height, DateTime through, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition($@"
+        long height, DateTime through, CancellationToken ct) =>
+        DeleteSoloWindowAsync(con,tx,poolId,miner,height,through,false,ct);
+
+    public Task<int> DeleteSettledBeamSoloSharesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
+        long height, DateTime through, CancellationToken ct) =>
+        DeleteSoloWindowAsync(con,tx,poolId,miner,height,through,true,ct);
+
+    // The effort window covers all contributors, even when only one finder's
+    // rows are being pruned. Beam resolves same-height copies by proof separately.
+    private static Task<int> DeleteSoloWindowAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
+        long height, DateTime through, bool beam, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition($@"
             WITH protected AS MATERIALIZED (
                 SELECT b.blockheight,b.created,prev.created AS preceding,prev.blockheight AS previousheight
                 FROM blocks b LEFT JOIN LATERAL (
@@ -1206,28 +1216,12 @@ public class ShareRepository : IShareRepository
                     ORDER BY created DESC,blockheight DESC LIMIT 1
                 ) prev ON true
                 WHERE b.poolid=@poolId AND (b.created<=@through OR b.blockheight<=@height)
+                    AND (NOT @beam OR b.blockheight<>@height)
                     AND b.status IN ('pending','quarantined'))
             DELETE FROM shares s WHERE s.poolid=@poolId AND s.miner=@miner AND s.created<=@through AND s.blockheight<=@height
               AND NOT EXISTS (SELECT FROM protected b WHERE b.blockheight=s.blockheight OR
                   (b.created>=s.created AND (b.preceding IS NULL OR s.created>b.preceding OR s.blockheight>b.previousheight)))",
-            new {poolId,miner,through,height},tx,cancellationToken:ct));
-
-    public Task<int> DeleteSettledBeamSoloSharesAsync(IDbConnection con, IDbTransaction tx, string poolId, string miner,
-        long height, DateTime through, CancellationToken ct) => con.ExecuteAsync(new CommandDefinition($@"
-            WITH protected AS MATERIALIZED (
-                SELECT b.blockheight, b.created, (SELECT max(created) FROM blocks
-                    WHERE poolid=b.poolid AND created < b.created
-                      AND status IN ('pending','confirmed','orphaned','quarantined')
-                      AND {BlockRepository.PublicBlockTypesFilter}) AS preceding
-                FROM blocks b WHERE b.poolid=@poolId AND b.miner=@miner AND b.blockheight <> @height
-                  AND (b.created<=@through OR b.blockheight<=@height)
-                  AND b.status IN ('pending','quarantined'))
-            DELETE FROM shares s WHERE s.poolid = @poolId AND s.miner = @miner
-               AND s.blockheight <= @height AND s.created <= @through
-               AND NOT EXISTS (
-                    SELECT FROM protected b WHERE s.blockheight = b.blockheight OR
-                       (s.created <= b.created AND (b.preceding IS NULL OR s.created > b.preceding)))",
-            new { poolId, miner, height, through }, tx, cancellationToken: ct));
+            new {poolId,miner,through,height,beam},tx,cancellationToken:ct));
 
     public async Task DeleteSharesBeforeAsync(IDbConnection con, IDbTransaction tx, string poolId, DateTime before, CancellationToken ct, long? maxHeight = null)
     {
