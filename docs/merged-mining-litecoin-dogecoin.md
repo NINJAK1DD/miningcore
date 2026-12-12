@@ -470,9 +470,10 @@ never as standalone SOLO. Do not set a flag by hand to bypass a hold.
 Only a recorded standalone merged SOLO reward is independent at other heights.
 
 An insertion can briefly wait for the admission decision. The LTC/DOGE
-writer caps local lock waits at 1.5 seconds and individual statements at
-3 seconds during batch admission, respecting shorter operator limits. These
-are not end-to-end deadlines. A PostgreSQL admission timeout defers the
+writer caps caller-side lock waits at 1.5 seconds and individual statements
+at 3 seconds, preserving tighter session limits. Inside the existing
+`begin_batch` function, PostgreSQL uses the function's own 2-second lock
+timeout. These are not end-to-end deadlines. A PostgreSQL admission timeout defers the
 batch without a wallet call. Inspect lock contention and long transactions
 if this repeats; do not retry an uncertain wallet send.
 
