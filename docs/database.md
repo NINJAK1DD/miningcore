@@ -16,6 +16,7 @@ do not improvise SQL from another section during an incident.
 | Create a database | [New installation](#new-installation) |
 | Back up or restore | [Back up and restore](#back-up-and-restore) |
 | Apply release migrations | [Upgrade an existing database](#upgrade-an-existing-database) |
+| Change ordinary reward terms or upgrade from RC.3 | [Ordinary reward cutover](#ordinary-reward-cutover) |
 | Recover after disk exhaustion | [Recover after disk exhaustion](#recover-after-disk-exhaustion) |
 | Import a recovery journal | [Inspect and import a recovery journal](#inspect-and-import-a-recovery-journal) |
 | Reconcile a fatal recovery latch | [Reconcile fatal share-recovery state](#reconcile-fatal-share-recovery-state) |
@@ -25,6 +26,584 @@ do not improvise SQL from another section during an incident.
 | Partition a large shares table | [Advanced share-table partitioning](#advanced-share-table-partitioning) |
 
 Start with [Troubleshooting](troubleshooting.md) when the failing boundary is not yet known.
+
+## Ordinary reward cutover
+
+**After RC.3:** existing PostgreSQL deployments with pool-level payment processing
+enabled for BTC, BCH, LTC or DOGE need the new nullable `blocks.ordinaryrewardpolicy`
+column and the custodial credit and unresolved-round indexes, even if the cluster
+wallet is paused or runs separately. Fresh databases created from this revision
+already include them. Reapply the migration even if a preview added the column.
+Earlier release matrices do not cover this change. Direct coinbases are excluded.
+
+1. Before scheduling downtime, inventory **every affected pool ID**, including
+   retired IDs and ordinary pools that later enabled merged mining. Use the actual
+   ledger, original schema and a role with unfiltered visibility. Confirm database,
+   search path and exact pool ID against configuration and backups; a typo or
+   empty copy can also return zero rows. From the verified archive or source root:
+
+   ```console
+   psql -X -v ON_ERROR_STOP=1 -d miningcore -v expected_database=miningcore -v pool_id=ltc -f scripts/ops/check-ordinary-reward-cutover.sql
+   ```
+
+2. The [read-only inventory](../scripts/ops/check-ordinary-reward-cutover.sql)
+   lists duplicate credited heights and ordinary and merged pending and quarantined
+   rows even without any prior payment.
+   A nonzero exit is a **stop**, not permission to change schemes. Pause wallet
+   sends, stop new work and relay producers, drain transport and journals under
+   the original configuration, and let the original payout writer classify and
+   allocate outstanding wins. For unknown or disputed terms reconcile the proof,
+   miner work, fees, balances, balance changes, payment batches and wallet receipts
+   against independent records. Do not copy today's fingerprint into historical
+   rows, delete evidence or pay again. Keep disputed pools stopped. For duplicate
+   paid heights, follow [historical credit reconciliation](#historical-credit-reconciliation)
+   before allowing any further classification or allocation.
+3. Before upgrading or changing terms, stop all writers, repeat the inventory,
+   check [merged conflicts](merged-mining-litecoin-dogecoin.md) separately, and
+   verify a restorable backup. A clean block inventory does not discharge PPS
+   liabilities or unallocated work in an open PROP or PPLNS window. Reconcile
+   those separately; use a distinct pool ID for new work if necessary, preserving
+   the old ledger and outstanding entitlements.
+4. As the table owner on the approved database, apply the additive migration
+   from the new archive (source: `src/Miningcore/Persistence/Postgres/Scripts/`):
+
+   ```console
+   psql -X -1 -v ON_ERROR_STOP=1 -d miningcore -f migrations/add_ordinary_reward_policy.sql
+   ```
+
+   If migration or startup reports incompatible indexes, keep writers stopped.
+   On the approved schema inspect both definitions and their build state:
+
+   ```sql
+   SELECT indexrelid::regclass, indisvalid, indisready, indimmediate,
+          pg_catalog.pg_get_indexdef(indexrelid)
+   FROM pg_catalog.pg_index
+   WHERE indrelid='blocks'::regclass;
+   ```
+
+   Compare `idx_blocks_custodial_credit` and `idx_blocks_round_unresolved` with
+   the shipped migration, including key order and partial predicates. A name
+   match alone is insufficient. Have the table owner review conflicting names,
+   dependencies and duplicate rows, then rebuild only incompatible indexes
+   using the exact migration definitions in a tested maintenance transaction.
+   Reapply the migration and verify startup while still paused. Never drop
+   unrelated objects or relax a predicate to make the check pass.
+5. Upgrade senders, recorders, recovery tools and payout writers together.
+   On custodial [relay senders](share-relays.md#commissioning-custodial-reward-terms),
+   match pool payment enablement to the recorder; disable only cluster payouts
+   on the edge. Verify the authenticated route with an isolated winning block.
+   Verify pool ID, coin, scheme, window factor, finder bonus and fee recipients
+   match on all hosts. Version 2 fingerprints include recipient address, type,
+   percentage and whether the pool retains that fee. Reordering the same entries
+   is harmless; changing the pool address so a recipient becomes external is not.
+   Both merged stamps bind both pools' terms, route revision and auxiliary address
+   requirement, even for SOLO/SOLO. Restart with sends paused. Unknown or
+   mismatched outstanding terms block startup; later imports also prevent
+   automatic allocation of that reward and new wallet batches. Restore the
+   original verified terms to drain stamped candidates. Recheck the inventory
+   and reconcile balances before resuming. After restore preserve stamps exactly;
+   never downgrade to an unaware writer with unresolved rewards.
+
+**If journal import stops:** keep the journal, terminal state and backups intact.
+For a version 2 mismatch restore the original coin templates and payment settings
+for every involved pool, including both sides of each merged route, before retrying
+`-rs`. The offline reader checks these terms before importing; it does not start
+wallets. Missing or version 1 terms cannot establish the effective fees. Drain
+those journals on the previous compatible release **before** cutover. If already
+upgraded, use an isolated pre-upgrade restore and reconcile against the active
+ledger, including any intervening credits and sends. Never replay a send, edit
+the journal or backfill a fingerprint to bypass a hold. Existing paid history
+is retained and still protects the credited height.
+
+BTCB2B and BTRE PPS block-only records (`bitcoin-direct`) are not custodial
+BTC/BCH/LTC/DOGE stamps. For those four protected coins, new candidates mined
+with pool payments disabled carry explicit mining-only evidence through relay
+and journal import. Recover with the same pool ID, coin and disabled settings.
+That evidence never authorizes payment. It is not a substitute for missing
+historical terms. Reconcile any such unallocated rows before enabling payments.
+
+### Historical credit reconciliation
+
+Startup and the per-pool inventory count confirmed credits **and** quarantines
+that retain an allocated outcome, including unstamped history. A successful
+schema migration alone cannot clear these checks: the global unique index only
+covers stamped confirmed rewards. A duplicate is not evidence that a specific
+miner was overpaid, or that a transfer failed.
+
+1. Freeze intake, recovery, accounting and sends for affected ledgers, including
+   remote writers. Preserve immutable backups, journals, control state, wallet
+   receipts and the inventory for each ID on both sides of any route. Work on
+   an isolated restore with no wallet send access.
+2. For each height match every proof and daemon outcome to the original terms,
+   shares and round boundaries. Trace miner and fee allocations through balance
+   changes, balances, batches, payments and independent on-chain confirmations.
+   Include later rounds that may have consumed the same work. Record every
+   outstanding entitlement and every prior debit. An uncertain send is not a
+   failed send. Do not retry it.
+3. Require an independent accounting review of the evidence and repair plan.
+   Where a verified pre-incident backup exists, rehearse reconstruction in
+   isolation, accounting for all subsequent legitimate work, credits and
+   confirmed debits without broadcasting transactions. Compare per-miner
+   totals, fees and wallet liabilities with the reviewed ledger. Preserve the
+   original history separately. Never orphan a paid row, edit stamps, delete
+   a quarantine or invent a waiver to get past startup.
+4. If exact reconstruction is impossible, keep the old ledger frozen read-only.
+   There is no automatic override. Reconcile all obligations independently
+   before a separately approved fresh deployment on an empty verified ledger
+   with distinct pool IDs. Do not silently transfer or discard balances.
+5. Before reopening, require signed-off reconciliation, a tested rollback
+   backup, clean inventories on the target, verified ledger bindings and a
+   paused startup. Recheck outstanding batches against the wallet. If any
+   evidence disagrees, stop and retain both copies; never run two writers or
+   roll back past a send without accounting for it.
+
+### Beam receipt storage
+
+This is a **post-RC.3** requirement for Beam, including mining-only pools. Fresh
+databases created with this revision already have the inbox. For an existing
+Beam pool, stop every recorder, relay sender and payout writer sharing the
+database, take a verified backup, and reconcile outstanding legacy journals
+before enabling the new writers. Older binaries do not honor inbox holds;
+do not mix versions or switch the writer back with unresolved receipts.
+
+Use the migration from the same revision as the new executable, not from an
+RC.3 archive. Connect to the intended database with `psql -X -v ON_ERROR_STOP=1`
+as a separate, trusted database administrator, then `SET ROLE` to the non-superuser
+owner of `shares` and run `\i /absolute/path/to/add_beam_receipts.sql` in that session.
+Repeat this step for earlier development schemas too. The nullable
+`beam_receipt_windows.soloallocation` records whether each new allocation was
+independent of shared history, in the same transaction as the reward. A NULL
+on a booked height means the old policy is unknown, not SOLO. Never infer
+it from the current configuration or backfill it to bypass a hold.
+The migration switches back to the administrator inside its transaction to create
+the decision store. Grant the runtime schema USAGE, SELECT on decisions and
+SELECT, INSERT on holds. Registration is append-only; do not grant TRIGGER,
+UPDATE, DELETE, TRUNCATE, schema CREATE or ownership. Use these same grants
+for a distinct remote runtime login. A missing database reservation still
+refuses new Beam work; other coin families are unaffected.
+Row-level security restricts new holds to ledgers in which the caller can
+insert proof claims. Do not grant a runtime login privileges on another
+ledger's claim table, BYPASSRLS, or ownership of the control schema.
+If an earlier development build already recorded operator decisions, stop and
+reconcile those records against independent evidence; do not copy runtime-owned
+approvals into the new store or delete them just to pass the migration.
+For a historical development install using the standard public schema:
+
+1. Stop all writers. Export each nonempty legacy decision with its exact
+   pool/proof/claim keys and `jsonb_build_array(resolution,resolutionaudit)`.
+   Save the original privately with backups. Independently reconcile chain,
+   wallet batches, balances and remaining share weight. Do not approve a case
+   while its ledger effects (including rejected deferred weight) remain uncertain.
+2. In a fresh independent administrator session use the reconciliation
+   transaction below, through the case settings. Bind each original proof first
+   using the restricted binding procedure below. Set `beam_case.block_id` and
+   `beam_case.previous_marker` to the independently verified block ID and its
+   exact pre-import confirmation marker. Set `beam_case.previous_status` from independent evidence of
+   the block's status at the historical decision (not its status after a restore).
+   If an older archive lacks that status, repeat the archive procedure with a fresh case UUID
+   and the same original binding and verdict. This appends evidence without replacing the original.
+   If the prior status cannot be established, leave the hold in place. Set `beam_case.legacy_record`
+   to the exported two-element JSON array. Include the independently adjudicated
+   verdict and evidence digest. **Instead of the resolver**, include
+   [archive-beam-legacy-decision.sql](../scripts/ops/archive-beam-legacy-decision.sql).
+   Grant the shares owner USAGE on `miningcore_beam_control` and SELECT on
+   `miningcore_beam_control.legacy_archive`; dry-run, then commit each reviewed case.
+3. Rerun the standalone migration. An absent archive entry or changed original
+   stops the transaction; successful migration retains the historical record
+   and independent decision. An overturned historical verdict is archived but
+   **not** activated: the migration registers a wallet hold instead. Run the
+   proof-verified resolver below with the archived verdict; a verified unpaid
+   orphan accepted on review returns to normal maturity processing, not directly
+   to balances. Do not clear the old fields by hand. If an earlier development
+   build already imported an overturned verdict, keep writers stopped and
+   reconcile on a restored pre-import backup, including all subsequent wallet
+   batches and balances; never restore an old balance database over a live one.
+
+**If the migration reports an unbound historical Beam rejection:** a released
+block at the same height might be a different proof. Keep writers stopped.
+For the standard public ledger, use the transaction below on a restored copy:
+select the non-superuser shares owner with `SET LOCAL ROLE`, supply
+`beam_case.database`, `pool`, `proof`, `claim`, `block_id` (all prefixed
+with `beam_case.`), `beam_case.original_claim` as described below, and
+`beam_case.proof_hex` (the original 224 hex characters: solution then nonce).
+Include [bind-beam-legacy-claim.sql](../scripts/ops/bind-beam-legacy-claim.sql)
+instead of the resolver. Dry-run with ROLLBACK and inspect the resulting
+binding **before** rolling back; repeat with COMMIT after verification.
+The helper accepts a missing or deleted ID. To replace a still-live, independently
+disproved ID, explicitly set `beam_case.previous_block_id` to that exact ID;
+an existing competing claim is never overwritten. For an exact raw duplicate
+whose claim is already correctly bound or still unbound, set
+`beam_case.duplicate_block_id` to the independently verified orphan ID.
+It identifies evidence, not permission to replace a different live binding.
+For a duplicate
+of a confirmed released commitment, the helper can supersede the named locator
+only if the duplicate is an unpaid orphan with the original receipt attribution
+and no independent binding. Both block rows remain intact. Inspect
+`beam_proof_claims.legacysupersession` for the previous and canonical IDs,
+actor and time; the final protected decision also records the preserved ID.
+Do not delete the orphan to make a migration pass. The helper retains the
+private original receipt fields so migration can verify them again against the
+current block, including when a previously bound row still exists. Despite
+their historical names, `legacyproof`, `legacyoriginal` and `legacyweighttext`
+also store the verified witness for present-day resolutions.
+It only binds a matching receipt. For a confirmed released candidate it
+checks the stored commitment, not the public header hash. Rerun the migration.
+If the exact receipt or matching block is unavailable, preserve the backup and
+leave the writers stopped; do not guess an ID or remove a hold by hand.
+
+**Stale protected decision:** rebinding does not move an earlier decision to
+the new block. If the audited block ID differs, or rejected deferred credit
+is still eligible for payout, keep all writers stopped and preserve the original
+decision. Reconstruct the case on a restored pre-decision backup, reconcile all
+subsequent balances and wallet sends independently, and verify migration before
+activation. This also applies to an older imported verdict without a protected
+block ID and marker: repeat independent archival review on the pre-import
+backup rather than deriving missing evidence from mutable production rows.
+If the backup already contains an archive entry without a block ID or marker,
+run the archive procedure on that restored copy with a **new case UUID**, the
+same original verdict, and independently verified binding evidence. It can
+append one binding review linked to the digest of the original audit. It cannot
+replace the original evidence, change the verdict, or replace a prior supplement.
+Never edit the protected decision or replay a wallet send to clear it.
+
+Each pool belongs to its registered ledger: the logical key is the ledger plus
+pool ID. Installation binds the protected ledger name to the physical claims
+table. Renaming a schema does not change that identity, and a writer for an
+independent ledger cannot register a hold in this one. Missing registration
+blocks admission. Stop writers and restore the original schema name before
+running migration or public-schema reconciliation. For upgrades from builds
+predating registration, restore the original names **before the first registry
+installation**; never register a copy or transfer decisions to clear a hold.
+If more than one unregistered claims table could be the historical ledger,
+installation refuses even when the visible copy has identical claim keys.
+This also applies before the first protected hold has been backfilled.
+Keep writers stopped and identify the original from independent backups;
+do not discard holds or register whichever copy happens to be visible first.
+
+For **two genuinely independent pre-registry ledgers** in the same database,
+stop both ledgers' writers, verify the original schemas and their histories
+against separate backups, and record each schema-qualified claims table's
+physical OID in that same database (`SELECT 'schema.beam_proof_claims'::regclass::oid`).
+In a fresh administrator migration session, before running the first ledger's
+normal migration, set `miningcore.reviewed_beam_ledger_pair` to the exact
+two decimal OIDs as `'FIRST,PEER'` (no spaces). This is not a force switch:
+both tables must be ordinary unfiltered tables with positive, disjoint
+pool/proof evidence. The administrator locks the reviewed pair; the restricted
+ledger role must have schema usage and be able to read the peer's pool and proof
+keys, not write them. A missing privilege, ambiguous third ledger, empty
+history, or overlap stops registration. Restore any temporary read grants
+after review. Use a fresh session without the setting for the second
+migration; verify both registry mappings and both hold reports before restarting.
+Never reuse OIDs after a restore.
+If the peer was genuinely never used, keep both writers stopped and retain a backup. Verify
+that its claims, blocks, shares, balances and receipt history contain no Beam work, and that
+there are no protected holds, decisions or registry entry for it. In a restored rehearsal,
+move that unused claims table (and its indexes) to a separate archival schema under a
+different table name. Register the populated original, then run the unused ledger's own
+migration to create its fresh claims table. Verify both mappings before restarting.
+An empty table by itself is not evidence that a ledger was never used.
+The resolver binds its work to the registered public ledger using temporary
+security-invoker views. A concurrent schema rename cannot redirect a write to
+a replacement table. No write permission on PostgreSQL catalogs is needed.
+If the identity cannot be verified, stop: use the
+original ledger and an authorized database administrator, not broader runtime
+privileges. A deleted historical block ID alone is not evidence for a new
+binding; independently identify both the canonical block and the raw orphan.
+
+Stop Beam writers during the validator upgrade. The installer grants the
+ledger role execution explicitly. For a separate, restricted wallet login,
+the administrator must also grant the exact validator signature (substitute
+the actual role for `beam_wallet`):
+
+```sql
+GRANT EXECUTE ON FUNCTION miningcore_beam_control.valid_decision(jsonb,smallint,jsonb,jsonb,jsonb[]) TO beam_wallet;
+```
+
+The recorder, wallet login and hold report must see unfiltered shares, blocks,
+claims, receipt inbox, gate and windows in the same registered schema.
+For custodial LTC/DOGE, check [historical round conflicts](merged-mining-litecoin-dogecoin.md)
+before changing payout schemes or restoring a journal. Preserve the blocks,
+shares, balances, balance changes, fees and payment history together. Late
+confirmed wins can require reconciliation even after moving to SOLO. A
+concurrent candidate that changes a protected SOLO effort window causes
+the allocation and pruning transaction to retry, not a second payment.
+
+Reward allocation, wallet admission and post-send persistence must agree on
+the claims, balance, miner settings, balance history, payment and payment-batch
+tables. If a wallet send succeeded but its ledger cannot be verified for the
+debit, retain the outstanding batch and reconcile the wallet receipt. Do not send again.
+Use PostgreSQL's round-trip float output (`extra_float_digits > 0`) for every
+Beam connection. Matching pool IDs alone do not identify a ledger. A search path
+that selects another schema's shares or blocks is refused even if the login
+can read both schemas. Active row-level security on any of these relations is refused: a
+hidden share must not be mistaken for withdrawn credit. Keep the protected
+hold policies intact; do not grant superuser or BYPASSRLS to make a check
+pass. A restore that reintroduces withheld weight reopens the hold; ordinary
+shares already consumed by a completed payout must not be recreated. A restored
+ordinary share still in a payout window must match the reviewed proof, finder,
+source, timestamp and assigned weight exactly once. A changed ordinary proof
+commitment, duplicate or mismatch keeps the wallet on hold. On first ledger
+registration, historical holds must match claims in the ledger being registered.
+Restore the original identities on a backup if this check fails; do not remove
+holds or change registration order to force the upgrade through.
+
+Allow a maintenance window for the partial index on existing shares. The Beam
+origin and payout process must use this same database; a relay sender must
+set `shareRelay.persistBeamCandidates` to `true`. Despite the historical flag
+name, **all Beam credit is recorded at origin**. An ordinary Beam share is
+acknowledged only after its ledger transaction commits; it does not enter the
+PUB relay or the recovery inbox. Other families keep their existing relay and
+journal policies. Intake refusal before admission is retryable on the same
+active job. Do not retry an uncertain commit or a submission with a lost reply.
+Keep the candidate inbox private: its records can
+contain miner addresses and connection metadata.
+
+If startup reports **legacy Beam candidate overlaps untagged share credit**,
+do not start a financial writer or external exporter against that ledger.
+On a restored copy, inventory each affected height for the configured pool:
+
+```sql
+SELECT b.id, b.blockheight, b.status, count(*) AS untagged
+FROM blocks b JOIN shares s ON s.poolid=b.poolid AND s.blockheight=b.blockheight AND s.miner=b.miner
+WHERE b.poolid=:'beam_pool' AND s.beamproof IS NULL AND
+  ((b.status IN ('pending','quarantined') AND (b.transactionconfirmationdata=b.blockheight::text
+       OR b.transactionconfirmationdata ~ '^[0-9a-fA-F]{64}$')) OR
+   (b.status='confirmed' AND starts_with(b.transactionconfirmationdata,'beam-released-v1:')
+       AND s.created=b.created AND s.networkdifficulty=b.networkdifficulty AND s.source IS NOT DISTINCT FROM b.source))
+GROUP BY b.id,b.blockheight,b.status ORDER BY b.blockheight,b.id;
+```
+
+Reconcile the archived node/wallet proof, original finder, assigned weight,
+source journals and already-paid balances. RC.3 may retain only a digest of
+the solution rather than the nonce and solution. A height, miner name or
+matching difficulty alone does not identify a statistical row. Preserve
+ambiguous evidence and leave the affected pool disabled; do not bulk-delete
+shares, mint replacement credit, or invent proof keys to clear this gate.
+Historical settled blocks or shares from other miners at that height do not
+by themselves prevent startup. An earlier development build could leave a confirmed
+released receipt beside untagged restored credit. The migration stops before committing,
+and startup and overlapping replay refuse it, rather than issuing a second share.
+Recovery is deliberately stricter: if RC.3
+orphaned a matching record and cleared its proof hash, an empty share ledger
+does not prove the weight was never paid. Keep the overlapping journal for
+reconciliation. The lookup uses the existing pool/miner index; no extra
+all-coin index on untagged shares is needed. Rerunning the migration removes
+the superseded index from earlier development builds.
+
+**If Beam shared settlement reports `inverted-round-order`:** the miners' recorded
+timestamps and chain heights disagree. Verify both proofs on a synchronized node,
+check sender clock offsets and reconcile journal arrivals. Keep the affected
+wallet paused. A conclusively orphaned candidate can leave the pending set via
+normal classification; a late winner after settlement is quarantined. Review
+the consumed work, fees, balances and wallet history before releasing funds.
+Never edit a timestamp to force the desired order. SOLO finder rewards do not
+depend on shared round order.
+
+**If settlement reports `journal-awaiting-import`:** a short-lived reservation
+is normal during a submission. If it persists after all writers stop, preserve
+the database, recovery files and their state directories. Check counts without
+printing the private records:
+
+```sql
+SELECT poolid, count(*) FROM beam_journal_receipts GROUP BY poolid;
+```
+
+After stopping all origins and payout writers, collect the original journal
+and any outcome records from each origin. Import those **before** recovering
+inbox-only records: a local negative outcome rules out a reward even if the
+wallet reports an exact proof match. If an origin or its journal cannot be
+accounted for, leave settlement stopped. Do not clear the inbox with SQL.
+A genuinely lost reply can proceed to wallet/explorer reconciliation after
+the operator imports the exact inbox record with `-rs <source> --reconcile-lost-beam-replies`.
+Ordinary imports, including replays, cannot clear an unresolved node-outcome
+hold. For a previously imported source use a private copy with its original
+basename. Use the override only for records you have verified have no retained
+definitive outcome. Import uses a bounded lock per
+Beam pool, not one set of advisory locks for every height in the file.
+
+The same rules apply to retired-job candidates. A definitive rejection or a
+post-reservation failure to send prevents both deferred share credit and the
+block reward. An accepted late candidate still needs independent wallet and
+explorer confirmation. A materialized current-job share awaiting its reply
+does not hold a different SOLO finder at a different height. Shared schemes
+still need chronological settlement; otherwise an earlier round could change
+the allocation or consume the shares used by the later one.
+
+**If settlement reports `conflicting-node-outcomes`:** the same immutable
+claim has both a definitive acceptance and a definitive rejection. Settlement
+stays stopped for that Beam pool, including on other payout hosts. Preserve the
+database, journals and node evidence from all origins. Do not retry a send,
+delete the claim, or use the lost-reply override to choose between the notes.
+Use [report-beam-holds.sql](../scripts/ops/report-beam-holds.sql) with
+`psql -X -v ON_ERROR_STOP=1 -f /absolute/path/to/scripts/ops/report-beam-holds.sql`
+on the wallet's database, login and ledger search path. It counts blocking
+claims, including stale decisions and round conflicts for registered Beam pools,
+after verifying hold visibility and ledger
+identity. An error is not an all-clear. A zero-row report means no Beam
+outcome hold at that snapshot, not permission to send. For additional context:
+
+```sql
+SELECT poolid,count(*),sum(withheldweight) FROM public.beam_proof_claims
+WHERE withheldweight IS NOT NULL GROUP BY poolid;
+SELECT relname,n_live_tup AS estimated_rows,pg_size_pretty(pg_total_relation_size(relid)) AS storage
+FROM pg_stat_user_tables WHERE schemaname='public' AND relname IN ('beam_proof_claims','beam_receipt_windows');
+```
+
+Changing schemes, restarting, or moving the payout writer does not release a
+shared-history dispute. A pending or quarantined lower winner, a different
+height recorded no later than the paid round, or an unbounded receipt can
+hold admission. A journal receipt with a missing or invalidated observation
+time is unbounded even at a known higher height. An already confirmed height
+uses the separate proof and allocation checks, not a second round boundary.
+A recorded SOLO allocation alone does not impose shared ordering. Beam SOLO
+cleanup preserves all miners' contributions to unresolved lower effort windows,
+including work between the preceding height and the disputed height.
+On restore preserve the windows, receipts, blocks and decisions
+together. Pause all payout writers, verify the real chain order and receipts
+against the affected credits, fees and wallet batches, and independently
+review the reconciliation before resuming. Do not delete disputed rows.
+
+Keep the evidence for manual reconciliation; the importer never reverses
+posted balances. Proof claims and per-height revision windows are durable
+records, not a cache: monitor their storage and do not prune them by age.
+
+A `premature-deferred-credit` alert means a tagged share exists before its recorded release.
+Stop Beam writers, including remote payout writers; preserve the journal, database and wallet
+history. On a restored copy, trace that exact pool and proof through the original receipt,
+share window, balances and payment batches. If independent evidence proves the tagged rows
+are premature and unspent, archive them and remove only those rows in a reviewed transaction.
+Otherwise retain the hold. Rerun the hold report **and settlement check** before restarting;
+a clear outcome report alone does not clear a premature-weight alert.
+
+Every custodial Beam allocation, including ordinary SOLO rewards, records a per-height receipt
+in the same transaction as the balance credit. The migration backfills confirmed blocks with
+identifiable accepted or released Beam commitments. Untagged historical rows cannot be
+attributed to Beam from their height alone: do not mix financial tables from different backups.
+A pending or ready deferred marker with a missing or incompatible block type is a hold,
+not an ordinary share. Verify the original proof and ledger before correcting the row.
+A marked height must have exactly one confirmed block, and it must match the receipt.
+A missing winner or a second confirmed block (even an identical copy) holds new wallet
+batches and settlement after a partial restore. Restore consistent evidence or reconcile balances and wallet sends;
+never delete the allocation marker, replay a send, or infer nonpayment from an empty share table.
+Recovery manifest checks also require the manifest and shares to resolve to the same ledger.
+Keep the original file and marker on failure; correct the recovery database and search path.
+
+The first explicit rejection of an already released deferred proof also holds
+future allocations, even without an earlier positive node reply. The hold
+survives a missing or downgraded ledger claim and refuses **new wallet batches** for that pool on every host.
+It cannot recall a batch admitted before the conflict. Stop all origins,
+importers, exporters and payout writers. Preserve backups, both original
+node responses, wallet and explorer records, the exact receipt and wallet batch history.
+Reconcile any outstanding sends and posted balances independently; never replay a send.
+If proof, recipient, or money movement remains uncertain, leave the hold in place.
+
+For a single verified claim on the standard public schema, use the packaged
+[resolve-beam-outcome.sql](../scripts/ops/resolve-beam-outcome.sql) as a database administrator, first on a restored
+copy. Retain the reviewed evidence manifest and its SHA-256 in a private case file.
+Use `psql -X -v ON_ERROR_STOP=1` on the intended database with the following transaction.
+Replace every placeholder, including the script's absolute path. Review the dry run;
+only after independent approval repeat the transaction with `COMMIT` instead of `ROLLBACK`.
+
+For **every** decision, including an already bound or confirmed block, set
+`beam_case.proof_hex` to the original 224-character physical proof and set
+`beam_case.original_claim` inside the transaction to the exact compact UTF-8
+JSON used by the recorder's claim digest: a Newtonsoft.Json array of miner,
+source (including null), UTC .NET ticks divided by ten (integer microseconds
+since year 1), network difficulty (double), and the original confirmation
+marker. Use the original private receipt, not values guessed from a block.
+The resolver checks its SHA-256, all five fields, the physical proof and a
+target row. Identical unpaid quarantined copies are retired in the same
+transaction; a competing attribution is not. A canonical confirmed header hash
+alone cannot establish a binding; its stored commitment must match the receipt.
+If evidence is unavailable, keep the hold in place.
+
+Find the raw solution and nonce in the **original candidate's** private inbox
+or recovery record. A matching Beam header's PoW also contains the packed
+difficulty after the nonce: exclude those final eight hex characters. A
+different winning header at the same height is not evidence for a rejected
+candidate. Reconstruct the JSON from the original record (or unmodified block
+attribution and original marker), retaining the recorder's types and spelling.
+For an extant tagged share, its assigned `difficulty`, formatted with .NET
+`ToString("R", CultureInfo.InvariantCulture)`, can supply `weight_text`;
+do not substitute network or actual difficulty.
+
+For every ordinary proof, whether its credit was posted first, withheld or
+already consumed (including legacy binding), set `beam_case.weight_text` to the original assigned
+weight in the recorder's invariant round-trip spelling (e.g. `2`, not
+`2.0`). Neither the mutable withheld amount nor the block ID alone is evidence.
+The resolver checks the commitments and re-reads the final block, tagged
+shares, duplicate rows and claim after deferred constraints run. A mismatch
+rolls back the repair and leaves remote wallet admission closed.
+For deferred credit the original raw proof and marker must still match while
+pending or ready; after confirmation the release digest must commit to that
+same proof and weight. A changed finder or commitment reopens the hold.
+No tagged deferred weight is allowed before release. After an accepted release,
+only one correctly attributed share may remain, or none if it was consumed.
+A rejected unconfirmed ordinary block must still be orphaned with zero reward;
+this is distinct from a review of a block that was already confirmed.
+
+The default public read policy on the protected holds table must remain
+unfiltered. Startup and wallet admission refuse a missing unconditional read
+policy or an extra restrictive SELECT/ALL policy. Review policy drift with the
+independent database administrator rather than granting the wallet BYPASSRLS.
+
+```sql
+BEGIN;
+SET LOCAL search_path=pg_catalog;
+SET LOCAL beam_case.database='EXPECTED_DATABASE';
+SET LOCAL beam_case.pool='POOL_ID';
+SET LOCAL beam_case.proof='EXACT_PROOF_KEY';
+SET LOCAL beam_case.claim='EXACT_CLAIM_KEY';
+SET LOCAL beam_case.block_id='BLOCK_ID';
+SET LOCAL beam_case.proof_hex='ORIGINAL_SOLUTION_THEN_NONCE';
+SET LOCAL beam_case.original_claim='EXACT_ORIGINAL_COMPACT_JSON';
+-- Required for every ordinary proof:
+-- SET LOCAL beam_case.weight_text='ORIGINAL_INVARIANT_WEIGHT';
+SET LOCAL beam_case.case_id='CASE_UUID';
+SET LOCAL beam_case.evidence_sha256='LOWERCASE_SHA256';
+SET LOCAL beam_case.decision='accepted-or-rejected';
+SET LOCAL beam_case.ledger_review='all origins, balances and wallet batches reconciled';
+\i /absolute/path/scripts/ops/resolve-beam-outcome.sql
+SELECT resolution,resolutionaudit FROM miningcore_beam_control.decisions
+WHERE ledger='public' AND poolid=current_setting('beam_case.pool') AND proofkey=current_setting('beam_case.proof')
+  AND claimkey=current_setting('beam_case.claim');
+ROLLBACK;
+```
+
+Use exactly `accepted` or `rejected`. The command retains both original outcomes,
+does not pay, reverse balances or alter confirmed blocks, and only releases an
+exact, materialized claim. An accepted unsettled claim must pass normal maturity
+checks again. A rejection orphans the unsettled block. Missing/ambiguous block
+identity, competing claims and outstanding wallet batches require further
+investigation, not a broader UPDATE. Verify the decision, remaining holds and
+wallet state before restarting writers. Retained inbox rows with no materialization
+evidence still require normal import of their original receipt.
+
+Rejecting a previously released *deferred* proof removes only its tagged weight
+from future windows. A valid *current-job* share earns ordinary credit even if
+the node rejects the block. The resolver posts it only when the original import
+recorded that it was withheld; absence of a share after pruning is not proof it
+was never paid. A historical released block with a canonical hash but no proof
+binding stops replay at that height even when the previous round consumed the
+share. Reconcile from original evidence; never infer a binding from height alone.
+
+A definitive node rejection never pays a deferred reward. If an earlier
+maturity pass already observed an exact chain match, the second pass checks
+again. A repeated positive match is reported as a financial/security alert
+(`node-rejected`); the row is orphaned without allocating the reward. Preserve
+the proof, both observations and wallet records for independent reconciliation.
+
+Use [the recovery importer](#inspect-and-import-a-recovery-journal) first for
+intact journals; successful receipt import clears the matching hold in the
+same transaction. If the origin stopped after the inbox commit but before
+creating a file, the `record` column retains the exact JSON line. On a
+private filesystem, reconstruct only verified outstanding records from that
+database backup using unaligned, tuples-only psql output (one `record` per
+line, without JSON reformatting); use a separate recovery source, not a live
+journal. Check pool IDs, source overlap and existing manifests before import,
+especially for ordinary shares without a proof identity. Do not copy records
+to public reports, resend a proof, delete a reservation, or edit balances to
+clear the warning. Keep genuinely competing claims for reconciliation.
 
 This guide expands the beginner database steps in the root README. Commands assume PostgreSQL is on
 the local Linux host; adjust host names and access controls for a private database server.
@@ -180,6 +759,9 @@ A backup is not proven until it has been restored and checked. For guided payout
 
 ## Upgrade an existing database
 
+For revisions after RC.3, also follow [ordinary reward cutover](#ordinary-reward-cutover)
+before switching binaries. The older version-specific instructions below are not sufficient.
+
 For the v0.3.0-to-v0.4.0-rc.1 transition, first use the
 [release-specific migration matrix](upgrade-v0.4.0-rc.1.md#database-migration-matrix).
 An unchanged canonical Bitcoin SOLO or LTC/DOGE merged SOLO/SOLO deployment needs no new
@@ -297,10 +879,45 @@ recovery-only deployments using the `-rs` importer. The AuxPoW and share-account
 required before enabling pooled LTC/DOGE merged mining or direct Bitcoin-family PPS, including a PPS
 share-relay sender: it relays ordinary accounting evidence but still persists accepted block
 candidates synchronously and owns an emergency candidate journal. Share accounting is not required
-by an unchanged SOLO/SOLO topology. All scripts stop instead of guessing when incompatible or duplicate state
+by an unchanged SOLO/SOLO topology. Every existing merged deployment upgrading past RC.3,
+including SOLO/SOLO, must apply `add_merged_solo_entitlement.sql` with writers stopped.
+It does not backfill unknown historical entitlements from today's configuration. Before a
+SOLO/SOLO cutover, drain open merged rounds under the old release; the
+[cutover guide](merged-mining-litecoin-dogecoin.md#pooled-round-cutover) includes the read-only inventory.
+For merged PROP/PPLNS, drain outstanding rewards before cutover, then apply
+`add_merged_winning_share.sql` and follow the [pooled round cutover](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+All scripts stop instead of guessing when incompatible or duplicate state
 requires manual review. Recovery mode validates the `share_recovery_imports` table, its required columns and its
 immediate `filehash` primary key before scanning the journal, so a missing or stale migration fails
 early with an actionable message.
+
+During offline import (`-rs`), retirement holds a PostgreSQL `FOR SHARE` lock on the matching
+manifest row until the final filesystem marker is removed. If you use a grant-only **offline
+import role**, verify that it has `SELECT`, `INSERT` and at least column-level `UPDATE(created)`
+on the original schema's `share_recovery_imports` table. The usual table owner already qualifies.
+The importer does not update the timestamp; PostgreSQL requires an update privilege for the
+row lock. Do not grant table-wide update/delete or change wallet-operator privileges for this.
+The manifest must be a plain table with no inheritance parents or children. Before importing,
+the offline role must pass a real `LOCK TABLE shares IN SHARE UPDATE EXCLUSIVE MODE`
+check. Both import and retirement take this recursive lock, including for a plain table:
+it prevents new inheritance children or partitions from changing the rows visible during
+recovery. An owner qualifies; for a grant-only offline role, table-level `UPDATE`, `DELETE`
+or `TRUNCATE` qualifies, as does `MAINTAIN` on PostgreSQL 17+. `SELECT` and `INSERT` alone
+do not. Use a dedicated offline role; do not broaden miner-facing or wallet permissions.
+Complete recovery before partition maintenance. If the partition tree changed after commit,
+keep the source and marker and verify the original leaves and rows before resuming.
+Recovery queues behind short maintenance for up to five seconds per lock (less if the
+session has a shorter lock timeout). On timeout, leave the journal and marker in place
+and check maintenance before retrying. If `deadlock_timeout` is at least as long as
+the lock wait, do not rely on ordinary autovacuum yielding before the timeout.
+Legacy Beam imports, including files matched to an existing reservation, bind the
+receipt inbox, gate and revision windows as well as the ordinary financial scope.
+If any bound table was replaced, retain the evidence, restore the original tables
+or follow the explicit reconciliation procedure. Root-only
+legacy journals also bind the destination partition layout; PPS liabilities bind the
+financial tables even on a plain shares ledger. Candidates also bind the blocks table;
+identified non-PPS shares bind their accounting receipts. An older under-bound marker requires
+explicit reconciliation, not deletion or blind replay.
 
 The direct-SOLO migration is required before running a canonical Bitcoin `SOLO` pool under
 `v0.3.0`, where `soloCoinbasePayout` defaults to `true`. An operator retaining the older custodial
@@ -483,7 +1100,16 @@ the retained journal.
 After a committed import, crash-resume retirement revalidates the marker,
 manifest, record count and content hash without requiring those historical IDs to remain in the
 current configuration; it cannot replay the already-committed data. Committed cleanup likewise
-does not require current AuxPoW indexes because it never replays a block. Fresh or unproven AuxPoW
+does not require current AuxPoW indexes because it never replays a block. In a mixed journal,
+an outstanding matching Beam reservation is reconciled on the original ledger without reimporting
+unrelated blocks or shares. If a reserved candidate lacks its own Beam attribution, supply the
+original Beam pool ID and template rather than clearing its hold. An empty inbox for the journal's pools skips the preliminary scan;
+both fresh imports and committed resumes lock intake for the journal's pool IDs in the same
+order as multi-pool journal writers. A manifest-proven resume checks those pools once under
+the locks: no reservations means no per-batch digest queries. If reservations exist it still
+checks the exact digests on that transaction. An inbox hidden by row security
+is not an empty inbox. Keep origins stopped until retirement: a reservation after commit is
+new work, not part of the finished import. Fresh or unproven AuxPoW
 imports still require those indexes before Miningcore publishes a pending marker or opens the
 import transaction.
 
@@ -492,10 +1118,10 @@ ownership, terminal anchors and interrupted retirement markers, even when `-rs` 
 copy.
 
 Live mining settings do not need to be repaired before an emergency import. After ambiguity checks,
-recovery rebuilds every pool object from its required `id` and optional string `coin` metadata. All
-other pool fields are discarded, including cluster instance identity, enabled state, wallet and
-daemon settings, API/Stratum listeners, payout and banning policy, reward recipients, timing values
-and extension data. Normal startup restores strict validation for live configuration, so correct it
+recovery rebuilds inactive pools from required `id` and optional string `coin` metadata.
+A separate [reward projection](#ordinary-reward-cutover) checks the original address, recipients,
+payment settings and merged route for new custodial block imports before any records are applied.
+It does not enable wallet, daemon or listener settings. Normal startup restores strict validation for live configuration, so correct it
 before restarting the pool.
 
 Recovery checks a partition for every configured pool ID even though all sanitized pools are
@@ -505,11 +1131,12 @@ requires `add_auxpow_block_idempotency.sql` when an unpersisted block candidate 
 recovery evidence itself rather than discarded live merged-mining settings, and it is checked before
 the import transaction begins.
 
-Coin definitions are notification enrichment, not an import prerequisite. Recovery retains valid
+Coin definitions are required to classify new custodial candidates. Recovery retains valid
 custom template paths and attempts to load and assign templates to every configured pool, including
 disabled pools. A missing or malformed path, missing coin metadata, or undefined coin logs a warning
-and import continues; a recovered block-found notification may be skipped when no template could be
-assigned. Database persistence and journal integrity failures remain fatal.
+and share-only import continues. Stop and restore original metadata if a candidate cannot be
+classified or its terms verified. Already committed retirement does not reinterpret rewards.
+Database persistence and journal integrity failures remain fatal.
 
 #### What the importer verifies
 
@@ -1826,8 +2453,11 @@ FOR VALUES IN ('doge1-solo');
 RESET ROLE;
 ```
 
-Use your actual enabled pool IDs, not the examples. Create a partition before enabling any new
-pool later. Merged mining now creates one ordinary auxiliary projection for every attributed proof,
+Use your actual enabled pool IDs, not the examples. Before enabling a new pool, stop every recorder
+and payout owner using this database and reconcile outstanding recovery journals on the original
+partition layout. Create the partition while those writers remain stopped, then restart them so
+they bind the new layout. Only `shares` supports declarative partitioning; do not partition
+other financial tables or use inheritance children for them. Merged mining creates one ordinary auxiliary projection for every attributed proof,
 so the auxiliary pool always needs a partition even when its direct Stratum listener is disabled.
 
 Miningcore now checks this during startup on direct recorder nodes, share-relay receivers and

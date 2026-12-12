@@ -13,11 +13,38 @@ public enum ShareAccountingRole
 [ProtoContract]
 public class Share
 {
-    private Task persistenceAdmission = Task.CompletedTask;
+    private Task persistenceAdmission;
 
     // Receiver-owned provenance, never accepted from the wire.
     [ProtoIgnore]
     internal bool IsRelayed { get; set; }
+
+    // The recorder owns an immutable snapshot, not the later node-result projection.
+    internal bool BeamReceiptPublished { get; set; }
+    internal bool BeamOriginReceipt { get; set; }
+    // Process-local readiness witness. Never accept this value from a miner or a journal.
+    internal string BeamIntakeOrigin { get; set; }
+    internal Action ReleaseUnadmittedBeamProof;
+    internal Func<bool?,Task> RecordBeamOutcome { get; set; }
+    internal string ImportedRecordDigest { get; set; }
+    // Private recovery record, not a Stratum or protobuf field. An outcome is
+    // applied to a previous reservation only; it is never new share weight.
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    internal bool? BeamJournalOutcome { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    internal string RecoveryOriginLedger { get; set; }
+    // Private journal obligation only; never inferred from an import destination.
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    internal bool RequiresMergedLedger { get; set; }
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    internal bool SoloMergedOutcome { get; set; }
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    internal bool RefusedRelayReceipt { get; set; }
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    internal bool RelayRouteDisputed { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    internal string RecoveryRelayEndpoint { get; set; }
+    internal Share SnapshotForBeamReceipt() => (Share) MemberwiseClone();
 
     internal Share CreateRelaySnapshot(string source)
     {
@@ -42,7 +69,9 @@ public class Share
     /// from a saturated persistence queue to the bounded emergency journal writer.
     /// </summary>
     [ProtoIgnore]
-    internal Task PersistenceAdmission => Volatile.Read(ref persistenceAdmission);
+    internal Task PersistenceAdmission => Volatile.Read(ref persistenceAdmission) ?? Task.CompletedTask;
+
+    internal bool HasPersistenceAdmission => Volatile.Read(ref persistenceAdmission) != null;
 
     internal void SetPersistenceAdmission(Task completion)
     {
@@ -118,6 +147,25 @@ public class Share
     /// </summary>
     [ProtoMember(20)]
     public bool BlockOnly { get; set; }
+
+    // Reference only: the candidate is not another accounting projection.
+    [ProtoMember(34)]
+    public Guid? WinningAccountingId { get; set; }
+
+    // Transport envelope, not part of the proof or its accounting digest.
+    [ProtoMember(35), Newtonsoft.Json.JsonIgnore]
+    internal string RelayLedger { get; set; }
+    // Published with new merged receipts and retained through offline recovery.
+    [ProtoMember(36), Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    internal MergedRouteContract RouteContract { get; set; }
+
+    [ProtoMember(37), Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    internal string OrdinaryRewardPolicy { get; set; }
+
+    // Transport-only evidence. It must never authorize a custodial payment
+    // or require the reward-policy database migration on a mining-only host.
+    [ProtoMember(38), Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    internal string MiningOnlyPolicy { get; set; }
 
     /// <summary>
     /// The block record was emitted independently as a block-only message. The original share is

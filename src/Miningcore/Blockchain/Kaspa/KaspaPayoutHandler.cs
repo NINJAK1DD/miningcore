@@ -169,7 +169,7 @@ public class KaspaPayoutHandler : PayoutHandlerBase,
                 // Sadly miners can submit different solutions which will produce the exact same blockHash for the same block
                 // We must handle that case carefully here, otherwise we will overpay our miners.
                 // Only one of these blocks must will be confirmed, the others will all become Orphans
-                uint totalDuplicateBlockBefore = await cf.Run(con => blockRepo.GetPoolDuplicateBlockBeforeCountByPoolHeightAndHashNoTypeAndStatusAsync(con, poolConfig.Id, Convert.ToInt64(block.BlockHeight), block.Hash, new[]
+                uint totalDuplicateBlockBefore = await cf.ReadBlockLedgerAsync(ct, con => blockRepo.GetPoolDuplicateBlockBeforeCountByPoolHeightAndHashNoTypeAndStatusAsync(con, poolConfig.Id, Convert.ToInt64(block.BlockHeight), block.Hash, new[]
                 {
                     BlockStatus.Confirmed,
                     BlockStatus.Orphaned,
@@ -196,7 +196,7 @@ public class KaspaPayoutHandler : PayoutHandlerBase,
 
                         logger.Info(() => $"[{LogCategory}] Block {block.BlockHeight} classified as orphaned because it's not the chain");
 
-                        messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                        block.NotifyBlockUnlockedOnUpdate = true;
                     }
                     // multiple blocks with the exact same height & hash recorded in the database
                     else if(totalDuplicateBlockBefore > 0)
@@ -208,7 +208,7 @@ public class KaspaPayoutHandler : PayoutHandlerBase,
 
                         logger.Info(() => $"[{LogCategory}] Block {block.BlockHeight} [{block.Hash}] classified as orphaned because we already have in the database {totalDuplicateBlockBefore} block(s) with the same height and hash");
 
-                        messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                        block.NotifyBlockUnlockedOnUpdate = true;
                     }
                     else
                     {
@@ -233,7 +233,7 @@ public class KaspaPayoutHandler : PayoutHandlerBase,
 
                         result.Add(block);
 
-                        messageBus.NotifyBlockConfirmationProgress(poolConfig.Id, block, coin);
+                        block.NotifyBlockConfirmationProgressOnUpdate = true;
                         
                         // matured and spendable?
                         if(block.ConfirmationProgress >= 1)
@@ -345,7 +345,7 @@ public class KaspaPayoutHandler : PayoutHandlerBase,
                                 block.Reward = blockReward;
 
                                 logger.Info(() => $"[{LogCategory}] Unlocked block {block.BlockHeight} worth {FormatAmount(block.Reward)}");
-                                messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                                block.NotifyBlockUnlockedOnUpdate = true;
                             }
                             else
                             {
@@ -356,7 +356,7 @@ public class KaspaPayoutHandler : PayoutHandlerBase,
 
                                 logger.Info(() => $"[{LogCategory}] Block {block.BlockHeight} classified as orphaned because no reward has been found");
 
-                                messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                                block.NotifyBlockUnlockedOnUpdate = true;
                             }
                         }
                     }

@@ -190,7 +190,7 @@ public class XelisPayoutHandler : PayoutHandlerBase,
 
                         logger.Info(() => $"[{LogCategory}] Block {block.BlockHeight} classified as orphaned because it's not on chain");
 
-                        messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                        block.NotifyBlockUnlockedOnUpdate = true;
                     }
                 }
 
@@ -204,7 +204,7 @@ public class XelisPayoutHandler : PayoutHandlerBase,
 
                     logger.Info(() => $"[{LogCategory}] Block {block.BlockHeight} [Type: {response.Response.BlockType}] classified as orphaned because another miner [{response.Response.Miner}] was rewarded");
 
-                    messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                    block.NotifyBlockUnlockedOnUpdate = true;
                 }
                 else
                 {
@@ -214,7 +214,7 @@ public class XelisPayoutHandler : PayoutHandlerBase,
 
                     result.Add(block);
 
-                    messageBus.NotifyBlockConfirmationProgress(poolConfig.Id, block, coin);
+                    block.NotifyBlockConfirmationProgressOnUpdate = true;
 
                     // matured and spendable?
                     if(block.ConfirmationProgress >= 1)
@@ -236,7 +236,7 @@ public class XelisPayoutHandler : PayoutHandlerBase,
                             block.Reward = 0;
                         }
                         
-                        messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                        block.NotifyBlockUnlockedOnUpdate = true;
                     }
                 }
             }

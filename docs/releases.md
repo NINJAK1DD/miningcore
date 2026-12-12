@@ -1,13 +1,591 @@
 # Installing a prebuilt Miningcore release
 
+## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
+
+Merged LTC/DOGE settlement now checks the round's original commissioned route
+before allocating rewards. A stale SOLO worker cannot bypass a pooled commission.
+Before rollout reconcile old rounds and unversioned refused relay receipts;
+see the [route commissioning procedure](merged-mining-litecoin-dogecoin.md).
+**Post-RC.3 upgrade, including LTC/DOGE SOLO/SOLO:** drain open rounds and old journals
+under the previous version using the [cutover inventory](merged-mining-litecoin-dogecoin.md#pooled-round-cutover), then stop all merged writers and apply
+[`add_merged_solo_entitlement.sql`](../src/Miningcore/Persistence/Postgres/Scripts/add_merged_solo_entitlement.sql)
+to their blocks table before starting this revision. Fresh installations include the
+column. The recorder marks new SOLO wins, including verified journal replays, in
+the block insert itself. At maturity a mismatched allocator or an unproven historical
+entitlement holds the round before fees or balances change. Do not blanket-backfill
+old rows from the pool's current scheme.
+An unproven confirmation no longer prevents independent rounds or orphan updates in the same pool.
+Pooled relay senders check both share partitions and the accounting schema before serving miners.
+Use distinct auxiliary pool IDs per pooled route. PPS pruning verifies and locks the blocks
+table it consults. Beam payments validate the recipient before submission; offline addresses
+require an available token and are sent in offline mode.
+Existing route-control installations require the updated installer and runtime grants
+before pooled writers restart. A logical restore with different table identities
+holds settlement until reconciliation. PPS retention cannot discard an unpaid
+pooled round's shares based on a stale worker configuration. A transient database
+outage need not cost an otherwise eligible SOLO/SOLO miner a found block:
+submission continues, but recovery refuses a conflicting later commission.
+
+For pooled LTC/DOGE, the sender now commits a candidate reservation to the
+shared database together with its accounting projections and any PPS credit
+before submission. Loss of a relay frame or sender restart cannot separate
+the winning share from its reservation. An unconfirmed database admission can
+forfeit the pooled block, including on a PPS side; a financial alert identifies
+the find. Conflicting observations hold rather than reopen the round. See the [merged round
+cutover and clock requirements](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+Unpaid pre-maturity reorgs do not freeze later rounds. Genuine merged conflicts
+block new wallet batches for the affected pool, and quarantining a previously
+paid round does not erase its allocation boundary. Mining-only pooled senders
+and offline importers must pin the reviewed payout ledger as described in the
+cutover guide. Before upgrading **any pooled LTC/DOGE writer**, a DBA must
+register the exact pair, schemes, route revision and auxiliary-address policy on
+the payout database. Stop and upgrade all writers together. Pure SOLO/SOLO does
+not require route registration. The fresh schema's share-height index improves merged effort
+queries at the cost of storage and index maintenance on all share inserts;
+existing installations acquire it only by running the optional index script.
+Late merged winners that call booked allocations into question also block wallet
+admission. On split deployments, a failed ledger check pauses pooled merged intake;
+ordinary share batches and offline PPS-side outcomes must reach the approved ledger.
+An ambiguous daemon reply or malformed DOGE header cannot by itself release a pooled round.
+A verified mature replacement closes the orphaned round without a wallet lookup.
+Conflicting height and time order cannot bypass a paid-round hold. A paused
+sender withholds new Stratum assignments and notifies the operator on recovery.
+If a pause interrupts a difficulty change after the miner receives it, the miner
+reconnects without an invalid-share penalty. Offline recovery now recognises
+legacy paired PPS liabilities even without a winning ID. New split-sender
+journals identify their originating payout ledger; an explicitly marked
+SOLO/SOLO block-only outcome does not need pooled approval.
+Replaying an identical whole-number PPS credit written to JSON (for example
+`50` versus `50.0`) does not change its value or post a second balance entry.
+CryptoNote, Conceal and Ethereum still allocate configured recipient percentages
+from the gross reward, but fund their fixed transaction-fee reserve only up to
+the remaining reward. Any fee shortfall is the operator's expense; it does not
+reduce already-booked balances or block their payout.
+
+**Before upgrading a PPLNSBF pool:** if your config specifies only a factor and you want to
+keep paying no finder bonus, set `blockFinderPercentage: 0` explicitly. Omitting it now
+allocates 5% to the finder. Both PPLNS schemes default to factor 2 (also for `{}`) and
+require a positive factor. PPLNSBF accepts 0–100% inclusive; 100 pays the finder alone.
+These settings affect future allocations, not posted balances.
+Specify each setting only once, regardless of capitalisation. Both window schemes
+allocate earned rewards in whole ledger units (12 decimal places), including for
+very small positive windows. Fractional units go to the largest remainders, with
+ordinal address order breaking ties; unearned work in a partial window is not paid.
+Window boundaries use the exact ratio of the stored binary difficulties, including
+fractional shares smaller than the configured window. PROP also splits whole ledger
+units by largest remainder. External reward-recipient fees are rounded down to
+12 decimal places before deduction; residual fee fractions remain in the miners'
+budget. Custodial SOLO cleanup retains newer work and work needed by unresolved rounds.
+PROP gives equivalent work equal weight regardless of how miners split it between
+shares. Network difficulty changes are grouped rather than rescaling all prior work.
+Custodial confirmation truncates the classified gross reward once to 12 decimal
+places before recording the block and dividing that same amount among recipients.
+For PROP, PPLNS and PPLNSBF, a later custodial reward waits while an earlier
+round is pending or quarantined. If a later round already settled, the older
+reward is held for reconciliation: inspect the block history, shares and posted
+balance changes before intervening. Do not mark the row confirmed to bypass the hold.
+Upgrade all candidate recorders (including relay receivers and recovery tools)
+and the payout writer together, with writes stopped. At financial commit, the
+writer checks for overlapping intake again; a retry rolls back the block update,
+fees, miner credits and pruning together. Do not insert blocks with ad hoc SQL
+while a payout writer is running.
+
+**Database action after RC.3:** follow [ordinary reward cutover](database.md#ordinary-reward-cutover)
+for BTC, BCH, LTC and DOGE before upgrading. Existing payment-enabled ledgers
+need the latest `add_ordinary_reward_policy.sql`, including the unique index for
+stamped custodial credits. Ordinary and merged candidates carry version 2 terms
+through relay, recovery and settlement. This includes pool-retained fees and, for
+merged rewards, both pools' terms even without a route revision change. Import
+unstamped and version 1 journals on the original release before upgrading. Drain or
+reconcile outstanding legacy rewards first, even if no later block was paid.
+For BTC and BCH as well as LTC and DOGE, a late candidate that overlaps a
+settled shared round blocks new wallet batches even before classification.
+The conflict survives quarantine, restart and scheme changes. Independent
+SOLO wins at different heights remain payable. Duplicate paid history requires
+[reviewed reconciliation](database.md#historical-credit-reconciliation).
+Keep the original coin and payment settings for recovery, including new
+mining-only records and BTCB2B/BTRE PPS candidates.
+BTC/BCH custodial SOLO now replaces stale effort estimates using height bounds.
+BTC/BCH shared settlement also checks both height and time at allocation and
+commit. Higher work is excluded from selection and cleanup. Disputed merged
+terms defer destructive SOLO cleanup even if an independent finder can be paid.
+Before upgrading [custodial relays](share-relays.md#commissioning-custodial-reward-terms),
+use authenticated bind mode, match pool payment terms and leave cluster payouts
+off on edges. Review the revised Bitcoin example pair; matching statistics do
+not prove that winning blocks are being recorded.
+
+Ordinary LTC and DOGE custodial rounds now check chain order against each
+other as well as against merged rounds. An inverted pair waits for evidence;
+a late winner conflicting with booked work is quarantined and holds that
+pool's wallet. The hold starts while contradictory evidence is still pending,
+even before daemon classification. This includes plain SOLO pools where the
+original allocation policy is unknown. Recorded independent SOLO wins at
+different heights do not consume each other's work. LTC/DOGE process lower
+heights first and retry an overlapping settlement before advancing to later wins.
+A custodial height pays only once,
+even across ordinary proof formats or a reorganisation. Direct coinbases
+remain separate. SOLO cleanup (including Beam) preserves every contributor's
+unresolved lower-height effort even if its timestamp is later than the win.
+If candidate recording overlaps SOLO pruning, a settlement retry rolls back
+the fee, credit, block transition and deletion together. A switch to SOLO
+cannot release an LTC/DOGE historical hold: a valid late winner overlapping
+shared or unknown paid history is quarantined before allocation. Follow the
+[custodial reconciliation procedure](merged-mining-litecoin-dogecoin.md)
+before resuming payouts. No historical policy is inferred or backfilled.
+Custom block repositories must implement `GetCustodialConflictAsync` (replacing
+`GetAllocatedMergedHeightAsync`) and `GetSoloProtectionAsync`. The latter
+uses the same immutable classified `SoloCleanupWindow` as pruning and
+compares relevant unresolved row versions before cleanup and under the
+transaction gate through commit. A busy gate must defer settlement.
+
+Beam operators upgrading from intermediate builds must rerun the matching
+`add_beam_receipts.sql` with writers stopped. Historical shared or unknown
+allocations still fence wallet payments on conflicting history after switching
+to SOLO. A known higher Beam height without a reliable receipt time can
+also hold the wallet. See [Beam ledger procedures](database.md).
+
+**Log consumers:** PROP, PPLNS (including finder bonus) and SOLO credit logs
+now withhold miner identities, as do PPLNS discarded-share logs. Use restricted
+access to `blocks.miner` for the finder and `balance_changes.address` for
+credited recipients; do not copy private addresses into support logs.
+
+**Stable qualification gate:** do not sign off Alephium, CryptoNote, Conceal
+or Zano until [#319](https://github.com/NINJAK1DD/miningcore/issues/319)
+verifies that the automatic difficulty ceiling, advertised target, worker job
+and retained assignment use one template across concurrent template changes.
+Credit caps cannot recover proofs a miner never submitted.
+
+Equal recorded timestamps do not prove which round earned a share. A confirmed
+classification meeting an unresolved equal-time candidate is quarantined, not
+paid. The financial alert identifies both database row IDs. Stop the payout
+writer, preserve a database backup, and compare the candidate proofs and daemon
+and wallet evidence with recorder journals, share timestamps and posted balance
+changes for both rows. Do not change timestamps or order by row ID to force a
+payout. Escalate unresolved attribution for manual reconciliation. Long-lived
+holds also notify: deferrals name the oldest blocking round, with reminders limited
+to one per pool and reason per 15 minutes. A candidate tied with an already settled
+round raises a financial alert at quarantine even if a reminder was just sent.
+If a quarantined candidate's tied peer later orphans with final chain evidence,
+keep the hold and reconcile the surviving candidate's share and payment history;
+the orphan alone is not authority to replay a payout.
+
+A positive distributable PROP reward without eligible work stays pending: neither
+fees nor miner credits post until eligible shares arrive. Check the recorder and
+relay journal before retrying; do not fabricate shares or manually confirm the row.
+New auxiliary candidates and uncertain claims use the winning proof's validation
+time, not the daemon reply time, as their pooled reward cutoff. This does not
+rewrite historical candidates or change SOLO finder selection.
+
+**Pooled LTC/DOGE upgrade:** for PROP or PPLNS, pause mining and drain unpaid
+merged rewards on the previous version before cutover. Unbound pending or quarantined
+rows prevent startup. PPLNSBF is not supported on merged LTC/DOGE. Conflicting
+height and timestamp order holds allocation; higher-height work is excluded
+from both payout selection and reported pool/finder effort. Custodial recipient
+percentages must total at most 100%; a reward outside its gross budget rolls back.
+Then stop all submitting nodes, relay recorders and payout
+writers, back up the shared database, then apply `add_merged_winning_share.sql`
+as the table owner before restarting on the same version. Fresh databases already
+include the column. This migration is not required for SOLO/SOLO. It does not
+guess which ordinary share won a legacy round. See the [merged round cutover
+and hold procedure](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+
+New databases include the round-history indexes and a pool/height/time share
+index for skewed effort lookups. On existing pooled deployments with long share
+or block histories, run (or rerun) `add_shared_round_indexes.sql` from
+the release migrations as the table owner during a stopped-writer maintenance
+window (`psql -X -v ON_ERROR_STOP=1 -d <pool_database> -f <path-to-script>`).
+These indexes improve lookup cost; they are not required for correctness.
+
+Before upgrading a local payout owner or a Beam mining-only node, verify its PostgreSQL connection path.
+A TCP proxy with a Unix-socket backend cannot identify the server for recovery.
+Connect directly to PostgreSQL's Unix socket or configure a TCP backend for
+the proxy. A payout owner refuses to start without a verifiable ledger. A Beam miner-facing node
+keeps work paused until its recovery identity and durable reservation path can be verified.
+A running Beam pool will not accept ordinary shares or reserve candidates on a different
+ledger from the one that passed readiness. After a database restart or planned failover,
+verify the mining and payout processes reach the same reconciled database before restarting the pool.
+A mining-only node that could not establish its ledger at startup stays paused even if a
+later probe could write. Verify the payout writer's destination and restart Miningcore.
+For Unix sockets, the resolved physical directory (not just its alias) must fit the socket path limit.
+
+Before changing the `shares` partition layout, stop all recorders and payout owners sharing the
+database and reconcile outstanding journals on the original layout. Restart against the new layout
+after maintenance. Use a plain `shares` table or the documented declarative LIST layout.
+Inheritance-based partitions, including legacy trigger-based pg_partman layouts and
+TimescaleDB hypertables with inheritance children, are refused at payout-owner startup.
+Other financial tables must not be partitioned or have inheritance children.
+For grant-only offline import (`-rs`), verify `SELECT`, `INSERT` and `UPDATE(created)`
+on the plain `share_recovery_imports` manifest before an incident. See the
+[recovery role and partition requirements](database.md).
+The offline role must also be able to lock the entire shares tree before import:
+table-level `UPDATE`, `DELETE`, or `TRUNCATE` suffices (`MAINTAIN` also qualifies on PG 17+).
+Do not grant these rights to wallet operators.
+
+PPS statistical-share pruning no longer deletes current rows on a different physical leaf
+of a subpartitioned pool. Booked PPS credits are unaffected.
+
+The v2 pool and miner block-history totals and page counts now use the page's status
+and visibility filters, including for empty or partial pages.
+
+The paginated financial API now rounds `pageCount` up for a partial last page. Negative page
+numbers and page sizes outside 1–100 return HTTP 400 on payment, balance-change and daily
+earnings routes (both API versions). Remove any client workaround for a missing final page.
+
+Beam now advertises the node's login-specific nonce prefix as part of each
+worker's nonce range. It sends a candidate's full verified nonce and solution
+back on the connection that issued the job. A valid proof received before the
+connection retired still earns ordinary share credit if the candidate is
+rejected or cannot be sent after durable admission. A definitive negative
+result retires the private candidate without issuing a reward. If
+a write may have reached the node and the reply is lost, the block is kept
+pending without announcing a find. Do not replay it. At maturity, reconciliation
+requires the wallet's proof at that height and the subsidy for the same block
+hash from the explorer. Missing evidence leaves the record pending; check wallet
+and explorer connectivity if it does not progress. Mining-only operators must
+also configure wallet RPC as described below. Beam miners receive a native `result` when a difficulty request
+is refused. CryptoNote, Conceal and Zano apply the same difficulty limit to
+all property spellings their object-form login already accepts.
+
+The supported upstream prefix is the stock Beam node's zero to six hex
+digits; the pool reserves a separate worker suffix. A nonstandard longer
+prefix is refused, not truncated. If the node assigns a different prefix on
+reconnect, affected miners must log in again to receive their new range. Complete
+solution frames already received can finish before disconnect. Their replies
+are flushed before orderly close; processing and flushing share a single
+five-second deadline. Later frames cannot extend this grace. A timeout
+retires the issuing connection and its work immediately; the first reconnect
+after a successful session is immediate, with backoff for repeated failures.
+During an outage, miners cannot obtain fresh work until the replacement node
+supplies a valid template. Miner-facing job IDs are independent of node IDs.
+Shares received at or after retirement get a native expired-work reply and
+do not count toward a miner ban. A new job ID does not reset duplicate
+protection for identical work. Only the complete advertised worker nonce
+range is accepted. A miner ignoring the prefix gets an invalid nonce and can
+hit the configured invalid-share ban threshold. Retargets use separate numeric
+miner-facing IDs; use fixed difficulty for clients that ignore same-input updates.
+Retirement uses monotonic socket receipt time, including complete frames queued
+behind another request. A connected upstream that does not supply login and
+usable work within 15 seconds is replaced. TCP keepalive is enabled. Once work is
+available, a quiet connection remains usable until the independently polled explorer
+tip reaches its outstanding candidate height; the pool then retires that stale job
+without advertising it again on a replacement socket. At equal height the node
+can deliver its next job without disconnecting miners. While waiting on that same
+connection, a competing network proof can still be submitted; a rejected late
+candidate earns no ordinary share credit. If the node read the late proof but
+its reply was lost, the miner receives an expired response: **do not resubmit**.
+Before sending a current or late solution, the pool commits its exact proof,
+finder and assigned weight to a private inbox on the payout database. This is an
+intent, not proof the node received the frame. Never resend it after a crash.
+Even a positive late reply does not export a statistical share immediately.
+Mature wallet/explorer agreement stages only a private observation. A later
+pass checks ownership again and commits the restored share, reward and cleanup
+in one transaction; an intervening dispute exports no weight or finder bonus.
+That recovered row has miner and source attribution, not an inferred worker or
+IP address. Missing evidence leaves it pending; a mismatch releases no credit.
+The retention reply waits for a database commit or a force-flushed recovery
+journal. A PUB relay cannot acknowledge durable receiver storage, so a relay
+sender does not submit candidates for already retired work. For current jobs a
+Beam relay sender must explicitly enable `shareRelay.persistBeamCandidates`
+and use the same PostgreSQL database as the financial writer for **every** Beam
+share. During an outage new Beam credit is refused, not acknowledged into a
+local-only journal invisible to a remote payout writer. Other coins retain
+their normal journal fallback.
+Ordinary submissions are batched per Beam pool and acknowledged only after
+commit; candidates have separate admission capacity. After sustained intake
+refusals for 30 seconds the affected pool alerts the administrator and
+disconnects miners for failover. Work resumes after three consecutive successful
+admission probes, including a rolled-back insert through the pool's share partition.
+On a combined mining/payout node these probes must succeed on the active payout
+ledger. A reachable database copy cannot reopen Beam intake. Miner threshold
+changes must likewise reach that ledger, and normal shutdown flushes queued
+shares there before releasing payout ownership.
+Direct-SOLO submission attempts, replay and quarantine use that same ledger.
+Startup revalidates the locked row before quarantine so a repaired candidate can still be replayed.
+Block classification checks the original finder and proof again before settlement;
+pool and miner effort use the writer's ledger and the same previous-block cutoff.
+Unlock and progress notifications follow commit. Retention refuses to prune if its evidence tables or cursor resolve elsewhere.
+A rolled-back namespace change is retried once on share intake. If the destination
+still cannot be verified, preserve the journal and correct the ledger before import.
+Invalid PPS liabilities are kept separately from the replayable shares; preserve
+the quarantine for reconciliation rather than importing it with `-rs`. This includes negative
+accounting heights, expired receipts and legacy PPS divisors that round to zero at decimal precision.
+Recovery uses the configured accounting horizon, not a hard-coded 30 days. Identical PPS
+receipts are credited once regardless of import chunk boundaries; contradictory payloads
+do not commit. A combined payout owner's ordinary/PPS journal carries the verified ledger
+identity from its lease. A redirected first import must not credit the copy: retain the
+journal and return to the original database. If the original database has restarted, use
+the documented offline ledger-rebind procedure after independently checking its lineage.
+This also applies to files spanning multiple payout leases. Inspection lists their
+origins and binds explicit confirmation to the entire journal. Mixed Beam/ordinary
+imports verify both obligations on the manifest transaction; PPS recovery checks
+the original physical balance and accounting tables, not just their names.
+A definitive Beam node reply is journaled if its reserved ledger cannot be
+verified; do not resubmit the proof while the receipt is awaiting import. An unknown
+reply cannot clear the settlement hold using a block from another ledger, or using a
+current-job block alone if its ordinary share credit cannot be verified. Do not manually
+recreate the missing weight: it may already have been consumed. Ordinary
+Beam work refused before commit can be retried even when the broken connection cannot roll back; an unknown
+commit outcome is not permission to retry.
+Background probes do not require a miner to reconnect. Probes start ten seconds apart; repeated pauses within ten minutes double the
+interval, up to two minutes. Configure a backup pool on miners before maintenance.
+
+Before upgrading, finish any outstanding `-rs` import on the old version and verify
+its share-recovery-import marker is gone from the configured state directory.
+Import and drain unmarked legacy LTC/DOGE block-only journals on the previous release,
+including PPS-side outcomes without a winning ID or original route. A ledger fingerprint
+alone no longer permits their import. Review [merged-mining quarantines](merged-mining-litecoin-dogecoin.md)
+before cutover: even an old ordinary custodial quarantine can hold the wallet once
+a later merged reward has paid. No automatic release is inferred from its age.
+Released v1/v2 markers have no ledger identity: never delete them or try to
+rebind them to a guessed database after upgrading.
+
+Interrupted TCP journal imports now require the same running PostgreSQL instance,
+not just the same address. For an older marker or a restarted server, follow the
+[share recovery storage instructions](configuration.md#share-recovery-storage);
+do not discard the marker or replay the journal on a copy.
+An offline operator can inspect and explicitly rebind a reconciled, scoped journal marker
+after a verified PostgreSQL restart. Non-Beam wallet payments now verify the physical
+accounting tables before selection, admission and debit; a schema change after a wallet
+send leaves the outstanding batch for reconciliation, not another send. Custodial
+block credits, combined-node PPS credits, and Pearl payout holds and intents
+also verify their accounting tables. Stop writers before schema migrations
+and restart the payout owner after a table is replaced.
+Beam wallet batches, payment records and balance debits use whole groth (eight
+decimal places). A smaller remainder stays in the miner's balance for a later payout.
+Beam shared payouts hold contradictory height/time order, including outstanding
+receipts; a late lower winner after a paid higher round requires reconciliation.
+Custodial LTC/DOGE and Beam payout windows exclude future heights even when the
+sender clock runs behind. SOLO cleanup preserves the finder's later-height shares.
+Ordinary shares and block-only candidates on combined mining/payout nodes also
+verify their destination before writing. A mismatch preserves valid work in the
+normal recovery journal, not the malformed-record quarantine. Correct the
+ledger before importing that journal. Pool API clients must treat a null or
+omitted `totalPaid` as unknown, not zero; do not format it as a number until verified.
+
+An undisputed valid current-job proof earns one ordinary share even if the
+node rejects the block. Exact replays do not earn another. Competing claims
+to the same unspent proof retain private evidence rather than export disputed
+weight. Pending inbox records hold affected rounds, including SOLO; older
+records without a known scope conservatively hold the pool. Candidates later
+in both time and height need not invalidate an older payout. If intake can affect allocation,
+the writer rolls back and retries. If PostgreSQL cannot reserve the claim, no
+frame is sent. If final recording fails after reservation, the durable hold
+survives a restart. Follow the [Beam database upgrade and recovery procedure](database.md#beam-receipt-storage).
+
+A recovered rejection between maturity checks prevents both deferred credit and
+reward. Contradictory node outcomes also hold new wallet batches, without
+reversing balances or recalling previously admitted sends. Reapply the Beam
+migration when upgrading earlier development builds; it refuses ambiguous
+untagged restored credit. Mixed relay senders need local share partitions
+only for locally persisted Beam and PPS work, including paired PPS shares.
+If the node gives a definitive result while the ledger is unavailable, the
+origin journals that result for import against the original receipt, not as a
+second share. The database hold remains visible to a separate payout writer
+even when the candidate and ordinary share were committed before the outage.
+A conflicting receipt withdraws tagged weight from future reward windows,
+including when another proof at that height already paid; it does not reverse
+posted balances. SOLO cleanup covers only shares through both the winning
+height and receipt time. Later arrivals survive whether or not a later claim
+has already been imported.
+Restored retired-job shares carry the same proof identity as current-job
+credit. A paid height cannot pay a second block reward, but does not by itself
+dispute ordinary credit for a different proof. Opposite definitive node
+outcomes hold settlement for operator reconciliation regardless of import order.
+An overlapping pre-upgrade height-only record cannot prove the original weight.
+Import stops rather than guessing: retain the journal and reconcile the original
+block, shares and any recorded payment before retrying.
+
+Across all coins, PROP now consumes only the locked rows actually scored in
+the allocation transaction. A late eligible insert remains for a later round;
+failed allocations restore the original rows. When PPLNS or PPLNSBF cuts
+through identical timestamps, ties are ordered by miner address (bytewise),
+then difficulty and network difficulty, not by physical insertion order.
+
+Automatic restoration needs the pool's payment processor. With payments disabled,
+the private record remains pending even at maturity and is not included in share
+exports. External accountants must retain the original record and journal, verify
+the exact proof and reward against both the wallet and explorer at maturity, and
+reconcile the original weight once in their own ledger. Do not copy it into
+`shares`, enable wallet payments just to export it, or count it a second time
+if Miningcore settlement is enabled later. An invalid weight is quarantined with
+its original evidence; inspect the pool and row named by the financial alert.
+An incomplete explorer response does
+not reset the last confirmed height. A fresh lower explorer
+tip allows genuinely rolled-back work to be considered again.
+
+The running pool keeps up to eight active heights and 65,536 ordinary proof
+slots per height. A warning at 80% is a signal to check the pool's share rate
+and difficulty. One issued worker nonce prefix can use at most 4,096 of the
+65,536 slots, so a single connection cannot consume the whole ordinary budget.
+At either limit, new ordinary credit stops for the affected prefix or height, but
+network-difficulty proofs have a separate allowance of 65,536 overflow receipts
+per active height. Once it fills, additional overflow candidates are refused
+without credit or a ban; the pool logs a warning and a new height has its own budget.
+Capacity refusal is a native rejection, not an expired job or an invalid-share
+penalty. The first capacity refusal at a new height can inform VarDiff; replaying
+an unrecorded proof cannot add more samples for that height.
+Fresh branch inputs remain usable after a rollback. Old assignments expire;
+the pool does not re-advertise an identical previously credited puzzle inside
+its protected replay window. Overflow proof digests stay in memory
+only while their height is active. The replay archive holds at most 1,048,576
+distinct 32-byte retired puzzle IDs. At 80% check explorer progress and template
+churn. Only an explorer tip corroborated by the wallet header ages out IDs, more than
+1,440 blocks past their latest credited height. If the protected window itself
+fills, the pool raises an administrator alert once per suspension. New rounds
+needing extra space wait until eligible entries age out; no
+restart is required. Neither index is a financial ledger: replay protection
+does not extend beyond the retained window or across a process restart.
+
+Configure a wallet RPC endpoint even on mining-only pools: address validation
+and network discovery need read access; this does not enable payments.
+A wallet outage refuses new logins with a retry response, not an invalid-address
+ban. No cached validation is used: offline addresses can exhaust their payments.
+On mainnet, testnet and masternet the wallet-reported network selects the stock
+BeamHash fork schedule even when the node omits fork heights at login. Conflicting
+heights are refused. Other networks require a complete ordered schedule from
+the node; an unidentified network is never assumed to be mainnet. For a stock
+node, check that the wallet API is 6.1 or later and reports the expected network.
+The pool retries network discovery after reconnect; a restart is not required.
+
+Beam requires wallet and explorer agreement at the candidate height and uses
+the lower of their reported tips for maturity before either confirmation or
+orphaning. An unresolved block at depth 300 or more
+produces a warning. Check both endpoints are synchronized to the same chain;
+do not replay a send or manually mark the block orphaned. PROP, PPLNS and
+PPLNSBF defer allocation while an earlier round is pending or quarantined.
+If a later round already settled, the older allocation is quarantined: retain
+the database and reconcile historical shares and balances before intervening.
+An exact replay of the same proof, claimant, source, timestamp and difficulty
+evidence represents one receipt, not a second round. Distinct rounds with
+identical creation timestamps cannot be safely ordered automatically.
+All schemes, including SOLO, allocate at most one reward per pool and chain
+height. A second row at an already settled height is quarantined, even after
+a reorg: paying a new chain does not reverse balances paid on the old one.
+Conflicting unresolved SOLO recipients at the same height stay pending unless
+the other row records a demonstrably different full proof or legacy solution
+digest; neither disputed claimant receives funds for that height until ownership
+is resolved. A later undisputed SOLO win preserves the earlier claimant's
+effort evidence, including ordinary shares at preceding heights. A newer
+pending win does not prevent cleanup of already settled effort intervals.
+The same ownership hold applies to a PPLNSBF finder bonus or deferred share
+credit under any scheme; arrival order does not establish who earned it.
+A routine earlier pending
+round logs a warning before depth 300 and alerts only once overdue. Other
+financial administrator alerts and warnings identify both the held row and
+the blocking row; repeated holds are rate-limited to one per pool and reason
+per 15 minutes. Do not delete the blocker just to restart payouts.
+
+Custom persistence adapters must implement `IBlockRepository.LockBeamSettlementAsync`
+(transaction-scoped per-pool lock, acquired before locking the block row) and
+`GetBeamSettlementBlockerAsync(con, tx, block, shared, solo, finderBonus, winningProof)`.
+Read committed state under that lock; return the blocking row ID, height and reason.
+Use a separate short intake lock for receipt admission; implement the inbox,
+dispute withdrawal and revision seal in the same transactions as the equivalent
+PostgreSQL adapter. A changed revision must roll back the entire allocation.
+Preserve receipt identity
+after credit and settlement, and implement `CollapsePendingBeamReplaysAsync`
+for identical unspent pending records created by earlier writers.
+Implement `IShareRepository.DeleteSettledBeamSoloSharesAsync` in the same transaction:
+preserve future shares and evidence at earlier pending or quarantined claimant heights.
+The financial share-page and effort reads (`ReadRewardPageAsync`,
+`GetEffectiveAccumulatedShareDifficultyBetweenAsync` and
+`GetMinerShareDifficultyBetweenAsync`) must use the supplied transaction:
+Beam settlement needs to see its own restored share before committing it.
+Check settled heights for all schemes, unresolved conflicting recipients for SOLO,
+and pending/quarantined predecessors or later confirmed rounds for shared allocation.
+Custom Beam subclasses calling `BeamSubscribeStratumApiSocketClient(ct, endpoint, request)`
+must remove the former optional payload and serializer arguments: the request is
+the login, and candidate writes belong to the issuing session.
+
+## Unreleased (after v0.4.0-rc.3): Merged-mining reauthorization
+
+On an LTC/DOGE merged-mining port, if the DOGE daemon cannot validate the
+auxiliary address during a repeat `mining.authorize`, the pool stops broadcasting
+jobs to that connection and rejects share submissions under its previous identity.
+This pauses LTC mining on that connection too. A proxy that reauthorizes multiple
+workers on one connection should retry authorization after validation is available
+and resume work only after a successful reply. A first login already required
+successful validation. Previously accepted shares are unaffected. A paused
+connection remains subject to `clientConnectionTimeout`. A failed reauthorization
+does not start a fresh grace period. Reconnect and authorize again if the idle
+sweep has already closed the socket.
+
+## Unreleased (after v0.4.0-rc.3): Custom Bitcoin pools
+
+Downstream `BitcoinPool` subclasses that override the two-argument
+`CreateWorkerJob` must migrate to
+`protected override object CreateWorkerJob(StratumConnection connection, bool cleanJob, BitcoinJob source)`.
+Build the worker job from the supplied `source` (or pass it to the base
+implementation). Do not ask the job manager for the current template again:
+it can change after the pool has selected the difficulty for this assignment.
+If the override registers its own non-direct work, use the worker context's
+`AddJobAndGetCleanFlag(job, maxActiveJobs, cleanJob)` and send the returned flag;
+the incoming flag alone does not detect a change of tip. For direct-SOLO work,
+keep the base implementation's payout-generation checks.
+This is a source change for custom pool developers, not a configuration change.
+Custom pools that referenced the protected `PoolBase.regexStaticDiff` field should
+use `GetStaticDiffFromPassparts(password?.Split(PasswordControlVarsSeparator))`
+instead. The regex is now private; override the parser if the protocol needs a different grammar.
+
+## Unreleased (after v0.4.0-rc.3): Miner targets and first work
+
+On Bitcoin-family, Handshake, Nexa, ProgPoW, Satoshicash, Equihash and Ergo ports using NiceHash autodifficulty,
+check the first usable job in either handshake order: an accepted password
+difficulty must not be reduced by a lower provider minimum.
+Ergo, Equihash and ProgPoW now divide the full difficulty-one target before
+rounding. High Ergo and ProgPoW difficulties therefore no longer produce zero
+work targets, and fractional Equihash difficulties below 1/255 are supported.
+KIIRO and REALI now advertise the same difficulty-one target their share
+validators use. No miner configuration change is needed for either coin.
+Ergo, Equihash and ProgPoW reject port and VarDiff bounds that would require a
+zero target at startup, rather than failing each incoming connection.
+On Warthog and Xelis, subscribe once per connection. A duplicate subscription
+does not rotate the extranonce or renegotiate the difficulty of outstanding work.
+Equihash and Ergo treat a repeat subscription as a retry: the original agent
+mode and extranonce remain in effect. Reconnect to change NiceHash mode.
+Handshake, Nexa, ProgPoW and Satoshicash keep an authorized worker's password
+difficulty when subscription republishes work. A lower NiceHash minimum can
+make a password below the port's VarDiff minimum applicable in either handshake order.
+Xelis applies the difficulty-request limit to the password, not the worker name.
+A Bitcoin password difficulty offered before subscription belongs to the validated
+miner and worker, including on direct-SOLO ports. Changing either identity drops
+the old hint; retrying the same identity preserves it. A newer device difficulty
+supersedes an older password hint when subscription negotiates a provider minimum.
+This also applies when the old hint had already set the live difficulty or disabled
+VarDiff: a new identity starts from the port or negotiated device policy.
+For password difficulty use a complete semicolon-separated field such as `x;d=64`.
+Embedded matches such as `password=64` no longer select or consume a difficulty
+change. Commas are not control-field separators: replace `c=LTC,d=8` with
+`c=LTC;d=8` or the port's normal difficulty policy applies. The documented
+`d=65536;doge=…` merged-mining password still works.
+Zano's V1 login uses the same connection allowance for difficulty hints. Reconnect
+to change protocol versions; a rejected subscription does not interrupt V1 work.
+Equihash sends an accepted target change to an active miner immediately before
+replacement work at that target, without waiting for a daemon template refresh.
+Repeating the same target still sets the device floor and sends `mining.set_target`;
+it does not resend an already issued job unless the template or assignment changed.
+Ethash V1 login and work require `enableEthashStratumV1`; reconnect to change
+protocol versions rather than switching an established connection in place.
+Ethash V2 subscription retries return the original subscription and keep the original
+agent and extranonce, so outstanding work remains valid. V1 re-logins also keep the
+connection's extranonce. On both Ethereum and Cortex, a V1 password difficulty hint
+uses the connection's difficulty-request allowance; an ordinary login does not.
+Hashrate reports are acknowledged without issuing work, even when V1 is disabled.
+Beam sends unsigned packed difficulty; its minimum is 1. Check Beam port and
+VarDiff bounds before upgrading, especially if you configured values below 1.
+If the Beam port starts below its VarDiff minimum, the first job uses at least
+the smallest packed difficulty that meets that minimum.
+These changes require no database migration. During soak, check first jobs,
+retargets and same-height tip changes, not just successful logins.
+
 ## Unreleased (after v0.4.0-rc.3): December 2026 security update
 
 Before deploying a build containing the December update, install .NET and ASP.NET Core
 10.0.16 or later within .NET 10 on the service host. Source builds require a serviced SDK.
 Microsoft's build uses 10.0.405, and the supported Ubuntu 1xx SDK starts at 10.0.116.
 
-**Ubuntu deployment gate.** On 10 December 2026 the Ubuntu 24.04 and 26.04 CI hosts still
-provided frameworks below 10.0.16 after the Canonical package upgrade. The packaged service
+**Ubuntu deployment gate.** On 11 December 2026 the Ubuntu 24.04 and 26.04 CI hosts
+verified serviced Canonical packages. This does not verify your pool host. The packaged service
 uses `/usr/bin/dotnet`. Before stopping the running pool, check the intended service host with
 `dotnet --list-runtimes` and require the staged release's published dependency smoke to pass
 under that host. If APT still falls short, defer deployment or follow the

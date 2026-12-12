@@ -48,6 +48,18 @@ if(args.Length > 0 && string.Equals(args[0], "hold",
        StringComparison.Ordinal))
     return await HoldRecoveryOwnershipAsync(args);
 
+if(args.Length == 5 && args[0] == "tcp-ledger-probe")
+    return await SocketLedgerProbe.CheckTcpAsync(args[1],args[2],args[3],int.Parse(args[4]));
+
+if(args.Length == 5 && args[0] == "socket-ledger-probe")
+    return await SocketLedgerProbe.RunAsync(args[1],args[2],args[3],args[4]);
+
+if(args.Length == 4 && args[0] == "beam-journal-copy")
+    return await SocketLedgerProbe.BeamJournalCopyAsync(args[1],args[2],args[3]);
+
+if(args.Length == 2 && args[0] == "settle-recovered-prop")
+    return await SocketLedgerProbe.SettleRecoveredPropAsync(args[1]);
+
 if(args.Length == 1 && args[0] == "postgres-gss-probe")
     return await PostgresGssProbe.RunAsync();
 
@@ -170,6 +182,12 @@ if(args.Length == 3 && args[0] == "rpc-tls")
 
 if(args.Length == 3 && args[0] == "beam-gpu")
     return await BeamGpuProbe.RunAsync(args[1], args[2]);
+
+if(args is ["beam-history"])
+    return BeamHistoryProbe.Run();
+
+if(args is ["beam-intent", var port, var directory])
+    return await BeamIntentProbe.RunAsync(int.Parse(port), directory);
 
 if(args.Length == 5 && args[0] == "beam-gpu")
     return await BeamGpuProbe.RunAsync(args[1], args[2], args[3], args[4]);

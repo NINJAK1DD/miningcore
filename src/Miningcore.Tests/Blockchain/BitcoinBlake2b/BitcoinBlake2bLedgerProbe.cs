@@ -68,6 +68,11 @@ internal sealed class BitcoinBlake2bLedgerProbe : IAsyncDisposable
                     miner text NOT NULL, worker text NULL, useragent text NULL,
                     ipaddress text NOT NULL, source text NULL, sessionid text NULL,
                     created timestamptz NOT NULL);
+                -- Custodial SOLO checks unresolved round history before pruning.
+                -- Keep that read in this probe's private schema, even when public
+                -- already contains unrelated blocks.
+                CREATE TABLE blocks(id bigint PRIMARY KEY, poolid text NOT NULL, status text NOT NULL,
+                    blockheight bigint NOT NULL, type text, created timestamptz NOT NULL);
                 CREATE TABLE balances(
                     poolid text NOT NULL, address text NOT NULL, amount decimal(28,12) NOT NULL DEFAULT 0,
                     created timestamptz NOT NULL, updated timestamptz NOT NULL, PRIMARY KEY(poolid,address));

@@ -3,6 +3,8 @@ using System.Data.Common;
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using Miningcore.Persistence;
+using Miningcore.Persistence.Postgres;
+using Miningcore.Persistence.Postgres.Repositories;
 using NLog;
 using Npgsql;
 
@@ -93,6 +95,7 @@ public static class ConnectionFactoryExtensions
         {
             con = await OpenConnectionAsync(factory, ct);
             tx = await BeginTransactionAsync(con, isolation, ct);
+            LedgerNamespaceGuard.Forget(tx); // a provider can reuse its transaction object
 
             try
             {
@@ -100,6 +103,7 @@ public static class ConnectionFactoryExtensions
 
                 if(autoCommit)
                 {
+                    await LedgerNamespaceGuard.VerifyAsync(con,tx,ct);
                     try
                     {
                         await CommitAsync(tx, ct, classifyCommitOutcome);
@@ -377,6 +381,26 @@ public static class ConnectionFactoryExtensions
         // queue worker from hanging even when the legacy factory cannot abort its underlying open.
         return factory.OpenConnectionAsync().WaitAsync(ct);
     }
+
+    public static async Task<T> Run<T>(this IConnectionFactory factory, CancellationToken ct,
+        Func<IDbConnection, Task<T>> action)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var con = factory is ICancellableConnectionFactory cancellable
+            ? await cancellable.OpenConnectionAsync(ct) : await factory.OpenConnectionAsync();
+        ct.ThrowIfCancellationRequested();
+        return await action(con);
+    }
+
+    // Classification must never keep a database transaction open over daemon RPC.
+    // This also covers a classifier's later sibling / duplicate evidence queries.
+    internal static Task<T> ReadBlockLedgerAsync<T>(this IConnectionFactory factory, CancellationToken ct,
+        Func<IDbConnection, Task<T>> read) => factory is PgConnectionFactory { RequiresWalletBinding: true } financial
+        ? factory.RunTx(async (con, tx) =>
+        {
+            await financial.PinWalletLedgerAsync(con, tx, ct, WalletLedger.Scope.Intake);
+            return await read(con);
+        }, ct: ct) : factory.Run(ct, read);
 
     private static async Task<IDbTransaction> BeginTransactionAsync(
         IDbConnection connection, IsolationLevel isolation,

@@ -57,41 +57,9 @@ public class BeamPayoutHandler : PayoutHandlerBase,
 
     protected override string LogCategory => "Beam Payout Handler";
     
-    protected virtual async Task<(bool IsValid, bool IsOffline)> ValidateAddress(
-        string address, CancellationToken ct)
-    {
-        if(string.IsNullOrEmpty(address))
-            return (false, false);
-        
-        var IsOffline = false;
-        var request = new ValidateAddressRequest
-        {
-            Address = address
-        };
-        
-        // address validation
-        var responseWalletRpc = await rpcClientWallet.ExecuteAsync<ValidateAddressResponse>(logger, BeamWalletCommands.ValidateAddress, ct, request);
-        
-        // Beam wallets come with a lot of flavors
-        // I tried to enable payments for most of them but there could be some margin for errors
-        // https://github.com/BeamMW/beam/wiki/Beam-wallet-protocol-API-v7.1#create_address
-        if (!responseWalletRpc.Response?.IsValid == false)
-            return (false, IsOffline);
-        
-        if (responseWalletRpc.Response?.Type.ToLower() == "max_privacy")
-        {
-            logger.Warn(() => $"Worker {address} uses a 'Max Privacy' wallet, intended to be used only one time");
-        }
-        
-        else if (responseWalletRpc.Response?.Type.ToLower() == "offline")
-        {
-            IsOffline = true;
-            logger.Info(() => $"Worker {address} uses an 'Offline' wallet. Number of offline payments left: {responseWalletRpc.Response?.Payments}");
-            return (responseWalletRpc.Response?.Payments > 0, IsOffline);
-        }
-
-        return (responseWalletRpc.Response?.IsValid == true, IsOffline);
-    }
+    protected virtual Task<RpcResponse<ValidateAddressResponse>> ReadWalletAddressAsync(string address, CancellationToken ct) =>
+        rpcClientWallet.ExecuteAsync<ValidateAddressResponse>(logger, BeamWalletCommands.ValidateAddress, ct,
+            new ValidateAddressRequest { Address = address });
 
     private async Task<bool> EnsureBalance(decimal requiredAmount, BeamCoinTemplate coin, CancellationToken ct)
     {
@@ -118,19 +86,29 @@ public class BeamPayoutHandler : PayoutHandlerBase,
     protected async Task<string> PayoutBalanceAsync(Balance balance,
         CancellationToken ct)
     {
-        // send transaction
-        logger.Info(() => $"[{LogCategory}] Sending {FormatAmount(balance.Amount)} to {balance.Address}");
-
-        var amount = (ulong) Math.Floor(balance.Amount * BeamConstants.SmallestUnit);
-        
-        var (IsValid, IsOffline) = await ValidateAddress(balance.Address, ct);
+        ct.ThrowIfCancellationRequested();
+        if(string.IsNullOrWhiteSpace(balance.Address))
+            throw new InvalidDataException("Missing Beam payout address; no transaction submitted");
+        var address = await ReadWalletAddressAsync(balance.Address, ct);
+        var validation = ValidateAddressResponse.Interpret(address);
+        ct.ThrowIfCancellationRequested();
+        if(validation.Valid != true)
+            throw new InvalidDataException(validation.Valid == null ? "Beam wallet address validation unavailable; no transaction submitted" :
+                "Beam payout address is invalid or has no offline payments left; no transaction submitted");
+        if(string.Equals(address.Response.Type, "max_privacy", StringComparison.OrdinalIgnoreCase))
+            logger.Warn("Beam payout uses a Max Privacy address intended for one-time use (identity withheld)");
+        // Callers normalize the complete batch before admission and tracking. Never
+        // silently truncate here: payment persistence must debit exactly what was sent.
+        var amount = checked((ulong)(balance.Amount * BeamConstants.SmallestUnit));
+        if(amount == 0 || amount / BeamConstants.SmallestUnit != balance.Amount)
+            throw new InvalidDataException("Beam payout is not a positive whole number of groth");
 
         var request = new SendTransactionRequest
         {
             From = poolConfig.Address,
             Address = balance.Address,
             Value = amount,
-            Offline = IsOffline
+            Offline = validation.Offline
         };
         
         // send command
@@ -160,6 +138,11 @@ public class BeamPayoutHandler : PayoutHandlerBase,
             BeamWalletCommands.SendTransaction, ct, request);
 
     #region IPayoutHandler
+
+    internal static Balance[] WalletBalances(Balance[] balances) => balances
+        .Where(b=>b.Amount>0)
+        .Select(b=>b with { Amount=decimal.Round(b.Amount,8,MidpointRounding.ToZero) })
+        .Where(b=>b.Amount>0).ToArray();
 
     public virtual async Task ConfigureAsync(ClusterConfig cc, PoolConfig pc, CancellationToken ct)
     {
@@ -216,84 +199,124 @@ public class BeamPayoutHandler : PayoutHandlerBase,
         Contract.RequiresNonNull(poolConfig);
         Contract.RequiresNonNull(blocks);
 
-        var coin = poolConfig.Template.As<BeamCoinTemplate>();
-        var pageSize = 100;
-        var pageCount = (int) Math.Ceiling(blocks.Length / (double) pageSize);
-        var result = new List<Block>();
-        var lastBlock = await restClient.Get<GetStatusResponse>(BeamExplorerCommands.GetStatus, ct);
-
-        for(var i = 0; i < pageCount; i++)
+        GetStatusResponse lastBlock;
+        try { lastBlock = await restClient.Get<GetStatusResponse>(BeamExplorerCommands.GetStatus, ct); }
+        catch(Exception ex) when(IsObservationFailure(ex, ct))
         {
-            // get a page full of blocks
-            var page = blocks
-                .Skip(i * pageSize)
-                .Take(pageSize)
-                .ToArray();
-
-            // NOTE: beam-node does not support batch-requests???
-            for(var j = 0; j < page.Length; j++)
+            logger.Warn("Beam explorer tip unavailable; block classifications remain pending");
+            return Array.Empty<Block>();
+        }
+        // Agreement at the candidate height proves identity, not depth. Read the
+        // wallet tip once for the pass; neither source can advance maturity alone.
+        var status = await rpcClientWallet.ExecuteAsync<GetBalanceResponse>(logger, BeamWalletCommands.GetBalance, ct);
+        ct.ThrowIfCancellationRequested();
+        if(status.Error != null || status.Response == null) return Array.Empty<Block>();
+        var tip = CorroboratedTip(lastBlock?.Height ?? 0, status.Response.Height);
+        var (result, overdue) = await ClassifyObservedBlocksAsync(blocks, tip, async block =>
+        {
+            var request = new GetBlockHeaderRequest { Height = block.BlockHeight };
+            var rpcResult = await rpcClientWallet.ExecuteAsync<GetBlockHeaderResponse>(logger, BeamWalletCommands.GetBlockHeaders, ct, request);
+            ct.ThrowIfCancellationRequested();
+            if(rpcResult.Error != null)
             {
-                var block = page[j];
-                
-                var request = new GetBlockHeaderRequest
-                {
-                    Height = block.BlockHeight
-                };
-                
-                var rpcResult = await rpcClientWallet.ExecuteAsync<GetBlockHeaderResponse>(logger, BeamWalletCommands.GetBlockHeaders, ct, request);
-
-                if(rpcResult.Error != null)
-                {
-                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamPayoutHandler.ClassifyBlocksAsync", code: rpcResult.Error?.Code);
-                    continue;
-                }
-
-                // update progress
-                block.ConfirmationProgress = Math.Min(1.0d, (double) (lastBlock.Height - block.BlockHeight) / BeamConstants.PayoutMinBlockConfirmations);
-                result.Add(block);
-
-                messageBus.NotifyBlockConfirmationProgress(poolConfig.Id, block, coin);
-                
-                // Be aware for BEAM, the block verification and confirmation must be performed with `block.Hash` if the socket did not return a `Nonceprefix` after login
-                bool IsOrphaned = (!string.IsNullOrEmpty(block.Hash)) ? (!string.IsNullOrEmpty(rpcResult.Response?.Pow) && rpcResult.Response?.Pow.Contains(block.Hash) == false) : (!string.IsNullOrEmpty(rpcResult.Response?.BlockHash) && rpcResult.Response?.BlockHash == block.TransactionConfirmationData);
-
-                // orphaned?
-                if(IsOrphaned)
-                {
-                    block.Hash = null;
-                    block.Status = BlockStatus.Orphaned;
-                    block.Reward = 0;
-
-                    messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
-                    continue;
-                }
-
-                // matured and spendable?
-                if((lastBlock.Height - block.BlockHeight) >= BeamConstants.PayoutMinBlockConfirmations)
-                {
-                    block.Hash = (!string.IsNullOrEmpty(block.Hash)) ? rpcResult.Response?.BlockHash : null;
-                    block.Status = BlockStatus.Confirmed;
-                    block.ConfirmationProgress = 1;
-                    
-                    // Better way of calculating blockReward
-                    var maturedBlock = await restClient.Get<GetBlockResponse>(BeamExplorerCommands.GetBlock + block.BlockHeight, ct);
-                    
-                    block.Reward = (decimal) maturedBlock.Subsidy / BeamConstants.SmallestUnit;
-
-                    logger.Info(() => $"[{LogCategory}] Unlocked block {block.BlockHeight} worth {FormatAmount(block.Reward)}");
-
-                    messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
-                }
+                RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamPayoutHandler.ClassifyBlocksAsync", code: rpcResult.Error.Code);
+                return false;
             }
+            return await ClassifyCandidateAsync(block, tip, rpcResult.Response,
+                () => restClient.Get<GetBlockResponse>(BeamExplorerCommands.GetBlock + block.BlockHeight, ct));
+        }, ex => RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "BeamPayoutHandler.ClassifyBlocksAsync", failure: ex), ct);
+        if(overdue > 0) logger.Warn(() => $"Beam: {overdue} blocks remain unresolved at least 60 confirmations beyond maturity; check wallet and explorer agreement before settlement");
+        return result;
+    }
+
+    internal static ulong CorroboratedTip(ulong explorer, ulong wallet) => Math.Min(explorer, wallet);
+
+    internal static async Task<(Block[] Changed, int Overdue)> ClassifyObservedBlocksAsync(Block[] blocks, ulong tip,
+        Func<Block,Task<bool>> classify, Action<Exception> onUnavailable, CancellationToken ct)
+    {
+        var result = new List<Block>();
+        var overdue = 0;
+        foreach(var block in blocks)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { if(await classify(block)) result.Add(block); }
+            catch(Exception ex) when(IsObservationFailure(ex, ct)) { onUnavailable(ex); }
+            if(block.Status == BlockStatus.Pending && tip >= block.BlockHeight &&
+                tip - block.BlockHeight >= BeamConstants.PayoutMinBlockConfirmations + 60) overdue++;
+        }
+        return (result.ToArray(), overdue);
+    }
+
+    private static bool IsObservationFailure(Exception ex, CancellationToken ct) =>
+        !ct.IsCancellationRequested && ex is HttpRequestException or System.IO.IOException or
+            System.Text.Json.JsonException or Newtonsoft.Json.JsonException or OperationCanceledException;
+
+    internal static async Task<bool> ClassifyCandidateAsync(Block block, ulong tip, GetBlockHeaderResponse header,
+        Func<Task<GetBlockResponse>> loadReward)
+    {
+        const int proofLength = BeamConstants.SolutionSize + BeamConstants.NonceSize;
+        if(block.Status != BlockStatus.Pending || tip < block.BlockHeight || block.BlockHeight == 0 ||
+            header?.Height != block.BlockHeight || !Stratum.ProofHex.IsExact(header.BlockHash, 64))
+            return false;
+
+        // Stock block_details encodes the whole PoW struct: indices, nonce,
+        // then four bytes of packed difficulty. Compare the proof at offset zero,
+        // never a substring or the height alone.
+        if(!Stratum.ProofHex.IsExact(header.Pow, proofLength + 8)) return false;
+        bool matches;
+        if(Stratum.ProofHex.IsExact(block.Hash, proofLength))
+            matches = header.Pow.StartsWith(block.Hash, StringComparison.OrdinalIgnoreCase);
+        else if(string.IsNullOrEmpty(block.Hash) && Stratum.ProofHex.IsExact(block.TransactionConfirmationData, 64))
+        {
+            // Legacy prefixed submissions stored SHA256(solution), not the header hash.
+            var digest = System.Security.Cryptography.SHA256.HashData(Convert.FromHexString(header.Pow[..BeamConstants.SolutionSize]));
+            matches = Convert.ToHexString(digest).Equals(block.TransactionConfirmationData, StringComparison.OrdinalIgnoreCase);
+        }
+        else return false;
+
+        var depth = tip - block.BlockHeight;
+        if(depth < BeamConstants.PayoutMinBlockConfirmations)
+        {
+            if(!matches) return false;
+            block.ConfirmationProgress = (double)depth / BeamConstants.PayoutMinBlockConfirmations;
+            block.NotifyBlockConfirmationProgressOnUpdate = block.Type != BeamConstants.UncertainBlockType;
+            return true;
         }
 
-        return result.ToArray();
+        var reward = await loadReward();
+        if(reward?.Height != block.BlockHeight ||
+            !header.BlockHash.Equals(reward.Hash, StringComparison.OrdinalIgnoreCase)) return false;
+        block.CustodialClassificationIdentity = CustodialBlockIdentity.Capture(block);
+        block.BeamObservedTip = tip;
+        if(matches)
+        {
+            if(reward.Subsidy == 0) return false;
+            block.BeamWinningProof = header.Pow[..proofLength].ToLowerInvariant();
+            if(block.Type == BeamConstants.UncertainBlockType)
+            {
+                block.Type = null;
+                block.NotifyBlockFoundOnUpdate = true;
+            }
+            block.Status = BlockStatus.Confirmed;
+            block.Hash = header.BlockHash;
+            block.Reward = (decimal)reward.Subsidy / BeamConstants.SmallestUnit;
+        }
+        else
+        {
+            block.Status = BlockStatus.Orphaned;
+            block.Reward = 0;
+        }
+        block.ConfirmationProgress = 1;
+        block.NotifyBlockUnlockedOnUpdate = block.Type != BeamConstants.UncertainBlockType;
+        return true;
     }
 
     public async Task PayoutAsync(IMiningPool pool, Balance[] balances, CancellationToken ct)
     {
         Contract.RequiresNonNull(balances);
 
+        balances=WalletBalances(balances);
+        if(balances.Length==0) return;
         var coin = poolConfig.Template.As<BeamCoinTemplate>();
         var infoResponse = await restClient.Get<GetStatusResponse>(BeamExplorerCommands.GetStatus, ct);
 

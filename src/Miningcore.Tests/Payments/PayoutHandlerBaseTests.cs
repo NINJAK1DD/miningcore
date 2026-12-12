@@ -370,7 +370,7 @@ public class PayoutHandlerBaseTests
             paymentRepo, messageBus, now);
     }
 
-    private sealed class TestPayoutHandler : PayoutHandlerBase
+    internal sealed class TestPayoutHandler : PayoutHandlerBase
     {
         public TestPayoutHandler(IConnectionFactory cf, IMapper mapper,
             IShareRepository shareRepo, IBlockRepository blockRepo,

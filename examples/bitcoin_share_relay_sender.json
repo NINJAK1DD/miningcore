@@ -100,8 +100,9 @@
           "invalidPercent": 50,
           "time": 600
         },
-        "paymentProcessing": {
-        "enabled": false,
+      "paymentProcessing": {
+        // Match the recorder's reward terms. Cluster-level payouts stay disabled here.
+        "enabled": true,
         "minimumPayment": 0.001,
         "payoutScheme": "SOLO"
       }

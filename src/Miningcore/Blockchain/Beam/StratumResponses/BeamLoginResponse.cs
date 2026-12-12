@@ -5,7 +5,7 @@ namespace Miningcore.Blockchain.Beam.StratumResponses;
 public class BeamLoginResponse : BeamResponseBase
 {
     [JsonProperty("id")]
-    public string Id { get; set; } = "login";
+    public object Id { get; set; } = "login";
     
     [JsonProperty("nonceprefix", NullValueHandling = NullValueHandling.Ignore)]
     public string Nonceprefix { get; set; } = null;

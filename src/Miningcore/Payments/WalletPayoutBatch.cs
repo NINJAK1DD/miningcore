@@ -8,6 +8,13 @@ namespace Miningcore.Payments;
 /// <summary>Non-secret identity of the selected liability snapshot, not a payment receipt.</summary>
 public sealed record WalletPayoutBatch(string PoolId, string Digest)
 {
+    internal bool CheckWalletTables { get; init; }
+    internal Persistence.Postgres.Repositories.WalletLedger.Scope WalletScope { get; init; }
+    internal bool CheckBeamOutcomes { get; init; }
+    internal bool CheckMergedOutcomes { get; init; }
+    internal string OrdinaryRewardPolicy { get; init; }
+    internal string[] MergedRewardPolicies { get; init; } = [];
+    internal string BeamBalanceLedger { get; init; }
     public static WalletPayoutBatch Create(string poolId, Balance[] balances)
     {
         if(string.IsNullOrWhiteSpace(poolId) || poolId.Length > 200)

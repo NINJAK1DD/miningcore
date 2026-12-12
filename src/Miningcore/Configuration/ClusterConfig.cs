@@ -3,6 +3,7 @@ using System.ComponentModel.DataAnnotations;
 using System.Runtime.Serialization;
 using AspNetCoreRateLimit;
 using Miningcore.Serialization;
+using Miningcore.Payments.PaymentSchemes;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
 using Newtonsoft.Json.Linq;
@@ -1076,6 +1077,9 @@ public class DatabaseConfig : AuthenticatedNetworkEndpointConfig
 
 public class PostgresConfig : DatabaseConfig
 {
+    /// <summary>Operator-approved payout ledger for pooled merged intake without a local wallet lease.</summary>
+    public string MergedMiningLedger { get; set; }
+
     /// <summary>
     /// Explicit connection security policy. Omit legacy TLS flags when specifying this.
     /// </summary>
@@ -1323,6 +1327,22 @@ public partial class PersistenceConfig
 
 public class RewardRecipient
 {
+    internal static bool WithinRewardBudget(RewardRecipient[] recipients)
+    {
+        // At decimal's maximum scale 100m - a tiny fee can round back to
+        // 100m. Use the same exact units as the ledger's fee allocator.
+        var remaining = 100 * WindowAllocation.Scale;
+        foreach(var recipient in recipients ?? Array.Empty<RewardRecipient>())
+        {
+            if(recipient == null || recipient.Percentage < 0)
+                return false;
+            remaining -= WindowAllocation.Scaled(recipient.Percentage);
+            if(remaining.Sign < 0)
+                return false;
+        }
+        return true;
+    }
+
     public string Address { get; set; }
     public decimal Percentage { get; set; }
 
@@ -1451,6 +1471,12 @@ public class ZmqPubSubEndpointConfig
 public class ShareRelayEndpointConfig
 {
     public string Url { get; set; }
+    [DefaultValue(16)]
+    [Range(1,256)]
+    public int RecoveryMaxOrigins { get; set; } = 16;
+    [DefaultValue(64)]
+    [Range(1,4096)]
+    public int RecoveryMaxMiB { get; set; } = 64;
 
     /// <summary>
     /// Curve Transport Layer Security Encryption key shared by client and server
@@ -1460,6 +1486,7 @@ public class ShareRelayEndpointConfig
 
 public class ShareRelayConfig
 {
+    public bool PersistBeamCandidates { get; set; }
     public string PublishUrl { get; set; }
 
     /// <summary>
@@ -1520,6 +1547,10 @@ public class ClusterMemoryConfig
 
 public partial class PoolConfig
 {
+    // Installed from the validated configuration before starting producers.
+    internal string OrdinaryRewardPolicy { get; set; }
+    internal string[] MergedRewardPolicies { get; set; } = [];
+    internal Newtonsoft.Json.Linq.JObject RecoveryRewardTerms { get; set; }
     /// <summary>
     /// unique id
     /// </summary>

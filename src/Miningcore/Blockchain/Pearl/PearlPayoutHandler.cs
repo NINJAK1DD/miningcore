@@ -1,4 +1,7 @@
 using System.IO;
+using System.Data;
+using Miningcore.Persistence.Postgres;
+using WalletLedger = Miningcore.Persistence.Postgres.Repositories.WalletLedger;
 using Autofac;
 using AutoMapper;
 using Dapper;
@@ -23,10 +26,10 @@ using IBlockRepository = Miningcore.Persistence.Repositories.IBlockRepository;
 namespace Miningcore.Blockchain.Pearl;
 
 [CoinFamily(CoinFamily.Pearl)]
-public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IShareRepository shares,
+public sealed class PearlPayoutHandler(IConnectionFactory connectionFactory, IMapper mapper, IShareRepository shares,
     IBlockRepository blocks, IBalanceRepository balances, IPaymentRepository payments,
     IMasterClock clock, IMessageBus bus, JsonSerializerSettings settings) :
-    PayoutHandlerBase(cf, mapper, shares, blocks, balances, payments, clock, bus), IPayoutHandler
+    PayoutHandlerBase(connectionFactory, mapper, shares, blocks, balances, payments, clock, bus), IPayoutHandler
 {
     internal sealed class Intent
     {
@@ -47,6 +50,16 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
     private string classifiedTip;
     protected override string LogCategory => "Pearl Payout Handler";
     public double AdjustBlockEffort(double effort) => effort;
+
+    // Every database decision that can start, stop or reconcile a Pearl payment
+    // uses the same physical relations. Wallet/node RPCs stay outside these transactions.
+    private Task<T> PearlDb<T>(CancellationToken ct, Func<IDbConnection,Task<T>> action,
+        bool classifyCommitOutcome=false) => cf.RunTx(async (con,tx) =>
+    {
+        if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
+            await financial.PinWalletLedgerAsync(con,tx,ct,WalletLedger.Scope.Pearl);
+        return await action(con);
+    },ct:ct,classifyCommitOutcome:classifyCommitOutcome);
 
     public async Task ConfigureAsync(ClusterConfig cc, PoolConfig pc, CancellationToken ct)
     {
@@ -70,9 +83,9 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
         await SelectNodeAsync(null, ct);
         var reward = await RpcAsync<JObject>(wallet, "validateaddress", new object[] {pc.Address}, ct);
         if(reward.Value<bool?>("ismine") != true) throw new InvalidDataException("Oyster must own the pool reward address");
-        await cf.Run(async con => await con.ExecuteAsync(new CommandDefinition(
+        await PearlDb(ct,con => con.ExecuteAsync(new CommandDefinition(
             "SELECT poolid, marker, recipients, transactionid, created FROM pearl_payout_intents LIMIT 0", cancellationToken: ct)));
-        await cf.Run(async con => await con.ExecuteAsync(new CommandDefinition(
+        await PearlDb(ct,con => con.ExecuteAsync(new CommandDefinition(
             "SELECT poolid, blockid, blockhash FROM pearl_payout_holds LIMIT 0", cancellationToken: ct)));
     }
 
@@ -125,7 +138,7 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
         synced = synced && walletTip == bestHash;
         // Record all affected credited rewards, including those outside this cycle's
         // bounded reconciliation batch. A later height increase is not canonical proof.
-        await cf.Run(con => con.ExecuteAsync(new CommandDefinition("""
+        await PearlDb(ct,con => con.ExecuteAsync(new CommandDefinition("""
             INSERT INTO pearl_payout_holds(poolid, blockid, blockhash)
             SELECT poolid, id, hash FROM blocks
             WHERE poolid=@Id AND status='confirmed' AND blockheight>@tip
@@ -190,7 +203,7 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
         // Release only the exact stored identities checked on a stable chain. Failure,
         // tip changes, competing hashes and unvisited batches retain durable holds.
         if(verifiedConfirmed.Count > 0)
-            await cf.RunTx(async (con, tx) =>
+            await PearlDb(ct,async con =>
             {
                 foreach(var verified in verifiedConfirmed)
                     await con.ExecuteAsync(new CommandDefinition("""
@@ -199,8 +212,9 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
                         AND b.id=h.blockid AND b.poolid=h.poolid AND b.hash=h.blockhash
                         AND b.blockheight=@BlockHeight AND b.status='confirmed'
                         """, new {verified.PoolId, verified.Id, verified.Hash,
-                            BlockHeight = checked((long) verified.BlockHeight)}, tx, cancellationToken: ct));
-            }, ct: ct);
+                            BlockHeight = checked((long) verified.BlockHeight)}, cancellationToken: ct));
+                return true;
+            });
         classifiedTip = bestHash;
         foreach(var observed in result)
             metrics.Count(poolConfig.Id, observed.Status switch
@@ -216,7 +230,7 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
     internal async Task<Block[]> ReconciliationBlocksAsync(ulong tip, long cursor, CancellationToken ct)
     {
         var minimum = tip > 4032 ? checked((long) (tip - 4032)) : 0;
-        async Task<Block[]> Read(long cursor) => await cf.Run(async con => (await con.QueryAsync<Block>(new CommandDefinition("""
+        async Task<Block[]> Read(long cursor) => await PearlDb(ct,async con => (await con.QueryAsync<Block>(new CommandDefinition("""
             SELECT b.* FROM blocks b LEFT JOIN pearl_payout_holds h
                 ON h.poolid=b.poolid AND h.blockid=b.id
             WHERE b.poolid=@Id AND b.status IN ('orphaned','confirmed')
@@ -267,10 +281,10 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
             await ReconcileAsync(pending, ct);
             return;
         }
-        if(await cf.Run(con => con.ExecuteScalarAsync<bool>(new CommandDefinition(
+        if(await PearlDb(ct,con => con.ExecuteScalarAsync<bool>(new CommandDefinition(
                "SELECT EXISTS(SELECT 1 FROM blocks WHERE poolid=@Id AND status='quarantined')", new {poolConfig.Id}, cancellationToken: ct))))
             throw new InvalidDataException("Pearl payments are held pending review of a quarantined block");
-        if(await cf.Run(con => con.ExecuteScalarAsync<bool>(new CommandDefinition(
+        if(await PearlDb(ct,con => con.ExecuteScalarAsync<bool>(new CommandDefinition(
                "SELECT EXISTS(SELECT 1 FROM pearl_payout_holds WHERE poolid=@Id)", new {poolConfig.Id}, cancellationToken: ct))))
             throw new InvalidDataException("Pearl payments await canonical verification of deferred confirmed blocks");
         if((await RpcAsync<JToken>(wallet, "chainsynced", null, ct))?.Value<bool>() != true)
@@ -289,7 +303,7 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
             throw new InvalidDataException("Missing or changed Pearl payout chain evidence");
         // Agreement on a shorter chain does not establish previously credited rewards.
         // This temporary hold must not obstruct reconciliation of an existing intent above.
-        if(await cf.Run(con => con.ExecuteScalarAsync<bool>(new CommandDefinition(
+        if(await PearlDb(ct,con => con.ExecuteScalarAsync<bool>(new CommandDefinition(
                "SELECT EXISTS(SELECT 1 FROM blocks WHERE poolid=@Id AND status='confirmed' AND blockheight>@tip)",
                new {poolConfig.Id, tip = tip.Value}, cancellationToken: ct))))
             throw new InvalidDataException("Pearl payments are held while a confirmed block is above the node tip");
@@ -326,10 +340,13 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
             var request = PearlWalletRequest.SendMany(amounts, network, config.FeeRateGrainsPerKb.Value);
             pending = new Intent {PoolId = poolConfig.Id, Marker = marker,
                 Recipients = JsonConvert.SerializeObject(selected), Created = clock.Now};
-            await cf.RunTx(async (con, tx) => await con.ExecuteAsync(new CommandDefinition("""
+            if(await PearlDb(ct,con => con.ExecuteAsync(new CommandDefinition("""
                 INSERT INTO pearl_payout_intents(poolid, marker, recipients, created)
-                VALUES(@PoolId, @Marker, @Recipients, @Created)
-                """, pending, tx, cancellationToken: ct)), ct: ct, classifyCommitOutcome: true);
+                SELECT @PoolId, @Marker, @Recipients, @Created
+                WHERE NOT EXISTS(SELECT FROM pearl_payout_holds WHERE poolid=@PoolId)
+                  AND NOT EXISTS(SELECT FROM blocks WHERE poolid=@PoolId AND status='quarantined')
+                """, pending, cancellationToken: ct)), classifyCommitOutcome:true) != 1)
+                throw new InvalidDataException("A Pearl payout hold prevents creating a new intent");
             // Once the intent exists, no error path may issue a fresh sendmany for this batch.
             metrics.Set(poolConfig.Id, PearlMeasure.PayoutState, 1);
             metrics.Count(poolConfig.Id, PearlEvent.PayoutAttempt);
@@ -339,7 +356,7 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
                 pending.TransactionId = await RpcAsync<string>(wallet, "sendmany", request, ct);
                 if(!IsTransactionId(pending.TransactionId)) throw new InvalidDataException("Invalid Oyster payout transaction identity");
                 TrackPayoutTransaction(selected, pending.TransactionId);
-                await cf.Run(async con => await con.ExecuteAsync(new CommandDefinition(
+                await PearlDb(ct,con => con.ExecuteAsync(new CommandDefinition(
                     "UPDATE pearl_payout_intents SET transactionid=@TransactionId WHERE poolid=@PoolId AND marker=@Marker", pending, cancellationToken: ct)));
                 await ReconcileAsync(pending, ct);
             }
@@ -355,7 +372,7 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
         }
     }
 
-    private Task<Intent> ReadIntentAsync(CancellationToken ct) => cf.Run(con => con.QuerySingleOrDefaultAsync<Intent>(
+    private Task<Intent> ReadIntentAsync(CancellationToken ct) => PearlDb(ct,con => con.QuerySingleOrDefaultAsync<Intent>(
         new CommandDefinition("SELECT * FROM pearl_payout_intents WHERE poolid=@Id", new {poolConfig.Id}, cancellationToken: ct)));
 
     internal async Task<Balance[]> PendingRecipientsAsync(CancellationToken ct)
@@ -428,7 +445,7 @@ public sealed class PearlPayoutHandler(IConnectionFactory cf, IMapper mapper, IS
             if(!confirmedWithoutIndex && (raw?.Value<string>("txid") != intent.TransactionId || raw.Value<string>("hex") != evidence.Value<string>("hex")))
                 throw new InvalidDataException("Pearl payout is not known to the node");
             await PersistPaymentsAsync(recipients, intent.TransactionId);
-            await cf.Run(async con => await con.ExecuteAsync(new CommandDefinition(
+            await PearlDb(ct,con => con.ExecuteAsync(new CommandDefinition(
                 "DELETE FROM pearl_payout_intents WHERE poolid=@PoolId AND marker=@Marker", intent, cancellationToken: ct)));
             metrics.Set(poolConfig.Id, PearlMeasure.PayoutState, 0);
             metrics.Count(poolConfig.Id, PearlEvent.PayoutCompleted);

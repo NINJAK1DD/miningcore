@@ -112,16 +112,96 @@ public class EquihashPool : PoolBase
         blockchainStats = manager.BlockchainStats;
     }
 
+    private async Task SubscribeAndPublishAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
+    {
+        if(tsRequest.Value.Id == null)
+            throw new StratumException(StratumError.MinusOne, "missing request id");
+
+        var context = connection.ContextAs<EquihashWorkerContext>();
+        var gate = await EnterAssignmentAsync(connection, ct);
+        try
+        {
+            gate.Activate();
+            ct.ThrowIfCancellationRequested();
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                return;
+
+            var wasSubscribed = context.IsSubscribed;
+            // The legacy hook may publish IsSubscribed before it returns. Keep the two
+            // flags from opening background admission until the provider decision is final.
+            var authorizeFirst = !wasSubscribed && context.IsAuthorized && clusterConfig.Nicehash?.EnableAutoDiff == true;
+            if(authorizeFirst)
+                context.IsAuthorized = false;
+
+            await OnSubscribeAsync(connection, tsRequest);
+            ct.ThrowIfCancellationRequested();
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                return;
+
+            if(authorizeFirst)
+            {
+                if(context.IsSubscribed && context.IsNicehash)
+                {
+                    // Keep the validated identity visible during remote I/O, but leave
+                    // subscription unready so broadcasts and idle retargets skip it.
+                    context.IsSubscribed = false;
+                    context.IsAuthorized = true;
+                    gate.Release();
+                    gate = null;
+                    var minimum = await GetProviderMinimumAsync(context, ct);
+                    gate = await EnterAssignmentAsync(connection, ct);
+                    gate.Activate();
+                    ct.ThrowIfCancellationRequested();
+                    if(!context.IsAuthorized || connection.IsDisconnectRequested || connection.IsTransportStopping)
+                        return;
+
+                    // An accepted password already disabled VarDiff. A provider minimum
+                    // may raise that assignment, never replace it with a lower value.
+                    ApplyStaticDifficulty(connection, context, minimum);
+                    context.IsSubscribed = true;
+                }
+                else
+                    context.IsAuthorized = true;
+            }
+
+            if(!wasSubscribed && context.IsSubscribed && context.IsAuthorized)
+                await PublishJobAsync(connection, cleanJob: true, announceTarget: true);
+        }
+        catch(Exception ex)
+        {
+            FailAssignmentPublication(connection, ex, ct);
+            throw;
+        }
+        finally { gate?.Release(); }
+    }
+
+    private async Task<double?> GetProviderMinimumAsync(EquihashWorkerContext context, CancellationToken ct)
+    {
+        var minimum = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+        ct.ThrowIfCancellationRequested();
+        if(minimum is { } value && (!double.IsFinite(value) || value <= 0 || value > context.WireTargetMaximumDifficulty))
+            throw new StratumException(StratumError.Other, "NiceHash difficulty outside supported range");
+        return minimum;
+    }
+
+    private void ApplyStaticDifficulty(StratumConnection connection, EquihashWorkerContext context, double? staticDiff)
+    {
+        if(context.TryApplyPasswordDifficulty(staticDiff))
+        {
+            logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
+
+            context.AnnounceStaticDifficulty = true;
+        }
+    }
+
+    // The dispatcher owns the assignment gate while running this two-argument hook.
     protected async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest)
     {
         var request = tsRequest.Value;
         var context = connection.ContextAs<EquihashWorkerContext>();
-
-        if(request.Id == null)
-            throw new StratumException(StratumError.MinusOne, "missing request id");
-
         var requestParams = request.ParamsAs<string[]>();
-        context.UserAgent = requestParams.FirstOrDefault()?.Trim();
+        if(!context.IsSubscribed)
+            context.UserAgent = requestParams.FirstOrDefault()?.Trim();
 
         var data = new object[]
         {
@@ -143,7 +223,6 @@ public class EquihashPool : PoolBase
 
         await connection.RespondAsync(response);
 
-        // setup worker context
         context.IsSubscribed = true;
     }
 
@@ -166,71 +245,78 @@ public class EquihashPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that workerName is an address
-        context.IsAuthorized = await manager.ValidateAddressAsync(minerName, ct);
-        context.Miner = minerName;
-        context.Worker = workerName;
+        var validAddress = await manager.ValidateAddressAsync(minerName, ct);
 
-        if(context.IsAuthorized)
+        if(validAddress)
         {
-            // Nicehash's stupid validator insists on "error" property present
-            // in successful responses which is a violation of the JSON-RPC spec
-            // [We miss you Oliver <3 We miss you so much <3 Respect the goddamn standards Nicehash :(]
-            var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
-
-            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-            {
-                response.Extra = new Dictionary<string, object>();
-                response.Extra["error"] = null;
-            }
-            
-            // respond
-            await connection.RespondAsync(response);
-
-            // log association
-            logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
+            if(await RejectUnrepresentableLoginDifficultyAsync(connection, request.Id, staticDiff, ct))
+                return;
 
-            // Nicehash support
-            var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+            var response = new JsonRpcResponse<object>(true, request.Id);
+            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+                response.Extra = new Dictionary<string, object> { ["error"] = null };
 
-            if(nicehashDiff.HasValue)
+            var ackBeforeLookup = context.IsNicehash && clusterConfig.Nicehash?.EnableAutoDiff == true;
+            WorkerAssignmentLease assignmentGate;
+            try
             {
-                if(!staticDiff.HasValue || nicehashDiff > staticDiff)
+                if(ackBeforeLookup)
                 {
-                    logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
-
-                    staticDiff = nicehashDiff;
+                    // Drain prior work before acknowledging a re-login; the remote lookup must not hold the gate.
+                    if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                        return;
+                    ct.ThrowIfCancellationRequested();
+                    if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                        return;
+                    await connection.RespondAsync(response);
                 }
 
-                else
-                    logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using miner supplied difficulty of {staticDiff.Value}");
+                // Nicehash support
+                var nicehashDiff = ackBeforeLookup ? await GetProviderMinimumAsync(context, ct) : null;
+
+                if(nicehashDiff.HasValue)
+                {
+                    if(!staticDiff.HasValue || nicehashDiff > staticDiff)
+                    {
+                        logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
+
+                        staticDiff = nicehashDiff;
+                    }
+
+                    else
+                        logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using miner supplied difficulty of {staticDiff.Value}");
+                }
+
+                assignmentGate = await EnterAssignmentAsync(connection, ct);
+            }
+            catch(Exception ex) when(ackBeforeLookup || ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                // No new assignment owns the gate yet. End the failed login without sending another reply.
+                Guard(() => Disconnect(connection));
+                Guard(context.CloseDifficultyAssignments);
+                throw;
             }
 
-            var assignmentGate = await EnterAssignmentAsync(connection, ct);
             try
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
-                // Static diff
-                if(staticDiff.HasValue &&
-                   (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
-                       context.VarDiff == null && staticDiff.Value > context.Difficulty))
-                {
-                    context.VarDiff = null; // disable vardiff
-                    context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
+                if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                    return;
 
-                    logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
+                context.AuthorizeIdentity(minerName, workerName);
 
-                    await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-                }
+                if(!ackBeforeLookup)
+                    await connection.RespondAsync(response);
 
-                var minerJobParams = CreateWorkerJob(connection, context.IsAuthorized);
+                ApplyStaticDifficulty(connection, context, staticDiff);
 
-                // send intial update
-                await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
-                await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+                if(context.IsSubscribed)
+                    await PublishJobAsync(connection, cleanJob: true, announceTarget: true);
+
+                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
             catch(Exception ex)
             {
@@ -242,9 +328,11 @@ public class EquihashPool : PoolBase
 
         else
         {
-            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, context.IsAuthorized);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
+            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -255,11 +343,16 @@ public class EquihashPool : PoolBase
         }
     }
 
-    private object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+    private async Task PublishJobAsync(StratumConnection connection, bool cleanJob, bool announceTarget = false,
+        bool onlyIfDifficultyChanged = false, bool skipRepeatWork = false)
     {
-        WarnAboveCandidateTarget(connection);
         var context = connection.ContextAs<EquihashWorkerContext>();
-        var job = (EquihashJob) manager.GetJobForStratum().ForWorker(context, () => manager.NextWorkerJobId());
+        var source = manager.GetJobForStratum();
+        var changed = context.ApplyPendingDifficultyForJob(source);
+        if(!changed && onlyIfDifficultyChanged)
+            return;
+
+        var job = source.ForWorker(context, () => manager.NextWorkerJobId());
 
         // update context
         lock(context)
@@ -267,7 +360,20 @@ public class EquihashPool : PoolBase
             context.AddJob(job, manager.maxActiveJobs);
         }
 
-        return job.GetJobParams(cleanJob);
+        if(context.AnnounceStaticDifficulty)
+        {
+            await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+            context.AnnounceStaticDifficulty = false;
+        }
+        if(changed || announceTarget)
+            await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
+        var previous = context.LastPublishedJob;
+        if(skipRepeatWork && ReferenceEquals(previous, job))
+            return; // The requested target was acknowledged; this exact job is still usable.
+        cleanJob |= previous == null || source.BlockTemplate?.PreviousBlockhash != previous.BlockTemplate?.PreviousBlockhash ||
+            source.BlockTemplate?.Height > previous.BlockTemplate?.Height;
+        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, job.GetJobParams(cleanJob));
+        context.LastPublishedJob = job;
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -366,17 +472,27 @@ public class EquihashPool : PoolBase
 
             if(!string.IsNullOrEmpty(target))
             {
-                if(System.Numerics.BigInteger.TryParse(target, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var targetBig))
+                if(target.Length <= 64 && target.All(char.IsAsciiHexDigit) &&
+                    System.Numerics.BigInteger.TryParse("0" + target, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var targetBig) &&
+                    targetBig.Sign > 0)
                 {
-                    var newDiff = (double) new BigRational(manager.ChainConfig.Diff1BValue, targetBig);
+                    var newDiff = Math.Min(context.WireTargetMaximumDifficulty,
+                        (double) new BigRational(manager.ChainConfig.Diff1BValue, targetBig));
                     var poolEndpoint = poolConfig.Ports[connection.LocalEndpoint.Port];
 
                     if(newDiff >= poolEndpoint.Difficulty)
                     {
+                        if(!CanCompleteWorkerRequest(connection))
+                            return;
                         context.EnqueueNewDifficulty(newDiff, DifficultyOrigin.Device);
-                        context.ApplyPendingDifficulty();
-
-                        await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
+                        // ZIP 301: set_target takes effect on the next job, not on outstanding work.
+                        if(context.IsAuthorized && context.IsSubscribed)
+                            await PublishJobAsync(connection, cleanJob: false, announceTarget: true, skipRepeatWork: true);
+                        else
+                        {
+                            context.ApplyPendingDifficulty();
+                            await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
+                        }
                     }
 
                     else
@@ -404,6 +520,7 @@ public class EquihashPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
 
         try
@@ -411,7 +528,7 @@ public class EquihashPool : PoolBase
             switch(request.Method)
             {
                 case BitcoinStratumMethods.Subscribe:
-                    await OnSubscribeAsync(connection, tsRequest);
+                    await SubscribeAndPublishAsync(connection, tsRequest, ct);
                     break;
 
                 case BitcoinStratumMethods.Authorize:
@@ -440,7 +557,7 @@ public class EquihashPool : PoolBase
 
         catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex);
         }
     }
 
@@ -448,31 +565,7 @@ public class EquihashPool : PoolBase
     {
         logger.Info(() => $"Broadcasting job {((object[]) jobParams)[0]}");
 
-        bool cleanJob;
-        switch(coin.Symbol)
-        {
-            case "VRSC":
-
-                cleanJob = (bool) ((object[]) jobParams)[^2];
-                break;
-            default:
-
-                cleanJob = (bool) ((object[]) jobParams)[^1];
-                break;
-        }
-
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
-        {
-            var context = connection.ContextAs<EquihashWorkerContext>();
-            // varDiff: if the client has a pending difficulty change, apply it now
-            if(context.ApplyPendingDifficulty())
-                await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(context.Difficulty) });
-
-            var minerJobParams = CreateWorkerJob(connection, cleanJob);
-
-            // send job
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
-        }));
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) => PublishJobAsync(connection, cleanJob: false)));
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -485,6 +578,8 @@ public class EquihashPool : PoolBase
     }
 
     protected override bool UsesCandidateDifficultyPolicy => true;
+    protected override bool IsWorkerReadyForSweep(StratumConnection connection) =>
+        base.IsWorkerReadyForSweep(connection) && connection.Context.IsSubscribed;
     protected override double CandidateAssignmentLimit => manager?.CandidateDifficultyLimit ?? double.MaxValue;
 
     public override double ShareMultiplier => 1;
@@ -493,19 +588,15 @@ public class EquihashPool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        if(connection.Context.ApplyPendingDifficulty())
-        {
-            // A difficulty change preserves work from the current block.
-            var minerJobParams = CreateWorkerJob(connection, false);
-
-            await connection.NotifyAsync(EquihashStratumMethods.SetTarget, new object[] { EncodeTarget(connection.Context.Difficulty) });
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
-        }
+        await PublishJobAsync(connection, cleanJob: false, onlyIfDifficultyChanged: true);
     }
 
     protected override WorkerContextBase CreateWorkerContext()
     {
-        return new EquihashWorkerContext();
+        return new EquihashWorkerContext
+        {
+            WireTargetMaximumDifficulty = UInt256ShareTarget.MaximumDifficulty(manager.ChainConfig.Diff1BValue)
+        };
     }
 
     private string EncodeTarget(double difficulty)

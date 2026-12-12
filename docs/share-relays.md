@@ -21,9 +21,58 @@ guide before populating or deploying those files.
   also accept miners itself.
 
 Only one process may own payouts for a database/pool set. A non-merged relay sender can be
-database-free when payment processing is disabled there and no enabled pool uses PPS. A Litecoin–Dogecoin merged-mining sender
+database-free when **cluster** payment processing is disabled there and no enabled pool uses PPS. A Litecoin–Dogecoin merged-mining sender
 must have PostgreSQL because financially significant parent and auxiliary candidates are persisted
 synchronously on the submitting node; see the [merged-mining guide](merged-mining-litecoin-dogecoin.md).
+
+### Commissioning custodial reward terms
+
+For BTC, BCH, LTC and DOGE, distinguish **who pays** from **which terms the
+miner earned**. On a database-free Bitcoin edge use the following split:
+
+| Setting | Sender | Payout owner |
+|---|---|---|
+| Root `paymentProcessing.enabled` | `false` | `true` |
+| Pool `paymentProcessing.enabled` | `true` | `true` |
+| Pool ID, coin, address, scheme, recipients, percentages and window settings | Same as owner | Commissioned terms |
+| Bitcoin `soloCoinbasePayout` | `false` | `false` |
+
+Pool enablement records economic terms; it does not start a wallet on an edge
+with root processing off. A mining-only edge cannot supply a payable candidate.
+PUB/SUB has no settings handshake: compare the effective configuration on
+**every** publisher and subscriber before admission. Upgrade both ends together
+with writers stopped and follow the [reward cutover](database.md#ordinary-reward-cutover).
+If both ends are deliberately mining-only, keep both pool settings off.
+
+Use bind mode and a distinct private CURVE secret per publisher. Payment-enabled
+custodial pools require the same transport protection as PPS on **all** endpoints,
+even with root payments disabled. Never share an endpoint URL between different
+publishers. A valid key proves publisher identity, not agreement on fees or terms.
+
+### When a relay reward is held
+
+The receiver does not credit a conflicting candidate as an ordinary share or a
+payable block. Plain JSON, protobuf and accounting evidence goes into the
+endpoint's private `<shareRecoveryFile>.relay-inbox-<endpoint-id>/reward-held.relay-<endpoint-id>`
+with its terminal anchor. The endpoint ID is the lowercase SHA-256 of the UTF-8
+configured URL. These files share the endpoint's `recoveryMaxOrigins` and
+`recoveryMaxMiB` limits. Ledger-bound merged evidence retains its original
+[separate recovery procedure](merged-mining-litecoin-dogecoin.md).
+
+For an authenticated ordinary publisher the first disputed proof also creates
+a nonpayable quarantined row per pool (`merged-conflict:relay-terms:`). This
+blocks automatic allocation and new wallet batches even on another host.
+Subsequent evidence stays in the inbox. Ordinary statistics can still arrive.
+If the database hold cannot be recorded, or the inbox is full or cannot be
+flushed, the recorder requests fail-stop. **Pause remote writers immediately**:
+a local journal or process stop cannot fence a disconnected database.
+
+Stop the sender, preserve all inboxes, terminal state and backups, and compare
+the proof, finder, chain outcome and original terms with both hosts. Check all
+intervening rounds, credits, batches and wallet sends. Use the
+[independent reconciliation procedure](database.md#historical-credit-reconciliation).
+Never import a disputed inbox with `-rs`, edit the fingerprint, delete the hold
+to restart, or resend a payout. Recommission with sends paused.
 
 ## Durability boundary
 
@@ -77,7 +126,7 @@ and every receiver endpoint. This check also applies when that pool's payment pr
 is disabled. Generate at least 32 random bytes, as below; length alone is not entropy.
 PPS connect-mode senders are rejected even if an external VPN or broker protects the link.
 
-Before upgrading an existing PPS relay, inventory all participating versions and keys,
+Before upgrading an existing PPS or custodial relay, inventory all participating versions and keys,
 stop admission, and rotate `sharedEncryptionKey` on the publisher and its receivers if
 older logs containing the CURVE public key exist. Earlier versions logged that public
 key; anyone with it and network access could subscribe and read addresses, workers and IPs
@@ -152,8 +201,8 @@ Curve setup assumes that the sender is the Curve server. If a broker topology is
 and authenticate that transport outside this built-in bind-mode arrangement and validate it in the
 actual deployment lab.
 
-This connect-mode option is available only for non-PPS deployments. A configured PPS
-route must use the protected bind-mode arrangement above.
+This connect-mode option is unavailable for PPS and payment-enabled custodial
+BTC/BCH/LTC/DOGE routes. Use the protected bind-mode arrangement above.
 
 ## Bounded transport, fail-stop and monitoring
 
@@ -267,8 +316,8 @@ on the deployment hardware rather than treating the example as a universal SLA.
 ## Receiver and database configuration
 
 The receiver requires PostgreSQL and the same enabled pool IDs and coin definitions needed to
-interpret incoming shares. Configure cluster and pool payment processing only on the one intended
-payout owner. Use an absolute `shareRecoveryFile` path on separately monitored or reserved storage
+interpret incoming shares. Enable cluster payment processing only on the intended
+payout owner. Match pool reward terms across hosts. Use an absolute `shareRecoveryFile` path on separately monitored or reserved storage
 where possible.
 
 With a partitioned `shares` table, create an exact partition for every enabled receiver pool before
@@ -281,7 +330,10 @@ startup. Database setup, migrations and recovery are covered by the [database gu
    source without exposing shared secrets.
 3. Submit a low-risk test share through every sender and verify it appears once in PostgreSQL with
    the expected pool, miner, worker and source timestamp.
-4. Confirm the central receiver is the only payout owner.
+4. Confirm the central receiver is the only payout owner. On an isolated regtest,
+   verify one accepted candidate appears exactly once with the correct finder
+   and reward terms. Statistics alone do not prove this. Exercise a mismatched
+   fee and verify retention, no credit, and a wallet hold across restart.
 5. Interrupt the relay port, verify monitoring detects the outage, restore it and confirm new shares
    resume without duplicates.
 6. Record explicitly that ordinary shares sent during the interruption were not replayed.

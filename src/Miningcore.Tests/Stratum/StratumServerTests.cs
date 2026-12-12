@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -19,6 +20,7 @@ using Miningcore.Configuration;
 using Miningcore.Messaging;
 using Miningcore.JsonRpc;
 using Miningcore.Mining;
+using Miningcore.Notifications.Messages;
 using Miningcore.Stratum;
 using Miningcore.Time;
 using NLog;
@@ -332,25 +334,35 @@ public class StratumServerTests
             endpoint.IPEndPoint);
     }
 
-    [Fact]
-    public async Task RunAsync_PreDispatchFailure_AllowsImmediateExclusiveRestart()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RunAsync_PreDispatchFailure_AllowsImmediateExclusiveRestart(bool failRegistrationTelemetry)
     {
-        var server = new TestStratumServer
-        {
-            ThrowOnConnect = true,
-        };
+        var bus = Substitute.For<IMessageBus>();
+        using var container = new ContainerBuilder().Build();
+        var server = new TestStratumServer(container, bus);
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if(failRegistrationTelemetry)
+            bus.When(x => x.SendMessage(Arg.Is<TelemetryEvent>(e => e.Category == TelemetryCategory.Connections), Arg.Any<string>()))
+                .Do(_ => { reached.TrySetResult(); throw new InvalidOperationException("test registration telemetry failure"); });
+        else
+            server.ConnectionInitializer = _ => { reached.TrySetResult(); throw new InvalidOperationException("test context initialization failure"); };
         using var cts = new CancellationTokenSource();
         var port = GetFreePort();
         var endpoint = new StratumEndpoint(
             new IPEndPoint(IPAddress.Loopback, port), new PoolEndpoint());
         var runTask = server.RunListenerAsync(cts.Token, endpoint);
         using var client = new TcpClient(AddressFamily.InterNetwork);
-        await ConnectAndWaitForRejectionAsync(client, IPAddress.Loopback,
-            port);
-        await server.WaitForNoConnectionsAsync(TestTimeout);
-
-        cts.Cancel();
-        await runTask.WaitAsync(TestTimeout);
+        try
+        {
+            await ConnectAndWaitForRejectionAsync(client, IPAddress.Loopback, port);
+            await reached.Task.WaitAsync(TestTimeout);
+            await server.WaitForNoConnectionsAsync(TestTimeout);
+            Assert.Equal(0, server.TrackedConnectionTaskCount);
+            Assert.True(SpinWait.SpinUntil(() => server.ConnectionAdmission.Snapshot == (0, 1), TestTimeout));
+        }
+        finally { cts.Cancel(); await runTask.WaitAsync(TestTimeout); }
 
         using var restarted = StratumServer.CreateBoundSocket(
             endpoint.IPEndPoint);
@@ -460,6 +472,74 @@ public class StratumServerTests
 
         cts.Cancel();
         await runTask.WaitAsync(TestTimeout);
+    }
+
+    [Fact]
+    public void RegisterConnection_WhenTelemetryThrows_AttemptsCorrectedCountAndPreservesOriginalError()
+    {
+        var bus = Substitute.For<IMessageBus>();
+        using var container = new ContainerBuilder().Build();
+        var server = new TestStratumServer(container, bus);
+        var logger = LogManager.GetCurrentClassLogger();
+        var streams = new RecyclableMemoryStreamManager();
+        var clock = Substitute.For<IMasterClock>();
+        var survivor = new StratumConnection(logger, streams, clock, "survivor", false);
+        server.RegisterForTest(survivor);
+
+        var totals = new List<int>();
+        var registrationError = new InvalidOperationException("registration telemetry failed");
+        bus.When(x => x.SendMessage(Arg.Is<TelemetryEvent>(e => e.Category == TelemetryCategory.Connections), Arg.Any<string>()))
+            .Do(call =>
+            {
+                totals.Add(call.Arg<TelemetryEvent>().Total);
+                if(totals.Count == 1)
+                    throw registrationError;
+                throw new FormatException("corrective telemetry failed");
+            });
+
+        var rejected = new StratumConnection(logger, streams, clock, "rejected", false);
+        var error = Assert.Throws<InvalidOperationException>(() => server.RegisterForTest(rejected));
+
+        Assert.Same(registrationError, error);
+        Assert.Equal(new[] { 2, 1 }, totals);
+        Assert.Equal(1, server.ConnectionCount);
+        Assert.Throws<InvalidOperationException>(() => server.UnregisterForTest(rejected));
+    }
+
+    [Fact]
+    public async Task RunAsync_WhenSetupAndRollbackTelemetryFail_ReportsSetupError()
+    {
+        var bus = Substitute.For<IMessageBus>();
+        bus.When(x => x.SendMessage(Arg.Is<TelemetryEvent>(e => e.Category == TelemetryCategory.Connections && e.Total == 0), Arg.Any<string>()))
+            .Do(_ => throw new FormatException("unregistration telemetry failed"));
+        using var container = new ContainerBuilder().Build();
+        var server = new TestStratumServer(container, bus)
+        {
+            ConnectionInitializer = _ => throw new TimeoutException("startup failed"),
+        };
+        using var logs = new LogFactory();
+        var target = new NLog.Targets.MemoryTarget { Layout = "${level}|${message}" };
+        var configuration = new NLog.Config.LoggingConfiguration();
+        configuration.AddRuleForAllLevels(target);
+        logs.Configuration = configuration;
+        server.SetLogger(logs.GetLogger("setup-rollback-test"));
+
+        using var stop = new CancellationTokenSource();
+        var endpoint = new StratumEndpoint(new IPEndPoint(IPAddress.Loopback, GetFreePort()), new PoolEndpoint());
+        var lifetime = server.RunListenerAsync(stop.Token, endpoint);
+        try
+        {
+            using var client = new TcpClient(AddressFamily.InterNetwork);
+            await ConnectAndWaitForRejectionAsync(client, IPAddress.Loopback, endpoint.IPEndPoint.Port);
+        }
+        finally { stop.Cancel(); await lifetime.WaitAsync(TestTimeout); }
+
+        bus.Received(1).SendMessage(Arg.Is<TelemetryEvent>(e => e.Category == TelemetryCategory.Connections && e.Total == 0), Arg.Any<string>());
+        var diagnostic = Assert.Single(target.Logs, line => line.StartsWith("Error|", StringComparison.Ordinal));
+        Assert.Contains("\"event\":\"AcceptError\"", diagnostic);
+        Assert.Contains("\"failure\":\"timeout\"", diagnostic);
+        Assert.Equal(0, server.ConnectionCount);
+        Assert.Equal(0, server.TrackedConnectionTaskCount);
     }
 
     [Fact]
@@ -886,7 +966,6 @@ public class StratumServerTests
 
         public int ConnectionCount => connections.Count;
 
-        public bool ThrowOnConnect { get; set; }
         public bool AdmissionOpen { get; set; } = true;
         protected override bool IsConnectionAdmissionOpen => AdmissionOpen;
         public void SetLogger(Logger value) => logger = value;
@@ -916,6 +995,8 @@ public class StratumServerTests
         {
             banManager = manager;
         }
+
+        public void RegisterForTest(StratumConnection connection) => RegisterConnection(connection);
 
         public void UnregisterForTest(StratumConnection connection)
         {
@@ -980,13 +1061,7 @@ public class StratumServerTests
             BeforeConnectionTaskRemoval?.Invoke(connectionId) ??
             Task.CompletedTask;
 
-        protected override void OnConnect(StratumConnection connection, IPEndPoint endpoint)
-        {
+        protected override void OnConnect(StratumConnection connection, IPEndPoint endpoint) =>
             ConnectionInitializer?.Invoke(connection);
-
-            if(ThrowOnConnect)
-                throw new InvalidOperationException(
-                    "Injected pre-dispatch connection failure");
-        }
     }
 }

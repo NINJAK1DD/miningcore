@@ -49,7 +49,7 @@ public class ZanoPool : PoolBase
 
     #region // Protocol V2 handlers - https://github.com/nicehash/Specifications/blob/master/EthereumStratum_NiceHash_v1.0.0.txt
 
-    private async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest)
+    private async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         var request = tsRequest.Value;
         var context = connection.ContextAs<ZanoWorkerContext>();
@@ -62,7 +62,16 @@ public class ZanoPool : PoolBase
         if(requestParams == null || requestParams.Length < 2 || requestParams.Any(string.IsNullOrEmpty))
             throw new StratumException(StratumError.MinusOne, "invalid request");
 
-        context.UserAgent = requestParams.FirstOrDefault()?.Trim();
+        if(context.ProtocolVersion == 1)
+            throw new StratumException(StratumError.MinusOne, "protocol mismatch");
+        await RunAssignmentAsync(connection, () => CommitSubscriptionAsync(connection, context, request, requestParams), ct);
+    }
+
+    private async Task CommitSubscriptionAsync(StratumConnection connection, ZanoWorkerContext context, JsonRpcRequest request, string[] requestParams)
+    {
+        if(!CanCompleteWorkerRequest(connection))
+            return;
+        var agent = context.IsSubscribed ? context.UserAgent : requestParams[0].Trim();
 
         var data = new object[]
         {
@@ -80,7 +89,7 @@ public class ZanoPool : PoolBase
         // in successful responses which is a violation of the JSON-RPC spec
         var response = new JsonRpcResponse<object[]>(data, request.Id);
 
-        if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+        if(WorkerContextBase.IsNicehashAgent(agent) || poolConfig.EnableAsicBoost == true)
         {
             response.Extra = new Dictionary<string, object>();
             response.Extra["error"] = null;
@@ -88,7 +97,8 @@ public class ZanoPool : PoolBase
 
         await connection.RespondAsync(response);
 
-        // setup worker context
+        context.UserAgent = agent;
+        context.ProtocolVersion = 2;
         context.IsSubscribed = true;
     }
 
@@ -107,24 +117,24 @@ public class ZanoPool : PoolBase
 
         // extract worker/miner
         var workerParts = workerValue?.Split('.');
-        context.Miner = workerParts?.Length > 0 ? workerParts[0].Trim() : null;
-        context.Worker = workerParts?.Length > 1 ? workerParts[1].Trim() : "0";
+        var miner = workerParts?.FirstOrDefault()?.Trim() ?? string.Empty;
+        var worker = workerParts?.Length > 1 ? workerParts[1].Trim() : "0";
 
-        var addressToValidate = context.Miner;
+        var addressToValidate = miner;
 
         // extract paymentid
-        var index = context.Miner.IndexOf('#');
+        var index = miner.IndexOf('#');
         if(index != -1)
         {
-            var paymentId = context.Miner[(index + 1)..].Trim();
+            var paymentId = miner[(index + 1)..].Trim();
 
             // validate
             if(!string.IsNullOrEmpty(paymentId) && paymentId.Length != ZanoConstants.PaymentIdHexLength)
                 throw new StratumException(StratumError.MinusOne, "invalid payment id");
 
             // re-append to address
-            addressToValidate = context.Miner[..index].Trim();
-            context.Miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
+            addressToValidate = miner[..index].Trim();
+            miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
         }
 
         // validate login
@@ -156,6 +166,9 @@ public class ZanoPool : PoolBase
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
+                if(connection.IsDisconnectRequested)
+                    return;
+
                 // Static diff
                 if(staticDiff.HasValue && Cryptonote.CryptonoteDifficulty.TryApplyStaticHint(context, staticDiff.Value, logger))
                 {
@@ -163,9 +176,9 @@ public class ZanoPool : PoolBase
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
                 }
 
-                var job = CreateWorkerJob(connection);
-
-                context.IsAuthorized = true;
+                // Let newer templates queue behind the complete authorization batch.
+                context.AuthorizeIdentity(miner, worker);
+                var job = CreateWorkerJob(connection) ?? throw new InvalidOperationException("No job available for login");
                 await RespondAuthorizationAsync(connection, request.Id, true);
 
                 await connection.NotifyAsync(ZanoStratumMethods.SetDifficulty, new object[] { context.Difficulty });
@@ -184,9 +197,10 @@ public class ZanoPool : PoolBase
 
         else
         {
-            context.IsAuthorized = false;
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             await RespondAuthorizationAsync(connection, request.Id, false);
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 if(BanClient(connection, loginFailureBanTimeout))
                     logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
@@ -319,27 +333,32 @@ public class ZanoPool : PoolBase
         if(string.IsNullOrEmpty(loginRequest?.Login))
             throw new StratumException(StratumError.MinusOne, "missing login");
 
+        var agent = loginRequest.UserAgent?.Trim();
+        var staticDiff = GetStaticDiffFromPassparts(loginRequest.Password?.Split(PasswordControlVarsSeparator));
+        if(!await AdmitDifficultyRequestCoreAsync(connection, request,
+            loginRequestsDifficulty: staticDiff.HasValue || WorkerContextBase.IsNicehashAgent(agent)))
+            return;
+
         // extract worker/miner/paymentid
         var split = loginRequest.Login.Split('.');
-        context.Miner = split[0].Trim();
-        context.Worker = split.Length > 1 ? split[1].Trim() : null;
-        context.UserAgent = loginRequest.UserAgent?.Trim();
+        var miner = split[0].Trim();
+        var worker = split.Length > 1 ? split[1].Trim() : null;
 
-        var addressToValidate = context.Miner;
+        var addressToValidate = miner;
 
         // extract paymentid
-        var index = context.Miner.IndexOf('#');
+        var index = miner.IndexOf('#');
         if(index != -1)
         {
-            var paymentId = context.Miner[(index + 1)..].Trim();
+            var paymentId = miner[(index + 1)..].Trim();
 
             // validate
             if(!string.IsNullOrEmpty(paymentId) && paymentId.Length != ZanoConstants.PaymentIdHexLength)
                 throw new StratumException(StratumError.MinusOne, "invalid payment id");
 
             // re-append to address
-            addressToValidate = context.Miner[..index].Trim();
-            context.Miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
+            addressToValidate = miner[..index].Trim();
+            miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
         }
 
         // validate login
@@ -347,9 +366,7 @@ public class ZanoPool : PoolBase
 
         if(result)
         {
-            // extract control vars from password
-            var passParts = loginRequest.Password?.Split(PasswordControlVarsSeparator);
-            var staticDiff = GetStaticDiffFromPassparts(passParts);
+            context.UserAgent = agent;
 
             // Nicehash support
             var nicehashDiff = await GetNicehashStaticMinDiff(context, manager.Coin.Name, manager.Coin.GetAlgorithmName(), ct);
@@ -372,6 +389,9 @@ public class ZanoPool : PoolBase
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
+                if(connection.IsDisconnectRequested)
+                    return;
+
                 // Static diff
                 if(staticDiff.HasValue && Cryptonote.CryptonoteDifficulty.TryApplyStaticHint(context, staticDiff.Value, logger))
                 {
@@ -382,7 +402,9 @@ public class ZanoPool : PoolBase
                 // Nicehash's stupid validator insists on "error" property present
                 // in successful responses which is a violation of the JSON-RPC spec
                 // [Respect the goddamn standards Nicehack :(]
-                context.IsSubscribed = context.IsAuthorized = true;
+                context.ProtocolVersion = 1;
+                context.IsSubscribed = true;
+                context.AuthorizeIdentity(miner, worker);
                 var response = new JsonRpcResponse<object>(true, request.Id);
 
                 if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
@@ -406,10 +428,12 @@ public class ZanoPool : PoolBase
 
         else
         {
-            context.IsSubscribed = context.IsAuthorized = false;
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
+            context.IsSubscribed = false;
             await connection.RespondErrorAsync(StratumError.MinusOne, "invalid login", request.Id);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 if(BanClient(connection, loginFailureBanTimeout))
                     logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
@@ -439,26 +463,29 @@ public class ZanoPool : PoolBase
             throw new StratumException(StratumError.MinusOne, "missing login");
 
         var split = workerValue.Split('.');
-        context.Miner = split[0].Trim();
-        context.Worker = split.Length > 1 ? split[1].Trim() : null;
-        var password = requestParams?.Length > 1 ? requestParams[1] : null;
-        context.UserAgent = requestParams?.Length > 2 ? requestParams[2].Trim() : null;
+        var miner = split[0].Trim();
+        var worker = split.Length > 1 ? split[1].Trim() : null;
+        var agent = requestParams.Length > 2 ? requestParams[2].Trim() : null;
+        var staticDiff = GetStaticDiffFromPassparts(requestParams[1].Split(PasswordControlVarsSeparator));
+        if(!await AdmitDifficultyRequestCoreAsync(connection, request,
+            loginRequestsDifficulty: staticDiff.HasValue || WorkerContextBase.IsNicehashAgent(agent)))
+            return;
 
-        var addressToValidate = context.Miner;
+        var addressToValidate = miner;
 
         // extract paymentid
-        var index = context.Miner.IndexOf('#');
+        var index = miner.IndexOf('#');
         if(index != -1)
         {
-            var paymentId = context.Miner[(index + 1)..].Trim();
+            var paymentId = miner[(index + 1)..].Trim();
 
             // validate
             if(!string.IsNullOrEmpty(paymentId) && paymentId.Length != ZanoConstants.PaymentIdHexLength)
                 throw new StratumException(StratumError.MinusOne, "invalid payment id");
 
             // re-append to address
-            addressToValidate = context.Miner[..index].Trim();
-            context.Miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
+            addressToValidate = miner[..index].Trim();
+            miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
         }
 
         // validate login
@@ -466,9 +493,7 @@ public class ZanoPool : PoolBase
 
         if(result)
         {
-            // extract control vars from password
-            var passParts = password?.Split(PasswordControlVarsSeparator);
-            var staticDiff = GetStaticDiffFromPassparts(passParts);
+            context.UserAgent = agent;
 
             // Nicehash support
             var nicehashDiff = await GetNicehashStaticMinDiff(context, manager.Coin.Name, manager.Coin.GetAlgorithmName(), ct);
@@ -491,6 +516,9 @@ public class ZanoPool : PoolBase
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
+                if(connection.IsDisconnectRequested)
+                    return;
+
                 // Static diff
                 if(staticDiff.HasValue && Cryptonote.CryptonoteDifficulty.TryApplyStaticHint(context, staticDiff.Value, logger))
                 {
@@ -501,7 +529,9 @@ public class ZanoPool : PoolBase
                 // Nicehash's stupid validator insists on "error" property present
                 // in successful responses which is a violation of the JSON-RPC spec
                 // [Respect the goddamn standards Nicehack :(]
-                context.IsSubscribed = context.IsAuthorized = true;
+                context.ProtocolVersion = 1;
+                context.IsSubscribed = true;
+                context.AuthorizeIdentity(miner, worker);
                 var response = new JsonRpcResponse<object>(true, request.Id);
 
                 if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
@@ -525,10 +555,12 @@ public class ZanoPool : PoolBase
 
         else
         {
-            context.IsSubscribed = context.IsAuthorized = false;
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
+            context.IsSubscribed = false;
             await connection.RespondErrorAsync(StratumError.MinusOne, "invalid login", request.Id);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 if(BanClient(connection, loginFailureBanTimeout))
                     logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
@@ -540,6 +572,7 @@ public class ZanoPool : PoolBase
 
     private async Task OnGetJobAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
+        var issuingWork = false;
         var assignmentGate = await EnterAssignmentAsync(connection, ct);
         try
         {
@@ -555,6 +588,7 @@ public class ZanoPool : PoolBase
             if(!context.IsAuthorized)
                 throw new StratumException(StratumError.MinusOne, "unauthorized");
 
+            issuingWork = true;
             var job = CreateWorkerJob(connection, out var changedDifficulty);
             if(changedDifficulty && context.ProtocolVersion == 2)
                 await connection.NotifyAsync(ZanoStratumMethods.SetDifficulty, new object[] { context.Difficulty });
@@ -573,7 +607,7 @@ public class ZanoPool : PoolBase
             // respond
             await connection.RespondAsync(response);
         }
-        catch(Exception ex)
+        catch(Exception ex) when(issuingWork || ex is not StratumException)
         {
             FailAssignmentPublication(connection, ex, ct);
             throw;
@@ -752,7 +786,7 @@ public class ZanoPool : PoolBase
                     }
 
                     // notify
-                    await connection.RespondAsync(response);
+                    await connection.PushV1WorkAsync(response);
                     break;
 
                 case 2:
@@ -843,11 +877,14 @@ public class ZanoPool : PoolBase
     protected override async Task OnRequestAsync(StratumConnection connection,
         Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
-        if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
+        if(tsRequest.Value.Method is not (ZanoStratumMethods.Login or ZanoStratumMethods.SubmitLogin) &&
+            !await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
         var context = connection.ContextAs<ZanoWorkerContext>();
+        var loginAttempt = false;
 
         try
         {
@@ -855,14 +892,12 @@ public class ZanoPool : PoolBase
             {
                 // V2/Nicehash Stratum Methods
                 case ZanoStratumMethods.Subscribe:
-                    context.ProtocolVersion = 2;    // lock in protocol version
-
-                    await OnSubscribeAsync(connection, tsRequest);
+                    await OnSubscribeAsync(connection, tsRequest, ct);
                     break;
 
                 case ZanoStratumMethods.Authorize:
                     EnsureProtocolVersion(context, 2);
-
+                    loginAttempt = true;
                     await OnAuthorizeAsync(connection, tsRequest, ct);
                     break;
 
@@ -892,14 +927,16 @@ public class ZanoPool : PoolBase
                     break;
 
                 case ZanoStratumMethods.Login:
-                    context.ProtocolVersion = 1;    // lock in protocol version
-
+                    if(context.ProtocolVersion == 2)
+                        throw new StratumException(StratumError.MinusOne, "protocol mismatch");
+                    loginAttempt = true;
                     await OnLoginAsync(connection, tsRequest, ct);
                     break;
 
                 case ZanoStratumMethods.SubmitLogin:
-                    context.ProtocolVersion = 1;    // lock in protocol version
-
+                    if(context.ProtocolVersion == 2)
+                        throw new StratumException(StratumError.MinusOne, "protocol mismatch");
+                    loginAttempt = true;
                     await OnSubmitLoginAsync(connection, tsRequest, ct);
                     break;
 
@@ -969,7 +1006,8 @@ public class ZanoPool : PoolBase
 
         catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex,
+                revokeAuthorization: loginAttempt, ct: ct);
         }
     }
 
@@ -985,6 +1023,9 @@ public class ZanoPool : PoolBase
 
     protected override bool UsesCandidateDifficultyPolicy => true;
     protected override double CandidateAssignmentLimit => manager?.CandidateDifficultyLimit ?? double.MaxValue;
+
+    protected override bool IsDifficultyLogin(string method) =>
+        base.IsDifficultyLogin(method) || method == ZanoStratumMethods.SubmitLogin;
 
     public override double ShareMultiplier => coin.ShareMultiplier;
 
@@ -1013,7 +1054,7 @@ public class ZanoPool : PoolBase
                     }
 
                     // re-send job
-                    await connection.RespondAsync(response);
+                    await connection.PushV1WorkAsync(response);
                     break;
 
                 case 2:

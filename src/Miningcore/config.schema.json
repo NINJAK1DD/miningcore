@@ -772,6 +772,12 @@
             "null"
           ]
         },
+        "mergedMiningLedger": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "password": {
           "type": [
             "string",
@@ -1019,6 +1025,9 @@
         "connect": {
           "type": "boolean"
         },
+        "persistBeamCandidates": {
+          "type": "boolean"
+        },
         "publishUrl": {
           "type": [
             "string",
@@ -1039,6 +1048,18 @@
         "null"
       ],
       "properties": {
+        "recoveryMaxMiB": {
+          "type": "integer",
+          "default": 64,
+          "minimum": 1.0,
+          "maximum": 4096.0
+        },
+        "recoveryMaxOrigins": {
+          "type": "integer",
+          "default": 16,
+          "minimum": 1.0,
+          "maximum": 256.0
+        },
         "sharedEncryptionKey": {
           "type": [
             "string",

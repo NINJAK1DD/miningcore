@@ -2,6 +2,7 @@ namespace Miningcore.Persistence.Model;
 
 public record Share
 {
+    internal string BeamProof { get; init; }
     public string PoolId { get; init; }
     public ulong BlockHeight { get; init; }
     public string Miner { get; init; }

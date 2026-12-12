@@ -8,6 +8,7 @@ public class Block
     public double NetworkDifficulty { get; set; }
     public string Status { get; set; }
     public string Type { get; set; }
+    public Guid? WinningAccountingId { get; set; }
     public double ConfirmationProgress { get; set; }
     public double? Effort { get; set; }
     public double? MinerEffort { get; set; }
@@ -18,6 +19,8 @@ public class Block
     public string Hash { get; set; }
     public DateTime Created { get; set; }
     public string SettlementMode { get; set; }
+    public bool MergedSoloEntitlement { get; set; }
+    public string OrdinaryRewardPolicy { get; set; }
     public long? GrossRewardSatoshis { get; set; }
     public long? DirectMinerRewardSatoshis { get; set; }
     public string DirectMinerScriptPubKey { get; set; }

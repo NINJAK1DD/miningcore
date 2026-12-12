@@ -736,7 +736,7 @@ public class ShareRecoveryPathOwnershipTests
                 recorder.RecoverSharesAsync(recoveryFilename));
             await repository.DidNotReceiveWithAnyArgs()
                 .TryRegisterRecoveryImportAsync(default, default, default,
-                    default, default, default);
+                    default, default, default, default);
             Assert.False(File.Exists(Path.Combine(second,
                 "recovered-shares.txt")));
         }

@@ -188,10 +188,10 @@ public class PearlPayoutIntegrationTests
                     Extra = defaults ? null : new Dictionary<string,object> {{"feeRateGrainsPerKb", 20000}, {"minimumConfirmations", 120}, {"walletPassword", "test-only"}}}};
             return lab;
         }
-        internal async Task<PearlPayoutHandler> Handler()
+        internal async Task<PearlPayoutHandler> Handler(IConnectionFactory factory=null)
         {
             var mapper = AutoMapperFactory.CreateMapper();
-            var handler = new PearlPayoutHandler(Connections, mapper, new ShareRepository(mapper), new BlockRepository(mapper),
+            var handler = new PearlPayoutHandler(factory ?? Connections, mapper, new ShareRepository(mapper), new BlockRepository(mapper),
                 new BalanceRepository(mapper), new PaymentRepository(mapper), new StandardClock(), Substitute.For<IMessageBus>(), new JsonSerializerSettings());
             await handler.ConfigureAsync(new ClusterConfig(), Config, CancellationToken.None);
             return handler;

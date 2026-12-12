@@ -481,6 +481,9 @@ jobs:
         tar -xzf "$xelis_root/archive.tar.gz" -C "$xelis_root"
         echo "MININGCORE_TEST_XELISD=$xelis_root/x86_64-unknown-linux-gnu/xelis_daemon" >> "$GITHUB_ENV"
 
+    - name: Verify journal recovery on physically copied socket-only ledgers
+      run: python3 scripts/test-lab/test-recovery-socket-copy.py src/Miningcore/bin/Debug/net10.0/Miningcore.dll
+
     - name: Verify SMTP TLS fail-closed transport
       shell: bash
       run: >-
@@ -544,10 +547,70 @@ jobs:
         dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj
         -p:MiningcoreStratumListenerSmoke=true
         --filter "FullyQualifiedName~PpsArithmeticSchema|FullyQualifiedName~ShareAccountingIntegrationTests|FullyQualifiedName~PayoutOwnershipRecoveryIntegrationTests"
+    - name: Install ZeroMQ for the authenticated custodial relay test
+      run: |
+        sudo apt-get -o Acquire::Retries=3 update
+        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libzmq3-dev
+    - name: Verify custodial settlement and journal terms on this PostgreSQL major
+      env:
+        MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
+      run: |
+        dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build --no-restore \
+          --filter FullyQualifiedName~CustodialPolicy_ \
+          --logger 'trx;LogFileName=custodial.trx' --results-directory build/test-lab
+        python3 - <<'PY'
+        import xml.etree.ElementTree as ET
+        rows = ET.parse('build/test-lab/custodial.trx').findall('.//{*}UnitTestResult')
+        expected = {
+            'CustodialPolicy_PendingTransitionSurvivesRestart',
+            'CustodialPolicy_RetryCannotStrandEarlierWinner',
+            'CustodialPolicy_LateSharedCreditBlocksWallet',
+            'CustodialPolicy_ProducerJournalRoundTrip',
+            'CustodialPolicy_RecoveryIsolatesForeignRoutes',
+            'CustodialPolicy_ForeignMergedStampHoldsOnlyDependentRewards',
+            'CustodialPolicy_ValidatesIndexAndPaidHistory',
+            'CustodialPolicy_ExampleRelayPreservesDisputes',
+            'CustodialPolicy_SharedHistoryUsesBothBounds',
+            'CustodialPolicy_DuplicateHeightCannotPayTwice',
+            'CustodialPolicy_RecoveryRejectsUnknownAndChangedTermsBeforeWriting',
+            'CustodialPolicy_MergedPairBindsBothSidesAndWallet',
+        }
+        if not expected.issubset({r.get('testName') for r in rows}) or any(r.get('outcome') != 'Passed' for r in rows):
+            raise SystemExit('Custodial settlement and recovery tests must execute and pass without skips')
+        PY
+    - name: Verify socket-bound journal recovery on this PostgreSQL major
+      env:
+        SERVICE_ID: ${{ job.services.postgres.id }}
+        MININGCORE_TEST_POSTGRES_BIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
+      run: |
+        export MININGCORE_SOCKET_TEST_IMAGE="$(docker inspect --format '{{.Image}}' "$SERVICE_ID")"
+        test -n "$MININGCORE_SOCKET_TEST_IMAGE"
+        python3 scripts/test-lab/test-recovery-socket-copy.py src/Miningcore/bin/Debug/net10.0/Miningcore.dll
+
     - name: Verify restricted operator provisioning on this PostgreSQL major
       env:
         POSTGRES_MAJOR: ${{ matrix.postgres }}
       run: bash scripts/test-lab/test-operator-schema-matrix.sh "$POSTGRES_MAJOR"
+    - name: Verify restored merged reward settlement on this PostgreSQL major
+      env:
+        MININGCORE_ROUTE_TEST_SERVICE: ${{ job.services.postgres.id }}
+        MININGCORE_TEST_POSTGRES_BIN: /usr/lib/postgresql/${{ matrix.postgres }}/bin
+        MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
+      run: |
+        set -euo pipefail
+        mkdir -p build/test-lab
+        python3 scripts/test-lab/test-merged-route-restore.py | tee build/test-lab/merged-route-restore.log
+        export MININGCORE_TEST_RESTORED_DATABASE
+        MININGCORE_TEST_RESTORED_DATABASE=$(tail -1 build/test-lab/merged-route-restore.log)
+        [[ "$MININGCORE_TEST_RESTORED_DATABASE" =~ ^route_[0-9a-f]{32}$ ]]
+        dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build --no-restore --filter FullyQualifiedName~MergedEntitlement_UsesRecordedPolicy \
+          --logger 'trx;LogFileName=restored.trx' --results-directory build/test-lab
+        python3 - <<'PY'
+        import xml.etree.ElementTree as ET
+        rows = ET.parse('build/test-lab/restored.trx').findall('.//{*}UnitTestResult')
+        if [(r.get('testName'), r.get('outcome')) for r in rows] != [('MergedEntitlement_UsesRecordedPolicy', 'Passed')]:
+            raise SystemExit('Restored payout test must execute and pass without a skip')
+        PY
     - name: Test non-superuser wallet-control owners
       env:
         MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
@@ -872,7 +935,12 @@ jobs:
         if(!(Test-Path 'build\windows-x64\libodocrypt.dll' -PathType Leaf)) {
           throw 'Published Windows build is missing the source-built Odocrypt runtime'
         }
-        .\build\windows-x64\Miningcore.exe --version
+        $identity = .\build\windows-x64\Miningcore.exe --version
+        if ($LASTEXITCODE -ne 0 -or !$env:GitVersion_FullSemVer -or
+            $identity[-1] -cne "$env:GitVersion_FullSemVer [$(git rev-parse HEAD)]") {
+          throw "Published Windows build does not report the computed version and checked-out commit: $identity"
+        }
+        $identity
 
     - name: Verify published Windows dependencies and selected runtimes
       shell: pwsh

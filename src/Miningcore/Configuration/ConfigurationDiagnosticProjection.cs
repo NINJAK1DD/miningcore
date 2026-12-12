@@ -74,7 +74,8 @@ internal static class ConfigurationDiagnosticProjection
                 nameof(ClusterMemoryConfig.RmsmMaximumFreeSmallPoolBytes),
                 nameof(ClusterMemoryConfig.RmsmMaximumFreeLargePoolBytes)),
             [typeof(ShareRelayConfig)] = Fields<ShareRelayConfig>(nameof(ShareRelayConfig.Connect)),
-            [typeof(ShareRelayEndpointConfig)] = Fields<ShareRelayEndpointConfig>(),
+            [typeof(ShareRelayEndpointConfig)] = Fields<ShareRelayEndpointConfig>(
+                nameof(ShareRelayEndpointConfig.RecoveryMaxOrigins), nameof(ShareRelayEndpointConfig.RecoveryMaxMiB)),
             [typeof(PoolConfig)] = Fields<PoolConfig>(
                 nameof(PoolConfig.Enabled), nameof(PoolConfig.Ports), nameof(PoolConfig.Daemons),
                 nameof(PoolConfig.PaymentProcessing), nameof(PoolConfig.Banning), nameof(PoolConfig.RewardRecipients),
@@ -181,6 +182,9 @@ internal static class ConfigurationDiagnosticProjection
     private static readonly IReadOnlyDictionary<Type, PropertyInfo[]> ExcludedMembers =
         new Dictionary<Type, PropertyInfo[]>
         {
+            // This identifies a relay with a financial writer database.
+            [typeof(ShareRelayConfig)] = Fields<ShareRelayConfig>(nameof(ShareRelayConfig.PersistBeamCandidates)),
+            [typeof(PostgresConfig)] = Fields<PostgresConfig>(nameof(PostgresConfig.MergedMiningLedger)),
             [typeof(PoolConfig)] = Fields<PoolConfig>(nameof(PoolConfig.Extra), nameof(PoolConfig.Template)),
             [typeof(DaemonEndpointConfig)] = Fields<DaemonEndpointConfig>(nameof(DaemonEndpointConfig.Extra)),
             [typeof(PoolPaymentProcessingConfig)] = Fields<PoolPaymentProcessingConfig>(

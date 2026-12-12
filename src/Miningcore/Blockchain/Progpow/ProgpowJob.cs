@@ -27,8 +27,11 @@ public class ProgpowJobParams
 public class ProgpowJob : BitcoinJob, Miningcore.Mining.ICandidateCreditJob
 {
     protected virtual System.Numerics.BigInteger CandidateDiff1 => RavencoinConstants.Diff1;
+    internal System.Numerics.BigInteger ShareDifficultyOne => CandidateDiff1;
+    internal double ScoreHash(System.Numerics.BigInteger hash) =>
+        (double) new BigRational(ShareDifficultyOne, hash) * shareMultiplier;
     double Miningcore.Mining.ICandidateCreditJob.CandidateDifficulty =>
-        (double) new BigRational(CandidateDiff1, new System.Numerics.BigInteger(blockTargetValue.ToBytes(), isUnsigned: true)) * shareMultiplier;
+        ScoreHash(new System.Numerics.BigInteger(blockTargetValue.ToBytes(), isUnsigned: true));
 
     protected IProgpowCache progpowHasher;
     private ProgpowJobParams notificationTemplate;
@@ -95,7 +98,7 @@ public class ProgpowJob : BitcoinJob, Miningcore.Mining.ICandidateCreditJob
         var resultValue = new uint256(resultBytes);
         var resultValueBig = resultBytes.AsSpan().ToBigInteger();
         // calc share-diff
-        var shareDiff = (double) new BigRational(RavencoinConstants.Diff1, resultValueBig) * shareMultiplier;
+        var shareDiff = ScoreHash(resultValueBig);
 
         // check if the share meets the much harder block difficulty (block candidate)
         var isBlockCandidate = resultValue <= blockTargetValue;

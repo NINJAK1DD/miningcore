@@ -98,8 +98,8 @@
         <PackageReference Include="Newtonsoft.Json.Schema" Version="4.0.2" />
         <PackageReference Include="Npgsql" Version="11.0.0" />
         <PackageReference Include="NSwag.AspNetCore" Version="14.8.0" />
-        <PackageReference Include="NSwag.CodeGeneration.CSharp" Version="14.7.1" />
-        <PackageReference Include="NSwag.MSBuild" Version="14.7.1">
+        <PackageReference Include="NSwag.CodeGeneration.CSharp" Version="14.8.0" />
+        <PackageReference Include="NSwag.MSBuild" Version="14.8.0">
             <PrivateAssets>all</PrivateAssets>
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
         </PackageReference>
@@ -261,6 +261,7 @@
     </Target>
     <ItemGroup>
         <EmbeddedResource Include="Persistence/Postgres/Scripts/add_pps_arithmetic_version.sql" />
+        <EmbeddedResource Include="Persistence/Postgres/Scripts/add_ordinary_reward_policy.sql" />
     </ItemGroup>
     <Target Name="InstallPearlWorkerBundle" AfterTargets="Publish" Condition="'$(PearlWorkerBundle)' != ''">
         <Error Condition="'$(IsLinux)' != 'true'" Text="Pearl worker packages require Linux glibc x64." />

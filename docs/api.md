@@ -6,6 +6,18 @@ revision, paused flag and outstanding batch count. Unknown/unreadable state retu
 [wallet control protocol and alerting guide](emergency-wallet-stop.md); this read-only
 endpoint is separate from process-local payment settings and mining accounting.
 
+On a combined mining/payout node, miner balances, payment history (including counts),
+earnings and payment thresholds use the active payout ledger. An unverifiable connection
+or mismatched physical accounting table returns HTTP 503 rather than a plausible
+zero, including when changing a miner's payout threshold. In pool summaries only,
+an unavailable `totalPaid` is unknown (null or omitted), so mining statistics can
+still be returned. Each pool's total requires an ownership and live-lock check
+and a short table-verification transaction: retain API rate limiting and avoid aggressive polling.
+On the miner dashboard, pending balance, lifetime and daily paid totals, and the latest
+payment describe one database snapshot, even if a payout commits while the request is
+running. Hashrate and other nonfinancial statistics can be sampled separately.
+API-only nodes still read their configured database; point them at the same primary.
+
 This guide describes the API implemented by the current repository. The root URL is normally
 `http://HOST:4000`; use HTTPS through a trusted reverse proxy for public access.
 

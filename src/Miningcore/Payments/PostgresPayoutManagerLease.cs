@@ -3,6 +3,7 @@ using System.Data;
 using Dapper;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Postgres;
+using Miningcore.Persistence.Postgres.Repositories;
 using NLog;
 using Npgsql;
 
@@ -19,7 +20,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
 {
     public PostgresPayoutManagerLease(IConnectionFactory cf)
     {
-        this.cf = cf;
+        this.cf = PgConnectionFactory.ForPayoutLease(cf);
     }
 
     // "MC" and "PAY" expressed as stable signed 32-bit advisory-lock keys.
@@ -28,6 +29,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
 
     private static readonly ILogger logger = LogManager.GetCurrentClassLogger();
     private readonly IConnectionFactory cf;
+    internal IConnectionFactory FinancialFactory => cf;
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly object financialStateGate = new();
     private readonly Guid ownerId = Guid.NewGuid();
@@ -40,7 +42,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
     private Guid? walletBatch;
     private bool? observedPaused;
 
-    public Task ValidateWalletControlAsync(CancellationToken ct) => WalletPayoutControlState.PreflightAsync(cf, ct);
+    public Task ValidateWalletControlAsync(CancellationToken ct) => WalletPayoutControlState.PreflightAsync(cf, ct, dedicated: true);
 
     public async Task<bool> TryBeginWalletPayoutAsync(CancellationToken ct, WalletPayoutBatch batch)
     {
@@ -52,11 +54,89 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
             ct.ThrowIfCancellationRequested();
             BeginFinancialOperation();
             var token = Guid.NewGuid();
+            var admissionSent = false;
             try
             {
-                var admitted = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
-                    "SELECT miningcore_payout_control.begin_batch(@token, @ownerId, @generation, @PoolId, @Digest)",
-                    new { token, ownerId, generation, batch.PoolId, batch.Digest }, commandTimeout: 5, cancellationToken: ct));
+                // The lock, fresh READ COMMITTED snapshot and durable batch admission
+                // share one transaction. Never hold an intake lock across a wallet RPC.
+                var checkRounds=batch.CheckMergedOutcomes || batch.OrdinaryRewardPolicy!=null;
+                var bindWallet=batch.CheckBeamOutcomes || checkRounds || batch.CheckWalletTables;
+                using var tx = bindWallet ? connection.BeginTransaction(IsolationLevel.ReadCommitted) : null;
+                if(checkRounds)
+                {
+                    // Bound recorder contention through admission COMMIT. set_config(...,true)
+                    // is transaction-local; never relax a shorter operator timeout.
+                    await connection.ExecuteAsync(new CommandDefinition(@"SELECT pg_catalog.set_config(name,
+                        least(nullif(setting::int,0),CASE name WHEN 'lock_timeout' THEN 1500 ELSE 3000 END)::text || 'ms',true)
+                        FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout','statement_timeout')",
+                        transaction:tx,cancellationToken:ct));
+                }
+                if(batch.CheckBeamOutcomes && cf is PgConnectionFactory beamFactory)
+                {
+                    // Pin the original lease's entire conflict-query route, before examining
+                    // any rows. PinAsync validates the caller's path before narrowing it.
+                    try { await beamFactory.PinWalletLedgerAsync(connection,tx,ct,WalletLedger.Scope.BeamWallet); }
+                    catch(LedgerVerificationException)
+                    {
+                        tx.Rollback();
+                        CompleteFinancialOperation();
+                        logger.Warn("Beam wallet batch not admitted: settlement tables differ from the original payout ledger");
+                        return false;
+                    }
+                }
+                if(batch.CheckBeamOutcomes && (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
+                    @"SELECT pg_try_advisory_xact_lock_shared(@ns,hashtext(@PoolId))
+                        AND pg_try_advisory_xact_lock_shared(@gate,hashtext(@PoolId))",
+                    new { ns=BlockRepository.BeamWalletFence,batch.PoolId,gate=BlockRepository.BeamIntakeGate },tx,cancellationToken:ct)) ||
+                    await connection.ExecuteScalarAsync<bool>(new CommandDefinition(BlockRepository.BeamConflictSql+
+                        BlockRepository.BeamRoundWalletHold +
+                        " OR CAST(@ledger AS text) IS NULL OR CAST(@ledger AS text) IS DISTINCT FROM "+BalanceRepository.BeamBalanceLedger,
+                        new { batch.PoolId,ledger=batch.BeamBalanceLedger },tx,cancellationToken:ct))))
+                {
+                    tx.Rollback();
+                    CompleteFinancialOperation();
+                    logger.Warn("Beam wallet batch not admitted: a Beam outcome conflict is being recorded or requires reconciliation");
+                    return false;
+                }
+                if(bindWallet && !batch.CheckBeamOutcomes && cf is PgConnectionFactory pg)
+                    await pg.PinWalletLedgerAsync(connection,tx,ct,batch.WalletScope);
+                // Separate READ COMMITTED statements: if a conflict was recorded
+                // after balance selection we must see it. Seal the decision through
+                // begin_batch COMMIT, never across the wallet RPC itself.
+                if(checkRounds &&
+                    (!await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
+                        "SELECT pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.RoundGate+") "+
+                        "AND pg_catalog.pg_try_advisory_xact_lock("+BlockRepository.MergedWalletGate+")",
+                        new {poolid=batch.PoolId},tx,cancellationToken:ct)) ||
+                     batch.OrdinaryRewardPolicy!=null && await OrdinaryRewardPolicy.HasMismatchAsync(connection,tx,batch.PoolId,batch.OrdinaryRewardPolicy,ct,batch.MergedRewardPolicies) ||
+                     await BlockRepository.HasMergedWalletHoldAsync(connection,tx,batch.PoolId,ct)))
+                {
+                    tx.Rollback();
+                    CompleteFinancialOperation();
+                    logger.Warn("Custodial wallet batch not admitted: concurrent intake, unknown payout terms or a reward conflict requires rechecking");
+                    return false;
+                }
+                ct.ThrowIfCancellationRequested();
+                admissionSent = true;
+                bool admitted;
+                try
+                {
+                    admitted = await connection.ExecuteScalarAsync<bool>(new CommandDefinition(
+                        "SELECT miningcore_payout_control.begin_batch(@token, @ownerId, @generation, @PoolId, @Digest)",
+                        new { token, ownerId, generation, batch.PoolId, batch.Digest }, tx, commandTimeout: 5, cancellationToken: ct));
+                    if(bindWallet)
+                        await LedgerNamespaceGuard.VerifyAsync(connection,tx,ct);
+                }
+                catch when(bindWallet && tx != null)
+                {
+                    // COMMIT has not been attempted. An acknowledged rollback
+                    // proves no durable admission; a failed rollback proves nothing.
+                    try { tx.Rollback(); }
+                    catch(Exception rollback) { throw new IOException("Wallet admission rollback was not confirmed",rollback); }
+                    admissionSent = false;
+                    throw;
+                }
+                tx?.Commit();
                 if(!admitted)
                 {
                     CompleteFinancialOperation();
@@ -83,6 +163,12 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                     return false;
                 }
                 throw new InvalidOperationException("Wallet payout admission was rejected by PostgreSQL; no wallet request was started", ex);
+            }
+            catch(Exception) when(!admissionSent && connection.State == ConnectionState.Open)
+            {
+                // Preflight failed before dispatch, or the guard acknowledged rollback.
+                CompleteFinancialOperation();
+                throw;
             }
             catch(Exception ex)
             {
@@ -222,6 +308,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                     return false;
                 }
 
+                WalletLedger.Snapshot walletLedger=null;
                 using(var tx = candidate.BeginTransaction())
                 {
                     PayoutManagerOwnership currentOwner = null;
@@ -283,12 +370,24 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
                         logger.Warn(() => AcquisitionFailure);
                     }
                     else
+                    {
+                        if(cf is PgConnectionFactory factory)
+                        {
+                            walletLedger=await WalletLedger.CaptureAsync(candidate,tx,ct);
+                            if(factory.IsLocalPayoutProcessor && (walletLedger.JournalOrigin == null || walletLedger.Intake == null))
+                                throw new InvalidDataException("Cannot acquire payout ownership: verify shares, blocks and the share_recovery_imports manifest. A TCP proxy with a Unix-socket backend cannot identify the server; connect directly to its Unix socket or use a TCP backend.");
+                            if(factory.IsLocalPayoutProcessor && walletLedger.Wallet == null)
+                                throw new InvalidDataException("Cannot acquire payout ownership: verify the accounting tables and restart the payout owner after schema changes");
+                        }
                         tx.Commit();
+                    }
                 }
 
                 if(generation == 0)
                     return false;
 
+                if(cf is PgConnectionFactory financial)
+                    financial.BindPayoutLease(candidate, ownerId, generation, LockNamespace, LockKey,walletLedger);
                 connection = candidate;
                 acquired = true;
                 retainCandidate = true;
@@ -509,6 +608,7 @@ public sealed class PostgresPayoutManagerLease : IPayoutManagerLease
 
                 await ReleaseAdvisoryLockAsync(connection);
                 connection.Dispose();
+                if(cf is PgConnectionFactory financial) financial.UnbindPayoutLease(ownerId);
                 connection = null;
             }
 

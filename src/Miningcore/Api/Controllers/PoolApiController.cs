@@ -52,6 +52,15 @@ public class PoolApiController : ApiControllerBase
 
     #region Actions
 
+    private Task<T> FinancialRead<T>(CancellationToken ct, Func<IDbConnection,Task<T>> read) =>
+        WithAccountingLedgerAsync((con,tx) => read(con), ct: ct);
+
+    private async Task<decimal?> SummaryTotalPaidAsync(string poolId,CancellationToken ct)
+    {
+        try { return await FinancialRead(ct, con => statsRepo.GetTotalPoolPaymentsAsync(con,poolId,ct)); }
+        catch(ApiException ex) when(ex.ResponseStatusCode == (int)HttpStatusCode.ServiceUnavailable) { return null; }
+    }
+
     [HttpGet]
     public async Task<GetPoolsResponse> Get(CancellationToken ct, [FromQuery] uint topMinersRange = 24)
     {
@@ -60,7 +69,7 @@ public class PoolApiController : ApiControllerBase
             Pools = await Task.WhenAll(clusterConfig.Pools.Where(x => x.Enabled).Select(async config =>
             {
                 // load stats
-                var stats = await cf.Run(con => statsRepo.GetLastPoolStatsAsync(con, config.Id, ct));
+                var stats = await cf.Run(ct, con => statsRepo.GetLastPoolStatsAsync(con, config.Id, ct));
 
                 // get pool
                 pools.TryGetValue(config.Id, out var pool);
@@ -69,13 +78,13 @@ public class PoolApiController : ApiControllerBase
                 var result = config.ToPoolInfo(mapper, stats, pool);
 
                 // enrich
-                result.TotalPaid = await cf.Run(con => statsRepo.GetTotalPoolPaymentsAsync(con, config.Id, ct));
-                result.TotalBlocks = await cf.Run(con => blocksRepo.GetPoolBlockCountAsync(con, config.Id, ct));
-                result.TotalConfirmedBlocks = await cf.Run(con => blocksRepo.GetTotalConfirmedBlocksAsync(con, config.Id, ct));
-                result.TotalPendingBlocks = await cf.Run(con => blocksRepo.GetTotalPendingBlocksAsync(con, config.Id, ct));
+                result.TotalPaid = await SummaryTotalPaidAsync(config.Id,ct);
+                result.TotalBlocks = await cf.Run(ct, con => blocksRepo.GetPoolBlockCountAsync(con, config.Id, ct));
+                result.TotalConfirmedBlocks = await cf.Run(ct, con => blocksRepo.GetTotalConfirmedBlocksAsync(con, config.Id, ct));
+                result.TotalPendingBlocks = await cf.Run(ct, con => blocksRepo.GetTotalPendingBlocksAsync(con, config.Id, ct));
                 // get reward of the last confirmed block and set BlockReward
-                result.BlockReward = await cf.Run(con => blocksRepo.GetLastConfirmedBlockRewardAsync(con, config.Id, ct));
-                var lastBlockTime = await cf.Run(con => blocksRepo.GetLastPoolBlockTimeAsync(con, config.Id, ct));
+                result.BlockReward = await cf.Run(ct, con => blocksRepo.GetLastConfirmedBlockRewardAsync(con, config.Id, ct));
+                var lastBlockTime = await cf.Run(ct, con => blocksRepo.GetLastPoolBlockTimeAsync(con, config.Id, ct));
                 result.LastPoolBlockTime = lastBlockTime;
 
                 var payoutConfig = config.PaymentProcessing;
@@ -84,14 +93,14 @@ public class PoolApiController : ApiControllerBase
                 if(ShouldCalculatePoolEffort(lastBlockTime, pool))
                 {
                     var startTime = lastBlockTime.Value;
-                    var poolEffort = await cf.Run(con => shareRepo.GetEffortBetweenCreatedAsync(con, config.Id, pool.ShareMultiplier, startTime, clock.Now, ct));
+                    var poolEffort = await cf.Run(ct, con => shareRepo.GetEffortBetweenCreatedAsync(con, config.Id, pool.ShareMultiplier, startTime, clock.Now, ct));
                     if(poolEffort.HasValue)
                         result.PoolEffort = poolEffort.Value;
                 }
 
                 var from = clock.Now.AddHours(-topMinersRange);
 
-                var minersByHashrate = await cf.Run(con => statsRepo.PagePoolMinersByHashrateAsync(con, config.Id, from, 0, 15, ct));
+                var minersByHashrate = await cf.Run(ct, con => statsRepo.PagePoolMinersByHashrateAsync(con, config.Id, from, 0, 15, ct));
 
                 result.TopMiners = minersByHashrate.Select(mapper.Map<MinerPerformanceStats>).ToArray();
 
@@ -144,7 +153,7 @@ public class PoolApiController : ApiControllerBase
         var pool = GetPool(poolId);
 
         // load stats
-        var stats = await cf.Run(con => statsRepo.GetLastPoolStatsAsync(con, pool.Id, ct));
+        var stats = await cf.Run(ct, con => statsRepo.GetLastPoolStatsAsync(con, pool.Id, ct));
 
         // get pool
         pools.TryGetValue(pool.Id, out var poolInstance);
@@ -155,13 +164,13 @@ public class PoolApiController : ApiControllerBase
         };
 
         // enrich
-        response.Pool.TotalPaid = await cf.Run(con => statsRepo.GetTotalPoolPaymentsAsync(con, pool.Id, ct));
-        response.Pool.TotalBlocks = await cf.Run(con => blocksRepo.GetPoolBlockCountAsync(con, pool.Id, ct));
-        response.Pool.TotalConfirmedBlocks = await cf.Run(con => blocksRepo.GetTotalConfirmedBlocksAsync(con, pool.Id, ct));
-        response.Pool.TotalPendingBlocks = await cf.Run(con => blocksRepo.GetTotalPendingBlocksAsync(con, pool.Id, ct));
+        response.Pool.TotalPaid = await SummaryTotalPaidAsync(pool.Id,ct);
+        response.Pool.TotalBlocks = await cf.Run(ct, con => blocksRepo.GetPoolBlockCountAsync(con, pool.Id, ct));
+        response.Pool.TotalConfirmedBlocks = await cf.Run(ct, con => blocksRepo.GetTotalConfirmedBlocksAsync(con, pool.Id, ct));
+        response.Pool.TotalPendingBlocks = await cf.Run(ct, con => blocksRepo.GetTotalPendingBlocksAsync(con, pool.Id, ct));
         // get reward of the last confirmed block and set BlockReward
-        response.Pool.BlockReward = await cf.Run(con => blocksRepo.GetLastConfirmedBlockRewardAsync(con, pool.Id, ct));
-        var lastBlockTime = await cf.Run(con => blocksRepo.GetLastPoolBlockTimeAsync(con, pool.Id, ct));
+        response.Pool.BlockReward = await cf.Run(ct, con => blocksRepo.GetLastConfirmedBlockRewardAsync(con, pool.Id, ct));
+        var lastBlockTime = await cf.Run(ct, con => blocksRepo.GetLastPoolBlockTimeAsync(con, pool.Id, ct));
         response.Pool.LastPoolBlockTime = lastBlockTime;
 
         var payoutConfig = pool.PaymentProcessing;
@@ -170,14 +179,14 @@ public class PoolApiController : ApiControllerBase
         if(ShouldCalculatePoolEffort(lastBlockTime, poolInstance))
         {
             var startTime = lastBlockTime.Value;
-            var poolEffort = await cf.Run(con => shareRepo.GetEffortBetweenCreatedAsync(con, pool.Id, poolInstance.ShareMultiplier, startTime, clock.Now, ct));
+            var poolEffort = await cf.Run(ct, con => shareRepo.GetEffortBetweenCreatedAsync(con, pool.Id, poolInstance.ShareMultiplier, startTime, clock.Now, ct));
             if(poolEffort.HasValue)
                 response.Pool.PoolEffort = poolEffort.Value;
         }
 
         var from = clock.Now.AddHours(-topMinersRange);
 
-        response.Pool.TopMiners = (await cf.Run(con => statsRepo.PagePoolMinersByHashrateAsync(con, pool.Id, from, 0, 15, ct)))
+        response.Pool.TopMiners = (await cf.Run(ct, con => statsRepo.PagePoolMinersByHashrateAsync(con, pool.Id, from, 0, 15, ct)))
             .Select(mapper.Map<MinerPerformanceStats>)
             .ToArray();
 
@@ -201,14 +210,21 @@ public class PoolApiController : ApiControllerBase
         if(poolInfo.PaymentProcessing == null)
             return;
 
+        if(payoutConfig.PayoutScheme is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)
+        {
+            var effective = PplnsSettings.Resolve(payoutConfig);
+            poolInfo.PaymentProcessing.PayoutSchemeConfig = new() { Factor = effective.Factor,
+                BlockFinderPercentage = payoutConfig.PayoutScheme == PayoutScheme.PPLNSBF ? effective.BlockFinderPercentage : null };
+            return;
+        }
+
         poolInfo.PaymentProcessing.PayoutSchemeConfig =
             payoutConfig.PayoutSchemeConfig?
                 .ToObject<ApiPoolPayoutSchemeConfig>() ??
             new ApiPoolPayoutSchemeConfig();
 
         // display block finder percentage only if PPLNSBF is activated
-        if(payoutConfig.PayoutScheme != PayoutScheme.PPLNSBF)
-            poolInfo.PaymentProcessing.PayoutSchemeConfig.BlockFinderPercentage = null;
+        poolInfo.PaymentProcessing.PayoutSchemeConfig.BlockFinderPercentage = null;
     }
 
     internal static bool ShouldCalculatePoolEffort(DateTime? lastBlockTime, IMiningPool pool)
@@ -242,7 +258,7 @@ public class PoolApiController : ApiControllerBase
                 throw new ApiException("invalid interval");
         }
 
-        var stats = await cf.Run(con => statsRepo.GetPoolPerformanceBetweenAsync(con, pool.Id, interval, start, end, ct));
+        var stats = await cf.Run(ct, con => statsRepo.GetPoolPerformanceBetweenAsync(con, pool.Id, interval, start, end, ct));
 
         var response = new GetPoolStatsResponse
         {
@@ -263,7 +279,7 @@ public class PoolApiController : ApiControllerBase
         var end = clock.Now;
         var start = end.AddHours(-topMinersRange);
 
-        var miners = (await cf.Run(con => statsRepo.PagePoolMinersByHashrateAsync(con, pool.Id, start, page, pageSize, ct)))
+        var miners = (await cf.Run(ct, con => statsRepo.PagePoolMinersByHashrateAsync(con, pool.Id, start, page, pageSize, ct)))
             .Select(mapper.Map<MinerPerformanceStats>)
             .ToArray();
 
@@ -283,7 +299,7 @@ public class PoolApiController : ApiControllerBase
             state :
             new[] { BlockStatus.Confirmed, BlockStatus.Pending, BlockStatus.Orphaned, BlockStatus.Quarantined };
 
-        var blocks = (await cf.Run(con => blocksRepo.PageBlocksAsync(con, pool.Id, blockStates, page, pageSize, ct)))
+        var blocks = (await cf.Run(ct, con => blocksRepo.PageBlocksAsync(con, pool.Id, blockStates, page, pageSize, ct)))
             .Select(mapper.Map<Responses.Block>)
             .ToArray();
 
@@ -323,10 +339,10 @@ public class PoolApiController : ApiControllerBase
             state :
             new[] { BlockStatus.Confirmed, BlockStatus.Pending, BlockStatus.Orphaned, BlockStatus.Quarantined };
             
-        uint itemCount = await cf.Run(con => blocksRepo.GetPoolBlockCountAsync(con, poolId, ct));
-        uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var blocks = (await cf.Run(con => blocksRepo.PageBlocksAsync(con, pool.Id, blockStates, page, pageSize, ct)))
+        var (rows,itemCount) = await cf.RunTx((con,tx)=>blocksRepo.PagePublicBlockHistoryAsync(
+            con,tx,pool.Id,null,blockStates,page,pageSize,ct),isolation:IsolationLevel.RepeatableRead,ct:ct);
+        var pageCount = BlockHistoryPageCount(itemCount,pageSize);
+        var blocks = rows
             .Select(mapper.Map<Responses.Block>)
             .ToArray();
 
@@ -354,14 +370,21 @@ public class PoolApiController : ApiControllerBase
         return response;
     }
 
+    internal static void ValidateFinancialPage(int page,int pageSize)
+    {
+        if(page<0 || pageSize is <1 or >MaximumBlockPageSize)
+            throw new ApiException($"Financial history requires page >= 0 and pageSize between 1 and {MaximumBlockPageSize}", HttpStatusCode.BadRequest);
+    }
+
     [HttpGet("{poolId}/payments")]
     public async Task<Responses.Payment[]> PagePoolPaymentsAsync(
         string poolId, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
-        var payments = (await cf.Run(con => paymentsRepo.PagePaymentsAsync(
+        var payments = (await FinancialRead(ct, con => paymentsRepo.PagePaymentsAsync(
                 con, pool.Id, null, page, pageSize, ct)))
             .Select(mapper.Map<Responses.Payment>)
             .ToArray();
@@ -388,16 +411,13 @@ public class PoolApiController : ApiControllerBase
     public async Task<PagedResultResponse<Responses.Payment[]>> PagePoolPaymentsV2Async(
         string poolId, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
-        uint itemCount = await cf.Run(con => paymentsRepo.GetPaymentsCountAsync(con, poolId, null, ct));
-        uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var payments = (await cf.Run(con => paymentsRepo.PagePaymentsAsync(
-                con, pool.Id, null, page, pageSize, ct)))
-            .Select(mapper.Map<Responses.Payment>)
-            .ToArray();
+        var (itemCount, rows) = await FinancialRead(ct, con => paymentsRepo.PaymentsPageAsync(con,pool.Id,null,page,pageSize,ct));
+        uint pageCount = (uint)Math.Ceiling(itemCount / (double)pageSize);
+        var payments = rows.Select(mapper.Map<Responses.Payment>).ToArray();
 
         // enrich payments
         var txInfobaseUrl = pool.Template.ExplorerTxLink;
@@ -430,8 +450,10 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var statsResult = await cf.RunTx((con, tx) =>
-            statsRepo.GetMinerStatsAsync(con, tx, pool.Id, address, ct), true, IsolationLevel.Serializable);
+        // Standalone uses Serializable. The combined node needs fresh catalog
+        // snapshots for verification; the financial figures share one SQL statement.
+        var statsResult = await WithAccountingLedgerAsync((con, tx) =>
+            statsRepo.GetMinerStatsAsync(con, tx, pool.Id, address, ct), IsolationLevel.Serializable,ct);
 
         Responses.MinerStats stats = null;
 
@@ -451,11 +473,11 @@ public class PoolApiController : ApiControllerBase
                     stats.LastPaymentLink = string.Format(baseUrl, statsResult.LastPayment.TransactionConfirmationData);
             }
 
-            var lastBlockTime = await cf.Run(con => blocksRepo.GetLastPoolBlockTimeAsync(con, pool.Id, ct));
+            var lastBlockTime = await cf.Run(ct, con => blocksRepo.GetLastPoolBlockTimeAsync(con, pool.Id, ct));
             if(lastBlockTime.HasValue)
             {
                 var startTime = lastBlockTime.Value;
-                var minerEffort = await cf.Run(con => shareRepo.GetMinerEffortBetweenCreatedAsync(con, pool.Id, address, startTime, clock.Now, ct));
+                var minerEffort = await cf.Run(ct, con => shareRepo.GetMinerEffortBetweenCreatedAsync(con, pool.Id, address, startTime, clock.Now, ct));
                 if(minerEffort.HasValue)
                     stats.MinerEffort = minerEffort.Value;
             }
@@ -473,8 +495,8 @@ public class PoolApiController : ApiControllerBase
             }
 
             // add total confirmed and pending blocks
-            var totalConfirmedBlocks = await cf.Run(con => statsRepo.GetMinerTotalConfirmedBlocksAsync(con, pool.Id, address, ct));
-            var totalPendingBlocks = await cf.Run(con => statsRepo.GetMinerTotalPendingBlocksAsync(con, pool.Id, address, ct));
+            var totalConfirmedBlocks = await cf.Run(ct, con => statsRepo.GetMinerTotalConfirmedBlocksAsync(con, pool.Id, address, ct));
+            var totalPendingBlocks = await cf.Run(ct, con => statsRepo.GetMinerTotalPendingBlocksAsync(con, pool.Id, address, ct));
             stats.TotalConfirmedBlocks = totalConfirmedBlocks;
             stats.TotalPendingBlocks = totalPendingBlocks;
         }
@@ -501,7 +523,7 @@ public class PoolApiController : ApiControllerBase
             state :
             new[] { BlockStatus.Confirmed, BlockStatus.Pending, BlockStatus.Orphaned, BlockStatus.Quarantined };
 
-        var blocks = (await cf.Run(con => blocksRepo.PageMinerBlocksAsync(con, pool.Id, address, blockStates, page, pageSize, ct)))
+        var blocks = (await cf.Run(ct, con => blocksRepo.PageMinerBlocksAsync(con, pool.Id, address, blockStates, page, pageSize, ct)))
             .Select(mapper.Map<Responses.Block>)
             .ToArray();
 
@@ -547,10 +569,10 @@ public class PoolApiController : ApiControllerBase
             state :
             new[] { BlockStatus.Confirmed, BlockStatus.Pending, BlockStatus.Orphaned, BlockStatus.Quarantined };
         
-        uint itemCount = await cf.Run(con => blocksRepo.GetMinerBlockCountAsync(con, poolId, address, ct));
-        uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var blocks = (await cf.Run(con => blocksRepo.PageMinerBlocksAsync(con, pool.Id, address, blockStates, page, pageSize, ct)))
+        var (rows,itemCount) = await cf.RunTx((con,tx)=>blocksRepo.PagePublicBlockHistoryAsync(
+            con,tx,pool.Id,address,blockStates,page,pageSize,ct),isolation:IsolationLevel.RepeatableRead,ct:ct);
+        var pageCount = BlockHistoryPageCount(itemCount,pageSize);
+        var blocks = rows
             .Select(mapper.Map<Responses.Block>)
             .ToArray();
 
@@ -578,10 +600,13 @@ public class PoolApiController : ApiControllerBase
         return response;
     }
 
+    internal static uint BlockHistoryPageCount(uint total,int pageSize) => (uint)(((long)total+pageSize-1)/pageSize);
+
     [HttpGet("{poolId}/miners/{address}/payments")]
     public async Task<Responses.Payment[]> PageMinerPaymentsAsync(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -590,7 +615,7 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var payments = (await cf.Run(con => paymentsRepo.PagePaymentsAsync(
+        var payments = (await FinancialRead(ct, con => paymentsRepo.PagePaymentsAsync(
                 con, pool.Id, address, page, pageSize, ct)))
             .Select(mapper.Map<Responses.Payment>)
             .ToArray();
@@ -617,6 +642,7 @@ public class PoolApiController : ApiControllerBase
     public async Task<PagedResultResponse<Responses.Payment[]>> PageMinerPaymentsV2Async(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -625,13 +651,9 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
         
-        uint itemCount = await cf.Run(con => paymentsRepo.GetPaymentsCountAsync(con, poolId, address, ct));
-        uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var payments = (await cf.Run(con => paymentsRepo.PagePaymentsAsync(
-                con, pool.Id, address, page, pageSize, ct)))
-            .Select(mapper.Map<Responses.Payment>)
-            .ToArray();
+        var (itemCount, rows) = await FinancialRead(ct,con=>paymentsRepo.PaymentsPageAsync(con,pool.Id,address,page,pageSize,ct));
+        uint pageCount = (uint)Math.Ceiling(itemCount / (double)pageSize);
+        var payments = rows.Select(mapper.Map<Responses.Payment>).ToArray();
 
         // enrich payments
         var txInfobaseUrl = pool.Template.ExplorerTxLink;
@@ -656,6 +678,7 @@ public class PoolApiController : ApiControllerBase
     public async Task<Responses.BalanceChange[]> PageMinerBalanceChangesAsync(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -664,7 +687,7 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var balanceChanges = (await cf.Run(con => paymentsRepo.PageBalanceChangesAsync(
+        var balanceChanges = (await FinancialRead(ct, con => paymentsRepo.PageBalanceChangesAsync(
                 con, pool.Id, address, page, pageSize, ct)))
             .Select(mapper.Map<Responses.BalanceChange>)
             .ToArray();
@@ -676,6 +699,7 @@ public class PoolApiController : ApiControllerBase
     public async Task<PagedResultResponse<Responses.BalanceChange[]>> PageMinerBalanceChangesV2Async(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -684,13 +708,9 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
         
-        uint itemCount = await cf.Run(con => paymentsRepo.GetBalanceChangesCountAsync(con, poolId, address));
-        uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var balanceChanges = (await cf.Run(con => paymentsRepo.PageBalanceChangesAsync(
-                con, pool.Id, address, page, pageSize, ct)))
-            .Select(mapper.Map<Responses.BalanceChange>)
-            .ToArray();
+        var (itemCount, rows) = await FinancialRead(ct,con=>paymentsRepo.BalanceChangesPageAsync(con,pool.Id,address,page,pageSize,ct));
+        uint pageCount = (uint)Math.Ceiling(itemCount / (double)pageSize);
+        var balanceChanges = rows.Select(mapper.Map<Responses.BalanceChange>).ToArray();
 
         var response = new PagedResultResponse<Responses.BalanceChange[]>(balanceChanges, itemCount, pageCount);
         return response;
@@ -700,6 +720,7 @@ public class PoolApiController : ApiControllerBase
     public async Task<AmountByDate[]> PageMinerEarningsByDayAsync(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -708,7 +729,7 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var earnings = (await cf.Run(con => paymentsRepo.PageMinerPaymentsByDayAsync(
+        var earnings = (await FinancialRead(ct, con => paymentsRepo.PageMinerPaymentsByDayAsync(
                 con, pool.Id, address, page, pageSize, ct)))
             .ToArray();
 
@@ -719,6 +740,7 @@ public class PoolApiController : ApiControllerBase
     public async Task<PagedResultResponse<AmountByDate[]>> PageMinerEarningsByDayV2Async(
         string poolId, string address, [FromQuery] int page, [FromQuery] int pageSize = 15)
     {
+        ValidateFinancialPage(page,pageSize);
         var pool = GetPool(poolId);
         var ct = HttpContext.RequestAborted;
 
@@ -727,12 +749,9 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        uint itemCount = await cf.Run(con => paymentsRepo.GetMinerPaymentsByDayCountAsync(con, poolId, address));
-        uint pageCount = (uint) Math.Floor(itemCount / (double) pageSize);
-
-        var earnings = (await cf.Run(con => paymentsRepo.PageMinerPaymentsByDayAsync(
-                con, pool.Id, address, page, pageSize, ct)))
-            .ToArray();
+        var (itemCount, rows) = await FinancialRead(ct, con => paymentsRepo.DailyEarningsPageAsync(con,pool.Id,address,page,pageSize,ct));
+        uint pageCount = (uint)Math.Ceiling(itemCount / (double)pageSize);
+        var earnings = rows.ToArray();
 
         var response = new PagedResultResponse<AmountByDate[]>(earnings, itemCount, pageCount);
         return response;
@@ -765,7 +784,7 @@ public class PoolApiController : ApiControllerBase
 
         address = NormalizeMinerAddress(pool, address);
 
-        var result = await cf.Run(con => minerRepo.GetSettingsAsync(con, null, pool.Id, address));
+        var result = await WithAccountingLedgerAsync((con,tx) => minerRepo.GetSettingsAsync(con, tx, pool.Id, address), ct: HttpContext?.RequestAborted ?? default);
 
         if(result == null)
             throw new ApiException("No settings found", HttpStatusCode.NotFound);
@@ -789,7 +808,7 @@ public class PoolApiController : ApiControllerBase
 
                 start = end.AddHours(-1);
 
-                stats = await cf.Run(con => statsRepo.GetMinerPerformanceBetweenThreeMinutelyAsync(con, pool.Id, address, start, end, ct));
+                stats = await cf.Run(ct, con => statsRepo.GetMinerPerformanceBetweenThreeMinutelyAsync(con, pool.Id, address, start, end, ct));
                 break;
 
             case SampleRange.Day:
@@ -802,7 +821,7 @@ public class PoolApiController : ApiControllerBase
 
                 start = end.AddDays(-1);
 
-                stats = await cf.Run(con => statsRepo.GetMinerPerformanceBetweenHourlyAsync(con, pool.Id, address, start, end, ct));
+                stats = await cf.Run(ct, con => statsRepo.GetMinerPerformanceBetweenHourlyAsync(con, pool.Id, address, start, end, ct));
                 break;
 
             case SampleRange.Month:
@@ -814,7 +833,7 @@ public class PoolApiController : ApiControllerBase
                 // set range
                 start = end.AddMonths(-1);
 
-                stats = await cf.Run(con => statsRepo.GetMinerPerformanceBetweenDailyAsync(con, pool.Id, address, start, end, ct));
+                stats = await cf.Run(ct, con => statsRepo.GetMinerPerformanceBetweenDailyAsync(con, pool.Id, address, start, end, ct));
                 break;
         }
 

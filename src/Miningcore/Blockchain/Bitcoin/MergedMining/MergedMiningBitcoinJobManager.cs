@@ -11,6 +11,7 @@ using Miningcore.Extensions;
 using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Notifications.Messages;
+using Miningcore.Persistence.Postgres.Repositories;
 using Miningcore.Rpc;
 using Miningcore.Stratum;
 using Miningcore.Time;
@@ -19,6 +20,9 @@ using Newtonsoft.Json.Linq;
 using DaemonBlock = Miningcore.Blockchain.Bitcoin.DaemonResponses.Block;
 
 namespace Miningcore.Blockchain.Bitcoin.MergedMining;
+
+internal sealed class MergedIntakePausedException() :
+    StratumException(StratumError.JobNotFound,"merged intake paused: payout policy not verified");
 
 internal enum AuxiliaryTemplateChange
 {
@@ -102,6 +106,75 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
     private bool candidateOperationsQuiescing;
     private TaskCompletionSource<bool> candidateQuiescence;
     private bool usesPairedAccounting;
+    private (string Parent,string Auxiliary) rewardTerms;
+    private sealed record LedgerProbe(long CheckedAt, bool Ready, bool Unreachable);
+    private readonly SemaphoreSlim ledgerProbeGate = new(1,1);
+    private LedgerProbe lastLedgerProbe;
+    internal TimeProvider LedgerClock { get; init; } = TimeProvider.System;
+
+    // Both periodic job refresh and submissions of cached jobs use the same
+    // bounded probe. No database round-trip per nonce; the actual financial
+    // transaction independently verifies the destination before every write.
+    internal async ValueTask<bool> MergedIntakeReadyAsync(CancellationToken ct)
+    {
+        if(!MergedMiningEnabled) return true;
+        bool Fresh(LedgerProbe probe) => probe != null &&
+            LedgerClock.GetElapsedTime(probe.CheckedAt) < TimeSpan.FromSeconds(5);
+        var prior = Volatile.Read(ref lastLedgerProbe);
+        if(Fresh(prior)) return prior.Ready;
+        await ledgerProbeGate.WaitAsync(ct);
+        try
+        {
+            prior = Volatile.Read(ref lastLedgerProbe);
+            if(Fresh(prior)) return prior.Ready;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            var ready = true;
+            var unreachable = false;
+            try
+            {
+                await blockCandidateRecorder.VerifyMergedIntakeAsync(poolConfig.Id,auxiliaryPoolConfig.Id,
+                    poolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPS ||
+                    auxiliaryPoolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPS,!usesPairedAccounting,timeout.Token);
+            }
+            catch(Exception ex) when(!ct.IsCancellationRequested && !usesPairedAccounting &&
+                ex is IOException or TimeoutException or OperationCanceledException or Npgsql.NpgsqlException { IsTransient: true }
+                    or Miningcore.Persistence.Postgres.PostgresConnectionException)
+            {
+                // Never forget an observed conflict just because the next probe timed out.
+                // Unverified SOLO wins still require transaction-time policy verification.
+                ready = prior?.Ready != false;
+                unreachable = true;
+                if(prior?.Unreachable != true)
+                    logger.Warn($"Pool {poolConfig.Id}: SOLO route database unreachable; retaining last intake decision. Candidate credit still requires ledger verification.");
+            }
+            catch(Exception ex) when(!ct.IsCancellationRequested)
+            {
+                ready = false;
+                if(prior?.Ready != false)
+                {
+                    RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"MergedMiningBitcoinJobManager.MergedIntakeReadyAsync",failure:ex);
+                    ReportLedgerReadiness(false);
+                }
+            }
+            Volatile.Write(ref lastLedgerProbe,new LedgerProbe(LedgerClock.GetTimestamp(),ready,unreachable));
+            if(ready && prior?.Ready == false)
+                ReportLedgerReadiness(true);
+            return ready;
+        }
+        finally { ledgerProbeGate.Release(); }
+    }
+
+    private void ReportLedgerReadiness(bool ready)
+    {
+        var message = ready ? $"Pool {poolConfig.Id}: approved merged ledger verified; merged intake resumed." :
+            !usesPairedAccounting ? $"Pool {poolConfig.Id}: SOLO intake paused. Check for a conflicting pooled commission or an invalid route-control installation." :
+            $"Pool {poolConfig.Id}: pooled merged intake paused. Verify the approved payout database and mergedMiningLedger; jobs and shares are refused until verification succeeds.";
+        if(ready) logger.Info(message); else logger.Warn(message);
+        try { messageBus.SendMessage(new AdminNotification(ready ? "Merged mining intake resumed" : "Merged mining intake paused",message,
+            ready ? AdminNotificationImportance.Routine : AdminNotificationImportance.FinancialOrSecurity,poolConfig.Id)); }
+        catch(Exception ex) { RpcConsumerDiagnostics.Write(logger,NLog.LogLevel.Error,"MergedMiningBitcoinJobManager.ReportLedgerReadiness",failure:ex); }
+    }
 
     private bool MergedMiningEnabled => mergedMiningConfig?.Enabled == true;
 
@@ -119,8 +192,8 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             return;
 
         auxiliaryCoin = (BitcoinTemplate) auxiliaryPoolConfig.Template;
-        usesPairedAccounting = pc.PaymentProcessing.PayoutScheme != PayoutScheme.SOLO ||
-            auxiliaryPoolConfig.PaymentProcessing.PayoutScheme != PayoutScheme.SOLO;
+        usesPairedAccounting = ShareRelay.UsesPooledAccounting(pc, auxiliaryPoolConfig);
+        rewardTerms = Payments.OrdinaryRewardPolicy.Merged(pc, auxiliaryPoolConfig);
 
         if(auxiliaryPoolConfig.Daemons.Length > 1)
             logger.Warn(() => $"Auxiliary pool '{auxiliaryPoolConfig.Id}' has {auxiliaryPoolConfig.Daemons.Length} daemon endpoints; merged mining uses only the first endpoint");
@@ -316,6 +389,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
 
         try
         {
+            if(!await MergedIntakeReadyAsync(ct)) return (false,false);
             if(forceUpdate)
                 lastJobRebroadcast = clock.Now;
 
@@ -627,6 +701,8 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
         if(string.IsNullOrEmpty(workerValue))
             throw new StratumException(StratumError.Other, "missing or invalid workername");
 
+        if(!await MergedIntakeReadyAsync(ct))
+            throw new MergedIntakePausedException();
         MergedMiningBitcoinJob job;
         lock(context)
         {
@@ -651,8 +727,11 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
         EnsureStatisticalShareSession(context, share, poolConfig.Id,
             share.IpAddress, now);
         share.Created = now;
-
         var hasCandidate = share.IsBlockCandidate || !string.IsNullOrEmpty(result.AuxPowHex);
+        if(usesPairedAccounting)
+            share.AccountingId = hasCandidate && ProofHex.IsExact(result.ParentHeaderHex, 160)
+                ? AuxPowBlockConfirmation.WinningProofId(result.ParentHeaderHex).ToString("N")
+                : ShareAccounting.CreateId();
         TaskCompletionSource<bool> candidateStart = null;
         Task<bool[]> candidateOperation = null;
 
@@ -677,12 +756,9 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
         Exception statisticalError = null;
         try
         {
-            // Preserve the established SOLO wire and database record exactly. Candidate
-            // ownership has already been registered above, so any accounting-construction
-            // failure can no longer suppress parent or auxiliary submission and persistence.
+            result.PooledAdmissionFailed = hasCandidate && usesPairedAccounting;
             if(usesPairedAccounting && !string.IsNullOrWhiteSpace(context.AuxiliaryMiner))
             {
-                share.AccountingId = Miningcore.Mining.ShareAccounting.CreateId();
                 share.AccountingRole = ShareAccountingRole.Parent;
                 share.RewardBasisSatoshis = job.RewardBasisSatoshis;
                 share.PreserveCreated = true;
@@ -695,7 +771,6 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             }
             else if(usesPairedAccounting)
             {
-                share.AccountingId = Miningcore.Mining.ShareAccounting.CreateId();
                 share.AccountingRole = ShareAccountingRole.Single;
                 share.RewardBasisSatoshis = job.RewardBasisSatoshis;
                 share.PreserveCreated = true;
@@ -714,9 +789,63 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
                 share.PairedShare = null;
             }
 
-            // Publish a cleared statistical copy before daemon submission begins so a slow peer
-            // path cannot move an ordinary proof past the parent block's effort boundary.
             var statisticalShare = CreateStatisticalShare(share);
+            statisticalShare.RequiresMergedLedger=usesPairedAccounting;
+            if(hasCandidate)
+            {
+                if(share.IsBlockCandidate && RequiresWinningShare(poolConfig))
+                {
+                    var row = CreateParentBlockOnlyShare(share);
+                    row.BlockType = "merged-parent-uncertain";
+                    row.TransactionConfirmationData = AuxPowBlockConfirmation.ReservationPrefix +
+                        AuxPowBlockConfirmation.CreateParentUncertain(row.BlockHash);
+                    result.ParentReservation = row;
+                }
+                if(!string.IsNullOrEmpty(result.AuxPowHex) && RequiresWinningShare(auxiliaryPoolConfig) &&
+                    !string.IsNullOrWhiteSpace(context.AuxiliaryMiner))
+                {
+                    var template = result.AuxiliaryBlockTemplate;
+                    result.AuxiliaryReservation = new Share
+                    {
+                        BlockOnly = true, IsBlockCandidate = true, PoolId = auxiliaryPoolConfig.Id,
+                        BlockType = "auxpow-claim", BlockHeight = template.Height, BlockHash = template.Hash,
+                        OrdinaryRewardPolicy = rewardTerms.Auxiliary,
+                        Created = now, Miner = context.AuxiliaryMiner, Source = share.Source,
+                        NetworkDifficulty = result.AuxiliaryDifficulty,
+                        WinningAccountingId = ShareAccounting.ParseCanonicalId(share.AccountingId),
+                        TransactionConfirmationData = AuxPowBlockConfirmation.ReservationPrefix +
+                            AuxPowBlockConfirmation.CreateClaim(template.Hash, result.ParentHeaderHex)
+                    };
+                }
+                var reservations = new[] {result.ParentReservation, result.AuxiliaryReservation}.OfType<Share>().ToArray();
+                if(reservations.Length != 0 || poolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPS ||
+                    auxiliaryPoolConfig.PaymentProcessing.PayoutScheme == PayoutScheme.PPS)
+                {
+                    // This validated proof is owned by the manager, not the miner's socket.
+                    if(!ProofHex.IsExact(result.ParentHeaderHex,160))
+                        throw new InvalidDataException("A pooled merged candidate requires its exact parent header");
+                    using var admission = new CancellationTokenSource(BlockSubmissionTimeout);
+                    try
+                    {
+                        await blockCandidateRecorder.ReserveMergedCandidatesAsync(reservations, statisticalShare, admission.Token);
+                    }
+                    catch(LedgerVerificationException)
+                    {
+                        // The write saw a newer route than the cached intake probe.
+                        // Don't keep offering work for the remainder of its TTL.
+                        await ledgerProbeGate.WaitAsync();
+                        try
+                        {
+                            var prior = Volatile.Read(ref lastLedgerProbe);
+                            Volatile.Write(ref lastLedgerProbe,new LedgerProbe(LedgerClock.GetTimestamp(),false,false));
+                            if(prior?.Ready != false) ReportLedgerReadiness(false);
+                        }
+                        finally { ledgerProbeGate.Release(); }
+                        throw;
+                    }
+                }
+                result.PooledAdmissionFailed = false;
+            }
             messageBus.SendMessage(statisticalShare);
             share.SetPersistenceAdmission(statisticalShare.PersistenceAdmission);
             share.StatisticalRecordEmitted = true;
@@ -724,6 +853,13 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
         catch(Exception ex)
         {
             statisticalError = ex;
+            if(result.PooledAdmissionFailed)
+            {
+                if(share.IsBlockCandidate && RequiresCandidateAdmission(poolConfig))
+                    ReportUnsubmittedCandidate(poolConfig.Id, share.BlockHeight, share.BlockHash);
+                if(!string.IsNullOrEmpty(result.AuxPowHex) && RequiresCandidateAdmission(auxiliaryPoolConfig))
+                    ReportUnsubmittedCandidate(auxiliaryPoolConfig.Id, result.AuxiliaryBlockTemplate.Height, result.AuxiliaryBlockTemplate.Hash);
+            }
         }
         finally
         {
@@ -857,14 +993,14 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
         Task<bool> parentSubmission = null;
         Task<bool> auxiliarySubmission = null;
 
-        if(share.IsBlockCandidate)
+        if(share.IsBlockCandidate && !(result.PooledAdmissionFailed && RequiresCandidateAdmission(poolConfig)))
         {
             logger.Info(() => $"Submitting parent block {share.BlockHeight} [{share.BlockHash}]");
             parentSubmission = SubmitAndPersistParentBlockAsync(share,
-                result.ParentBlockHex, operationToken);
+                result.ParentBlockHex, operationToken, result.ParentReservation);
         }
 
-        if(!string.IsNullOrEmpty(result.AuxPowHex))
+        if(!string.IsNullOrEmpty(result.AuxPowHex) && !(result.PooledAdmissionFailed && RequiresCandidateAdmission(auxiliaryPoolConfig)))
             auxiliarySubmission = SubmitAuxiliaryBlockAsync(worker, context, result,
                 operationToken);
 
@@ -971,7 +1107,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
     }
 
     internal async Task<bool> SubmitAndPersistParentBlockAsync(Share share,
-        string blockHex, CancellationToken ct)
+        string blockHex, CancellationToken ct, Share reservation = null)
     {
         SubmitResult acceptResponse;
 
@@ -1009,7 +1145,11 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             logger.Warn(() => $"Parent submission outcome for block {share.BlockHeight} [{share.BlockHash}] is uncertain; durable reconciliation queued");
         }
         else
+        {
             share.TransactionConfirmationData = null;
+            if(reservation != null)
+                await PersistReservationRejectionAsync(reservation);
+        }
 
         if(share.IsBlockCandidate)
         {
@@ -1110,7 +1250,25 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
         }
     }
 
-    private static Share CreateParentBlockOnlyShare(Share share)
+    internal static bool RequiresWinningShare(PoolConfig pool) =>
+        pool?.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF;
+
+    private static bool RequiresCandidateAdmission(PoolConfig pool) =>
+        RequiresWinningShare(pool) || pool?.PaymentProcessing?.PayoutScheme == PayoutScheme.PPS;
+
+    private void ReportUnsubmittedCandidate(string pool, long height, string hash)
+    {
+        var message = $"Pool {pool}, height {height}, proof {RpcConsumerDiagnostics.BlockHash(hash)}: durable accounting admission was not confirmed. No daemon submission was started on this side; the reward may be forfeited. Check the shared ledger before recovery.";
+        logger.Warn(message);
+        try { messageBus.SendMessage(new AdminNotification("Merged candidate not submitted", message,
+            AdminNotificationImportance.FinancialOrSecurity, pool)); }
+        catch(Exception ex)
+        {
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "MergedMiningBitcoinJobManager.ReportUnsubmittedCandidate", failure: ex);
+        }
+    }
+
+    private Share CreateParentBlockOnlyShare(Share share)
     {
         return new Share
         {
@@ -1125,16 +1283,26 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             ActualDifficulty = share.ActualDifficulty,
             SessionId = share.SessionId,
             BlockOnly = true,
+            WinningAccountingId = RequiresWinningShare(poolConfig) && share.AccountingId != null ?
+                ShareAccounting.ParseCanonicalId(share.AccountingId) : null,
             BlockHeight = share.BlockHeight,
             BlockReward = share.BlockReward,
             BlockRewardDouble = share.BlockRewardDouble,
             BlockHash = share.BlockHash,
             BlockType = share.BlockType,
+            OrdinaryRewardPolicy = rewardTerms.Parent,
             IsBlockCandidate = true,
             TransactionConfirmationData = share.TransactionConfirmationData,
             NetworkDifficulty = share.NetworkDifficulty,
             Created = share.Created,
         };
+    }
+
+    private Task PersistReservationRejectionAsync(Share reservation)
+    {
+        // The outcome must survive a disconnected sender even for a definitive rejection.
+        reservation.TransactionConfirmationData = AuxPowBlockConfirmation.RejectionPrefix + reservation.TransactionConfirmationData;
+        return blockCandidateRecorder.PersistBlockCandidateAsync(reservation);
     }
 
     protected virtual async Task<SubmitResult> SubmitParentBlockWithReconciliationAsync(Share share,
@@ -1213,6 +1381,8 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
 
         if(!accepted && !uncertain)
         {
+            if(result.AuxiliaryReservation != null)
+                await PersistReservationRejectionAsync(result.AuxiliaryReservation);
             logger.Warn("Auxiliary block {0} [{1}] was not accepted", template.Height, RpcConsumerDiagnostics.BlockHash(template.Hash));
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn, "MergedMiningBitcoinJobManager.SubmitAuxiliaryBlockAsync", code: submitResponse.Error?.Code, stage: RpcConsumerDiagnostics.Stage.Rejected);
             return false;
@@ -1233,6 +1403,9 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             BlockHeight = template.Height,
             BlockHash = template.Hash,
             BlockType = uncertain ? "auxpow-claim" : "auxpow",
+            OrdinaryRewardPolicy = rewardTerms.Auxiliary,
+            WinningAccountingId = RequiresWinningShare(auxiliaryPoolConfig) && result.Share.AccountingId != null ?
+                ShareAccounting.ParseCanonicalId(result.Share.AccountingId) : null,
             IsBlockCandidate = true,
             BlockOnly = true,
             // submitauxblock only confirms acceptance. Persist the accepted block immediately;
@@ -1241,7 +1414,9 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
                 ? AuxPowBlockConfirmation.CreateClaim(template.Hash, result.ParentHeaderHex)
                 : AuxPowBlockConfirmation.CreatePending(template.Hash),
             SessionId = context.SessionId,
-            Created = clock.Now,
+            // Both the accepted marker and an uncertain claim close the round
+            // at proof validation, not when the auxiliary daemon replies.
+            Created = result.Share.Created,
         };
 
         await blockCandidateRecorder.PersistBlockCandidateAsync(auxiliaryShare);
@@ -1317,7 +1492,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
     internal static AuxiliaryBlockLookupResult ClassifyAuxiliaryBlockLookup(
         string blockHash, string parentHeaderHex, RpcResponse<DaemonBlock> response)
     {
-        if(response?.Error != null || response.Response == null ||
+        if(response?.Response == null || response.Error != null ||
             !string.Equals(response.Response.Hash, blockHash, StringComparison.OrdinalIgnoreCase))
             return AuxiliaryBlockLookupResult.Unavailable;
 
@@ -1328,7 +1503,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
             return AuxiliaryBlockLookupResult.Unavailable;
 
         var acceptedParentBlock = response.Response.AuxPow?.ParentBlock;
-        if(string.IsNullOrWhiteSpace(acceptedParentBlock))
+        if(!ProofHex.IsExact(acceptedParentBlock,160) || !ProofHex.IsExact(parentHeaderHex,160))
             return AuxiliaryBlockLookupResult.MissingProof;
 
         return string.Equals(acceptedParentBlock, parentHeaderHex,
@@ -1342,7 +1517,7 @@ public class MergedMiningBitcoinJobManager : BitcoinJobManager
     {
         coinbaseTransaction = null;
 
-        if(response?.Error != null || response.Response == null ||
+        if(response?.Response == null || response.Error != null ||
             !string.Equals(response.Response.Hash, blockHash, StringComparison.OrdinalIgnoreCase))
             return ParentBlockLookupResult.Unavailable;
 

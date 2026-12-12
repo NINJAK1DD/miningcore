@@ -26,6 +26,12 @@ blindly revoke from unrelated users, or run grant scripts as a general migration
 
 ## Inherited RC.2 prerequisites
 
+**Beam operators moving beyond RC.3:** the post-RC.3 implementation requires a
+`wallet` daemon endpoint even with payouts disabled. Before upgrading, verify
+that the wallet can validate miner addresses and reports the intended network.
+If the validator is unavailable, restore wallet access and retry login; this is
+not evidence of an invalid miner address. See the [release notes](releases.md).
+
 Use verified RC.3 artifacts with the [staging checks](upgrade-v0.4.0-rc.2.md#select-and-stage-the-candidate)
 and [controlled startup checks](upgrade-v0.4.0-rc.2.md#controlled-startup-acceptance-and-rollback).
 These requirements apply to fresh and direct upgrades as well as commissioned RC.2 pools:

@@ -468,7 +468,9 @@ its keys are consumed by payout-scheme implementations rather than bound to CLR 
 `-rs` share recovery opens neither API nor Stratum sockets and does not initialize mining, hashing
 or native solver runtimes. Miningcore prints a recovery-mode diagnostic and rebuilds the cluster
 configuration from an explicit allowlist: `logging`, `persistence`, `pools`, `shareRecoveryFile`,
-`shareRecoveryStateDirectory` and optional `coinTemplates`. Other top-level live settings are
+`shareRecoveryStateDirectory`, optional `coinTemplates`, and the cluster's
+`paymentProcessing.shareAccountingRetentionDays` (default 30). Recovery uses only this
+payment setting; it does not enable payouts. Other top-level live settings are
 discarded while the JSON is streamed, so malformed or duplicate API, statistics, relay, banning,
 notification, NiceHash, memory, mining-concurrency and cluster-identity settings cannot block an
 emergency import or recovery-state command. Recovery rebuilds `logging` from only the console
@@ -478,14 +480,19 @@ a whole, Miningcore synthesizes the default informational, non-coloured console 
 the one-shot command remains visible. Other allowlisted settings retain strict duplicate, schema
 and CLR-binding validation because recovery consumes them.
 
-After strict duplicate and case-variant checks, recovery rebuilds every pool object from the only
-pool fields it consumes: required `id` and optional string `coin` metadata. It discards every
-live-only field, including cluster instance identity, enabled state, Stratum listeners, wallet and
-daemon settings, payout and banning policy, reward recipients, timing values and extension data.
+After strict duplicate and case-variant checks, recovery rebuilds the inactive pool objects from
+required `id` and optional string `coin` metadata. It keeps a separate projection for
+[custodial reward verification](database.md#ordinary-reward-cutover): pool address, recipients,
+payment enablement, scheme and settings, plus merged route identity and revision. Supply the
+original settings on both sides. Recovery never starts a live wallet, daemon or listener.
+For auxiliary candidates the importer first selects routes by auxiliary ID,
+then verifies financial settings for every matching parent and the auxiliary.
+An unrelated malformed recipient list is not a reason to edit a journal;
+malformed terms on a matching route still stop import. Keep every legitimate
+shared SOLO parent in the recovery configuration.
 Empty `ports` and `daemons` placeholders satisfy the configuration schema without starting those
-services. Damaged or stale live-pool values therefore cannot block recovery, while ambiguous names
-and missing or malformed
-pool identity remain errors.
+services. Unrelated live settings do not block recovery. Ambiguous names and missing or
+malformed pool identity remain errors.
 
 Pools may all be disabled during import. A non-empty pool collection
 with unique, non-empty IDs and complete `persistence.postgres` settings remains mandatory. Those
@@ -500,11 +507,12 @@ complete journal, it also checks the AuxPoW block-idempotency indexes when any r
 inserted uses a declared merged-mining block type. This evidence-driven check does not depend on the
 discarded live `mergedMining` extension and runs before the import transaction or pending marker.
 
-Optional template metadata is best-effort notification enrichment. Valid custom `coinTemplates`
+For a fresh block import the coin template must establish whether custodial terms apply.
+For shares alone template metadata is best-effort notification enrichment. Valid custom `coinTemplates`
 paths are retained, non-string array entries are removed, and a malformed non-array value is
 discarded. Miningcore attempts to assign loaded templates to every configured pool, including
 disabled pools. Missing template files, missing pool coin metadata and undefined coins warn without
-blocking the import; recovered block notifications may be skipped when no template is available.
+blocking share-only imports; an unverifiable block candidate stops the import before writing.
 Normal startup remains strict and rejects stale live-pool or template configuration.
 
 ### Containers and reverse proxies
@@ -787,6 +795,126 @@ It cannot bypass the peer requirement on mainnet, testnet or an unidentified leg
 enable it for production pools.
 
 ## Share recovery storage
+
+Recovery pins each import to its original PostgreSQL destination before inserting any shares.
+For work journaled by a local payout owner, a v8 marker also binds the ordinary
+intake or PPS tables used by those records. A same-name replacement of a balance
+table is not the same PPS ledger. In a file containing Beam and ordinary work,
+both bindings must match on the transaction that registers the import. Recovery
+locks the selected tables through commit. Older records cannot establish table
+identities that were never recorded.
+A local payout owner must be able to witness the shares, blocks and recovery
+manifest before taking its lease. A TCP proxy whose PostgreSQL backend uses
+Unix sockets cannot supply that TCP witness; use a witnessable PostgreSQL TCP
+backend or configure the original Unix socket directly. This prerequisite does
+not enable payouts on a mining-only node. Beam mining-only nodes also need this witness for candidate
+reservations. An unverifiable route keeps Beam intake paused; configure a direct, usable socket
+path or a TCP backend and allow the readiness probes to succeed before directing miners there.
+For TCP, v7 markers bind the PostgreSQL server address, port, physical ledger and postmaster
+start time. A physical copy taking over the same listener cannot resume the import. A hostname
+alias works only if it reaches the same server address: IPv4 and IPv6 loopback are distinct.
+For Unix sockets, configure one absolute socket directory and port. The connection opens
+against the resolved directory. A v6 socket marker binds that directory, the database
+relations and the connected PostgreSQL server's start time. A copy listening on the
+same pathname cannot resume the import just because its relation OIDs match.
+Redirecting a directory alias cannot relabel a connected backend. Switching physical
+directories or switching between TCP and a socket is refused. Ordinary pooled traffic
+can still use a short socket alias. For every coin, the payout lease, balance reads and
+post-send debits use the same physical socket directory selected at payout startup.
+Redirecting the configured alias does not move a live payout processor. Payout connections
+also verify the original live ownership lock before accessing the ledger. The same lock
+check applies on TCP, including when a proxy or failover configuration reroutes new
+connections. A combined mining/payout process uses the verified ledger for share
+recording (including Beam reservations, outcomes and intake-resume probes), miner payment
+thresholds, admin balance reads and wallet-control status. During normal shutdown the
+recorder drains before the payout owner releases its lease. Each verified connection
+checkout, even from a pool, adds a database round trip to check ownership and the live lock.
+During soak, compare sustained accepted shares per second, recorder queue depth and p95
+durable acknowledgement latency at comparable load, especially for Beam and PPS.
+Mining-only and API-only processes do not need a local payout lease.
+A mining-only Beam process that cannot verify its reservation ledger at startup stays
+paused. A writable database copy is not evidence that the remote payout writer uses it.
+Verify both endpoints against the original ledger, correct routing or grants, and restart
+Miningcore. Automatic retries can resume an already verified identity, not choose a new one.
+Both payouts and `-rs` recovery require a single real socket file (not a symlink) in a
+trusted directory. Do not replace or move the physical socket directory while either is
+running. The resolved socket filename must fit the operating system limit. If it is too long, configure
+PostgreSQL to listen in a shorter **real** directory; a shorter alias alone cannot fix it.
+For an outstanding recovery marker, preserve the original evidence and reconcile the
+destination before moving a socket or changing the recovery configuration.
+After PostgreSQL restarts, even at its original endpoint, neither a v6 socket marker nor a
+v7 TCP marker can prove continuity. Older TCP markers and v3–v5 socket markers lack a
+server-start witness altogether.
+In either case automatic resume stops: preserve the source, archive (if any), state
+directory and backups. Independently identify the original ledger and reconcile its
+manifest (journal hash, filename and record count) and share rows before deciding on recovery.
+If the evidence is absent or contradictory, keep the import on hold. Do not delete, edit
+or regenerate the marker to force a replay, even when a copy has a matching manifest.
+
+**Resuming after a verified restart.** An outstanding marker for the active journal
+blocks normal startup and further appends. For a scoped marker, use the following offline
+procedure. Stop **all** writers, recovery processes and wallet processors sharing the
+database, including remote nodes. Keep them stopped until the ordinary import finishes.
+Back up the journal, archive, state directory and database. Independently establish that
+the selected database is the original accounting history (deployment and restore records,
+manifest, share data, credits and wallet evidence); a matching OID, address, copied
+manifest or system identifier alone is not proof. Do not use this to bless a partial
+restore, unresolved wallet outcome or unexplained discrepancy.
+
+If work was appended both before and after a PostgreSQL restart, the file can
+contain several lease origins. First run ordinary `-rs` against the intended
+original database. On an origin mismatch it retains the file and writes a pending
+marker. Use inspection below to review **every** printed origin and the financial
+scope binding; confirmation applies to this exact file, not to other journals.
+Do not split the journal, edit its stamps, or approve a replacement table merely
+because its name and columns match. A historical `unverified` stamp is not
+proof of origin: if you cannot independently establish its history, stop.
+
+```bash
+Miningcore -c config.json -rs /path/to/shares.json --rebind-recovery-ledger inspect
+# After independently reconciling the old and new ledger and the reported manifest:
+Miningcore -c config.json -rs /path/to/shares.json --rebind-recovery-ledger CONFIRMATION_FROM_INSPECTION
+Miningcore -c config.json -rs /path/to/shares.json
+```
+
+An unstamped single accounting receipt can be the Litecoin side of a merged payout, even
+when it carries share weight but no PPS amount. Recover such receipts only after independently checking the
+original payout database and supplying its [merged ledger fingerprint](merged-mining-litecoin-dogecoin.md).
+An unstamped plain Bitcoin PPS or Pearl single receipt does not need a merged-mining
+fingerprint just because it has an accounting ID. Its normal recovery checks still apply.
+Inspection does not create or change the marker. Confirmation binds the source, phase, old and new
+ledger and manifest evidence; it records a durable `.rebind-*` audit alongside the marker
+before replacing it. Neither command replays shares or clears a hold. A pending import
+without a manifest checks in batches for existing attributable shares, blocks or accounting
+IDs. For a Beam outcome note, an already materialized block and share are expected
+only when the exact original inbox record, proof, attribution and credit agree.
+For a merged outcome, the matching pending reservation and its original winning share
+may already exist. Competing rows, other existing credits or blocks at the candidate's height require manual reconciliation;
+if a stamped outcome refers to a winning proof, a missing prerequisite reservation or winning share also blocks rebind;
+do not remove a row to clear this check. Once the marker records a durable archive,
+the archive itself is required: a source-only restore cannot authorise retirement.
+An import already recorded as committed requires its matching manifest; if inspection
+finds a matching manifest for a pending import, that manifest must remain present for
+retirement. On contradictory evidence, an unscoped legacy marker, or a token that no
+longer matches, keep the service stopped and reconcile from a consistent backup.
+Ordinary BTC/LTC recovery does not require access to the Beam control schema. On a database
+with a Beam inbox, the importer still needs to read it to check for matching reservations.
+A Beam journal or an exact reservation also requires the registered Beam claims ledger.
+New Beam reservations record their server and intake-table identity before submission.
+Explicit reconciliation of older PPS journals pins the approved credit and balance
+tables. These bindings are checked again before the committed journal is retired.
+On partitioned installations the binding includes the physical share partition tree:
+schedule partition attachment, detachment or replacement with writers stopped and
+reconcile outstanding journals before changing the layout. Routine maintenance
+that leaves the partition identities and bounds unchanged does not change the stamp.
+If the recorded scope no longer covers the live obligations, preserve the source and marker
+and reconcile the reservation before retrying; do not broaden database grants to bypass a hold.
+All Miningcore tables and helper functions used by recovery (including non-Beam pools) must
+resolve in the shares schema or `pg_catalog`; a custom secondary search-path schema is not used.
+A copied manifest is not proof of import. If the destination changed or an older unfinished
+marker has no ledger identity, keep the source, state directory and archive together.
+Finish outstanding imports on the verified original database with the original version before
+upgrading. Do not remove the marker to force replay; reconcile from an intact backup if needed.
 
 `shareRecoveryFile` is the write-through emergency journal used after PostgreSQL share persistence
 exhausts its retries. Configure an absolute path so service working-directory changes cannot make

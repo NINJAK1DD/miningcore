@@ -314,7 +314,7 @@ select its host and both root variables, then run the source build, published ru
 and native known-answer tests. The private root is first in `PATH`, immediately followed by
 `/usr/bin` so both routes use Ubuntu's APT native toolchain. A later step verifies the persisted
 ordering and resolved `dotnet`, `cmake` and `c++` paths. These jobs do not replace either required
-source lane. Only the required fallback lanes run the Canonical catch-up sentinel.
+source lane. The catch-up sentinel is only for a temporary fallback, not the normal lanes.
 
 For a future servicing gap, use the December fallback procedure:
 

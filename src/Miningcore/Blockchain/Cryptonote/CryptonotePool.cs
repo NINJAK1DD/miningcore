@@ -58,27 +58,32 @@ public class CryptonotePool : PoolBase
         if(string.IsNullOrEmpty(loginRequest?.Login))
             throw new StratumException(StratumError.MinusOne, "missing login");
 
+        var agent = loginRequest.UserAgent?.Trim();
+        var staticDiff = GetStaticDiffFromPassparts(loginRequest.Password?.Split(PasswordControlVarsSeparator));
+        if(!await AdmitDifficultyRequestCoreAsync(connection, request,
+            loginRequestsDifficulty: staticDiff.HasValue || WorkerContextBase.IsNicehashAgent(agent)))
+            return;
+
         // extract worker/miner/paymentid
         var split = loginRequest.Login.Split('.');
-        context.Miner = split[0].Trim();
-        context.Worker = split.Length > 1 ? split[1].Trim() : null;
-        context.UserAgent = loginRequest.UserAgent?.Trim();
+        var miner = split[0].Trim();
+        var worker = split.Length > 1 ? split[1].Trim() : null;
 
-        var addressToValidate = context.Miner;
+        var addressToValidate = miner;
 
         // extract paymentid
-        var index = context.Miner.IndexOf('#');
+        var index = miner.IndexOf('#');
         if(index != -1)
         {
-            var paymentId = context.Miner[(index + 1)..].Trim();
+            var paymentId = miner[(index + 1)..].Trim();
 
             // validate
             if(!string.IsNullOrEmpty(paymentId) && paymentId.Length != CryptonoteConstants.PaymentIdHexLength)
                 throw new StratumException(StratumError.MinusOne, "invalid payment id");
 
             // re-append to address
-            addressToValidate = context.Miner[..index].Trim();
-            context.Miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
+            addressToValidate = miner[..index].Trim();
+            miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
         }
 
         // validate login
@@ -86,9 +91,7 @@ public class CryptonotePool : PoolBase
 
         if(result)
         {
-            // extract control vars from password
-            var passParts = loginRequest.Password?.Split(PasswordControlVarsSeparator);
-            var staticDiff = GetStaticDiffFromPassparts(passParts);
+            context.UserAgent = agent;
 
             // Nicehash support
             var nicehashDiff = await GetNicehashStaticMinDiff(context, manager.Coin.Name, manager.Coin.GetAlgorithmName(), ct);
@@ -111,6 +114,9 @@ public class CryptonotePool : PoolBase
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
+                if(connection.IsDisconnectRequested)
+                    return;
+
                 // Static diff
                 if(staticDiff.HasValue && CryptonoteDifficulty.TryApplyStaticHint(context, staticDiff.Value, logger))
                 {
@@ -118,14 +124,15 @@ public class CryptonotePool : PoolBase
                     logger.Info(() => $"[{connection.ConnectionId}] Static difficulty set to {context.Difficulty}");
                 }
 
-                // respond
+                // Advertise readiness before selecting the template. A concurrent
+                // sweep then waits for the login response under the same gate.
+                context.IsSubscribed = true;
+                context.AuthorizeIdentity(miner, worker);
                 var loginResponse = new CryptonoteLoginResponse
                 {
                     Id = connection.ConnectionId,
-                    Job = CreateWorkerJob(connection)
+                    Job = CreateWorkerJob(connection) ?? throw new InvalidOperationException("No job available for login")
                 };
-
-                context.IsSubscribed = context.IsAuthorized = true;
 
                 // Nicehash's stupid validator insists on "error" property present
                 // in successful responses which is a violation of the JSON-RPC spec
@@ -153,10 +160,12 @@ public class CryptonotePool : PoolBase
 
         else
         {
-            context.IsSubscribed = context.IsAuthorized = false;
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
+            context.IsSubscribed = false;
             await connection.RespondErrorAsync(StratumError.MinusOne, "invalid login", request.Id);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 if(BanClient(connection, loginFailureBanTimeout))
                     logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
@@ -168,6 +177,7 @@ public class CryptonotePool : PoolBase
 
     private async Task OnGetJobAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
+        var issuingWork = false;
         var assignmentGate = await EnterAssignmentAsync(connection, ct);
         try
         {
@@ -185,6 +195,7 @@ public class CryptonotePool : PoolBase
             if(connection.ConnectionId != getJobRequest?.WorkerId || !context.IsAuthorized)
                 throw new StratumException(StratumError.MinusOne, "unauthorized");
 
+            issuingWork = true;
             var job = CreateWorkerJob(connection);
 
             // Nicehash's stupid validator insists on "error" property present
@@ -201,7 +212,7 @@ public class CryptonotePool : PoolBase
             // respond
             await connection.RespondAsync(response);
         }
-        catch(Exception ex)
+        catch(Exception ex) when(issuingWork || ex is not StratumException)
         {
             FailAssignmentPublication(connection, ex, ct);
             throw;
@@ -414,9 +425,10 @@ public class CryptonotePool : PoolBase
     protected override async Task OnRequestAsync(StratumConnection connection,
         Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
-        if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
+        if(tsRequest.Value.Method != CryptonoteStratumMethods.Login && !await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
         var context = connection.ContextAs<CryptonoteWorkerContext>();
 
@@ -468,7 +480,8 @@ public class CryptonotePool : PoolBase
 
         catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex,
+                revokeAuthorization: request.Method == CryptonoteStratumMethods.Login, ct: ct);
         }
     }
 

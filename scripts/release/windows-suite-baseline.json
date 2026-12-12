@@ -696,6 +696,16 @@
   ],
   "expected_skips": [
     {
+      "class": "Miningcore.Tests.Blockchain.Cryptonote.TemplateLoginReadinessTests",
+      "method": "FirstJob_ReadyBeforeTemplateSnapshot_FailureRevokesReadiness",
+      "case": "FirstJob_ReadyBeforeTemplateSnapshot_FailureRevokesReadiness"
+    },
+    {
+      "class": "Miningcore.Tests.Blockchain.Cryptonote.TemplateLoginReadinessTests",
+      "method": "ZanoV1_LoginAcknowledgesWithoutTakingTemplateSnapshot",
+      "case": "ZanoV1_LoginAcknowledgesWithoutTakingTemplateSnapshot"
+    },
+    {
       "class": "Miningcore.Tests.Benchmarks.Benchmarks",
       "method": "Run_Benchmarks",
       "case": "Run_Benchmarks"
@@ -709,6 +719,16 @@
       "class": "Miningcore.Tests.Blockchain.Beam.BeamGpuProofTests",
       "method": "PhysicalProofCandidateCapsCreditAndKeepsDuplicateOwnership",
       "case": "PhysicalProofCandidateCapsCreditAndKeepsDuplicateOwnership"
+    },
+    {
+      "class": "Miningcore.Tests.Blockchain.Beam.BeamSettlementTests",
+      "method": "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart",
+      "case": "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart"
+    },
+    {
+      "class": "Miningcore.Tests.Blockchain.Beam.BeamSettlementTests",
+      "method": "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
+      "case": "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement"
     },
     {
       "class": "Miningcore.Tests.Blockchain.Bitcoin.BitcoinDirectSoloRegtestTests",
@@ -1379,6 +1399,76 @@
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "ObserverStop_ClosesHeldBatchAndReleasesOwnership",
       "case": "ObserverStop_ClosesHeldBatchAndReleasesOwnership"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "MergedEntitlement_UsesRecordedPolicy",
+      "case": "MergedEntitlement_UsesRecordedPolicy"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_DuplicateHeightCannotPayTwice",
+      "case": "CustodialPolicy_DuplicateHeightCannotPayTwice"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_RecoveryRejectsUnknownAndChangedTermsBeforeWriting",
+      "case": "CustodialPolicy_RecoveryRejectsUnknownAndChangedTermsBeforeWriting"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_MergedPairBindsBothSidesAndWallet",
+      "case": "CustodialPolicy_MergedPairBindsBothSidesAndWallet"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_PendingTransitionSurvivesRestart",
+      "case": "CustodialPolicy_PendingTransitionSurvivesRestart"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_RetryCannotStrandEarlierWinner",
+      "case": "CustodialPolicy_RetryCannotStrandEarlierWinner"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_LateSharedCreditBlocksWallet",
+      "case": "CustodialPolicy_LateSharedCreditBlocksWallet"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_ProducerJournalRoundTrip",
+      "case": "CustodialPolicy_ProducerJournalRoundTrip"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_RecoveryIsolatesForeignRoutes",
+      "case": "CustodialPolicy_RecoveryIsolatesForeignRoutes"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_ForeignMergedStampHoldsOnlyDependentRewards",
+      "case": "CustodialPolicy_ForeignMergedStampHoldsOnlyDependentRewards"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_ValidatesIndexAndPaidHistory",
+      "case": "CustodialPolicy_ValidatesIndexAndPaidHistory"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_ExampleRelayPreservesDisputes",
+      "case": "CustodialPolicy_ExampleRelayPreservesDisputes"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_SharedHistoryUsesBothBounds",
+      "case": "CustodialPolicy_SharedHistoryUsesBothBounds"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "SoloCleanup_ProductionEffortMatchesRetentionWindow",
+      "case": "SoloCleanup_ProductionEffortMatchesRetentionWindow"
     },
     {
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",

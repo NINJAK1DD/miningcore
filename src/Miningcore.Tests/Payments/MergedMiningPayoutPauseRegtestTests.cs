@@ -78,6 +78,7 @@ public partial class MergedMiningPayoutRegtestTests
             var filename = Path.Combine(directory, "config.json");
             await File.WriteAllTextAsync(filename, json.ToString());
             var cluster = Program.ReadConfig(filename);
+            cluster.Persistence.Postgres.MergedMiningLedger = await WalletLedger.InspectMergedApprovalAsync(database,default);
             Program.ValidateConfig(cluster, recoveryMode: false);
             Program.AssignPoolTemplates(cluster.Pools, ModuleInitializer.CoinTemplates);
             var clock = new StandardClock();
@@ -103,6 +104,8 @@ public partial class MergedMiningPayoutRegtestTests
                 cluster.Pools[0].PaymentProcessing.PayoutScheme = scheme;
                 cluster.Pools[1].PaymentProcessing.PayoutScheme = scheme == PayoutScheme.SOLO ? PayoutScheme.SOLO : PayoutScheme.PROP;
                 Program.ValidateMergedMiningDeployment(cluster, requireAssignedTemplates: true);
+                OrdinaryRewardPolicy.Install(cluster);
+                await WalletPayoutControlIntegrationTests.CommissionTestRoutesAsync(control,cluster);
                 Program.ValidatePpsDeployment(cluster, requireAssignedTemplates: true);
                 await Program.EnsureMergedMiningSchemaAsync(cluster, database, blocks, CancellationToken.None);
                 await Program.EnsureShareAccountingSchemaAsync(cluster, database, shares, CancellationToken.None);
@@ -112,6 +115,13 @@ public partial class MergedMiningPayoutRegtestTests
                     ModuleInitializer.Container.Resolve<JsonSerializerSettings>(), shares, blocks, cluster, bus);
                 var committedCandidates = new List<Share>();
                 var candidateRecorder = Substitute.For<IBlockCandidateRecorder>();
+                candidateRecorder.ReserveMergedCandidatesAsync(Arg.Any<Share[]>(),Arg.Any<Share>(),Arg.Any<CancellationToken>())
+                    .Returns(call=>{
+                        var envelope=call.Arg<Share>();
+                        envelope.IpAddress ??= "127.0.0.1";
+                        if(envelope.PairedShare != null) envelope.PairedShare.IpAddress=envelope.IpAddress;
+                        return recorder.ReserveMergedCandidatesAsync(call.Arg<Share[]>(),envelope,call.Arg<CancellationToken>());
+                    });
                 candidateRecorder.PersistBlockCandidateAsync(Arg.Any<Share>()).Returns(async call =>
                 {
                     var share = call.Arg<Share>();
@@ -191,6 +201,12 @@ public partial class MergedMiningPayoutRegtestTests
 
             cluster.Pools = pausedPools.ToArray();
             cluster.PaymentProcessing.Paused = false;
+            // This harness starts the payment service directly. Rebuild and
+            // verify both sides as Program.PreFlightChecks does on restart.
+            OrdinaryRewardPolicy.Install(cluster);
+            foreach(var pool in cluster.Pools)
+                await OrdinaryRewardPolicy.VerifyAsync(connection,pool.Id,pool.OrdinaryRewardPolicy,
+                    CancellationToken.None,pool.MergedRewardPolicies);
             await control.SetPaused(false);
             Assert.True(Program.ShouldRunPaymentProcessor(cluster));
             await using(var stale = new PostgresPayoutManagerLease(database))
