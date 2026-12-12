@@ -1700,6 +1700,18 @@ public class PoolFamilyAssignmentTests : TestBase
             }
             catch(OperationCanceledException) when(stop.IsCancellationRequested) { }
         }
-        public async ValueTask DisposeAsync() { stop.Cancel(); listener.Stop(); await serve.WaitAsync(Timeout); stop.Dispose(); }
+        public async ValueTask DisposeAsync()
+        {
+            // Every pending operation observes stop.Token. Closing the listener
+            // before accept observes cancellation can surface a SocketException
+            // instead. Join first; still release the socket on timeout or fault.
+            stop.Cancel();
+            try { await serve.WaitAsync(Timeout); }
+            finally
+            {
+                listener.Stop();
+                stop.Dispose();
+            }
+        }
     }
 }
