@@ -69,6 +69,7 @@ public class Block
     internal string BeamWinningProof { get; set; }
     internal double? BeamReceiptWeight { get; set; }
     internal SoloCleanupWindow? CleanupWindow { get; set; }
+    internal bool DeferSoloCleanup { get; set; }
 }
 
 public readonly record struct SoloCleanupWindow(string PoolId,long Id,string Miner,long Height,DateTime Created)

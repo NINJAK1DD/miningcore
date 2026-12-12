@@ -745,6 +745,20 @@ public class BlockRepository : IBlockRepository
     // Independent of the Beam locks. Recorders share the gate, including
     // autocommit inserts; settlement and batch admission seal their own commits.
     internal const string RoundGate = "1111834963,pg_catalog.hashtext(@poolid)";
+
+    // At most one open marker per pool. Identify the first disputed proof,
+    // but never put its reward or a payable stamp on the classification queue.
+    internal static async Task HoldRelayRewardAsync(IDbConnection con, IDbTransaction tx, Blockchain.Share first, string origin)
+    {
+        ArgumentNullException.ThrowIfNull(tx);
+        var args = new { first.PoolId, first.BlockHeight, first.Miner, first.BlockHash, first.NetworkDifficulty,
+            marker = "merged-conflict:relay-terms:" + origin };
+        await con.ExecuteAsync("SELECT pg_catalog.pg_advisory_xact_lock(" + RoundGate + ")", args, tx);
+        await con.ExecuteAsync(@"INSERT INTO blocks(poolid, blockheight, miner, hash, status, networkdifficulty, created, transactionconfirmationdata)
+            SELECT @poolId, @BlockHeight, @Miner, @BlockHash, 'quarantined', @NetworkDifficulty, now(), @marker
+            WHERE NOT EXISTS (SELECT FROM blocks WHERE poolid=@poolId AND status='quarantined'
+                AND starts_with(transactionconfirmationdata, 'merged-conflict:relay-terms:'))", args, tx);
+    }
     internal const string MergedWalletGate = "1297567564,pg_catalog.hashtext(@poolid)";
     private static Task<(bool Merged,bool Ordinary)> PolicyColumnsAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct) =>
         con.QuerySingleAsync<(bool,bool)>(new CommandDefinition(@"SELECT
@@ -770,6 +784,8 @@ public class BlockRepository : IBlockRepository
     // A paid quarantine always has an explicit conflict marker. For confirmed
     // history compare each axis to its earliest unresolved boundary separately,
     // avoiding a history scan per pending row while the intake gate is held.
+    // Keep ORDER BY ... LIMIT in scalar subqueries: EXISTS can discard the
+    // ordering and plan sequential scans over the paid side under the gate.
     internal static string WalletHoldQuery(bool typed,bool ordinary) => @"WITH unresolved AS MATERIALIZED (
         SELECT blockheight,created,starts_with(transactionconfirmationdata,'merged-conflict:') AS conflict
         FROM blocks WHERE poolid=@poolId AND status IN ('pending','quarantined')
@@ -780,9 +796,12 @@ public class BlockRepository : IBlockRepository
     )
     SELECT CASE WHEN NOT EXISTS (SELECT FROM unresolved) THEN false ELSE
         EXISTS (SELECT FROM unresolved WHERE conflict)
-        OR EXISTS (SELECT FROM unresolved JOIN paid USING(blockheight))
-        OR EXISTS (SELECT FROM paid WHERE blockheight>(SELECT min(blockheight) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+@")
-        OR EXISTS (SELECT FROM paid WHERE created>=(SELECT min(created) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+@")
+        OR EXISTS (SELECT FROM unresolved u CROSS JOIN LATERAL
+            (SELECT FROM paid p WHERE p.blockheight=u.blockheight LIMIT 1) matched)
+        OR (SELECT true FROM paid WHERE blockheight>(SELECT min(blockheight) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+@"
+            ORDER BY blockheight DESC LIMIT 1) IS TRUE
+        OR (SELECT true FROM paid WHERE created>=(SELECT min(created) FROM unresolved) AND "+HistoricalBoundary(typed,ordinary)+@"
+            ORDER BY created DESC LIMIT 1) IS TRUE
         END";
     private static Task FenceMergedConflictAsync(IDbConnection con,IDbTransaction tx,string poolId,CancellationToken ct)
     {

@@ -89,6 +89,9 @@ Earlier release matrices do not cover this change. Direct coinbases are excluded
    Reapply the migration and verify startup while still paused. Never drop
    unrelated objects or relax a predicate to make the check pass.
 5. Upgrade senders, recorders, recovery tools and payout writers together.
+   On custodial [relay senders](share-relays.md#commissioning-custodial-reward-terms),
+   match pool payment enablement to the recorder; disable only cluster payouts
+   on the edge. Verify the authenticated route with an isolated winning block.
    Verify pool ID, coin, scheme, window factor, finder bonus and fee recipients
    match on all hosts. Version 2 fingerprints include recipient address, type,
    percentage and whether the pool retains that fee. Reordering the same entries

@@ -728,8 +728,10 @@ window or finder bonus on either side can hold both pools. For a shared SOLO
 auxiliary keep every original parent configured until its wins have drained.
 Receivers reject mismatched reward terms. If a foreign stamp is already
 pending, that row cannot progress or be orphaned automatically. An earlier
-independent ordinary SOLO win may still settle, but wallet admission remains
-blocked. Stop the inconsistent sender and reconcile both sides before restart.
+independent ordinary SOLO win may still settle, but cleanup preserves historical
+shares and wallet admission remains blocked. A concurrent import during cleanup
+rolls the allocation back. Stop the inconsistent sender and reconcile both
+sides before restart.
 A verified ordinary SOLO allocation, like a
 recorded independent merged SOLO win, exempts only a different height.
 Before upgrading or disabling merged mining, check for existing conflicting heights
@@ -748,6 +750,16 @@ WHERE b.status IN ('pending','quarantined')
        (starts_with(c.transactionconfirmationdata,'merged-conflict:allocated:') OR
         starts_with(c.transactionconfirmationdata,'merged-conflict:{"previousStatus":"confirmed",'))))
   AND 'bitcoin-coinbase-direct' IS DISTINCT FROM b.type AND 'bitcoin-coinbase-direct' IS DISTINCT FROM c.type;
+```
+
+Also check standalone conflict markers, including ordinary relay holds which
+do not require another paid row. Apply both queries to BTC and BCH too:
+
+```sql
+SELECT poolid, blockheight, id FROM blocks
+WHERE status IN ('pending','quarantined')
+  AND type IS DISTINCT FROM 'bitcoin-coinbase-direct'
+  AND starts_with(transactionconfirmationdata, 'merged-conflict:');
 ```
 
 Expect no rows. If any appear, keep the wallet paused and reconcile the block and

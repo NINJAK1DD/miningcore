@@ -1737,7 +1737,7 @@ public class Program : ProcessStatusBackgroundService
                         // Keep only the inputs needed to verify a custodial block.
                         // Never populate the live service settings in recovery mode.
                         recoveryTerms=(document.GetValue("pools",StringComparison.OrdinalIgnoreCase) as JArray)?
-                            .OfType<JObject>().Select(OrdinaryRewardPolicy.RecoveryTerms).ToArray();
+                            .OfType<JObject>().Select(RewardRecovery.RecoveryTerms).ToArray();
                         // Recovery configuration policy:
                         // - cluster: stream-rebuilt from the explicit recovery allowlist;
                         // - logging: rebuilt from console settings consumed by recovery;
@@ -2412,6 +2412,7 @@ public class Program : ProcessStatusBackgroundService
         AssignPoolTemplates(clusterConfig.Pools.Where(x=>x.Enabled),liveTemplates);
         ValidateMergedMiningDeployment(clusterConfig, requireAssignedTemplates: true);
         OrdinaryRewardPolicy.Install(clusterConfig);
+        ShareRelaySecurity.Validate(clusterConfig);
         foreach(var pool in clusterConfig.Pools.Where(x=>x.Enabled))
         {
             if(pool.OrdinaryRewardPolicy!=null && clusterConfig.Persistence?.Postgres!=null)

@@ -127,6 +127,9 @@ public sealed class ShareRelay : IHostedService, IDisposable, IShareRelayQueueMe
     public async Task StartAsync(CancellationToken ct)
     {
         ShareRelaySecurity.Validate(clusterConfig, message => logger.Warn(message));
+        foreach(var pool in clusterConfig.Pools ?? [])
+            if(pool.Enabled && Payments.OrdinaryRewardPolicy.IsCustodialCoin(pool) && pool.PaymentProcessing?.Enabled != true)
+                logger.Warn(() => $"[{pool.Id}] Relay candidates are mining-only. For a custodial receiver match its pool payment terms and disable only cluster payouts on this sender.");
         if(mergedTopics.Count!=0)
             await VerifyBindingBeforeStartAsync(clusterConfig,ledgerFactory,ct);
         queue = Channel.CreateBounded<Frame>(new BoundedChannelOptions(QueueCapacity)

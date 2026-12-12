@@ -53,7 +53,7 @@ public class SOLOPaymentScheme : IPayoutScheme
         }
 
         // delete discarded shares
-        if(shareCutOffDate.HasValue)
+        if(shareCutOffDate.HasValue && !block.DeferSoloCleanup)
         {
             if(poolConfig.Template is Miningcore.Configuration.BeamCoinTemplate)
             {

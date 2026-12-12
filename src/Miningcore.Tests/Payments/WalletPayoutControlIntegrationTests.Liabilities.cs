@@ -2446,6 +2446,7 @@ public partial class WalletPayoutControlIntegrationTests
         var id = $"ordinary-inverted-{coin}-{prototype.PaymentProcessing.PayoutScheme}";
         var cfg = new PoolConfig {Id=id,Template=ModuleInitializer.CoinTemplates[coin],
             PaymentProcessing=prototype.PaymentProcessing,RewardRecipients=[]};
+        cfg.OrdinaryRewardPolicy = OrdinaryRewardPolicy.Capture(cfg);
         var pool = Substitute.For<IMiningPool>();
         pool.Config.Returns(cfg);
         var handler = Substitute.For<IPayoutHandler>();
@@ -2468,7 +2469,7 @@ public partial class WalletPayoutControlIntegrationTests
                 // must roll back fees and share consumption despite the later timestamp.
                 Assert.True(await blocks.InsertAsync(db.Admin,null,new Block {PoolId=id,BlockHeight=101,
                     Created=time.AddMilliseconds(300),Status=BlockStatus.Pending,NetworkDifficulty=2,
-                    Miner="alice",Reward=32,TransactionConfirmationData="lower"}));
+                    Miner="alice",Reward=32,TransactionConfirmationData="lower",OrdinaryRewardPolicy=cfg.OrdinaryRewardPolicy}));
             }
             return 30m;
         });
@@ -2476,11 +2477,11 @@ public partial class WalletPayoutControlIntegrationTests
         Task Cycle() => new PayoutManager(services,cf,blocks,shares,balances,
             new ClusterConfig {Pools=[cfg],PaymentProcessing=new()},new MessageBus(),
             Substitute.For<IPayoutManagerLease>(),new ProcessStatus()).UpdatePoolBalancesAsync(pool,cfg,handler,scheme,default);
-        await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,miner,reward,transactionconfirmationdata)
-            VALUES(@id,102,@time,'pending',1,'bob',32,'higher');
+        await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,created,status,networkdifficulty,miner,reward,transactionconfirmationdata,ordinaryrewardpolicy)
+            VALUES(@id,102,@time,'pending',1,'bob',32,'higher',@policy);
             INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
             VALUES(@id,'dan','',101,1,2,@time-interval '2 seconds'),(@id,'alice','',101,1,2,@time-interval '1 second'),
-                  (@id,'bob','',102,1,1,@time)",new{id,time});
+                  (@id,'bob','',102,1,1,@time)",new{id,time,policy=cfg.OrdinaryRewardPolicy});
         await Cycle();
         Assert.False(concurrent);
         await Cycle(); // Omitted lower candidate remains visible in the persisted history.
@@ -2515,12 +2516,14 @@ public partial class WalletPayoutControlIntegrationTests
         }
         // The real shared allocator just consumed this history. A restarted
         // owner with a different scheme cannot undo that fact by confirming a late proof.
+        cfg.PaymentProcessing=new() { Enabled=true, PayoutScheme=PayoutScheme.SOLO };
+        cfg.OrdinaryRewardPolicy = OrdinaryRewardPolicy.Capture(cfg);
         var late = new Block {PoolId=id,BlockHeight=100,Created=time.AddMinutes(1),Status=BlockStatus.Pending,
+            OrdinaryRewardPolicy=cfg.OrdinaryRewardPolicy,
             NetworkDifficulty=1,Miner="late",Reward=32,TransactionConfirmationData="legacy"};
         Assert.True(await blocks.InsertAsync(db.Admin,null,late));
         late=Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Admin,id));
         Assert.True(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,id,default));
-        cfg.PaymentProcessing=new() { Enabled=true, PayoutScheme=PayoutScheme.SOLO };
         var remaining=await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id",new{id});
         scheme=new SOLOPaymentScheme(shares,balances);
         await Cycle();

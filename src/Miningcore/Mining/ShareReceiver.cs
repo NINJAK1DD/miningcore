@@ -287,8 +287,8 @@ public class ShareReceiver : BackgroundService
 
         if(!silent)
         {
-            if(subSocket.CurveServerKey != null)
-                logger.Info($"Monitoring external stratum {relay.Url} using key {subSocket.CurveServerKey.ToHexString()}");
+            if(!string.IsNullOrWhiteSpace(relay.SharedEncryptionKey))
+                logger.Info($"Monitoring external stratum {relay.Url} using CURVE");
             else
                 logger.Info($"Monitoring external stratum {relay.Url}");
         }
@@ -344,7 +344,20 @@ public class ShareReceiver : BackgroundService
         {
             var (url,_,disputed)=group.Key;
             var batch=group.Select(x=>x.Receipt).ToList();
-            if(paused.ContainsKey(url))
+            if(disputed && group.Key.RelayLedger == null)
+            {
+                await recorder.PreserveRewardConflictAsync(endpoints[url], batch, pending.Select(x => x.Receipt).ToArray());
+                foreach(var topic in batch.Select(x => x.PoolId).Distinct())
+                {
+                    if(!ShouldReportRefusal("reward:" + topic)) continue;
+                    const string message = "Candidate retained in the reward-held relay inbox without credit. " +
+                        "Pause remote payouts, stop the sender and reconcile both ends before resuming.";
+                    logger.Error(() => $"[{topic}] Relay reward terms mismatch. {message}");
+                    messageBus.SendMessage(new AdminNotification("Relay reward terms mismatch", message,
+                        AdminNotificationImportance.FinancialOrSecurity, topic));
+                }
+            }
+            else if(paused.ContainsKey(url))
             {
                 foreach(var topic in batch.Select(x=>x.PoolId).Distinct()) ReportLedgerRefusal(topic,false);
             }
@@ -396,6 +409,8 @@ public class ShareReceiver : BackgroundService
         // A commissioned accounting route is valid before its pool-online notification.
         // Only a fully validated bound envelope may use this path; never admit unknown topics.
         if(string.IsNullOrEmpty(topic) || !pools.TryGetValue(topic,out var poolContext) &&
+            !(accountingPools.TryGetValue(topic, out var commissioned) && commissioned.OrdinaryRewardPolicy != null &&
+                endpoints.TryGetValue(url, out var peer) && ShareRelaySecurity.HasKey(peer.SharedEncryptionKey)) &&
             !(wireFormat==ShareRelay.WireFormat.LedgerBound && mergedTopics.Contains(topic) && accountingPools.ContainsKey(topic)))
         {
             if(topic!=null && mergedTopics.Contains(topic)) ReportLedgerRefusal(topic,false);
@@ -543,8 +558,28 @@ public class ShareReceiver : BackgroundService
             return;
         }
 
+        if(!string.IsNullOrEmpty(share.PoolId) && share.PoolId != topic)
+        {
+            ReportLedgerRefusal(topic, false);
+            return;
+        }
+        share.PoolId = topic;
         var policyConflict=accountingPools.TryGetValue(topic,out var receiver) &&
             !Payments.OrdinaryRewardPolicy.MatchesLiveCandidate(receiver,share);
+        if(policyConflict && wireFormat != ShareRelay.WireFormat.LedgerBound &&
+            share.RelayLedger == null && recorder != null && endpoints.ContainsKey(url) &&
+            Payments.OrdinaryRewardPolicy.IsCustodialCoin(receiver))
+        {
+            // A plain frame has no ledger identity. Never manufacture one from
+            // sender fields. Keep its original timestamp and all evidence apart
+            // from the normal share/credit queue, including on PPS routes.
+            share.PreserveCreated = true;
+            NormalizeCreatedTimestamp(share, clock.Now);
+            share.RefusedRelayReceipt = share.RelayRouteDisputed = true;
+            share.RecoveryRelayEndpoint = ShareRecorder.RelayEndpointId(url);
+            pending.Add((url, share));
+            return;
+        }
         var routeConflict=policyConflict || wireFormat==ShareRelay.WireFormat.LedgerBound && (share.RouteContract==null || !routes.Accepts(share));
         if(routeConflict || !BindRelayOrigin(share,topic,wireFormat,mergedTopics.Contains(topic) ||
             mergedTopics.Contains(share.PairedShare?.PoolId),clusterConfig.Persistence?.Postgres?.MergedMiningLedger))
@@ -575,7 +610,6 @@ public class ShareReceiver : BackgroundService
             logger.Warn("Beam credit must be committed by its origin; refusing legacy relay delivery");
             return;
         }
-        share.PoolId = topic;
         NormalizeCreatedTimestamp(share, clock.Now);
         messageBus.SendMessage(share);
 
@@ -615,15 +649,17 @@ public class ShareReceiver : BackgroundService
             logger.Info(() => $"External {(!string.IsNullOrEmpty(share.Source) ? $"[{share.Source.ToUpper()}] " : string.Empty)}share accepted: D={Math.Round(share.Difficulty, 4)}");
     }
 
-    private void ReportLedgerRefusal(string topic,bool retained,bool disputed=false)
+    private bool ShouldReportRefusal(string key)
     {
         var now=RefusalTimestamp();
-        var key=disputed ? "route:"+topic : topic;
-        if(!refusalAlerts.TryAdd(key,now))
-        {
-            var prior=refusalAlerts[key];
-            if(now-prior<TimeSpan.FromMinutes(5).TotalMilliseconds || !refusalAlerts.TryUpdate(key,now,prior)) return;
-        }
+        if(refusalAlerts.TryAdd(key,now)) return true;
+        var prior=refusalAlerts[key];
+        return now-prior>=TimeSpan.FromMinutes(5).TotalMilliseconds && refusalAlerts.TryUpdate(key,now,prior);
+    }
+
+    private void ReportLedgerRefusal(string topic,bool retained,bool disputed=false)
+    {
+        if(!ShouldReportRefusal(disputed ? "route:"+topic : topic)) return;
         var text=disputed ? "Relay route or reward terms mismatch. " +
             (retained ? "Evidence retained separately; " : "Preserve the sender evidence; ") +
             "do not import or post credit before reconciliation." :

@@ -399,7 +399,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
 
         if(updatedBlocks.Any())
         {
-            var custodialCurrency=RewardHistory.IsMergedCurrency(poolConfig);
+            var custodialCurrency=OrdinaryRewardPolicy.IsCustodialCoin(poolConfig);
             var orderByHeight = custodialCurrency || (RewardHistory.IsShared(poolConfig) && poolConfig.Template is BeamCoinTemplate);
             foreach(var block in updatedBlocks.OrderBy(x => orderByHeight ? x.BlockHeight : 0UL).ThenBy(x => x.Created))
             {
@@ -609,9 +609,16 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             if(persisted == null)
                 return false;
             var ordinary=!persisted.IsMergedReward && !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
-            // An independent finder allocation cannot consume a strictly future
-            // merged round. Never narrow startup or wallet checks this way.
-            var independent=ordinary && solo ? persisted : null;
+            var decision = await OrdinaryRewardPolicy.EvaluateAsync(con, tx, poolConfig, persisted, ordinary, verifyTerms);
+            if(decision == OrdinaryRewardPolicy.Allocation.Hold)
+            {
+                missingWinner = "custodial reward has different or unknown payout terms; restore the original policies";
+                return false;
+            }
+            // Only narrow the seal when cleanup was actually deferred. If
+            // disputed evidence arrives during pruning, roll it all back.
+            block.DeferSoloCleanup = decision == OrdinaryRewardPolicy.Allocation.RetainHistory;
+            var independent = block.DeferSoloCleanup ? persisted : null;
             async Task<bool> Allocate()
             {
                 var applied = await action(con,tx);
@@ -626,16 +633,6 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     await blockRepo.RecordBeamAllocationAsync(con,tx,block,solo);
                 return applied;
             }
-            if((ordinary && (poolConfig.OrdinaryRewardPolicy!=null || persisted.OrdinaryRewardPolicy!=null) &&
-                (persisted.OrdinaryRewardPolicy==null || persisted.OrdinaryRewardPolicy!=OrdinaryRewardPolicy.Capture(poolConfig))) ||
-                (persisted.IsMergedReward && (poolConfig.OrdinaryRewardPolicy!=null || persisted.OrdinaryRewardPolicy!=null) &&
-                    !poolConfig.MergedRewardPolicies.Contains(persisted.OrdinaryRewardPolicy,StringComparer.Ordinal)) ||
-                (verifyTerms && await OrdinaryRewardPolicy.HasMismatchAsync(con,tx,poolConfig.Id,poolConfig.OrdinaryRewardPolicy,default,poolConfig.MergedRewardPolicies,independent)))
-            {
-                missingWinner="custodial reward has different or unknown payout terms; restore the original policies";
-                return false;
-            }
-
             if(persisted.IsMergedReward)
             {
                 if(!block.IsMergedReward || persisted.PoolId!=poolConfig.Id) return false;
@@ -839,14 +836,11 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                 missingWinner="conflicting active merged proof; reconcile intervening allocations";
                 return await blockRepo.UpdateBlockAsync(con,tx,block);
             }
-            var mergedAllocation=block.Status==BlockStatus.Confirmed && (persisted.IsMergedReward || RewardHistory.IsMergedCurrency(poolConfig)) &&
-                !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
-            var protectHeight=mergedAllocation || (block.Status==BlockStatus.Confirmed && ordinary &&
-                OrdinaryRewardPolicy.IsCustodialCoin(poolConfig));
+            var protectHeight = block.Status == BlockStatus.Confirmed && RewardHistory.Protected(poolConfig, persisted);
             // Shared allocators already run the full round-order checks below.
             // Changing to a finder-only allocator cannot discharge an old shared boundary.
-            var sharedScheme=poolConfig.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF;
-            if(protectHeight && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,false,mergedAllocation && !sharedScheme) is {} paid)
+            var sharedScheme = RewardHistory.IsShared(poolConfig);
+            if(protectHeight && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,false,!sharedScheme) is {} paid)
             {
                 persisted.Status=BlockStatus.Quarantined;
                 persisted.TransactionConfirmationData=AuxPowBlockConfirmation.Conflict("late-winner",
@@ -862,7 +856,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             {
                 if(AuxPowBlockConfirmation.IsReservation(persisted.TransactionConfirmationData))
                     return false; // Reconcile the submission before a maturity pass can spend this round.
-                var hold = await blockRepo.GetSharedRoundHoldAsync(con, tx, persisted, mergedAllocation);
+                var hold = await blockRepo.GetSharedRoundHoldAsync(con, tx, persisted, protectHeight);
                 if(hold is { AlreadySettled: true })
                 {
                     // The later round may have consumed this one's work. Keep
@@ -898,7 +892,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                     return false;
                 }
                 var allocated = await Allocate();
-                if(allocated && (await blockRepo.SharedRoundChangedAtCommitAsync(con,tx,persisted,mergedAllocation) ||
+                if(allocated && (await blockRepo.SharedRoundChangedAtCommitAsync(con,tx,persisted,protectHeight) ||
                     protectHeight && !persisted.IsMergedReward && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,true,false)!=null))
                     throw new SharedRoundChangedException();
                 return allocated;
@@ -914,7 +908,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             if(applied && protectEffort && (before==null || window!=SoloCleanupWindow.Capture(poolConfig.Id,block) ||
                 await blockRepo.GetSoloProtectionAsync(con,tx,window,true) is not {} after || !before.SequenceEqual(after)))
                 throw new SharedRoundChangedException();
-            if(applied && protectHeight && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,true,mergedAllocation)!=null)
+            if(applied && protectHeight && await blockRepo.GetCustodialConflictAsync(con,tx,persisted,true,true)!=null)
                 throw new SharedRoundChangedException();
             return applied;
         });
@@ -1387,13 +1381,13 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
     private async Task CalculateMissingEffortAsync(PoolConfig config, Block block, IPayoutHandler handler,
         IDbConnection writer, IDbTransaction tx, CancellationToken ct)
     {
-        var height = RewardHistory.EffortHeight(config, block);
+        var height = RewardHistory.HeightLimit(config, block);
         var previous = await blockRepo.GetBlockBeforeAsync(writer, config.Id,
             [BlockStatus.Confirmed, BlockStatus.Orphaned, BlockStatus.Pending, BlockStatus.Quarantined],
             block.Created, tx, ct, height);
         var from = previous?.Created ?? DateTime.MinValue;
         var effort = await shareRepo.GetRoundEffortAsync(writer, tx, config.Id, block.Miner, from, block.Created, ct,
-            height, height.HasValue ? RewardHistory.EffortHeight(config, previous) : null);
+            height, height.HasValue ? RewardHistory.HeightLimit(config, previous) : null);
         if(height.HasValue)
         {
             // A pending marker may already contain an unbounded estimate from a

@@ -14,20 +14,13 @@ internal static class RewardHistory
     internal static bool IsShared(PoolConfig pool) =>
         pool.PaymentProcessing?.PayoutScheme is PayoutScheme.PROP or PayoutScheme.PPLNS or PayoutScheme.PPLNSBF;
 
-    // Statistics only: do not change the PROP/PPLNS reward cursor on BTC/BCH.
-    internal static long? EffortHeight(PoolConfig pool,Block block) =>
-        pool.PaymentProcessing?.PayoutScheme==PayoutScheme.SOLO &&
-        pool.Template is BitcoinTemplate coin && (string.Equals(coin.Symbol,"BTC",StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(coin.Symbol,"BCH",StringComparison.OrdinalIgnoreCase)) &&
-        block!=null && block.Type!="bitcoin-coinbase-direct" && !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block)
-            ? checked((long)block.BlockHeight) : HeightLimit(pool,block);
+    private static bool IsCustodial(Block block) =>
+        block != null && block.Type != "bitcoin-coinbase-direct" && !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block);
 
-    internal static long? HeightLimit(PoolConfig pool, Block block)
-    {
-        if(block == null || block.Type == "bitcoin-coinbase-direct" || BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block))
-            return null;
+    internal static bool Protected(PoolConfig pool, Block block) =>
+        IsCustodial(block) && (block.IsMergedReward || OrdinaryRewardPolicy.IsCustodialCoin(pool));
 
-        return block.IsMergedReward || IsMergedCurrency(pool) || pool.Template is BeamCoinTemplate
+    internal static long? HeightLimit(PoolConfig pool, Block block) =>
+        Protected(pool, block) || pool.Template is BeamCoinTemplate && IsCustodial(block)
             ? checked((long) block.BlockHeight) : null;
-    }
 }

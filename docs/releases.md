@@ -106,6 +106,13 @@ SOLO wins at different heights remain payable. Duplicate paid history requires
 Keep the original coin and payment settings for recovery, including new
 mining-only records and BTCB2B/BTRE PPS candidates.
 BTC/BCH custodial SOLO now replaces stale effort estimates using height bounds.
+BTC/BCH shared settlement also checks both height and time at allocation and
+commit. Higher work is excluded from selection and cleanup. Disputed merged
+terms defer destructive SOLO cleanup even if an independent finder can be paid.
+Before upgrading [custodial relays](share-relays.md#commissioning-custodial-reward-terms),
+use authenticated bind mode, match pool payment terms and leave cluster payouts
+off on edges. Review the revised Bitcoin example pair; matching statistics do
+not prove that winning blocks are being recorded.
 
 Ordinary LTC and DOGE custodial rounds now check chain order against each
 other as well as against merged rounds. An inverted pair waits for evidence;

@@ -547,6 +547,10 @@ jobs:
         dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj
         -p:MiningcoreStratumListenerSmoke=true
         --filter "FullyQualifiedName~PpsArithmeticSchema|FullyQualifiedName~ShareAccountingIntegrationTests|FullyQualifiedName~PayoutOwnershipRecoveryIntegrationTests"
+    - name: Install ZeroMQ for the authenticated custodial relay test
+      run: |
+        sudo apt-get -o Acquire::Retries=3 update
+        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libzmq3-dev
     - name: Verify custodial settlement and journal terms on this PostgreSQL major
       env:
         MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
@@ -565,6 +569,8 @@ jobs:
             'CustodialPolicy_RecoveryIsolatesForeignRoutes',
             'CustodialPolicy_ForeignMergedStampHoldsOnlyDependentRewards',
             'CustodialPolicy_ValidatesIndexAndPaidHistory',
+            'CustodialPolicy_ExampleRelayPreservesDisputes',
+            'CustodialPolicy_SharedHistoryUsesBothBounds',
             'CustodialPolicy_DuplicateHeightCannotPayTwice',
             'CustodialPolicy_RecoveryRejectsUnknownAndChangedTermsBeforeWriting',
             'CustodialPolicy_MergedPairBindsBothSidesAndWallet',
