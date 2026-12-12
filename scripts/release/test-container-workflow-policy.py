@@ -32,6 +32,17 @@ def serviced_image(docker, family, minimum, stage=None):
 
 
 class WorkflowPolicyTests(unittest.TestCase):
+    def test_previous_sdk_is_confined_to_read_only_archive_acceptance(self):
+        jobs = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())['jobs']
+        consumers = [name for name, job in jobs.items()
+                     if any('--previous-sdk' in step.get('run', '') for step in job['steps'])]
+        self.assertEqual(['archive-runtime-check'], consumers)
+        job = jobs[consumers[0]]
+        self.assertEqual({'contents': 'read'}, job['permissions'])
+        self.assertIn('build-release', job['needs'])
+        self.assertIn(consumers[0], jobs['publish-release']['needs'])
+        self.assertFalse(any('upload-artifact' in step.get('uses', '') for step in job['steps']))
+
     def test_tag_version_checked_before_resolver_outputs(self):
         jobs = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())['jobs']
         resolver, = [s['run'] for s in jobs['resolve-release']['steps'] if s.get('id') == 'release']
@@ -229,6 +240,16 @@ class WorkflowPolicyTests(unittest.TestCase):
         require_coordinated_sdk(versions, serviced_image(source, 'sdk', private_minimum, 'build-dependencies')[1])
         runtime = serviced_image(source, 'aspnet', minimum, 'runtime-dependencies')
         self.assertEqual(runtime, serviced_image(packaged, 'aspnet', minimum))
+        portability = yaml.safe_load((ROOT / '.github/workflows/stratum-portability.yml').read_text())
+        runs = '\n'.join(step.get('run', '') for step in portability['jobs']['alpine-musl']['steps'])
+        self.assertRegex(runs, r'mcr\.microsoft\.com/dotnet/sdk:\$\{\{ env\.CI_DOTNET_SDK \}\}-alpine[\d.]+@sha256:[0-9a-f]{64}\s')
+
+    def test_jammy_archive_uses_digest_pinned_native_dependencies(self):
+        script = (ROOT / 'scripts/release/test-archive-runtime.sh').read_text()
+        jammy = script.partition('22.04)')[2].partition(';;')[0]
+        images = re.findall(r'^\s*image=(.*)$', jammy, re.MULTILINE)
+        self.assertEqual(1, len(images), 'Expected one image selection for Ubuntu 22.04')
+        self.assertRegex(images[0], r'^mcr\.microsoft\.com/dotnet/runtime-deps:8\.0-jammy@sha256:[0-9a-f]{64}$')
 
     def test_sdk_drift_names_every_workflow_to_update(self):
         current = dict.fromkeys(SDK_WORKFLOWS, '10.0.404')
@@ -289,8 +310,8 @@ class WorkflowPolicyTests(unittest.TestCase):
 
     def test_canonical_source_lanes_select_packaged_host_and_keep_runtime_validation(self):
         workflow = yaml.load((ROOT / '.github/workflows/dotnet.yml').read_text(), Loader=yaml.BaseLoader)
-        job = next(job for job in workflow['jobs'].values()
-                   if job.get('name') == 'Build Ubuntu ${{ matrix.ubuntu }} source')
+        job = workflow['jobs']['build-ubuntu-source']
+        self.assertEqual('Build Ubuntu ${{ matrix.ubuntu }} source', job['name'])
         steps = job['steps']
         self.assertEqual(['24.04', '26.04'], job['strategy']['matrix']['ubuntu'])
         self.assertEqual('ubuntu-${{ matrix.ubuntu }}', job['runs-on'])
@@ -325,7 +346,7 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn('if', fixtures)
         self.assertNotIn('continue-on-error', fixtures)
         self.require_source_validation(steps, build, selection, discovery)
-        self.assertIn('run-managed-dependency-smoke',
+        self.assertIn('"$publish_dir/scripts/release/check-runtime.sh" "$publish_dir" "$(command -v dotnet)"',
                       (ROOT / 'scripts/release/test-ubuntu-source-build.sh').read_text())
 
     def require_source_validation(self, steps, *additional):
@@ -349,6 +370,10 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn('env', job, 'Do not pin the private lane to the system runtime')
         self.assertEqual(['24.04', '26.04'], job['strategy']['matrix']['ubuntu'])
         steps = job['steps']
+        self.assertFalse(any('check-canonical-servicing.sh' in step.get('run', '') for step in steps))
+        self.require_private_sdk_build(steps)
+
+    def require_private_sdk_build(self, steps):
         setup = next(step for step in steps if 'actions/setup-dotnet@' in step.get('uses', ''))
         self.assertEqual('${{ env.CI_DOTNET_SDK }}', setup['with']['dotnet-version'])
         self.assertEqual('${{ runner.temp }}/miningcore-dotnet', setup['env']['DOTNET_INSTALL_DIR'])
@@ -366,10 +391,6 @@ class WorkflowPolicyTests(unittest.TestCase):
                       'test "$(command -v cmake)" = /usr/bin/cmake',
                       'test "$(command -v c++)" = /usr/bin/c++'):
             self.assertIn(token, selection['run'])
-        # Catch-up is an error only for a temporary default fallback, not this
-        # explicit compatibility exercise while Canonical is already serviced.
-        for step in steps:
-            self.assertNotIn('check-canonical-servicing.sh', step.get('run', ''))
         self.require_source_validation(steps, setup, build, selection)
 
     def test_required_source_check_runs_for_every_dev_pull_request(self):
