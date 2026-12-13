@@ -265,6 +265,7 @@ internal static class RpcConsumerOperations
         "ZanoJobManager.WithdrawalAlert",
         "ZanoPayoutHandler.ClassifyBlocksAsync",
         "ZanoPayoutHandler.EnsureBalance",
+        "ZanoPayoutHandler.FeeAlert",
         "ZanoPayoutHandler.HandleTransferResponseAsync",
         "ZanoPayoutHandler.PayoutBatch",
         "ZanoPool.OnRequestAsync",

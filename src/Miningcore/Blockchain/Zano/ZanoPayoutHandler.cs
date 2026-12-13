@@ -8,7 +8,7 @@ using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.Messaging;
 using Miningcore.Mining;
-using Miningcore.Native;
+using Miningcore.Notifications.Messages;
 using Miningcore.Payments;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Model;
@@ -53,6 +53,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
     private ZanoPoolPaymentProcessingConfigExtra extraConfig;
     private bool revealPoolAddress;
     private bool hideMinerAddress;
+    private bool feeAlerted;
 
     protected override string LogCategory => "Zano Payout Handler";
 
@@ -88,7 +89,28 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
     private async Task VerifyDaemonAsync(CancellationToken ct)
     {
         var reply = await rpcClient.ExecuteAsync<JToken>(logger, CNC.GetInfo, ct);
-        ZanoDeployment.VerifyNetworkFee(poolConfig, reply.Error == null ? reply.Response : null, extraConfig.MaxFee.Value);
+        try
+        {
+            ZanoDeployment.VerifyNetworkFee(poolConfig, reply.Error == null ? reply.Response : null, extraConfig.MaxFee.Value);
+            feeAlerted = false;
+        }
+        catch(PoolStartupException)
+        {
+            if(!feeAlerted)
+            {
+                try
+                {
+                    messageBus.SendMessage(new AdminNotification("Zano settlement held",
+                        $"Pool {poolConfig.Id}: verify daemon minimum_fee and bound maxFee. Do not rewrite historical terms."));
+                    feeAlerted = true;
+                }
+                catch(Exception notification)
+                {
+                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.FeeAlert", failure: notification);
+                }
+            }
+            throw;
+        }
         var info = reply.Response.ToObject<GetInfoResponse>();
         var network = info.NetType?.ToLowerInvariant() switch
         {
@@ -154,8 +176,9 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         var fee = extraConfig.MaxFee.Value;
         var eligible = EligibleBalances(balances, coin.SmallestUnit, extraConfig.KeepTransactionFees ? fee : 0);
-        if(eligible.Length != balances.Length)
-            logger.Warn(() => $"[{LogCategory}] Retaining {balances.Length - eligible.Length} balances below fees or outside atomic precision");
+        var retained = balances.Length - eligible.Length;
+        if(retained > 0)
+            logger.Warn(() => $"[{LogCategory}] Retaining {retained} balances below fees or outside atomic precision");
         if(eligible.Length == 0)
             return true;
         balances = eligible;
@@ -423,6 +446,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         var paymentIdBalances = balances.Except(simpleBalances)
             .Where(x => x.Amount >= minimumPaymentToPaymentId)
+            .OrderBy(x => x.Address, StringComparer.Ordinal)
             .ToArray();
 
         foreach(var balance in paymentIdBalances)

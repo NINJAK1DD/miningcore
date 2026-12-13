@@ -433,6 +433,12 @@ native ProgPoWZ library and a difficulty-one daemon, not a third-party GPU
 miner. It checks V1/V2 TCP submissions, duplicate rejection and separate
 manager lifetimes. Do not supply an external wallet or mainnet endpoint.
 
+For wallet qualification, also run the wallet compatibility matrix above.
+Require both Zano cases: the standard recipient with a dropped response and
+the classic eight-byte integrated recipient with a cancelled response. Each
+must first persist one successful payment, then retain the second admission
+for reconciliation. The CPU miner test alone does not test transfers.
+
 These package names are for the documented Ubuntu 26.04 lab. Build Miningcore first
 with the verified SDK and export the ordinary lab daemon variables, including
 `MININGCORE_TEST_BITCOIND`, as described above. To include the matrix in the full

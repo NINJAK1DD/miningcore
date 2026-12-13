@@ -45,18 +45,24 @@ The fingerprint covers the pool address, Zano subfamily, all standard,
 integrated and auditable prefixes on both networks (including reserved
 formats), SOLO scheme, recipients (including zero-percent entries),
 `smallestUnit` (exactly **1000000000000**), `blockrewardMultiplier` (greater
-than zero and at most one), and these effective payment settings:
+than zero and at most one, with at most 12 significant fractional digits), and these effective payment settings:
 
 - `keepTransactionFees`: false by default (pool pays). When true the
   transaction fee is deducted from the destinations in whole atoms. Spare
   atoms are charged first in descending balance order, breaking ties by
   ordinal address. The ledger debit includes the miner's fee.
-- `maxFee`: default 10000000000 atoms (0.01 ZANO).
+- `maxFee`: default and floor 10000000000 atoms (0.01 ZANO). This is
+  the exact fee per transfer, not permission to increase it automatically.
+  Startup, classification and each transfer check the daemon's `minimum_fee`.
+  If unavailable or above the bound fee, hold settlement, verify daemon
+  health and reconcile the old ledger before changing policy.
 - `maximumDestinationPerTransfer`: default 256, must be positive.
 
 An unrepresentable or zero award stays pending. A balance too small to
-cover its fee cannot be sent; inspect the payout threshold and retain the
-balance. Finalise financial terms before mining. They are checked
+cover its fee is retained without debit. The remaining recipients share
+the exact fee, recalculated until every payment is positive. Integrated
+destinations are paid separately. Review both payment thresholds against
+the full fee so even a single eligible miner can receive a payment. Finalise financial terms before mining. They are checked
 even with payments disabled. Verify the daemon network separately: address
 prefixes alone cannot distinguish every network. A different fingerprint,
 including one from a prior preview build, requires restoring the original
@@ -73,17 +79,32 @@ and ledger together. Never run old writers on new liabilities.
 
 Use a classic standard address (64-byte key payload) for the pool wallet.
 For miners and fee recipients, use a classic standard address or a classic
-integrated address with exactly eight embedded payment-ID bytes. For a
-separate payment ID, miners use `standard#64hexcharacters.worker`; the
-stored destination uses a dot instead of `#`. Do not add a separate ID to
-an integrated address. Empty, non-hex or extra IDs are invalid. Never
-strip or replace an ID to clear an unpaid balance.
+integrated address with exactly eight embedded payment-ID bytes. Use
+`address.worker` for a named worker. Separate IDs such as
+`standard#64hexcharacters.worker` are refused on every login method, and
+are not supported for reward recipients even when payments are paused.
+The pinned wallet rejects transaction-wide `payment_id`. Historical
+`standard.64hexcharacters` balances stay on the ledger. Do not strip,
+rewrite or reassign a suffix: reconcile the intended recipient and any
+prior wallet activity under the original terms.
 
 Flagged/new-format addresses, auditable addresses, V2 integrated addresses
 and other integrated ID sizes are **not qualified** under #334. Unsupported
 destinations cannot log in or receive transfers. Reconcile historical
 destinations under their original terms. A matching prefix alone is not
 proof that a wallet supports the payload.
+
+## Wallet outcome and reconciliation
+
+Only a signed transfer response with a valid transaction hash is recorded
+as paid. The pinned wallet's address, payment-ID and argument validation
+errors (`-2`, `-5`, `-6`) are pre-submission refusals. Error `-4` is a
+**generic transfer failure**, not a size limit. There is no automatic
+split transfer or retry. A missing or malformed transaction identity,
+interrupted response or unclassified error leaves ownership unresolved.
+Pause payouts, preserve the batch and wallet history, and follow the
+[reconciliation procedure](emergency-wallet-stop.md#read-only-reconciliation-evidence-report).
+Do not replay a send or release ownership on the basis of an RPC error.
 
 ## Work withdrawal and candidate reconciliation
 
@@ -94,6 +115,13 @@ alerts once per outage. Polls return `work temporarily unavailable`. Check
 daemon synchronisation, successful status, hexadecimal blob, serialized
 parent and generation height, ProgPoWZ epoch seed and committed `extra_text`.
 Publishing resumes on a verified template. Do not disable the commitment check.
+A slow refresh queues at most one further read. If `blockRefreshInterval`
+is absent, zero or negative, the manager polls every second while no work
+is available. Configure a positive interval for ongoing polling; otherwise
+an active pool relies on notifications to discover tip changes.
+Previously issued work withdrawn by the pool is stale (code 21), not
+an invalid-share strike. Even brief daemon failures can interrupt work:
+the manager does not assume the previous tip is still canonical.
 
 The pool commits a pending block with the finder, height, block hash, mining
 header, nonce and original terms **before** calling `submitblock`. A reservation
@@ -144,7 +172,9 @@ Use the pool-labelled Prometheus series `miningcore_zano_template_issued_seconds
 on successful template updates) and the counter
 `miningcore_zano_candidate_reservation_failures_total`. Alert on any counter
 increase and on a stalled or missing poll; a stale sample is not a memory
-bound. Monitor the process heap and GC alongside
+bound. During the #334 soak compare template RPC and native verification
+duration against the refresh interval; record coalesced refresh pressure,
+CPU, candidate reservation and submission latency, heap and GC alongside
 `SELECT pg_total_relation_size('shares'), pg_database_size(current_database());`
 (include individual partitions if applicable).
 At 100 accepted shares/second allow for 8.64 million rows per day. Stop intake

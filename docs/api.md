@@ -219,7 +219,7 @@ only these approved blockchain-specific fields:
 | Kaspa | `minimumConfirmations`, `versionEnablingMaxFee`, `maxFee` |
 | Warthog | `maximumTransactionFees`, `keepTransactionFees`, `minimumConfirmations`, `maxDegreeOfParallelPayouts` |
 | Xelis | `minimumConfirmations`, `maximumDestinationPerTransfer`, `keepTransactionFees` |
-| Zano | `minimumPaymentToPaymentId`, `revealPoolAddress`, `hideMinerAddress`, `maximumDestinationPerTransfer`, `keepTransactionFees`, `maxFee` |
+| [Zano SOLO](zano-solo.md#supported-destinations) | `minimumPaymentToPaymentId` (integrated only), `revealPoolAddress`, `hideMinerAddress`, `maximumDestinationPerTransfer`, `keepTransactionFees`, `maxFee` |
 
 Approved keys retain the spelling supplied by the configuration and remain nested under `extra`.
 Approved scalar values retain their configured JSON type and value, including coercible legacy

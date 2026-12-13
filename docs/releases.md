@@ -572,7 +572,12 @@ Miner disconnects no longer cancel a validated find. The new fingerprint
 includes fee ownership, fee amount, batch size and all address prefixes;
 do not reuse a preview ID with incompatible recorded terms. Only native
 10¹² units, classic standard and eight-byte integrated addresses are
-supported. See [supported destinations](zano-solo.md#supported-destinations)
+supported. Separate payment IDs are refused, not stripped. The minimum
+fee is 0.01 ZANO or the higher daemon minimum. Unfunded fee shares are
+deferred without blocking eligible recipients. Generic wallet errors
+(including `-4`) retain payout ownership for reconciliation, never a split
+retry. Withdrawn jobs are stale, not ban strikes; missing work is polled
+even in notification-only mode. See [supported destinations](zano-solo.md#supported-destinations)
 before accepting work or enabling transfers.
 
 **Alephium, CryptoNote, Conceal and Zano** ([#319](https://github.com/NINJAK1DD/miningcore/issues/319)):

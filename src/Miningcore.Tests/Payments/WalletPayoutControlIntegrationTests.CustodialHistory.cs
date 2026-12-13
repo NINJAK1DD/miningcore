@@ -277,6 +277,7 @@ public partial class WalletPayoutControlIntegrationTests
         await using var lease = new PostgresPayoutManagerLease(db.Factory);
         Assert.True(await lease.TryAcquireAsync(default));
         var manager = new PayoutManager(container, db.Factory, blocks, shares, balances, cluster, new MessageBus(), lease, new ProcessStatus());
+        var alerts = Substitute.For<IMessageBus>();
         foreach(var (id, address, deduct) in new[] { ("standard", standard, false), ("integrated", integrated, true),
             ("mixed", standard, true), ("unknown", standard, true) })
         {
@@ -285,7 +286,7 @@ public partial class WalletPayoutControlIntegrationTests
             OrdinaryRewardPolicy.Install(cluster);
             await db.Admin.ExecuteAsync("INSERT INTO balances(poolid,address,amount,created,updated) VALUES(@id,@address,1,now(),now())", new { id, address });
             var handler = new ZanoPayoutHandler(container, db.Factory, mapper, shares, blocks, balances,
-                new PaymentRepository(mapper), new Miningcore.Time.StandardClock(), new MessageBus());
+                new PaymentRepository(mapper), new Miningcore.Time.StandardClock(), alerts);
             if(id == "mixed")
             {
                 await db.Admin.ExecuteAsync("""
@@ -302,6 +303,7 @@ public partial class WalletPayoutControlIntegrationTests
                 await Assert.ThrowsAsync<PoolStartupException>(() => manager.PayoutPoolBalancesAsync(pool, cfg, handler, default));
                 Assert.Empty(transfers);
                 Assert.Equal(0, (await db.State()).OutstandingBatches);
+                alerts.Received(1).SendMessage(Arg.Any<AdminNotification>());
                 Interlocked.Decrement(ref minimumFee);
             }
             if(id == "unknown")
@@ -309,6 +311,7 @@ public partial class WalletPayoutControlIntegrationTests
                 ambiguous = true;
                 await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() => manager.PayoutPoolBalancesAsync(pool, cfg, handler, default));
                 Assert.False(lease.CanReleaseOwnership);
+                await Assert.ThrowsAsync<InvalidOperationException>(() => manager.PayoutPoolBalancesAsync(pool, cfg, handler, default));
                 Assert.Equal(1, (await db.State()).OutstandingBatches);
                 Assert.Equal(1m, await db.Admin.QuerySingleAsync<decimal>("SELECT amount FROM balances WHERE poolid=@id", new { id }));
                 Assert.Equal(0, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM payments WHERE poolid=@id", new { id }));
@@ -321,6 +324,13 @@ public partial class WalletPayoutControlIntegrationTests
                 break;
             }
             await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
+            if(id == "mixed")
+            {
+                manager = new PayoutManager(container, db.Factory, blocks, shares, balances, cluster, new MessageBus(), lease, new ProcessStatus());
+                handler = new ZanoPayoutHandler(container, db.Factory, mapper, shares, blocks, balances,
+                    new PaymentRepository(mapper), new Miningcore.Time.StandardClock(), alerts);
+                await handler.ConfigureAsync(cluster, cfg, default);
+            }
             await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
             Assert.True(transfers.TryDequeue(out var transfer));
             if(id == "mixed")
