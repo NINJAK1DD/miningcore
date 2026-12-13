@@ -34,7 +34,8 @@ ERGO_FACTS = (
 ASSIGNMENT_FACTS = ("AlephiumAssignmentPinsTemplateThroughRetarget", "AlephiumWireSubmissionCreditsOnlyOnce",
                     "ZanoReceiptPinsCreditAcrossRetargetsAndEviction", "ZanoRacingCandidatesHaveOneSubmissionOwner",
                     "ZanoWireRejectsReplayAcrossWorkersAndProtocols", "ZanoReorgWithdrawsInvalidWorkAndRecovers",
-                    "ZanoTcpRetargetActivatesOnlyAfterQueueAdmission", "ZanoLostDaemonReplyKeepsOriginalReservedProof")
+                    "ZanoTcpRetargetActivatesOnlyAfterQueueAdmission", "ZanoLostDaemonReplyKeepsOriginalReservedProof",
+                    "ZanoReservationFailureCannotReachDaemon")
 REQUIRED_FACTS = ERGO_FACTS + ASSIGNMENT_FACTS + (
     "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
     "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart",

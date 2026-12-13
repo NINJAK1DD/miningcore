@@ -125,6 +125,12 @@ public partial class WalletPayoutControlIntegrationTests
                 header["block_header"]["depth"] = 60;
                 header["block_header"]["nonce"] = 2;
                 Assert.False(ZanoPayoutHandler.ClassifyCandidate(cfg, row, header));
+                var competing = Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Admin, id));
+                header["block_header"]["hash"] = new string('d', 64);
+                Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, competing, header));
+                Assert.Equal(BlockStatus.Orphaned, competing.Status);
+                Assert.Equal(0m, competing.Reward);
+                header["block_header"]["hash"] = share.BlockHash;
                 header["block_header"]["nonce"] = 1;
                 Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, row, header));
                 Assert.Equal(BlockStatus.Confirmed, row.Status);

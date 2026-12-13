@@ -421,6 +421,10 @@ public partial class PoolFamilyAssignmentTests
         f.Time.Timestamp += TimeSpan.FromMinutes(1).Ticks;
         await Send(43);
         Assert.Equal(1, worker.Stats.InvalidShares);
+        var current = worker.GetJob(header);
+        Assert.Throws<IOException>(() => worker.Publish(source.PrepareWorkerJob(worker.Difficulty), 4,
+            () => throw new IOException("send queue closed")));
+        Assert.Same(current, worker.GetJob(header));
     }
 
     [Fact]
@@ -455,6 +459,25 @@ public partial class PoolFamilyAssignmentTests
         Assert.Equal(1, f.DaemonCalls);
         Assert.Equal(ZanoJobManager.Submission.Rejected, ZanoJobManager.Outcome(new(null, new JsonRpcError(-7, "rejected", null))));
         Assert.Equal(ZanoJobManager.Submission.Unknown, ZanoJobManager.Outcome(new(new SubmitResponse())));
+    }
+
+    [Fact]
+    public async Task ZanoReservationFailureCannotReachDaemon()
+    {
+        await using var f = await Fixture.Create(this, "Zano");
+        using var cache = new ZanoProofCache { Difficulty = 2000 };
+        f.InstallTemplate(new ZanoProofJob(cache));
+        await f.Broadcast();
+        await f.Flush();
+        var worker = f.Connection.ContextAs<ZanoWorkerContext>();
+        worker.Miner = "finder";
+        f.Candidates.ReserveZanoCandidateAsync(Arg.Any<Share>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromException<Miningcore.Persistence.Model.Block>(new IOException("unknown commit outcome")));
+        async Task<Share> Send() => await f.ZanoManager.SubmitShareAsync(f.Connection,
+            new ZanoSubmitShareRequest { Nonce = "0000000000000001" }, worker.validJobs.Single(), default);
+        await Assert.ThrowsAsync<IOException>(Send);
+        Assert.Equal("duplicate share", (await Assert.ThrowsAsync<StratumException>(Send)).Message);
+        Assert.Equal(0, f.DaemonCalls);
     }
 
     [Fact]
