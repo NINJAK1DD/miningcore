@@ -123,7 +123,7 @@ public partial class PoolFamilyAssignmentTests
             var candidate = miner.Candidates.ReceivedCalls().Single(c => c.GetMethodInfo().Name == "ReserveZanoCandidateAsync");
             var reserved = (Share)candidate.GetArguments()[0];
             Assert.Equal(reserved.BlockHash, (string)canonical.Response["block_header"]["hash"]);
-            var pending = new Miningcore.Persistence.Model.Block { PoolId = reserved.PoolId, BlockHeight = reserved.BlockHeight,
+            var pending = new Miningcore.Persistence.Model.Block { PoolId = reserved.PoolId, BlockHeight = checked((ulong)reserved.BlockHeight),
                 Hash = reserved.BlockHash, TransactionConfirmationData = reserved.TransactionConfirmationData,
                 OrdinaryRewardPolicy = reserved.OrdinaryRewardPolicy, Status = Miningcore.Persistence.Model.BlockStatus.Pending };
             Assert.True(ZanoPayoutHandler.ClassifyCandidate(miner.Pool.Config, pending, canonical.Response));
