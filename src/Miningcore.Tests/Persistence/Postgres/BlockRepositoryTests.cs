@@ -252,7 +252,9 @@ public class BlockRepositoryTests
                 break;
         }
 
-        Assert.Contains("type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain', 'beam-submission-uncertain')",
+        Assert.Contains("type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain', 'beam-submission-uncertain', 'relay-reward-hold')",
+            connection.CommandText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("(type IS NULL AND status='quarantined' AND starts_with(transactionconfirmationdata,'merged-conflict:relay-terms:')) IS NOT TRUE",
             connection.CommandText, StringComparison.OrdinalIgnoreCase);
     }
 
