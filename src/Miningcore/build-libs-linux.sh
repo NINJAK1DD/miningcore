@@ -99,7 +99,12 @@ bash "$ScriptDir/../../scripts/release/verify-pinned-source-files.sh" \
 build_native_library libdero libdero.so
 build_native_library libcortexcuckoocycle libcortexcuckoocycle.so
 build_native_library libprogpowz libprogpowz.so
-build_native_library libzanonote libzanonote.so
+# CI jobs with known memory headroom can opt in to two compiler workers.
+zanonote_jobs=1
+if [[ "${MININGCORE_ZANONOTE_PARALLEL:-}" == 1 ]]; then
+  zanonote_jobs=2
+fi
+build_native_library libzanonote libzanonote.so "-j$zanonote_jobs"
 build_native_library libmerakipow libmerakipow.so
 build_native_library libphihash libphihash.so
 build_native_library libsccpow libsccpow.so

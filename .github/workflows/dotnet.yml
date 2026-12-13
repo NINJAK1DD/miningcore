@@ -348,6 +348,7 @@ jobs:
     - name: Build
       shell: bash
       env:
+        MININGCORE_ZANONOTE_PARALLEL: '1'
         DOTNET_CLI_UI_LANGUAGE: en
         LC_ALL: C
       run: |
@@ -540,6 +541,7 @@ jobs:
       id: payout_soak
       shell: bash
       env:
+        MININGCORE_ZANONOTE_PARALLEL: '1'
         LD_LIBRARY_PATH: ${{ github.workspace }}/src/Miningcore/bin/Debug/net10.0
         MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
       run: |
