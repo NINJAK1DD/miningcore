@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 from uuid import uuid4
 
+from relay_resolution import verify_relay_resolution
+
 
 def main():
     cs = dict(part.split("=", 1) for part in os.environ["MININGCORE_TEST_POSTGRES"].split(";") if part)
@@ -53,6 +55,7 @@ def main():
     group = "route_group_"+token
     sql(source, f"CREATE ROLE {runtime} LOGIN; CREATE ROLE {group}; GRANT {group} TO {runtime}")
     env["PGOPTIONS"]="-c miningcore.route_runtime_roles="+json.dumps([runtime])
+    verify_relay_resolution(root, runtime, run, sql, check, container, scratch)
     run("psql","-Xq","-1","-v","ON_ERROR_STOP=1","-d",source,"-f",root/"src/Miningcore/Persistence/Postgres/Scripts/createdb.sql")
     sql(source, """CREATE SCHEMA side; CREATE TABLE side.shares (LIKE shares); CREATE TABLE side.blocks (LIKE blocks);
         INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,type,created,transactionconfirmationdata)

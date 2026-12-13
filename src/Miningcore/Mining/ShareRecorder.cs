@@ -11,6 +11,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Channels;
 using AutoMapper;
+using Dapper;
 using Miningcore.Blockchain;
 using Miningcore.Blockchain.Bitcoin;
 using Miningcore.Blockchain.Bitcoin.Configuration;
@@ -1170,13 +1171,34 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
     internal static string RewardConflictPath(string filename, string endpoint) =>
         Path.Combine(RelayInbox(filename, endpoint), "reward-held.relay-" + RelayEndpointId(endpoint));
 
-    internal Task HoldRewardAsync(Share first, string origin) =>
+    // One ready batch (at most 16 frames), not an importable journal. Keep the
+    // complete batch across a crash between local fsync and remote confirmation.
+    internal void StageRelayDisputes(IEnumerable<Share> receipts)
+    {
+        var path = ShareRecoveryFatalState.PendingRelayPath(recoveryFilename);
+        using var file = RecoveryJournalPathSafety.OpenRegularFileNoFollow(path, FileMode.CreateNew,
+            FileAccess.Write, FileShare.None, FileOptions.WriteThrough, "Pending relay evidence");
+        file.Write(BuildRecoveryJournalPayload(receipts, true, 1, EmptyFrameDigest).Bytes);
+        file.Flush(true);
+        ShareRecoveryFatalState.SyncDirectoryWhereSupported(Path.GetDirectoryName(path)!);
+    }
+
+    internal void CompleteRelayDisputes()
+    {
+        var path = ShareRecoveryFatalState.PendingRelayPath(recoveryFilename);
+        File.Delete(path);
+        ShareRecoveryFatalState.SyncDirectoryWhereSupported(Path.GetDirectoryName(path)!);
+    }
+
+    internal Task HoldRewardAsync(Share first, string origin, CancellationToken ct) =>
         cf.RunTx(async (con, tx) =>
         {
+            await con.ExecuteAsync(new CommandDefinition(
+                "SET LOCAL lock_timeout='3s'; SET LOCAL statement_timeout='5s'", transaction:tx, cancellationToken:ct));
             if(cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding: true } financial)
-                await financial.PinWalletLedgerAsync(con, tx, default, WalletLedger.Scope.Intake);
-            await BlockRepository.HoldRelayRewardAsync(con, tx, first, origin);
-        });
+                await financial.PinWalletLedgerAsync(con, tx, ct, WalletLedger.Scope.Intake);
+            await BlockRepository.HoldRelayRewardAsync(con, tx, first, origin, ct);
+        }, ct:ct, classifyCommitOutcome:true, resourceCleanupTimeout:TimeSpan.FromSeconds(2));
 
     internal Task FailRefusalsAsync(IReadOnlyCollection<Share> outstanding, string url, Share first, Exception holds, Exception storage) =>
         recoveryFailureHandler.StopClusterAsync(outstanding, first.RelayLedger == null

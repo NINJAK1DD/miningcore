@@ -113,6 +113,11 @@ Before upgrading [custodial relays](share-relays.md#commissioning-custodial-rewa
 use authenticated bind mode, match pool payment terms and leave cluster payouts
 off on edges. Review the revised Bitcoin example pair; matching statistics do
 not prove that winning blocks are being recorded.
+For PROP, PPLNS, PPLNSBF and PPS, even a relay fee mismatch can freeze
+payments and require reconstruction from backups and full historical
+reconciliation. The [offline relay resolver](share-relays.md#resolving-a-relay-reward-hold)
+cannot restore shared awards or multiple missing winners. Preserve all inboxes
+and any `.relay-pending` restart fence. Rehearse reconciliation before cutover.
 
 Ordinary LTC and DOGE custodial rounds now check chain order against each
 other as well as against merged rounds. An inverted pair waits for evidence;

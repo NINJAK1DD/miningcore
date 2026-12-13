@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
@@ -88,13 +89,14 @@ public partial class WalletPayoutControlIntegrationTests
         trust.ShareRelay.Connect = false;
         ShareRelaySecurity.Validate(trust);
 
-        foreach(var fail in new[] { 0, 1, -1 })
+        foreach(var fail in new[] { 0, 1, 2, -1 })
         {
             await using var db = await Database.Create();
             var config = RelayReviewConfig(3);
             var urls = config.ShareRelays.Select(x => x.Url).ToArray();
             if(fail >= 0) urls[1] = urls[0];
             await using var lab = new AccountingLab(db, config);
+            if(fail == 0) await VerifyInterruptedRelayBatch(Path.GetDirectoryName(config.ShareRecoveryFile)!);
             using var rx = new ShareReceiver(config, new StandardClock(), lab.Bus, lab.Recorder, db.Factory);
             var alerts = new List<string>();
             using var notifications = lab.Bus.Listen<AdminNotification>().Subscribe(n => alerts.Add(n.PoolId));
@@ -122,20 +124,40 @@ public partial class WalletPayoutControlIntegrationTests
             if(fail >= 0)
             {
                 var id = config.Pools[fail].Id;
-                await db.Admin.ExecuteAsync($@"CREATE FUNCTION reject_hold() RETURNS trigger LANGUAGE plpgsql AS $$
+                if(fail != 2)
+                    await db.Admin.ExecuteAsync($@"CREATE FUNCTION reject_hold() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN IF NEW.poolid='{id}' THEN RAISE EXCEPTION 'injected failure'; END IF; RETURN NEW; END $$;
                     CREATE TRIGGER reject_review BEFORE INSERT ON blocks FOR EACH ROW EXECUTE FUNCTION reject_hold()");
                 using var other = await db.AdminFactory.OpenConnectionAsync();
                 using var gate = other.BeginTransaction();
                 await other.ExecuteAsync("SELECT pg_advisory_xact_lock(" + BlockRepository.RoundGate + ")", new { poolid=id }, gate);
-                var dispatch = Dispatch();
+                using var shutdown = new System.Threading.CancellationTokenSource();
+                if(fail == 2)
+                    Assert.True(await buffer.SendAsync((urls[0],DisputeFrame(config.Pools[0],100))));
+                var dispatch = fail == 2 ? rx.ProcessMessages(buffer,shutdown.Token) : Dispatch();
                 await Until(async () => await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks") == 2, 10);
-                Assert.False(dispatch.IsCompleted);
-                await AssertFenced(1-fail);
-                await AssertFenced(2);
-                gate.Rollback();
-                var error = await Assert.ThrowsAsync<LedgerVerificationException>(() => dispatch);
-                Assert.Contains(id, error.Message);
+                shutdown.Cancel();
+                foreach(var index in Enumerable.Range(0,3).Where(i => i != fail))
+                    await AssertFenced(index);
+                if(fail == 2)
+                {
+                    // Leave the gate locked until after the whole stop and restart
+                    // check. No dependency on a remote lock holder releasing it.
+                    var staged = ShareRecoveryFatalState.PendingRelayPath(config.ShareRecoveryFile);
+                    var receipts = await File.ReadAllTextAsync(staged);
+                    for(var i=0;i<3;i++) Assert.Contains((100+i).ToString("x64"),receipts);
+                    await using var cold = new AccountingLab(db,config,reuseDirectory:true);
+                    Assert.Contains("Interrupted relay dispute",
+                        Assert.Throws<PoolStartupException>(cold.Fatal.EnsureStartupAllowed).Message);
+                    await dispatch.WaitAsync(TimeSpan.FromSeconds(15));
+                    Assert.True(lab.Coordinator.IsFailStopRequested);
+                }
+                else
+                {
+                    gate.Rollback();
+                    var error = await Assert.ThrowsAsync<LedgerVerificationException>(() => dispatch.WaitAsync(TimeSpan.FromSeconds(15)));
+                    Assert.Contains(id, error.Message);
+                }
                 Assert.True(lab.Coordinator.IsFailStopRequested);
                 await using var restarted = new AccountingLab(db, config, reuseDirectory:true);
                 Assert.Throws<PoolStartupException>(restarted.Fatal.EnsureStartupAllowed);
@@ -144,6 +166,7 @@ public partial class WalletPayoutControlIntegrationTests
             else
             {
                 await Dispatch();
+                Assert.False(File.Exists(ShareRecoveryFatalState.PendingRelayPath(config.ShareRecoveryFile)));
                 Assert.True(threw);
                 Assert.Equal(config.Pools.Select(x => x.Id), alerts);
                 Assert.False(lab.Coordinator.IsFailStopRequested);
@@ -167,6 +190,34 @@ public partial class WalletPayoutControlIntegrationTests
             }
             Assert.Equal(0, await db.Admin.ExecuteScalarAsync<int>(@"SELECT (SELECT count(*) FROM balances)
                 + (SELECT count(*) FROM shares) + (SELECT count(*) FROM miningcore_payout_control.batches)"));
+        }
+    }
+
+    private static async Task VerifyInterruptedRelayBatch(string root)
+    {
+        var config = new ClusterConfig { ShareRecoveryFile=Path.Combine(root,"interrupted.json"),
+            ShareRecoveryStateDirectory=Path.Combine(root,"state") };
+        var start = new ProcessStartInfo("dotnet") { UseShellExecute=false, RedirectStandardOutput=true };
+        start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory,"Miningcore.Tests.ProcessHost.dll"));
+        start.ArgumentList.Add("relay-stage");
+        start.ArgumentList.Add(config.ShareRecoveryFile);
+        using var child = Process.Start(start);
+        try
+        {
+            Assert.Equal("staged", await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20)));
+        }
+        finally
+        {
+            if(!child.HasExited) child.Kill();
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        var fatal = new ShareRecoveryFatalState(config,new ProcessStatus());
+        Assert.Contains("Interrupted relay dispute",Assert.Throws<PoolStartupException>(fatal.EnsureStartupAllowed).Message);
+        var batch = await File.ReadAllTextAsync(ShareRecoveryFatalState.PendingRelayPath(config.ShareRecoveryFile));
+        for(var i=1;i<=3;i++)
+        {
+            Assert.Contains(i.ToString("x64"),batch);
+            Assert.Contains(ShareRecorder.RelayEndpointId("lab-" + i),batch);
         }
     }
 
@@ -248,12 +299,17 @@ public partial class WalletPayoutControlIntegrationTests
                 'database_oid',(SELECT oid::text FROM pg_database WHERE datname=current_database()),
                 'blocks_oid','public.blocks'::regclass::oid::text, 'original',to_jsonb(b),
                 'evidence_sha256',@digest::text, 'inventory','all endpoints reconciled',
-                'approved_by','lab-reviewer', 'reason','verified in lab', 'decision',@decision::text,
-                'coinbase_txid',@proof::text, 'received_utc',@created::timestamptz,
-                'candidate_id',@candidate::bigint,'policy',@policy::text)::text
+                'approved_by','lab-reviewer', 'reason','verified in lab', 'decision',@decision::text)
+                || CASE @decision::text
+                    WHEN 'duplicate' THEN jsonb_build_object('coinbase_txid',@proof::text,
+                        'candidate_id',@candidate::bigint,'policy',@policy::text)
+                    WHEN 'restore-solo' THEN jsonb_build_object('coinbase_txid',@proof::text,
+                        'received_utc',@created::text,'policy',@policy::text)
+                    ELSE '{}'::jsonb END
                 FROM blocks b WHERE status='quarantined' AND poolid=@id",
                 new {id, digest=Convert.ToHexStringLower(SHA256.HashData(evidence)), decision, proof,
-                    created=created.AddMinutes(2), candidate, policy});
+                    created=created.AddMinutes(2).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'",System.Globalization.CultureInfo.InvariantCulture),
+                    candidate, policy});
         }
         async Task Resolve(string document, bool invalid = false)
         {

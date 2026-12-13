@@ -296,16 +296,16 @@ public partial class ShareReceiver : BackgroundService
         return subSocket;
     }
 
-    private Task StartMessageProcessors(CancellationToken ct) => ProcessMessages(ct);
+    private Task StartMessageProcessors(CancellationToken ct) => ProcessMessages(queue, ct);
 
-    private async Task ProcessMessages(CancellationToken ct)
+    internal async Task ProcessMessages(IReceivableSourceBlock<(string Url, ZMessage Message)> source, CancellationToken ct)
     {
         while(!ct.IsCancellationRequested)
         {
             try
             {
-                var frame = await queue.ReceiveAsync(ct);
-                await ProcessReadyFramesAsync(frame,queue);
+                var frame = await source.ReceiveAsync(ct);
+                await ProcessReadyFramesAsync(frame,source);
             }
 
             catch(Exception ex)

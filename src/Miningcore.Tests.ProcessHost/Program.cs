@@ -69,6 +69,25 @@ if(args.Length == 1 && args[0] is "payout-topology-node" or "payout-topology-obs
 if(args.Length == 1 && args[0] == "pearl-relay-replay")
     return await PearlRelayReplay.RunAsync();
 
+if(args.Length == 2 && args[0] == "relay-stage")
+{
+    // Let the parent kill the process exactly between staging and fan-out.
+    var config = new ClusterConfig { ShareRecoveryFile=args[1], Pools=[] };
+    var mapper = Miningcore.AutoMapperFactory.CreateMapper();
+    using var recorder = new ShareRecorder(new Miningcore.Persistence.Dummy.DummyConnectionFactory(""),
+        mapper, new JsonSerializerSettings(), new Miningcore.Persistence.Postgres.Repositories.ShareRepository(mapper),
+        new Miningcore.Persistence.Postgres.Repositories.BlockRepository(mapper), config, new Miningcore.Messaging.MessageBus());
+    recorder.StageRelayDisputes(Enumerable.Range(1, 3).Select(i => new Miningcore.Blockchain.Share
+    {
+        PoolId="test", BlockHeight=i, BlockHash=i.ToString("x64"), Miner="finder", IsBlockCandidate=true,
+        IsRelayed=true, RefusedRelayReceipt=true, RelayRouteDisputed=true,
+        RecoveryRelayEndpoint=ShareRecorder.RelayEndpointId("lab-" + i)
+    }));
+    Console.WriteLine("staged");
+    await Task.Delay(TimeSpan.FromSeconds(45));
+    return 1;
+}
+
 if(args.Length == 1 && args[0] == "wallet-control-probe")
 {
     await using var lease = new Miningcore.Payments.PostgresPayoutManagerLease(

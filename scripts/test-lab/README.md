@@ -88,7 +88,12 @@ bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-merged-rout
 The full disposable lab and PostgreSQL 15–18 CI lanes pass the restored database to
 `MergedEntitlement_UsesRecordedPolicy`, which settles the restored PROP round
 twice through the payout manager and verifies exactly one 25/75 allocation.
-The standalone Python command checks the SQL restore only.
+The standalone Python command checks SQL, not live settlement. It also runs
+the relay resolver via `psql -X -1` against fresh and upgraded RC.3 databases
+on each major. Use a checkout containing the RC.3 commit (`8dc11d24a`).
+The drill checks the ordinary-only, merged SOLO, winning-share and combined
+layouts, repeat approvals, contradictory evidence and UTC parsing under two
+session settings. Expected refusal cases must leave the ledger unchanged.
 
 The PostgreSQL 15–18 compatibility jobs also run the operator provisioning fixture with each major's
 own server and client. To reproduce one lane with Docker, run

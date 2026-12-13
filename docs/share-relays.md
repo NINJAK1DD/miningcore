@@ -71,11 +71,26 @@ If the database hold cannot be recorded, or the inbox is full or cannot be
 flushed, the recorder requests fail-stop. **Pause remote writers immediately**:
 a local journal or process stop cannot fence a disconnected database.
 
-The receiver attempts independent holds across the batch before flushing
-evidence or publishing alerts. A failed alert is not a failed write. A pool
+For a decoded batch containing ordinary reward disputes, the receiver first
+flushes a private `<shareRecoveryFile>.relay-pending` file with the entire
+batch (at most 16 frames). Independent database holds run alongside endpoint
+inbox writes. Lock waits are limited to 3 seconds, statements to 5 seconds
+and each transaction has a 10-second cancellation deadline independent of
+graceful shutdown. The receiver removes the file only after both operations
+succeed. Notifications follow persistence; a failed alert is not a failed write. A pool
 logged as **remote payout protection unconfirmed** may have no database marker.
 Inspect the fatal incident as well as every endpoint, including paused and
 disconnected senders. A missing marker is not evidence that a pool is safe.
+
+An interrupted or failed batch leaves a restart fence. A pending file, even
+an empty or partial one, blocks normal startup. Pause remote payments and
+stop writers. Preserve the file and reconcile its contents against **all**
+inboxes, senders, database markers and any fatal sidecars. Overlapping copies
+are evidence, not additional awards. Never replay this file. After independent
+reconciliation, archive it intact outside the active path with its digest and
+review record; complete the separate fatal-state procedure if required.
+Database deadlines do not guarantee disk availability or protect frames
+lost before the initial durable write.
 
 Stop the sender, preserve all inboxes, terminal state and backups, and compare
 the proof, finder, chain outcome and original terms with both hosts. Check all
@@ -89,6 +104,13 @@ to restart, or resend a payout. Recommission with sends paused.
 This is a manual, independently reviewed operation on the original PostgreSQL
 ledger, not a bulk import. The marker covers the **whole pool**, not just the
 first proof shown. A successful command does not establish entitlement.
+The [resolver](../scripts/ops/resolve-relay-reward-hold.sql) requires the
+original `public.blocks` with the ordinary reward migration, payout ownership
+and paused wallet control v2. Both merged columns are optional; if present
+they must have their migrated types and contain no evidence on the marker
+or linked candidate. Mining-only sites without wallet control, non-public
+ledgers and shared-round repairs require historical reconciliation. Do not
+install dummy control tables or enable payouts just to clear a marker.
 
 1. Pause the shared wallet control, finish or reconcile open batches, then
    stop **all** producers, recorders, importers and payment writers. Preserve a
@@ -112,16 +134,33 @@ first proof shown. A successful command does not establish entitlement.
 
 ```sql
 SET TIME ZONE 'UTC';
+SET DateStyle = 'ISO, YMD';
 SELECT jsonb_build_object(
   'database', current_database(), 'system', (SELECT system_identifier::text FROM pg_control_system()),
   'database_oid', (SELECT oid::text FROM pg_database WHERE datname=current_database()),
-  'blocks_oid', 'public.blocks'::regclass::oid::text, 'original', to_jsonb(b))
+  'blocks_oid', 'public.blocks'::regclass::oid::text, 'original', to_jsonb(b),
+  'prior_resolutions', COALESCE((
+    SELECT jsonb_object_agg(a.id::text,
+      substr(a.transactionconfirmationdata, length('relay-resolved:')+1)::jsonb->>'approved_sha256')
+    FROM public.blocks a WHERE a.poolid=b.poolid AND a.status='orphaned'
+      AND a.type='relay-reward-hold' AND starts_with(a.transactionconfirmationdata,'relay-resolved:')
+      AND (a.blockheight=b.blockheight OR lower(a.hash)=lower(b.hash))), '{}'::jsonb))
 FROM public.blocks b
 WHERE poolid=:'pool_id' AND status='quarantined'
   AND starts_with(transactionconfirmationdata,'merged-conflict:relay-terms:');
 ```
 
-4. Keep that JSON object intact and add top-level fields: `approved_by`
+4. Check every `prior_resolutions` entry (audit row ID to original approval
+   digest) against the archived evidence. A repeat no-entitlement decision
+   must agree with the prior decision for that proof and finder. For a prior
+   restore or duplicate, only a duplicate linking the same surviving candidate
+   on the same terms is permitted. Preserve the chain. Changed conclusions,
+   missing candidates, other observations (even genuine orphans) or conflicting
+   holds require historical reconciliation. Never clear a prior audit row.
+
+   Keep that JSON object intact and add only the fields for this decision.
+   Use nonblank JSON strings except for the positive integer `candidate_id`.
+   No duplicate keys, arrays or extra fields. Supply `approved_by`
    (independent reviewer), `reason` (case reference and justification),
    `evidence_sha256` (lowercase SHA-256 of the completed manifest), `inventory`
    (exactly `all endpoints reconciled`) and **one** `decision`:
@@ -131,7 +170,9 @@ WHERE poolid=:'pool_id' AND status='quarantined'
      candidate is created. Check any previous payment separately.
    - `restore-solo`: only for a proven, absent ordinary custodial SOLO winner
      matching the marker, with no prior allocation. Supply the verified
-     `policy`, `coinbase_txid` and original `received_utc` (ISO 8601 with Z).
+     `policy`, `coinbase_txid` and original `received_utc` (UTC only, for example
+     `2026-01-02T10:00:00Z` or `2026-01-02T10:00:00.123456Z`, 1–6 fractional
+     digits when present). Relative dates and offsets are not accepted.
      This inserts **one pending block**, not shares, balances or payments.
      Do not use for PPS, direct, merged or pooled rewards, or to turn a
      mining-only stamp into proof of entitlement.
@@ -153,7 +194,7 @@ psql -X -1 -v ON_ERROR_STOP=1 -v approved_sha256="${APPROVED_SHA256:?}" \
 
 6. On error or uncertain acknowledgement inspect the database before acting.
    Do not retry a send. Verify that the exact original ID is now an internal
-   orphaned marker with `relay-resolved:` audit data, operator, approval digest
+   orphaned marker with `relay-resolved:` audit data, operator, exact document, approval digest
    and candidate reference. Recheck all unrelated holds. Preserve the inbox and
    anchors unchanged. Resolve any fatal incident separately before restart.
    Start with sends paused, verify policy and ledger checks, then under supervised

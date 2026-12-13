@@ -748,23 +748,24 @@ public class BlockRepository : IBlockRepository
 
     // At most one open marker per pool. Identify the first disputed proof,
     // but never put its reward or a payable stamp on the classification queue.
-    internal static async Task HoldRelayRewardAsync(IDbConnection con, IDbTransaction tx, Blockchain.Share first, string origin)
+    internal static async Task HoldRelayRewardAsync(IDbConnection con, IDbTransaction tx, Blockchain.Share first, string origin, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(tx);
         var args = new { first.PoolId, first.BlockHeight, first.Miner, first.BlockHash, first.NetworkDifficulty,
             revision = "relay-review:" + Guid.NewGuid().ToString("N"),
             marker = "merged-conflict:relay-terms:" + origin };
-        await con.ExecuteAsync("SELECT pg_catalog.pg_advisory_xact_lock(" + RoundGate + ")", args, tx);
+        await con.ExecuteAsync(new CommandDefinition("SELECT pg_catalog.pg_advisory_xact_lock(" + RoundGate + ")", args, tx,
+            cancellationToken:ct));
         // A later batch invalidates any offline review of this pool, even
         // when the first proof did not change. Never overwrite that proof.
-        await con.ExecuteAsync(@"WITH refreshed AS (
+        await con.ExecuteAsync(new CommandDefinition(@"WITH refreshed AS (
                 UPDATE blocks SET source=@revision WHERE poolid=@poolId AND status='quarantined'
                     AND starts_with(transactionconfirmationdata, 'merged-conflict:relay-terms:')
                 RETURNING id)
             INSERT INTO blocks(poolid, blockheight, miner, hash, status, type, networkdifficulty, created, transactionconfirmationdata, source)
             SELECT @poolId, @BlockHeight, @Miner, @BlockHash, 'quarantined', 'relay-reward-hold',
                 @NetworkDifficulty, now(), @marker, @revision
-            WHERE NOT EXISTS (SELECT FROM refreshed)", args, tx);
+            WHERE NOT EXISTS (SELECT FROM refreshed)", args, tx, cancellationToken:ct));
     }
     internal const string MergedWalletGate = "1297567564,pg_catalog.hashtext(@poolid)";
     private static Task<(bool Merged,bool Ordinary)> PolicyColumnsAsync(IDbConnection con,IDbTransaction tx,CancellationToken ct) =>
