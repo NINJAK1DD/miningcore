@@ -445,7 +445,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
 
     // The pending row is the write-ahead record. A lost commit acknowledgement
     // must stop submission, not cause a second insert or a blind daemon retry.
-    public async Task ReserveZanoCandidateAsync(Share share, CancellationToken ct)
+    public async Task<Block> ReserveZanoCandidateAsync(Share share, CancellationToken ct)
     {
         var pool = clusterConfig.Pools.Single(p => p.Enabled && p.Id == share.PoolId);
         if(pool.Template is not ZanoCoinTemplate || !share.IsBlockCandidate || share.BlockRecordEmitted ||
@@ -464,6 +464,7 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             if(!await blockRepo.InsertAsync(con, tx, row, ct))
                 throw new InvalidDataException("Zano candidate already recorded; refusing resubmission");
         }, ct: ct, classifyCommitOutcome: true);
+        return row;
     }
 
     public Task PersistBlockCandidateAsync(Share share)

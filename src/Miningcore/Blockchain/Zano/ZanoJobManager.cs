@@ -340,7 +340,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             // still published once; it must never insert another block row.
             share.TransactionConfirmationData = $"zano-v1:{workerJob.Id.StripHexPrefix()}:{nonce:x16}:{share.BlockHash}";
             Payments.OrdinaryRewardPolicy.StampCandidate(poolConfig, share);
-            await ctx.Resolve<IBlockCandidateRecorder>().ReserveZanoCandidateAsync(share, ct);
+            var reservation = await ctx.Resolve<IBlockCandidateRecorder>().ReserveZanoCandidateAsync(share, ct);
             share.BlockRecordEmitted = true;
 
             var outcome = await SubmitBlockAsync(blobHex);
@@ -348,6 +348,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             {
                 logger.Info(() => $"Daemon accepted block {share.BlockHeight} [{share.BlockHash[..6]}] (miner identity withheld)");
                 OnBlockFound();
+                messageBus.NotifyBlockFound(poolConfig.Id, reservation, poolConfig.Template);
             }
             else
             {

@@ -33,18 +33,59 @@ later settlement. There is no override.
    Replace all placeholders; the sample ID is not a migration instruction.
 5. Apply the [database upgrade requirements](database.md) including
    `add_ordinary_reward_policy.sql` before starting. Start with cluster
-   payments paused, check the selected network and wallet, confirm miner
-   identity and verify that the expected finder is credited only once in
-   an isolated rehearsal before enabling real transfers. Monitor disk usage:
-   SOLO wins do not prune Zano share history during this restriction.
+   payments paused as in the example. This configuration pause suspends
+   **both block reconciliation and wallet sends**. It is not a way to test
+   settlement. Rehearse on an isolated network with a separate database
+   and test wallet, unpause there, and verify one finder credit, one wallet
+   debit and no repeat after restart before enabling production transfers.
 
-New candidates carry the original SOLO terms even when payment processing
-is off. Startup refuses conflicting or unstamped blocks and financial history
+Reward terms are fixed **for the life of a pool ID**, even after every block
+is confirmed or orphaned. A settled block can still back unpaid balances.
+The fingerprint covers the pool address, Zano subfamily and address prefixes,
+SOLO scheme, recipients (including zero-percent entries), `smallestUnit`
+(positive integral atomic units per coin) and `blockrewardMultiplier` (greater
+than zero and at most one). Finalise these before mining. They are checked
+even with payments disabled. Verify the daemon network separately: address
+prefixes alone cannot distinguish every network. A different fingerprint,
+including one from a prior preview build, requires restoring the original
+terms or reconciling and cutting over to a fresh ID. Never edit stored hashes.
+
+Startup refuses conflicting or unstamped blocks and financial history
 without confirmed reward evidence. A hold is not a repair. An empty check is
 not proof that an ID is unused: offline journals, other databases and old
 writers are outside its view. Do not mix versions. For rollback, stop new
 writers and reconcile post-cutover work before restoring the matching software
 and ledger together. Never run old writers on new liabilities.
+
+## Work withdrawal and candidate reconciliation
+
+A different parent at the same height, a rollback, or an advance invalidates
+old work. If the replacement fails verification, the pool withdraws work and
+alerts once per outage. Polls return `work temporarily unavailable`. Check
+daemon synchronisation, the parent and support for committed `extra_text`.
+Publishing resumes on a verified template. Do not disable the commitment check.
+
+The pool commits a pending block with the finder, height, block hash, mining
+header, nonce and original terms **before** calling `submitblock`. A reservation
+failure prevents submission. A pending row alone does not prove a send or
+acceptance. A lost reply, explicit rejection or process exit cannot erase
+that row. Never resubmit the proof or grant a manual reward from a log line.
+
+To investigate, use a read-only database session:
+
+```sql
+SELECT poolid, blockheight, hash, status, created
+FROM blocks WHERE poolid = 'zano-solo' AND status = 'pending'
+ORDER BY blockheight, created;
+```
+
+Replace the example ID. Compare the hash with the trusted daemon's
+`getblockheaderbyheight` for that height. With reconciliation running,
+an immature header stays pending. Only a mature canonical match with
+consistent proof and reward evidence can pay; a mature competing hash
+orphans the pending claim. If evidence is unavailable or inconsistent,
+preserve the database and daemon history and investigate before resuming.
+Redact addresses and proof material in support requests.
 
 ## Supported boundary and qualification
 
@@ -58,8 +99,13 @@ different work. Do not clone or resume a running process image.
 
 One template owns accepted nonces across workers, polls and retargets.
 See [receipt-time credit](difficulty-assignment-grace.md). This is not a
-distributed or durable nonce database. A crash between daemon acceptance
-and recording still requires operator reconciliation. Testnet CPU submissions
+distributed or durable nonce database. During qualification monitor template
+age, nonce count, managed memory, GC pauses and PostgreSQL table/index growth.
+At 100 accepted shares/second allow for 8.64 million rows per day. Stop intake
+before exhausting disk. Do not expire nonce entries or delete historical
+shares by date: the first stamped block cannot prove which earlier or later
+rows belong to a reconciled ledger, especially after journal recovery.
+Testnet CPU submissions
 do not certify third-party miners, production difficulty, long-running memory
 use or live financial settlement. Keep pooled operation disabled until #334
 has independent review and complete production evidence.

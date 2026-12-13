@@ -557,6 +557,11 @@ with payments paused or disabled. Disable the affected pool, preserve its
 history and [follow the cutover guide](zano-solo.md) before upgrading.
 Never switch an existing pooled ledger to SOLO. New awards require the
 ordinary reward policy migration; unstamped legacy blocks prevent startup.
+The pool ID fixes reward and wallet units even for settled history. Configure
+fees before mining. The example pauses reconciliation as well as sends.
+Winning proofs are reserved in PostgreSQL before daemon submission; lost
+replies remain pending for mature canonical verification. Invalid replacement
+templates withdraw work, including during same-height reorganisations.
 
 **Alephium, CryptoNote, Conceal and Zano** ([#319](https://github.com/NINJAK1DD/miningcore/issues/319)):
 each worker assignment now uses one template for its automatic difficulty

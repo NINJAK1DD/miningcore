@@ -442,7 +442,7 @@ public partial class PoolFamilyAssignmentTests
             Assert.NotNull(share.OrdinaryRewardPolicy);
             Assert.Contains(job.Id.StripHexPrefix(), share.TransactionConfirmationData);
             reserved = true;
-            return Task.CompletedTask;
+            return new Miningcore.Persistence.Model.Block { Hash = share.BlockHash };
         });
         async Task<Share> Send() => await f.ZanoManager.SubmitShareAsync(f.Connection,
             new ZanoSubmitShareRequest { Nonce = "0000000000000001" }, job, default);

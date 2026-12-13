@@ -33,6 +33,19 @@ namespace Miningcore.Tests;
 [Collection(IntegrationDeadlineCollection.Name)]
 public partial class ProgramPoolTemplateTests
 {
+    // Frozen SHA-256 digests of the pre-Zano ordinary-v2 encoding on dev.
+    [Theory]
+    [InlineData("BTC", "79F574C423B1CD367DF0E737112209120E62116F2A12C7A7D05ACEC2E343A7E7")]
+    [InlineData("BCH", "0D568C9F50B28CA9A8C140CE08F3805E9B4975A09564DFA97CA409467C368608")]
+    [InlineData("LTC", "A10101836DD3BC6C1378D0DCCB096102C45B03527E9FB0831F8281CA37FC7403")]
+    [InlineData("DOGE", "41B2D5317BA316555DD145933DC475486D0BF98290D3764A74F3254ED0DC8E64")]
+    public void ZanoPolicyExtension_PreservesExistingCustodialDigests(string symbol, string digest)
+    {
+        var pool = new PoolConfig { Id = "policy", Template = new BitcoinTemplate { Symbol = symbol },
+            PaymentProcessing = new() { Enabled = true, PayoutScheme = PayoutScheme.SOLO } };
+        Assert.Equal("ordinary-v2:SOLO:" + digest, OrdinaryRewardPolicy.Capture(pool));
+    }
+
     [Fact]
     public void ZanoDeployment_BindsUnitsAndRejectsMissingAddressPrefixes()
     {

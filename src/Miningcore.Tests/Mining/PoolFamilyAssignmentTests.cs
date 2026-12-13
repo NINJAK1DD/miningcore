@@ -1206,6 +1206,8 @@ public partial class PoolFamilyAssignmentTests : TestBase
             cluster = new ClusterConfig { Banning = new ClusterBanningConfig { BanOnLoginFailure = false } };
             if(family == "Zano")
             {
+                Candidates.ReserveZanoCandidateAsync(Arg.Any<Share>(), Arg.Any<CancellationToken>()).Returns(call =>
+                    test.container.Resolve<IMapper>().Map<Miningcore.Persistence.Model.Block>(call.Arg<Share>()));
                 config.PaymentProcessing = new() { PayoutScheme = PayoutScheme.SOLO };
                 config.OrdinaryRewardPolicy = Miningcore.Payments.OrdinaryRewardPolicy.Capture(config);
             }

@@ -108,12 +108,16 @@ is not part of that hash. For an identical header the server uses the most
 recent issuance in the worker's bounded job window **at transport receipt**.
 Frames already buffered retain their issuance even if dispatch runs after
 another retarget, eviction or expiry. The template must still be current.
+Publication means successful admission of the work notification or poll reply
+to the connection send queue, not preparation or delivery to the miner.
 After a new target is published, a newly received frame for the same header
 cannot claim the old target, even during grace: the wire carries no generation
-identifier. This includes proofs still in transit. Neither proof strength nor
+identifier. During grace a proof meeting only the immediately preceding
+target is rejected as stale (code 21), without invalid-share or ban credit.
+This includes proofs still in transit. Neither proof strength nor
 a miner timestamp picks the assignment. All workers on that template share
 one accepted-nonce set; polling cannot reset it. A new template has its own set.
-Managers request distinct coinbase text on startup and check its commitment
+Managers request fresh coinbase text for replacement work and check its commitment
 before publishing. See the [temporary Zano SOLO boundary](zano-solo.md).
 
 Generic snapshot metadata uses weak keys; active job count and eviction
