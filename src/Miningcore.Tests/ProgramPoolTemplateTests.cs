@@ -88,7 +88,7 @@ public partial class ProgramPoolTemplateTests
         }
         coin.BlockrewardMultiplier = 1;
         pool.PaymentProcessing.Extra = new Dictionary<string, object> { ["keepTransactionFees"] = false,
-            ["maxFee"] = 10000000000UL, ["maximumDestinationPerTransfer"] = 256 };
+            ["maxFee"] = 10000000000UL, ["maximumDestinationPerTransfer"] = 31 };
         Assert.Equal(policy, OrdinaryRewardPolicy.Capture(pool));
         foreach(var fee in new[] { 0UL, 1UL, 9999999999UL })
         {
@@ -100,8 +100,13 @@ public partial class ProgramPoolTemplateTests
         foreach(var raw in new[] { "{}", "{minimum_fee:0}", "{minimum_fee:'1'}", "{minimum_fee:10000000002}" })
             Assert.Throws<PoolStartupException>(() => ZanoDeployment.VerifyNetworkFee(pool,
                 Newtonsoft.Json.Linq.JObject.Parse(raw), 10000000001UL));
-        pool.PaymentProcessing.Extra["maximumDestinationPerTransfer"] = 0;
-        Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        foreach(var count in new[] { -1, 0, 32, 256, int.MaxValue })
+        {
+            pool.PaymentProcessing.Extra["maximumDestinationPerTransfer"] = count;
+            Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        }
+        pool.PaymentProcessing.Extra["maximumDestinationPerTransfer"] = 1;
+        Assert.Equal(1, ZanoDeployment.WalletTerms(pool).MaximumDestinationPerTransfer);
         pool.PaymentProcessing.Extra = null;
         Assert.True(ZanoPayoutHandler.TryReward(1, coin, out var atom));
         Assert.Equal(0.000000000001m, atom);

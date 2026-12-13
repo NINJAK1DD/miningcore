@@ -47,6 +47,8 @@ public partial class PoolFamilyAssignmentTests
             SetField(f.ZanoManager, "coin", f.Pool.Config.Template);
             SetField(f.ZanoManager, "networkType", ZanoNetworkType.Test);
             Assert.False(f.ZanoManager.ValidateAddress("not-an-address"));
+            Assert.True(f.ZanoManager.ValidateAddress((string)fixture["integrated"]));
+            Assert.False(f.ZanoManager.ValidateAddress((string)fixture["selfIntegrated"]));
             Assert.False(f.ZanoManager.ValidateAddress(
                 "48nhyWcSey31ngSEhV8j8NPm6B8PistCQJBjjDjmTvRSTWYg6iocAw131vE2JPh3ps33vgQDKLrUx3fcErusYWcMJBxpm1d"));
             var rpc = new RpcClient(new DaemonEndpointConfig { Host = "127.0.0.1",
@@ -205,11 +207,25 @@ public partial class PoolFamilyAssignmentTests
     public async Task ZanoWireRejectsMalformedAndCreditsOnceAcrossReissues(string method)
     {
         await using var f = await Fixture.Create(this, "Zano");
-        await using(var rejected = await Fixture.Create(this, "Zano"))
+        static string Key(byte tip, byte sequence) => ZanoJobManager.NotificationKey(new ZeroMQ.ZMessage
         {
+            new ZeroMQ.ZFrame("hashblock"), new ZeroMQ.ZFrame(new byte[] { tip }), new ZeroMQ.ZFrame(new byte[] { sequence })
+        });
+        Assert.NotEqual(Key(1, 1), Key(2, 1));
+        Assert.Equal(Key(2, 1), Key(2, 2));
+        var poolAddress = Payments.WalletPayoutControlIntegrationTests.TestZanoAddress(99);
+        foreach(var invalid in new[] { poolAddress + "#" + new string('a', 64),
+            Payments.WalletPayoutControlIntegrationTests.TestZanoAddress(99, 1),
+            Payments.WalletPayoutControlIntegrationTests.TestZanoAddress(98, 0) })
+        {
+            await using var rejected = await Fixture.Create(this, "Zano");
             await rejected.PrepareFreshLogin(method);
-            var identity = "48nhyWcSey31ngSEhV8j8NPm6B8PistCQJBjjDjmTvRSTWYg6iocAw131vE2JPh3ps33vgQDKLrUx3fcErusYWcMJBxpm1d#" +
-                new string('a', 64) + ".worker";
+            rejected.Pool.Config.Address = poolAddress;
+            SetField(rejected.ZanoManager, "coin", ModuleInitializer.CoinTemplates["zano"]);
+            rejected.Pool.Config.RewardRecipients = [new() { Address = invalid }];
+            Assert.ThrowsAny<PoolStartupException>(rejected.ZanoManager.ValidateRewardRecipients);
+            rejected.Pool.Config.RewardRecipients = [];
+            var identity = invalid + ".worker";
             object parameters = method == "login" ? JObject.FromObject(new { login = identity, pass = "x" }) :
                 new[] { identity, "x" };
             await rejected.DispatchRequest(new JsonRpcRequest(method, parameters, 22), expectDisconnect: true);
@@ -463,6 +479,29 @@ public partial class PoolFamilyAssignmentTests
         Height = height, PreviousBlockhash = new string('a', 64), Status = "OK",
         SeedHash = new string('0', 64), Difficulty = 1000, Blob = "00"
     });
+
+    [Fact]
+    public async Task ZanoActiveWorkRefreshesWithoutNotifications()
+    {
+        await using var f = await Fixture.Create(this, "Zano");
+        var manager = (ObservedZanoManager) f.ZanoManager;
+        f.Pool.Config.Daemons = [];
+        f.Pool.Config.BlockRefreshInterval = 0;
+        Assert.True(await manager.Observe(101, 'a'));
+        var next = 101;
+        var advanced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.ReadTemplate = _ => Task.FromResult(RefreshTemplate((uint)Volatile.Read(ref next)));
+        using var stop = new CancellationTokenSource(Timeout);
+        manager.StartRefresh(stop.Token);
+        using var sub = manager.Blocks.Subscribe(_ =>
+        {
+            if(manager.GetJobForStratum()?.BlockTemplate.Height == 102)
+                advanced.TrySetResult();
+        });
+        Volatile.Write(ref next, 102);
+        await advanced.Task.WaitAsync(stop.Token);
+        Assert.Equal(102u, manager.GetJobForStratum().BlockTemplate.Height);
+    }
 
     [Fact]
     public async Task ZanoWithdrawalRecoversWithoutExternalNotification()

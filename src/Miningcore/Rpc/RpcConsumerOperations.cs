@@ -254,6 +254,7 @@ internal static class RpcConsumerOperations
         "XelisPool.OnRequestAsync",
         "XelisPool.OnSubmitAsync",
         "XelisPool.SetupJobManager",
+        "ZanoJobManager.BlockNotification",
         "ZanoJobManager.ObserveTemplate",
         "ZanoJobManager.PostStartInitAsync",
         "ZanoJobManager.ReservationAlert",

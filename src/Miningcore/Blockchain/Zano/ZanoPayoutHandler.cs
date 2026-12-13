@@ -53,7 +53,9 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
     private ZanoPoolPaymentProcessingConfigExtra extraConfig;
     private bool revealPoolAddress;
     private bool hideMinerAddress;
-    private bool feeAlerted;
+    // PoolConfig lives across payout scopes; do not keep retired pools alive.
+    private sealed class FeeOutage { internal int Notified; }
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PoolConfig, FeeOutage> FeeOutages = new();
 
     protected override string LogCategory => "Zano Payout Handler";
 
@@ -89,23 +91,24 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
     private async Task VerifyDaemonAsync(CancellationToken ct)
     {
         var reply = await rpcClient.ExecuteAsync<JToken>(logger, CNC.GetInfo, ct);
+        var outage = FeeOutages.GetValue(poolConfig, static _ => new FeeOutage());
         try
         {
             ZanoDeployment.VerifyNetworkFee(poolConfig, reply.Error == null ? reply.Response : null, extraConfig.MaxFee.Value);
-            feeAlerted = false;
+            Interlocked.Exchange(ref outage.Notified, 0);
         }
         catch(PoolStartupException)
         {
-            if(!feeAlerted)
+            if(Interlocked.Exchange(ref outage.Notified, 1) == 0)
             {
                 try
                 {
                     messageBus.SendMessage(new AdminNotification("Zano settlement held",
                         $"Pool {poolConfig.Id}: verify daemon minimum_fee and bound maxFee. Do not rewrite historical terms."));
-                    feeAlerted = true;
                 }
                 catch(Exception notification)
                 {
+                    Interlocked.Exchange(ref outage.Notified, 0);
                     RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.FeeAlert", failure: notification);
                 }
             }
@@ -193,7 +196,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         for(var i = 0; i < balances.Length; i++)
         {
             var balance = balances[i];
-            var kind = ZanoAddress.Classify(coin, networkType, balance.Address);
+            var kind = ZanoAddress.Destination(coin, networkType, balance.Address, poolConfig.Address);
             if(kind == ZanoAddressKind.Invalid || count != 1 && kind != ZanoAddressKind.Standard)
                 throw new InvalidDataException("Invalid Zano wallet destination or batch");
 
@@ -405,7 +408,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         balances = balances
             .Where(x =>
             {
-                if(ZanoAddress.Classify(coin, networkType, x.Address) != ZanoAddressKind.Invalid)
+                if(ZanoAddress.Destination(coin, networkType, x.Address, poolConfig.Address) != ZanoAddressKind.Invalid)
                     return true;
 
                 logger.Warn(() => $"[{LogCategory}] Excluding payment to invalid Zano address (identity withheld)");

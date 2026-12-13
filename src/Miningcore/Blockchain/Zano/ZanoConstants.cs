@@ -17,7 +17,9 @@ public static class ZanoConstants
     public const string WalletDaemonCategory = "wallet";
 
     public const string DaemonRpcLocation = "json_rpc";
+    [Obsolete("Not supported by the qualified Zano wallet contract; retained for source compatibility.")]
     public const int RpcMethodNotFound = -32601;
+    [Obsolete("Not supported by the qualified Zano wallet contract; retained for source compatibility.")]
     public const int PaymentIdHexLength = 64;
     public static readonly Regex RegexValidNonce = new("^[0-9a-f]{16}$", RegexOptions.Compiled);
 
@@ -72,8 +74,10 @@ public static class ZanoWalletCommands
     public const string GetBalance = "getbalance";
     public const string GetAddress = "getaddress";
     public const string Transfer = "transfer";
+    [Obsolete("Not supported by the qualified Zano wallet contract; retained for source compatibility.")]
     public const string TransferSplit = "transfer_split";
     public const string GetTransfers = "get_payments";
+    [Obsolete("Not supported by the qualified Zano wallet contract; retained for source compatibility.")]
     public const string SplitIntegratedAddress = "split_integrated_address";
     public const string Store = "store";
 }

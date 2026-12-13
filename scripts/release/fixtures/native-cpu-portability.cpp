@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include "zano-genesis.h"
+#include "zano-pow-vectors.h"
 #include "verus-v22.h"
 
 static void require(bool ok, const char* message)
@@ -214,6 +215,40 @@ int main(int argc, char** argv)
     require(convert_block(reinterpret_cast<const char*>(input.data()), input.size(), serialized.data(),
         &blob_size, 101011010205ULL) && blob_size == input.size() && serialized == input,
         "Zano genesis block round trip differs");
+
+    std::puts("Testing upstream Zano PoW coinbases through HF7");
+    const auto previous = unhex("ff483e972a04a9a62bb4b7d04ae403c615604e4090521ecc5bb7af67f71be09c");
+    for(const auto& vector : zano_vectors) {
+        auto bytes = unhex(vector.block);
+        auto data = reinterpret_cast<const char*>(bytes.data());
+        const auto size = static_cast<unsigned>(bytes.size());
+        require(verify_template(data, size, previous.data(), vector.height), "Zano template verification failed");
+        require(!verify_template(data, size, parent, vector.height) &&
+            !verify_template(data, size, previous.data(), vector.height + 1) &&
+            !verify_template(data, size - 1, previous.data(), vector.height), "Zano accepted inconsistent evidence");
+        require(mining_id(data, size, output), "Zano mining header failed");
+        check_hash(output, vector.header);
+        require(block_id(data, size, output), "Zano block ID failed");
+        check_hash(output, vector.id);
+        serialized.resize(size);
+        blob_size = size;
+        require(convert_block(data, size, serialized.data(), &blob_size, 0) &&
+            blob_size == size && serialized == bytes, "Zano changed canonical fields");
+        const uint64_t nonce = 0x0102030405060708ULL;
+        require(convert_block(data, size, serialized.data(), &blob_size, nonce) && blob_size == size,
+            "Zano nonce insertion failed");
+        for(unsigned i = 0; i < 8; ++i)
+            bytes[1 + i] = static_cast<uint8_t>(nonce >> (8 * i));
+        require(serialized == bytes && block_id(data, size, output), "Zano nonce changed unexpected fields");
+        check_hash(output, vector.changedId);
+        require(mining_id(data, size, output), "Zano nonce changed mining header");
+        check_hash(output, vector.header);
+        if(vector.forkOffset) {
+            require(vector.forkOffset < size, "bad Zano fork fixture");
+            bytes[vector.forkOffset] = 0xff;
+            require(!verify_template(data, size, previous.data(), vector.height), "Zano accepted unknown fork");
+        }
+    }
     dlclose(lib);
     std::puts("Native CPU portability vectors passed");
 }

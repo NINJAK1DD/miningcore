@@ -27,6 +27,17 @@ public static unsafe class ZanonoteBindings
     [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool verify_template(byte* input, int inputSize, byte* parent, uint height);
 
+    [DllImport("libzanonote", EntryPoint = "decode_zano_address_export", CallingConvention = CallingConvention.Cdecl)]
+    private static extern ulong decode_address(byte* input, int length, byte* payload, int capacity, out int size);
+
+    internal static ulong DecodeAddress(string address, Span<byte> payload, out int size)
+    {
+        Span<byte> bytes = stackalloc byte[119];
+        var length = Encoding.ASCII.GetBytes(address, bytes);
+        fixed(byte* input = bytes, output = payload)
+            return decode_address(input, length, output, payload.Length, out size);
+    }
+
     internal static bool VerifyTemplate(ReadOnlySpan<byte> blob, ReadOnlySpan<byte> parent, uint height)
     {
         fixed(byte* input = blob, expected = parent)

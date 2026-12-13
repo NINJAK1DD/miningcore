@@ -339,10 +339,17 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
     }
 
     public bool ValidateAddress(string address) =>
-        ZanoAddress.Classify(poolConfig.Template.As<ZanoCoinTemplate>(), networkType, address) != ZanoAddressKind.Invalid;
+        ValidateDestination(address);
 
     internal bool ValidateDestination(string destination) =>
-        ZanoAddress.Classify(coin, networkType, destination) != ZanoAddressKind.Invalid;
+        ZanoAddress.Destination(coin, networkType, destination, poolConfig.Address) != ZanoAddressKind.Invalid;
+
+    internal void ValidateRewardRecipients()
+    {
+        foreach(var recipient in poolConfig.RewardRecipients ?? [])
+            if(!ValidateDestination(recipient.Address))
+                throw new TrustedPoolStartupException("Unsupported Zano reward destination; see docs/zano-solo.md (#334)", poolConfig.Id);
+    }
 
     public BlockchainStats BlockchainStats { get; } = new();
 
@@ -583,9 +590,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         // address validation
         if(ZanoAddress.Classify(coin, networkType, poolConfig.Address) != ZanoAddressKind.Standard)
             throw new TrustedPoolStartupException("Zano requires a classic standard pool address (#334)", poolConfig.Id);
-        foreach(var recipient in poolConfig.RewardRecipients ?? [])
-            if(!ValidateDestination(recipient.Address))
-                throw new TrustedPoolStartupException("Unsupported Zano reward destination; see docs/zano-solo.md (#334)", poolConfig.Id);
+        ValidateRewardRecipients();
 
         // update stats
         BlockchainStats.RewardType = "POW";
@@ -651,10 +656,17 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             instanceId[0] = clusterConfig.InstanceId.Value;
     }
 
+    internal static string NotificationKey(ZeroMQ.ZMessage message)
+    {
+        // A multipart publisher repeats the topic in frame zero. Ignore an
+        // optional sequence frame; the payload, not the topic, identifies work.
+        using(message)
+            return message.Count == 0 ? null : message[message.Count > 1 ? 1 : 0].Read().ToHexString();
+    }
+
     protected virtual void SetupJobUpdates(CancellationToken ct)
     {
         var blockSubmission = blockFoundSubject.Synchronize();
-        var pollTimerRestart = blockFoundSubject.Synchronize();
 
         var triggers = new List<IObservable<(string Via, string Data)>>
         {
@@ -683,49 +695,24 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                 }
 
                 var blockNotify = rpc.ZmqSubscribe(logger, ct, zmq, poolConfig.Daemons)
-                    .Select(msg =>
-                    {
-                        using(msg)
-                        {
-                            // We just take the second frame's raw data and turn it into a hex string.
-                            // If that string changes, we got an update (DistinctUntilChanged)
-                            var result = msg[0].Read().ToHexString();
-                            return result;
-                        }
-                    })
+                    .Select(NotificationKey)
+                    .Where(key => !string.IsNullOrEmpty(key))
                     .DistinctUntilChanged()
                     .Select(_ => (JobRefreshBy.PubSub, (string) null))
-                    .Publish()
-                    .RefCount();
-
-                pollTimerRestart = Observable.Merge(
-                        blockSubmission,
-                        blockNotify.Select(_ => Unit.Default))
-                    .Publish()
-                    .RefCount();
-
+                    .Catch<(string, string), Exception>(ex =>
+                    {
+                        RpcConsumerDiagnostics.Write(logger, LogLevel.Warn, "ZanoJobManager.BlockNotification", failure: ex);
+                        return Observable.Empty<(string, string)>();
+                    });
                 triggers.Add(blockNotify);
             }
 
-            if(poolConfig.BlockRefreshInterval > 0)
-            {
-                // periodically update block-template
-                var pollingInterval = poolConfig.BlockRefreshInterval;
-
-                triggers.Add(Observable.Timer(TimeSpan.FromMilliseconds(pollingInterval))
-                    .TakeUntil(pollTimerRestart)
-                    .Select(_ => (JobRefreshBy.Poll, (string) null))
-                    .Repeat());
-            }
-
-            else
-            {
-                // Notification-only deployments still need a recovery path
-                // after withdrawal, even if the daemon emits no new event.
-                triggers.Add(Observable.Interval(TimeSpan.FromSeconds(1))
-                    .Where(_ => Volatile.Read(ref currentJob) == null)
-                    .Select(_ => (JobRefreshBy.Initial, (string) null)));
-            }
+            // Notifications are hints only. Keep an independent poll even
+            // while work is available; neither repeated topics nor a lost
+            // publisher must prevent the next direct daemon read.
+            var interval = poolConfig.BlockRefreshInterval > 0 ? poolConfig.BlockRefreshInterval : 1000;
+            triggers.Add(Observable.Interval(TimeSpan.FromMilliseconds(interval))
+                .Select(_ => (JobRefreshBy.Poll, (string) null)));
         }
 
         else

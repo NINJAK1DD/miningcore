@@ -12,6 +12,9 @@ namespace Miningcore.Blockchain.Zano;
 // configurable coin name. Neither pausing nor moving the wallet removes risk.
 internal static class ZanoDeployment
 {
+    // The pinned wallet allows 32 outputs in total. Always reserve one for change.
+    internal const int MaximumStandardDestinations = 31;
+
     internal static bool IsZano(PoolConfig pool) =>
         pool.Template is ZanoCoinTemplate || pool.Template?.Family == CoinFamily.Zano;
 
@@ -34,9 +37,9 @@ internal static class ZanoDeployment
         options.MaxFee ??= ZanoConstants.MinimumTransactionFee;
         if(options.MaxFee < ZanoConstants.MinimumTransactionFee)
             throw Refuse(pool, $"maxFee must be at least {ZanoConstants.MinimumTransactionFee} atomic units.");
-        options.MaximumDestinationPerTransfer ??= 256;
-        if(options.MaximumDestinationPerTransfer <= 0)
-            throw Refuse(pool, "maximumDestinationPerTransfer must be positive.");
+        options.MaximumDestinationPerTransfer ??= MaximumStandardDestinations;
+        if(options.MaximumDestinationPerTransfer is < 1 or > MaximumStandardDestinations)
+            throw Refuse(pool, "maximumDestinationPerTransfer must be between 1 and 31 (reserve one output for change).");
         return options;
     }
 

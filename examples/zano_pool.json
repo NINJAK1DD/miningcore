@@ -135,6 +135,7 @@
             "paymentProcessing": {
                 "enabled": true,
                 "minimumPayment": 0.1,
+                "maximumDestinationPerTransfer": 31,
                 "payoutScheme": "SOLO"
             }
         }

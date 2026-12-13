@@ -194,7 +194,13 @@ public partial class WalletPayoutControlIntegrationTests
         if(coin == "zano")
             Assert.Equal(cancel ? ZanoAddressKind.Integrated : ZanoAddressKind.Standard,
                 ZanoAddress.Classify((ZanoCoinTemplate)config.Template, ZanoNetworkType.Test, recipient));
+        var expectedPayments = coin == "zano" && !cancel ? 31 : 1;
         await db.Factory.RunTx((connection, tx) => balances.AddAmountAsync(connection, tx, config.Id, recipient, .01m, "isolated wallet fixture"));
+        // Exercise the real testnet wallet at the output limit with more
+        // than one mined input, leaving room for its change output.
+        for(var i = 1; i < expectedPayments; i++)
+            await db.Factory.RunTx((connection, tx) => balances.AddAmountAsync(connection, tx, config.Id,
+                TestZanoAddress(i), .1m, "isolated Zano wallet fixture"));
         await using var lease = new PostgresPayoutManagerLease(db.Factory);
         Assert.True(await lease.TryAcquireAsync(CancellationToken.None));
         var manager = new PayoutManager(scope, db.Factory, blocks, shares, balances, cluster, bus, lease, new ProcessStatus());
@@ -221,10 +227,16 @@ public partial class WalletPayoutControlIntegrationTests
             await manager.PayoutPoolBalancesAsync(pool, config, handler, CancellationToken.None);
             if(await PaymentCount(db) == 0) await Task.Delay(1000);
         }
-        Assert.True(await PaymentCount(db) == 1, $"No successful {coin} payment. Last wallet response: {lastSubmission}; reads: {string.Join("; ", responses.Distinct())}");
+        Assert.True(await PaymentCount(db) == expectedPayments, $"No successful {coin} payment. Last wallet response: {lastSubmission}; reads: {string.Join("; ", responses.Distinct())}");
         Assert.Equal(0m, await db.Admin.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances"));
         Assert.Equal(0, (await db.State()).OutstandingBatches);
-        output.WriteLine($"{coin}: successful live wallet submission, one payment receipt, exact balance reset and completed admission.");
+        if(expectedPayments > 1)
+        {
+            var inputs = Assert.IsType<JArray>(JObject.Parse(lastSubmission)["result"]?["used_out_ids"]);
+            Assert.True(inputs.Count > 1);
+            output.WriteLine($"Zano wallet used {inputs.Count} inputs.");
+        }
+        output.WriteLine($"{coin}: successful live wallet submission, {expectedPayments} payment receipt(s), exact balance reset and completed admission.");
         await db.Factory.RunTx((connection, tx) => balances.AddAmountAsync(connection, tx, config.Id, recipient, .01m, "response-loss fixture"));
         loseResponse = true;
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(90));
@@ -253,7 +265,7 @@ public partial class WalletPayoutControlIntegrationTests
         }
         Assert.False(lease.CanReleaseOwnership);
         Assert.Equal(1, (await db.State()).OutstandingBatches);
-        Assert.Equal(1, await PaymentCount(db));
+        Assert.Equal(expectedPayments, await PaymentCount(db));
         Assert.Equal(.01m, await db.Admin.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances"));
         await db.SetPaused(true);
         await Assert.ThrowsAsync<Npgsql.PostgresException>(() => db.SetPaused(false));

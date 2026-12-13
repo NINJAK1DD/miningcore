@@ -60,7 +60,8 @@ try:
         else:raise RuntimeError('Could not mine private block')
         print('Zano height',height,'difficulty',template['difficulty'],flush=True)
     assert recipient!=address
-    manifest={'zano':{'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated}}
+    self_integrated=rpc(wp,'make_integrated_address',{'payment_id':'0102030405060708'})['integrated_address']
+    manifest={'zano':{'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated,'selfIntegrated':self_integrated}}
     (run/'manifest.json').write_text(json.dumps(manifest,indent=2));os.chmod(run/'manifest.json',0o600)
     print('MANIFEST',run/'manifest.json',flush=True)
     end=time.monotonic()+14400

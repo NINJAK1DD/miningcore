@@ -7,14 +7,39 @@ internal enum ZanoAddressKind { Invalid, Standard, Integrated }
 
 internal static class ZanoAddress
 {
-    internal static ZanoAddressKind Classify(ZanoCoinTemplate coin, ZanoNetworkType? network, string address)
+    // The pinned wallet refuses integrated destinations that resolve to its
+    // own spend/view keys. Text comparison cannot detect that alias.
+    internal static ZanoAddressKind Destination(ZanoCoinTemplate coin, ZanoNetworkType? network,
+        string address, string poolAddress)
     {
-        // Classic CryptoNote payloads only: public keys with no flags and
-        // optionally an eight-byte integrated ID. Bound input before native decode.
+        Span<byte> recipient = stackalloc byte[72];
+        var kind = Decode(coin, network, address, recipient);
+        if(kind != ZanoAddressKind.Integrated)
+            return kind;
+        Span<byte> wallet = stackalloc byte[72];
+        return Decode(coin, network, poolAddress, wallet) == ZanoAddressKind.Standard &&
+            !recipient[..64].SequenceEqual(wallet[..64]) ? kind : ZanoAddressKind.Invalid;
+    }
+
+    internal static ZanoAddressKind Classify(ZanoCoinTemplate coin, ZanoNetworkType? network, string address) =>
+        Decode(coin, network, address, stackalloc byte[72]);
+
+    private static ZanoAddressKind Decode(ZanoCoinTemplate coin, ZanoNetworkType? network, string address, Span<byte> payload)
+    {
         if(address is not { Length: >= 95 and <= 119 } || address.Any(c => !char.IsAsciiLetterOrDigit(c)))
             return ZanoAddressKind.Invalid;
-        return Classify(coin, network, CryptonoteBindings.DecodeAddress(address),
-            CryptonoteBindings.DecodeIntegratedAddress(address));
+
+        var prefix = ZanonoteBindings.DecodeAddress(address, payload, out var length);
+        if(prefix == 0)
+            return ZanoAddressKind.Invalid;
+        // Classic spend and view keys (32 bytes each), optionally followed
+        // by a nonzero eight-byte ID. HF6 treats zero as no intrinsic ID.
+        return length switch
+        {
+            64 => Classify(coin, network, prefix, 0),
+            72 when payload[64..].ContainsAnyExcept((byte)0) => Classify(coin, network, 0, prefix),
+            _ => ZanoAddressKind.Invalid
+        };
     }
 
     internal static ZanoAddressKind Classify(ZanoCoinTemplate coin, ZanoNetworkType? network, ulong standard, ulong integrated)
