@@ -222,7 +222,7 @@ public partial class PoolFamilyAssignmentTests
         var job = new ZanoJob(new GetBlockTemplateResponse
             { Blob = blob, Height = 101, Difficulty = 1000, SeedHash = new string('0', 64) },
             new byte[4], new ZanoCoinTemplate { ShareMultiplier = 1 }, new PoolConfig(), new ClusterConfig(), "prev", cache);
-        Assert.Throws<InvalidDataException>(job.ValidateHeader);
+        Assert.Throws<InvalidDataException>(() => job.PrepareWorkerJob(10));
         f.InstallTemplate(job);
         await f.Broadcast();
         await f.WaitDisconnected();

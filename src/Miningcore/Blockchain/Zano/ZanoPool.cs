@@ -183,7 +183,7 @@ public class ZanoPool : PoolBase
                 await RespondAuthorizationAsync(connection, request.Id, true);
 
                 await connection.NotifyAsync(ZanoStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-                await connection.NotifyAsync(ZanoStratumMethods.MiningNotify, job);
+                context.Publish(job, 4, () => connection.NotifyAsync(ZanoStratumMethods.MiningNotify, Payload(job)));
 
                 // log association
                 logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
@@ -314,7 +314,7 @@ public class ZanoPool : PoolBase
             await UpdateVarDiffAsync(connection, false, ct);
         }
 
-        catch(StratumException ex)
+        catch(StratumException ex) when(ex.Code != StratumError.JobNotFound)
         {
             // telemetry
             PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, false);
@@ -615,7 +615,7 @@ public class ZanoPool : PoolBase
             // Nicehash's stupid validator insists on "error" property present
             // in successful responses which is a violation of the JSON-RPC spec
             // [Respect the goddamn standards Nicehack :(]
-            var response = new JsonRpcResponse<object[]>(job, request.Id);
+            var response = new JsonRpcResponse<object[]>(Payload(job), request.Id);
 
             if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
             {
@@ -623,8 +623,7 @@ public class ZanoPool : PoolBase
                 response.Extra["error"] = null;
             }
 
-            // respond
-            await connection.RespondAsync(response);
+            context.Publish(job, 4, () => connection.RespondAsync(response));
         }
         catch(Exception ex) when(issuingWork || ex is not StratumException)
         {
@@ -688,7 +687,7 @@ public class ZanoPool : PoolBase
             await UpdateVarDiffAsync(connection, false, ct);
         }
 
-        catch(StratumException ex)
+        catch(StratumException ex) when(ex.Code != StratumError.JobNotFound)
         {
             // telemetry
             PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, false);
@@ -706,16 +705,16 @@ public class ZanoPool : PoolBase
 
     #endregion // Protocol V1 handlers
 
-    private object[] CreateWorkerJob(StratumConnection connection) => CreateWorkerJob(connection, out _);
+    private ZanoWorkerJob CreateWorkerJob(StratumConnection connection) => CreateWorkerJob(connection, out _);
 
-    private object[] CreateWorkerJob(StratumConnection connection, out bool changedDifficulty)
+    private ZanoWorkerJob CreateWorkerJob(StratumConnection connection, out bool changedDifficulty)
     {
         var source = manager.GetJobForStratum();
         changedDifficulty = source != null && connection.Context.ApplyPendingDifficultyForJob(source);
         return source == null ? null : PrepareWorkerJob(connection, source);
     }
 
-    private object[] PrepareWorkerJob(StratumConnection connection, ZanoJob source)
+    private ZanoWorkerJob PrepareWorkerJob(StratumConnection connection, ZanoJob source)
     {
         var context = connection.ContextAs<ZanoWorkerContext>();
         var job = source.PrepareWorkerJob(context.Difficulty);
@@ -724,18 +723,10 @@ public class ZanoPool : PoolBase
 
         logger.Debug(() => $"JobId: {job.Id} - Target: {job.Target} - Height: {job.Height} - SeedHash: {job.SeedHash}");
 
-        var result = new object[]
-        {
-            job.Id,
-            job.SeedHash,
-            job.Target,
-            job.Height
-        };
-
-        context.AddJob(job, 4);
-
-        return result;
+        return job;
     }
+
+    private static object[] Payload(ZanoWorkerJob job) => [job.Id, job.SeedHash, job.Target, job.Height];
 
     private string NextJobId()
     {
@@ -754,21 +745,21 @@ public class ZanoPool : PoolBase
         }));
     }
 
-    private async Task PublishJobAsync(StratumConnection connection, object[] job, bool changedDifficulty)
+    private async Task PublishJobAsync(StratumConnection connection, ZanoWorkerJob job, bool changedDifficulty)
     {
         var context = connection.ContextAs<ZanoWorkerContext>();
         if(context.ProtocolVersion == 1)
         {
-            var response = new JsonRpcResponse<object[]>(job);
+            var response = new JsonRpcResponse<object[]>(Payload(job));
             if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
                 response.Extra = new Dictionary<string, object> { ["error"] = null };
-            await connection.PushV1WorkAsync(response);
+            context.Publish(job, 4, () => connection.PushV1WorkAsync(response));
         }
         else if(context.ProtocolVersion == 2)
         {
             if(changedDifficulty)
                 await connection.NotifyAsync(ZanoStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-            await connection.NotifyAsync(ZanoStratumMethods.MiningNotify, job);
+            context.Publish(job, 4, () => connection.NotifyAsync(ZanoStratumMethods.MiningNotify, Payload(job)));
         }
     }
 

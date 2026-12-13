@@ -11,11 +11,24 @@ namespace Miningcore.Blockchain.Zano;
 // configurable coin name. Neither pausing nor moving the wallet removes risk.
 internal static class ZanoDeployment
 {
+    internal static bool IsZano(PoolConfig pool) =>
+        pool.Template is ZanoCoinTemplate || pool.Template?.Family == CoinFamily.Zano;
+
+    internal static ZanoCoinTemplate RequireTerms(PoolConfig pool)
+    {
+        if(pool.Template is not ZanoCoinTemplate coin)
+            throw Refuse(pool, "Zano requires a resolved Zano coin template.");
+        if(coin.SmallestUnit is < 1 or > ulong.MaxValue || decimal.Truncate(coin.SmallestUnit) != coin.SmallestUnit ||
+           coin.BlockrewardMultiplier is <= 0 or > 1)
+            throw Refuse(pool, "smallestUnit must be a positive whole number within UInt64; blockrewardMultiplier must be in (0,1].");
+        return coin;
+    }
+
     internal static void Validate(ClusterConfig cluster)
     {
-        foreach(var pool in cluster.Pools.Where(p => p.Enabled &&
-            (p.Template is ZanoCoinTemplate || p.Template?.Family == CoinFamily.Zano)))
+        foreach(var pool in cluster.Pools.Where(p => p.Enabled && IsZano(p)))
         {
+            RequireTerms(pool);
             if(pool.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO)
                 throw Refuse(pool, "Only SOLO is temporarily supported, even with local payments disabled. " +
                     "Disable this pool; never convert a pooled ledger to SOLO.");
@@ -30,11 +43,12 @@ internal static class ZanoDeployment
     private static PoolStartupException Refuse(PoolConfig pool, string reason) =>
         new($"Pool '{pool.Id}': Zano safety restriction (#334). {reason} See docs/zano-solo.md.", pool.Id);
 
-    // Older releases did not record allocation terms. A pending block must
-    // never become a finder award just because an operator edited the config.
+    // Deliberately lifetime-bound: even confirmed blocks can back an outstanding
+    // balance whose conversion to wallet atomic units must never change.
     internal static async Task VerifyHistoryAsync(IDbConnection con, PoolConfig pool, CancellationToken ct)
     {
         if(string.IsNullOrEmpty(pool.OrdinaryRewardPolicy) ||
+            pool.OrdinaryRewardPolicy != Payments.OrdinaryRewardPolicy.Capture(pool) ||
             await con.ExecuteScalarAsync<bool>(new CommandDefinition("""
                 SELECT EXISTS(SELECT FROM blocks WHERE poolid=@id AND
                     ordinaryrewardpolicy COLLATE "C" IS DISTINCT FROM @policy)

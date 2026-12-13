@@ -1120,6 +1120,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
         private ILogger logger;
         private readonly IBanManager bans = Substitute.For<IBanManager>();
         internal int DaemonCalls => daemon.Calls;
+        internal readonly IBlockCandidateRecorder Candidates = Substitute.For<IBlockCandidateRecorder>();
         internal ZanoJobManager ZanoManager => (ZanoJobManager) manager;
         private TaskCompletionSource flushed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private TaskCompletionSource requestHandled;
@@ -1159,6 +1160,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
             {
                 b.RegisterInstance(Substitute.For<IBlockRepository>());
                 b.RegisterInstance(Substitute.For<IShareRepository>());
+                b.RegisterInstance(Candidates);
                 b.RegisterInstance(factory);
             });
             var extraNonce = Substitute.For<IExtraNonceProvider>();
@@ -1186,6 +1188,11 @@ public partial class PoolFamilyAssignmentTests : TestBase
                 Extra = new Dictionary<string, object> { ["z-address"] = "fixture", ["enableStaticDifficulty"] = true },
                 Ports = new Dictionary<int, PoolEndpoint> { [endpoint.Port] = port } };
             cluster = new ClusterConfig { Banning = new ClusterBanningConfig { BanOnLoginFailure = false } };
+            if(family == "Zano")
+            {
+                config.PaymentProcessing = new() { PayoutScheme = PayoutScheme.SOLO };
+                config.OrdinaryRewardPolicy = Miningcore.Payments.OrdinaryRewardPolicy.Capture(config);
+            }
             Pool.Configure(config, cluster);
             Pool.VarDiffTimeProvider = Time;
             SetField(Pool, "manager", manager);

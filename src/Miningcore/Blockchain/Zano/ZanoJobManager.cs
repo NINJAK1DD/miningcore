@@ -47,7 +47,9 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
     // The local nonce registry cannot follow a restart or another manager.
     // Ask the daemon to commit a fresh domain in the coinbase, not the PoW
     // nonce field. Never patch the actual template returned for submission.
-    private readonly string workDomain = "mc-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+    private static string NewDomain() => "mc-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+    private string workDomain = NewDomain();
+    private bool workWithdrawn;
     private DaemonEndpointConfig[] daemonEndpoints;
     private RpcClient rpc;
     private RpcClient walletRpc;
@@ -72,18 +74,22 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             }
 
             var blockTemplate = response.Response;
-            var job = currentJob;
-            var newHash = blockTemplate.Blob.HexToByteArray().AsSpan().Slice(ZanoConstants.BlobPrevHashOffset, 32).ToHexString();
-
-            var isNew = job == null ||
-                (job.BlockTemplate?.Height < blockTemplate.Height && newHash != job.PrevHash);
+            var job = GetJobForStratum();
+            var parent = blockTemplate?.PreviousBlockhash;
+            if(!ProofHex.IsExact(parent, 64) || blockTemplate.Height == 0)
+                throw new InvalidDataException("Missing Zano parent or height");
+            var newHash = parent.ToLowerInvariant();
+            var isNew = job == null || job.BlockTemplate.Height != blockTemplate.Height || newHash != job.PrevHash;
 
             if(isNew)
             {
-                var progpowHasher = await coin.ProgpowHasher.GetCacheAsync(logger, (int) blockTemplate.Height, ct);
-                job = new ZanoJob(blockTemplate, instanceId, coin, poolConfig, clusterConfig, newHash, progpowHasher);
-                // Verify before announcing the height or replacing known good work.
-                VerifyWorkDomain(job);
+                // Withdraw stale work before waiting on a cache or native checks.
+                // UpdateJob calls are serialized by Concat in SetupJobUpdates.
+                Volatile.Write(ref currentJob, null);
+                job = await BuildVerifiedJobAsync(blockTemplate, newHash, ct);
+                // A -> B -> A (or withdrawal followed by recovery) must not
+                // recreate an old header with a fresh accepted-nonce set.
+                workDomain = NewDomain();
                 messageBus.NotifyChainHeight(poolConfig.Id, blockTemplate.Height, poolConfig.Template);
 
                 if(via != null)
@@ -92,6 +98,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                     logger.Info(() => $"Detected new block {blockTemplate.Height}");
 
                 Volatile.Write(ref currentJob, job);
+                workWithdrawn = false;
 
                 // update stats
                 BlockchainStats.LastNetworkBlockTime = clock.Now;
@@ -119,10 +126,25 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
 
         catch(Exception ex)
         {
-            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoJobManager.UpdateJob", failure: ex);
+            Volatile.Write(ref currentJob, null);
+            if(!workWithdrawn)
+            {
+                workWithdrawn = true;
+                RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Fatal, "ZanoJobManager.UpdateJob", failure: ex);
+                messageBus.SendMessage(new AdminNotification("Zano work withdrawn",
+                    $"Pool {poolConfig.Id}: work paused. Check daemon parent, template and extra_text commitment (#334)."));
+            }
         }
 
         return false;
+    }
+
+    internal virtual async Task<ZanoJob> BuildVerifiedJobAsync(GetBlockTemplateResponse template, string parent, CancellationToken ct)
+    {
+        var cache = await coin.ProgpowHasher.GetCacheAsync(logger, checked((int) template.Height), ct);
+        var job = new ZanoJob(template, instanceId, coin, poolConfig, clusterConfig, parent, cache);
+        VerifyWorkDomain(job);
+        return job;
     }
 
     internal void VerifyWorkDomain(ZanoJob job) => job.ValidateWorkDomain(Encoding.ASCII.GetBytes(workDomain));
@@ -186,18 +208,37 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         }
     }
 
-    private async Task<bool> SubmitBlockAsync(Share share, string blobHex, string blobHash)
+    internal enum Submission { Accepted, Rejected, Unknown }
+
+    internal static Submission Outcome(RpcResponse<SubmitResponse> response) => response switch
     {
-        var response = await rpc.ExecuteAsync<SubmitResponse>(logger, ZanoCommands.SubmitBlock, CancellationToken.None, new[] { blobHex });
+        { Error: null, Response.Status: "OK" } => Submission.Accepted,
+        // Zano core_rpc_server_error_codes.h: wrong blob / block not accepted.
+        // In particular, "added as alternative" is NOT a definitive rejection.
+        { Error.Code: -6 or -7, Response: null } => Submission.Rejected,
+        _ => Submission.Unknown
+    };
 
-        if(response.Error != null || response?.Response?.Status != "OK")
+    internal static bool TryReadProof(Persistence.Model.Block row, out ulong nonce)
+    {
+        nonce = 0;
+        return row.TransactionConfirmationData?.Split(':') is ["zano-v1", var header, var value, var hash] &&
+            ProofHex.IsExact(header, 64) && ProofHex.IsExact(hash, 64) && hash == row.Hash &&
+            ProofHex.IsExact(value, 16) && ulong.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out nonce);
+    }
+
+    private async Task<Submission> SubmitBlockAsync(string blobHex)
+    {
+        try
         {
-            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn, "ZanoJobManager.SubmitBlockAsync");
-            messageBus.SendMessage(new AdminNotification("Block submission failed", $"Pool {poolConfig.Id} {(!string.IsNullOrEmpty(share.Source) ? $"[{share.Source.ToUpper()}] " : string.Empty)}failed to submit block {share.BlockHeight}: {RpcConsumerDiagnostics.WithheldError}"));
-            return false;
+            return Outcome(await rpc.ExecuteAsync<SubmitResponse>(logger, ZanoCommands.SubmitBlock,
+                CancellationToken.None, new[] { blobHex }));
         }
-
-        return true;
+        catch(Exception ex)
+        {
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn, "ZanoJobManager.SubmitBlockAsync", failure: ex);
+            return Submission.Unknown;
+        }
     }
 
     public override ZanoJob GetJobForStratum() => Volatile.Read(ref currentJob);
@@ -252,30 +293,8 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         ConfigureDaemons();
     }
 
-    public bool ValidateAddress(string address)
-    {
-        if(string.IsNullOrEmpty(address))
-            return false;
-
-        var addressPrefix = CryptonoteBindings.DecodeAddress(address);
-        var addressIntegratedPrefix = CryptonoteBindings.DecodeIntegratedAddress(address);
-        // Zero signals decode failure, not a match for an unset testnet prefix.
-        var coin = poolConfig.Template.As<ZanoCoinTemplate>();
-        return networkType switch
-        {
-            ZanoNetworkType.Main =>
-                addressPrefix != 0 && (addressPrefix == coin.AddressPrefix || addressPrefix == coin.AuditableAddressPrefix) ||
-                addressIntegratedPrefix != 0 && (addressIntegratedPrefix == coin.AddressPrefixIntegrated ||
-                    addressIntegratedPrefix == coin.AddressV2PrefixIntegrated ||
-                    addressIntegratedPrefix == coin.AuditableAddressIntegratedPrefix),
-            ZanoNetworkType.Test =>
-                addressPrefix != 0 && (addressPrefix == coin.AddressPrefixTestnet || addressPrefix == coin.AuditableAddressPrefixTestnet) ||
-                addressIntegratedPrefix != 0 && (addressIntegratedPrefix == coin.AddressPrefixIntegratedTestnet ||
-                    addressIntegratedPrefix == coin.AddressV2PrefixIntegratedTestnet ||
-                    addressIntegratedPrefix == coin.AuditableAddressIntegratedPrefixTestnet),
-            _ => false
-        };
-    }
+    public bool ValidateAddress(string address) =>
+        ZanoAddress.Classify(poolConfig.Template.As<ZanoCoinTemplate>(), networkType, address) != ZanoAddressKind.Invalid;
 
     public BlockchainStats BlockchainStats { get; } = new();
 
@@ -317,24 +336,28 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         // if block candidate, submit & check if accepted by network
         if(share.IsBlockCandidate)
         {
-            logger.Info(() => $"Submitting block {share.BlockHeight} [{share.BlockHash[..6]}]");
+            // Commit the finder and proof BEFORE the RPC. The ordinary share is
+            // still published once; it must never insert another block row.
+            share.TransactionConfirmationData = $"zano-v1:{workerJob.Id.StripHexPrefix()}:{nonce:x16}:{share.BlockHash}";
+            Payments.OrdinaryRewardPolicy.StampCandidate(poolConfig, share);
+            await ctx.Resolve<IBlockCandidateRecorder>().ReserveZanoCandidateAsync(share, ct);
+            share.BlockRecordEmitted = true;
 
-            share.IsBlockCandidate = await SubmitBlockAsync(share, blobHex, share.BlockHash);
-
-            if(share.IsBlockCandidate)
+            var outcome = await SubmitBlockAsync(blobHex);
+            if(outcome == Submission.Accepted)
             {
                 logger.Info(() => $"Daemon accepted block {share.BlockHeight} [{share.BlockHash[..6]}] (miner identity withheld)");
-
                 OnBlockFound();
-
-                share.TransactionConfirmationData = share.BlockHash;
-                Payments.OrdinaryRewardPolicy.StampCandidate(poolConfig, share);
             }
-
             else
             {
-                // clear fields that no longer apply
-                share.TransactionConfirmationData = null;
+                // Even a negative reply must not erase the reservation. Only a
+                // mature canonical header settles or orphans this finder claim.
+                share.IsBlockCandidate = outcome != Submission.Rejected;
+                var reason = outcome == Submission.Unknown ? "unconfirmed" : "rejected";
+                logger.Warn(() => $"Zano block {share.BlockHeight} submission {reason}; retained for reconciliation");
+                messageBus.SendMessage(new AdminNotification("Zano candidate awaiting reconciliation",
+                    $"Pool {poolConfig.Id}: block {share.BlockHeight} submission {reason}. Check canonical history; do not resubmit."));
             }
         }
 

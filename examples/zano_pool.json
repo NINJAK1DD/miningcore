@@ -43,6 +43,8 @@
     },
     "paymentProcessing": {
         "enabled": true,
+        // Pauses block reconciliation as well as sends. Rehearse on an isolated ledger first.
+        "paused": true,
         "interval": 600,
         "coinbaseString": "Miningcore"
     },

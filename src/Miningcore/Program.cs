@@ -2425,7 +2425,7 @@ public class Program : ProcessStatusBackgroundService
             if(pool.OrdinaryRewardPolicy!=null && clusterConfig.Persistence?.Postgres!=null)
                 await services.GetRequiredService<IConnectionFactory>().Run(con=>
                     OrdinaryRewardPolicy.VerifyAsync(con,pool.Id,pool.OrdinaryRewardPolicy,CancellationToken.None,pool.MergedRewardPolicies));
-            if(pool.Template is ZanoCoinTemplate)
+            if(ZanoDeployment.IsZano(pool))
                 await services.GetRequiredService<IConnectionFactory>().Run(con =>
                     ZanoDeployment.VerifyHistoryAsync(con, pool, CancellationToken.None));
         }

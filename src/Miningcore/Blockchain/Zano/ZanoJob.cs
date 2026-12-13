@@ -65,7 +65,7 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
         blobTemplate = BlockTemplate.Blob.HexToByteArray();
     }
 
-    internal void ValidateHeader() => _ = EncodeBlob(0);
+    private byte[] miningHeader;
 
     internal void ValidateWorkDomain(ReadOnlySpan<byte> domain)
     {
@@ -86,11 +86,15 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
 
     protected virtual byte[] EncodeBlob(uint workerExtraNonce)
     {
-        byte[] blobHash = new byte[ZanoConstants.EncodeBlobSize];
-        // hash it
-        ZanonoteBindings.GetBlobId(blobTemplate, blobHash);
-
-        return blobHash;
+        // The daemon commitment is immutable. Do not expose the cached bytes
+        // to the native verifier (or a caller) for modification.
+        var header = LazyInitializer.EnsureInitialized(ref miningHeader, () =>
+        {
+            var bytes = new byte[ZanoConstants.EncodeBlobSize];
+            ZanonoteBindings.GetBlobId(blobTemplate, bytes);
+            return bytes;
+        });
+        return (byte[]) header.Clone();
     }
 
     protected virtual string EncodeTarget(double difficulty, int size = 32)

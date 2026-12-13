@@ -33,27 +33,38 @@ public class ZanoWorkerContext : WorkerContextBase
     // A Zano wire ID is a mining header, not a difficulty epoch. Keep the
     // publication window that existed at transport receipt, even across a
     // subsequent retarget, repeated polls or eviction while the frame waits.
-    private sealed record Binding(ZanoWorkerJob Job, IssuedDifficulty Assignment);
+    private sealed record Binding(ZanoWorkerJob Job, IssuedDifficulty Assignment, IssuedDifficulty Previous);
     private Binding[] published = [];
+    private readonly object publication = new();
 
     internal override ShareReceipt CaptureShareReceipt()
     {
-        var window = Volatile.Read(ref published);
-        return base.CaptureShareReceipt() with { JobWindow = window };
+        lock(publication)
+            return base.CaptureShareReceipt() with { JobWindow = published };
     }
 
     private Binding[] Received => TransportShareReceipt?.JobWindow as Binding[] ?? Volatile.Read(ref published);
 
-    public virtual void AddJob(ZanoWorkerJob job, int maxActiveJobs)
+    public virtual void AddJob(ZanoWorkerJob job, int maxActiveJobs) =>
+        Publish(job, maxActiveJobs, () => Task.CompletedTask);
+
+    // StratumConnection.SendAsync admits synchronously or throws. Never hold
+    // this lock over a socket write. A receipt sees either the prior window
+    // or the admitted job, never a prepared job waiting for queue space.
+    internal void Publish(ZanoWorkerJob job, int maxActiveJobs, Func<Task> enqueue)
     {
-        lock(this)
+        lock(publication)
         {
             if(validJobs.Contains(job)) return;
             var issued = RegisterBlobDifficulty(job.DifficultyTemplate, job.ExtraNonce);
             var prior = published;
             var next = new Binding[Math.Min(prior.Length + 1, Math.Max(1, maxActiveJobs))];
-            next[0] = new Binding(job, issued);
+            var last = prior.FirstOrDefault(b => ReferenceEquals(b.Job.DifficultyTemplate, job.DifficultyTemplate));
+            var previous = last?.Assignment == issued ? last.Previous : last?.Assignment;
+            next[0] = new Binding(job, issued, previous);
             Array.Copy(prior, 0, next, 1, next.Length - 1);
+            if(!enqueue().IsCompletedSuccessfully)
+                throw new InvalidOperationException("Zano work requires synchronous queue admission");
             validJobs.Enqueue(job);
             while(validJobs.Count > next.Length)
             {
@@ -71,6 +82,10 @@ public class ZanoWorkerContext : WorkerContextBase
     {
         var binding = Array.Find(Received, entry => ReferenceEquals(entry.Job.DifficultyTemplate, template) &&
             entry.Job.ExtraNonce == extraNonce);
+        if(binding?.Previous is { } previous && !candidate && proof / binding.Assignment.Difficulty < 0.99 &&
+            ReferenceEquals(previous.Session, binding.Assignment.Session) &&
+            previous.TryValidate(proof, false, out _, TransportShareReceipt))
+            throw new StratumException(StratumError.JobNotFound, "stale difficulty assignment");
         if(binding != null)
             return ValidateReceivedDifficulty(binding.Assignment, proof, candidate, template);
         // Direct verifier callers do not have a transport or a published job.

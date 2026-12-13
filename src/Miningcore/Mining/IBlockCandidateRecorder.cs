@@ -10,6 +10,7 @@ namespace Miningcore.Mining;
 public interface IBlockCandidateRecorder
 {
     Task PersistBlockCandidateAsync(Share share);
+    Task ReserveZanoCandidateAsync(Share share, CancellationToken ct);
     Task VerifyMergedIntakeAsync(string parent, string auxiliary, bool pps, bool soloPair, CancellationToken ct);
     Task ReserveMergedCandidatesAsync(Share[] reservations, Share accounting, CancellationToken ct);
     Task<DirectBlockSubmissionPreparation> PersistDirectBlockSubmissionAsync(

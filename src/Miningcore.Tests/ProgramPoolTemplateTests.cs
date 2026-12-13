@@ -38,7 +38,8 @@ public partial class ProgramPoolTemplateTests
     {
         var pool = new PoolConfig { Id = "custom-z", Coin = "alias", Enabled = true, EnableInternalStratum = true };
         var cluster = new ClusterConfig { Pools = [pool], Persistence = new() { Postgres = new() } };
-        Program.AssignPoolTemplates(cluster.Pools, new Dictionary<string, CoinTemplate> { ["alias"] = new ZanoCoinTemplate() });
+        Program.AssignPoolTemplates(cluster.Pools, new Dictionary<string, CoinTemplate> { ["alias"] = new ZanoCoinTemplate
+            { SmallestUnit = 1_000_000_000_000m, BlockrewardMultiplier = 1m } });
         void Refused()
         {
             var ex = Assert.Throws<PoolStartupException>(() => ZanoDeployment.Validate(cluster));

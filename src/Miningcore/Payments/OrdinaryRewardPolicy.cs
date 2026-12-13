@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using Dapper;
 using Miningcore.Configuration;
+using Miningcore.Blockchain.Zano;
 using Miningcore.Blockchain.Bitcoin.Configuration;
 using Miningcore.Mining;
 using Miningcore.Persistence.Postgres.Repositories;
@@ -13,11 +14,11 @@ namespace Miningcore.Payments;
 // reconstruct a reward or to infer the terms of an unstamped legacy row.
 internal static class OrdinaryRewardPolicy
 {
-    internal static bool IsCustodialCoin(PoolConfig pool) => pool.Template is ZanoCoinTemplate || pool.Template is BitcoinTemplate coin &&
+    internal static bool IsCustodialCoin(PoolConfig pool) => ZanoDeployment.IsZano(pool) || pool.Template is BitcoinTemplate coin &&
         coin.Symbol?.ToUpperInvariant() is "BTC" or "BCH" or "LTC" or "DOGE";
 
     private static bool RequiresTerms(PoolConfig pool) =>
-        pool.Template is ZanoCoinTemplate || IsCustodialCoin(pool) && pool.PaymentProcessing?.Enabled == true;
+        ZanoDeployment.IsZano(pool) || IsCustodialCoin(pool) && pool.PaymentProcessing?.Enabled == true;
 
     internal static string MiningOnly(PoolConfig pool) =>
         IsCustodialCoin(pool) && !RequiresTerms(pool)
@@ -47,7 +48,7 @@ internal static class OrdinaryRewardPolicy
             return null;
 
         var payment=pool.PaymentProcessing;
-        if(pool.Template is ZanoCoinTemplate && payment?.PayoutScheme != PayoutScheme.SOLO)
+        if(ZanoDeployment.IsZano(pool) && payment?.PayoutScheme != PayoutScheme.SOLO)
             throw new PoolStartupException("Zano requires original SOLO terms pending #334; preserve pooled receipts.", pool.Id);
         var settings=payment.PayoutScheme is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF
             ? PplnsSettings.Resolve(payment) : null;
@@ -59,6 +60,17 @@ internal static class OrdinaryRewardPolicy
                 .ThenBy(x=>x.Type).ThenBy(x=>x.Percentage)
                 .Select(x=>new {x.Address,x.Type,Fee=Number(x.Percentage),Self=x.Address==pool.Address})
         });
+        if(ZanoDeployment.IsZano(pool))
+        {
+            // Wrap only Zano: changing even one byte of the Bitcoin-family
+            // encoding would strand previously commissioned reward policies.
+            var coin = ZanoDeployment.RequireTerms(pool);
+            terms = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
+                Terms = terms, Chain = "zano-v1", coin.Subfamily, coin.AddressPrefix,
+                coin.AddressPrefixTestnet, pool.Address,
+                Unit = Number(coin.SmallestUnit), Multiplier = Number(coin.BlockrewardMultiplier)
+            });
+        }
         return "ordinary-v2:"+payment.PayoutScheme+":"+Convert.ToHexString(SHA256.HashData(terms));
     }
 

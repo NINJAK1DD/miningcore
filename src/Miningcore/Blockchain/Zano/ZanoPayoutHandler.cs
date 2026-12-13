@@ -448,12 +448,53 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         hideMinerAddress = extraConfig?.HideMinerAddress ?? false;
     }
 
+    // A daemon reply to submitblock is not settlement evidence. Only a
+    // well-formed canonical header at the reserved height can decide the row.
+    internal static bool ClassifyCandidate(PoolConfig pool, Block block, JToken result)
+    {
+        static bool Integer(JToken token, out ulong value)
+        {
+            value = 0;
+            return token?.Type == JTokenType.Integer && ulong.TryParse(token.ToString(Formatting.None),
+                System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out value);
+        }
+
+        if(block.Status != BlockStatus.Pending || block.PoolId != pool.Id ||
+            block.OrdinaryRewardPolicy != OrdinaryRewardPolicy.Capture(pool) ||
+            !ZanoJobManager.TryReadProof(block, out var nonce) ||
+            result is not JObject reply || reply["status"]?.Type != JTokenType.String || (string)reply["status"] != "OK" ||
+            reply["block_header"] is not JObject header ||
+            !Integer(header["height"], out var height) || height != block.BlockHeight ||
+            !Integer(header["depth"], out var depth) || depth > long.MaxValue ||
+            header["orphan_status"]?.Type != JTokenType.Boolean || (bool)header["orphan_status"] ||
+            header["hash"]?.Type != JTokenType.String || !Stratum.ProofHex.IsExact((string)header["hash"], 64) ||
+            !Integer(header["nonce"], out var actualNonce) || !Integer(header["reward"], out var reward))
+            return false;
+
+        var matches = string.Equals((string)header["hash"], block.Hash, StringComparison.OrdinalIgnoreCase);
+        if(matches && (actualNonce != nonce || reward == 0))
+            return false;
+
+        if(depth >= ZanoConstants.PayoutMinBlockConfirmations)
+        {
+            var coin = ZanoDeployment.RequireTerms(pool);
+            block.Reward = matches ? reward / coin.SmallestUnit * coin.BlockrewardMultiplier : 0;
+            if(matches && block.Reward <= 0)
+                return false;
+            block.Status = matches ? BlockStatus.Confirmed : BlockStatus.Orphaned;
+            block.NotifyBlockUnlockedOnUpdate = true;
+        }
+
+        block.ConfirmationProgress = Math.Min(1d, (double) depth / ZanoConstants.PayoutMinBlockConfirmations);
+        block.NotifyBlockConfirmationProgressOnUpdate = true;
+        return true;
+    }
+
     public async Task<Block[]> ClassifyBlocksAsync(IMiningPool pool, Block[] blocks, CancellationToken ct)
     {
         Contract.RequiresNonNull(poolConfig);
         Contract.RequiresNonNull(blocks);
 
-        var coin = poolConfig.Template.As<ZanoCoinTemplate>();
         var pageSize = 100;
         var pageCount = (int) Math.Ceiling(blocks.Length / (double) pageSize);
         var result = new List<Block>();
@@ -471,7 +512,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
             {
                 var block = page[j];
 
-                var rpcResult = await rpcClient.ExecuteAsync<GetBlockHeaderResponse>(logger,
+                var rpcResult = await rpcClient.ExecuteAsync<JToken>(logger,
                     CNC.GetBlockHeaderByHeight, ct,
                     new GetBlockHeaderByHeightRequest
                     {
@@ -484,42 +525,10 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
                     continue;
                 }
 
-                if(rpcResult.Response?.BlockHeader == null)
-                {
-                    logger.Debug(() => $"[{LogCategory}] Daemon returned no header for block {block.BlockHeight}");
-                    continue;
-                }
-
-                var blockHeader = rpcResult.Response.BlockHeader;
-
-                // update progress
-                block.ConfirmationProgress = Math.Min(1.0d, (double) blockHeader.Depth / ZanoConstants.PayoutMinBlockConfirmations);
-                result.Add(block);
-
-                block.NotifyBlockConfirmationProgressOnUpdate = true;
-
-                // orphaned?
-                if(blockHeader.IsOrphaned || blockHeader.Hash != block.TransactionConfirmationData)
-                {
-                    block.Status = BlockStatus.Orphaned;
-                    block.Reward = 0;
-
-                    block.NotifyBlockUnlockedOnUpdate = true;
-                    continue;
-                }
-
-                // matured and spendable?
-                if(blockHeader.Depth >= ZanoConstants.PayoutMinBlockConfirmations)
-                {
-                    block.Status = BlockStatus.Confirmed;
-                    block.ConfirmationProgress = 1;
-
-                    block.Reward = (blockHeader.Reward / coin.SmallestUnit) * coin.BlockrewardMultiplier;
-
-                    logger.Info(() => $"[{LogCategory}] Unlocked block {block.BlockHeight} worth {FormatAmount(block.Reward)}");
-
-                    block.NotifyBlockUnlockedOnUpdate = true;
-                }
+                if(ClassifyCandidate(poolConfig, block, rpcResult.Response))
+                    result.Add(block);
+                else
+                    logger.Warn(() => $"[{LogCategory}] Incomplete Zano evidence for block {block.BlockHeight}; leaving pending");
             }
         }
 
@@ -555,39 +564,11 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
             {
                 ExtractAddressAndPaymentId(x.Address, out var address, out _);
 
-                var addressPrefix = CryptonoteBindings.DecodeAddress(address);
-                var addressIntegratedPrefix = CryptonoteBindings.DecodeIntegratedAddress(address);
+                if(ZanoAddress.Classify(coin, networkType, address) != ZanoAddressKind.Invalid)
+                    return true;
 
-                switch(networkType)
-                {
-                    case ZanoNetworkType.Main:
-                        if(addressPrefix != coin.AddressPrefix &&
-                           addressPrefix != coin.AuditableAddressPrefix &&
-                           addressIntegratedPrefix != coin.AddressPrefixIntegrated &&
-                           addressIntegratedPrefix != coin.AddressV2PrefixIntegrated &&
-                           addressIntegratedPrefix != coin.AuditableAddressIntegratedPrefix)
-                        {
-                            logger.Warn(() => $"[{LogCategory}] Excluding payment to invalid address: {x.Address}");
-                            return false;
-                        }
-
-                        break;
-
-                    case ZanoNetworkType.Test:
-                        if(addressPrefix != coin.AddressPrefixTestnet &&
-                           addressPrefix != coin.AuditableAddressPrefixTestnet &&
-                           addressIntegratedPrefix != coin.AddressPrefixIntegratedTestnet &&
-                           addressIntegratedPrefix != coin.AddressV2PrefixIntegratedTestnet &&
-                           addressIntegratedPrefix != coin.AuditableAddressIntegratedPrefixTestnet)
-                        {
-                            logger.Warn(() => $"[{LogCategory}] Excluding payment to invalid address: {x.Address}");
-                            return false;
-                        }
-
-                        break;
-                }
-
-                return true;
+                logger.Warn(() => $"[{LogCategory}] Excluding payment to invalid Zano address (identity withheld)");
+                return false;
             })
             .ToArray();
 
@@ -604,28 +585,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
             {
                 ExtractAddressAndPaymentId(x.Address, out var address, out var paymentId);
 
-                var hasPaymentId = paymentId != null;
-                var isIntegratedAddress = false;
-                var addressIntegratedPrefix = CryptonoteBindings.DecodeIntegratedAddress(address);
-
-                switch(networkType)
-                {
-                    case ZanoNetworkType.Main:
-                        if(addressIntegratedPrefix == coin.AddressPrefixIntegrated ||
-                           addressIntegratedPrefix == coin.AddressV2PrefixIntegrated ||
-                           addressIntegratedPrefix == coin.AuditableAddressIntegratedPrefix)
-                            isIntegratedAddress = true;
-                        break;
-
-                    case ZanoNetworkType.Test:
-                        if(addressIntegratedPrefix == coin.AddressPrefixIntegratedTestnet ||
-                           addressIntegratedPrefix == coin.AddressV2PrefixIntegratedTestnet ||
-                           addressIntegratedPrefix == coin.AuditableAddressIntegratedPrefixTestnet)
-                            isIntegratedAddress = true;
-                        break;
-                }
-
-                return !hasPaymentId && !isIntegratedAddress;
+                return paymentId == null && ZanoAddress.Classify(coin, networkType, address) == ZanoAddressKind.Standard;
             })
             .OrderByDescending(x => x.Amount)
             .ToArray();
