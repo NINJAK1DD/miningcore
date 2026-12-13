@@ -303,7 +303,7 @@ public partial class WalletPayoutControlIntegrationTests
                 error = method == "transfer_split" ? new { code = -32601, message = "unsupported" } : null
             });
         });
-        foreach(var (count, loseReply) in new[] { (31, false), (32, false), (63, false), (63, true) })
+        foreach(var (count, loseReply) in new[] { (31, false), (32, false), (62, false), (63, false), (63, true) })
         {
             loseSecondPage = loseReply;
             // The final run loses the second response after a committed first page.
