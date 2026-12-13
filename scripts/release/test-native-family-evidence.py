@@ -20,6 +20,7 @@ KASPA_PRECISION = "FullWidthProofJustAboveCompactTargetRemainsOrdinary"
 ZANO_PUBLICATION = "ZanoTemplateUpdateBetweenApplyAndSnapshotCannotSilentlyRetarget"
 LOGIN_SNAPSHOT = "FirstJob_ReadyBeforeTemplateSnapshot_FailureRevokesReadiness"
 ZANO_LOGIN_ONLY = "ZanoV1_LoginAcknowledgesWithoutTakingTemplateSnapshot"
+TEMPLATE_BINDING = "NativeAssignmentPinsTemplateThroughRetarget"
 KASPA_VALIDATORS = ("KaspaJob", "AstrixJob", "KarlsencoinJob", "SpectreJob", "WagLaylaJob", "PyrinJob")
 ERGO_FACTS = (
     "FullWidthProofAndStrictCandidateBoundaryUseExactDifficulty",
@@ -28,6 +29,7 @@ ERGO_FACTS = (
     "ErgoExactNetworkDifficultyPersistsReplaysAndScoresPartialPplnsWindows",
 )
 LIVE_FACTS = ERGO_FACTS + (
+    "AlephiumAssignmentPinsTemplateThroughRetarget",
     "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
     "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart",
     "SettlementAudit_DetectsSpecialAndInvalidLegacyRowsWithoutChangingData",
@@ -55,6 +57,7 @@ EXPECTED |= {(PROOF, family, invalid) for family in ("Conceal", "Cryptonote")
 EXPECTED |= {(HINT, family, (protocol, nicehash, oversized)) for family, protocol in PATHS
              for nicehash in ("False", "True") for oversized in ("False", "True")}
 EXPECTED |= {(WAIT, family, protocol) for family, protocol in PATHS}
+EXPECTED |= {(TEMPLATE_BINDING, family, method) for family, method in PATHS}
 EXPECTED |= {(FRACTIONAL, family, (nicehash, hint)) for family in ("Conceal", "Cryptonote")
              for nicehash in ("False", "True") for hint in ("1.5", "1.99", "2.5")}
 EXPECTED |= {(FRACTIONAL_PROOF, family, hint) for family in ("Conceal", "Cryptonote")
@@ -74,13 +77,13 @@ def validate(root):
     for result in root.iter(f"{{{NAMESPACE}}}UnitTestResult"):
         name = result.get("testName", "")
         method = name.split("(", 1)[0]
-        if method not in (CONTENTION, CANCELLATION, REQUEST, PROOF, HINT, WAIT, FRACTIONAL, FRACTIONAL_PROOF, FIXED_PROOF, KASPA_CREDIT, KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, *LIVE_FACTS):
+        if method not in (CONTENTION, CANCELLATION, REQUEST, PROOF, HINT, WAIT, FRACTIONAL, FRACTIONAL_PROOF, FIXED_PROOF, KASPA_CREDIT, KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, TEMPLATE_BINDING, *LIVE_FACTS):
             continue
         family = re.search(r'\bfamily:\s*"([^"\r\n]+)"', name)
         ordering = re.search(r"\binvalid:\s*([0-9.]+)\b", name) if method in (REQUEST, PROOF) else \
             re.search(r"\bidleOwnsGate:\s*(True|False)\b", name)
         value = ordering.group(1) if ordering else None
-        if method in (LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY):
+        if method in (LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, TEMPLATE_BINDING):
             protocol = re.search(r'\bmethod:\s*"([^"\r\n]+)"', name)
             value = protocol.group(1) if protocol else None
         if method in (KASPA_CREDIT, KASPA_PRECISION):
@@ -136,7 +139,7 @@ def fixture():
             ET.SubElement(root, f"{{{NAMESPACE}}}UnitTestResult",
                           testName=f"{method}(protocol: {protocol}, getJob: {get_job})", outcome="Passed")
             continue
-        if method in (LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY):
+        if method in (LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, TEMPLATE_BINDING):
             args = f'family: "{family}", ' if family else ""
             ET.SubElement(root, f"{{{NAMESPACE}}}UnitTestResult",
                           testName=f'{method}({args}method: "{ordering}")', outcome="Passed")
@@ -182,7 +185,8 @@ def self_test():
     renamed.set("testName", renamed.get("testName").replace("Conceal", "RenamedFamily"))
     invalid.append(root)
     invalid.append(ET.Element("TestRun"))
-    for marker in ("PyrinJob", KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, *ERGO_FACTS):
+    for marker in ("PyrinJob", KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY,
+                   TEMPLATE_BINDING, "AlephiumAssignmentPinsTemplateThroughRetarget", *ERGO_FACTS):
         for outcome in (None, "NotExecuted", "Failed"):
             root = fixture()
             result = next(item for item in root if marker in item.get("testName"))

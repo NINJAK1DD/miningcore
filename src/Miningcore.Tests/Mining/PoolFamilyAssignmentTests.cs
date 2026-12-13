@@ -54,7 +54,7 @@ namespace Miningcore.Tests.Mining;
 // Exercise concrete pools, their real request handlers and their real broadcast /
 // difficulty hooks. Only daemon responses and ready job templates are fixtures;
 // the synchronization, protocol mutations, publication and connection are real.
-public class PoolFamilyAssignmentTests : TestBase
+public partial class PoolFamilyAssignmentTests : TestBase
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private static readonly string[] Families = { "Alephium", "Beam", "Bitcoin", "Conceal", "Cryptonote",
@@ -1316,11 +1316,12 @@ public class PoolFamilyAssignmentTests : TestBase
         }
 
         internal Task Idle() => (Task) Invoke(Pool, "UpdateVarDiffAsync", Connection, true, stop.Token);
-        internal void SetCandidateCeiling(double ceiling)
+        internal object SetCandidateCeiling(double ceiling)
         {
             job = ReadyJob(family, Pool.Config, cluster);
             NonBitcoinCandidateCreditTests.ConfigurePolicy(job, ceiling);
             SetField(manager, "currentJob", job);
+            return job;
         }
 
         internal void RemoveTemplateForFault()
@@ -1627,12 +1628,21 @@ public class PoolFamilyAssignmentTests : TestBase
             return new CryptonoteJob(new Miningcore.Blockchain.Cryptonote.DaemonResponses.GetBlockTemplateResponse
                 { Blob = NativeBlob, Difficulty = 1000, Height = 101, ReservedOffset = offset }, new byte[3], "ready",
                 (CryptonoteCoinTemplate) config.Template, config, cluster, "prev", "fixture");
-        var job = Substitute.For<ZanoJob>(new Miningcore.Blockchain.Zano.DaemonResponses.GetBlockTemplateResponse
-            { Blob = NativeBlob, Difficulty = 1000, Height = 101, SeedHash = new string('0', 64) }, new byte[3],
-            (ZanoCoinTemplate) config.Template, config, cluster, "prev", Substitute.For<IProgpowCache>());
-        job.PrepareWorkerJob(Arg.Any<double>()).Returns(c => new ZanoWorkerJob("aabb", c.Arg<double>())
-            { DifficultyTemplate = job, ExtraNonce = 1, Height = "0x00000065", SeedHash = new string('0', 64), Target = new string('f', 64) });
-        return job;
+        return new HeaderFixtureJob(config, cluster);
+    }
+
+    // Stub only the native header hash. Use the real target, nonce and template binding.
+    private sealed class HeaderFixtureJob(PoolConfig config, ClusterConfig cluster) :
+        ZanoJob(new Miningcore.Blockchain.Zano.DaemonResponses.GetBlockTemplateResponse
+            { Blob = "00", Difficulty = 1000, Height = 101, SeedHash = new string('0', 64) }, new byte[3],
+            (ZanoCoinTemplate) config.Template, config, cluster, "prev", Substitute.For<IProgpowCache>())
+    {
+        protected override byte[] EncodeBlob(uint workerExtraNonce)
+        {
+            var header = new byte[32];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(header, (ulong) BlockTemplate.Difficulty);
+            return header;
+        }
     }
 
     // Known-valid 330-byte CryptoNote blob, shared with the native conversion KAT.

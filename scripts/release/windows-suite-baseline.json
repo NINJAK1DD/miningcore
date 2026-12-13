@@ -1257,6 +1257,11 @@
     },
     {
       "class": "Miningcore.Tests.Mining.PoolFamilyAssignmentTests",
+      "method": "NativeAssignmentPinsTemplateThroughRetarget",
+      "case": "NativeAssignmentPinsTemplateThroughRetarget"
+    },
+    {
+      "class": "Miningcore.Tests.Mining.PoolFamilyAssignmentTests",
       "method": "NativeCandidateCeilingsBoundQueuedAndFallingAssignmentsOnTcp",
       "case": "NativeCandidateCeilingsBoundQueuedAndFallingAssignmentsOnTcp"
     },

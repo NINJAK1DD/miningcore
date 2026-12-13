@@ -222,16 +222,22 @@ public class CryptonotePool : PoolBase
 
     private CryptonoteJobParams CreateWorkerJob(StratumConnection connection)
     {
+        var source = manager.GetJobForStratum();
+        if(source == null)
+            return null;
+        connection.Context.ApplyPendingDifficultyForJob(source);
+        return PrepareWorkerJob(connection, source);
+    }
+
+    private CryptonoteJobParams PrepareWorkerJob(StratumConnection connection, CryptonoteJob source)
+    {
         var context = connection.ContextAs<CryptonoteWorkerContext>();
-        context.ApplyPendingDifficulty();
-        WarnAboveCandidateTarget(connection);
         var job = new CryptonoteWorkerJob(NextJobId(), context.Difficulty);
 
-        manager.PrepareWorkerJob(job, out var blob, out var target);
+        source.PrepareWorkerJob(job, out var blob, out var target);
 
-        // should never happen
         if(string.IsNullOrEmpty(blob) || string.IsNullOrEmpty(target))
-            return null;
+            throw new InvalidOperationException("Failed to prepare Cryptonote work");
 
         var result = new CryptonoteJobParams
         {
@@ -358,7 +364,8 @@ public class CryptonotePool : PoolBase
         {
             // send job
             var job = CreateWorkerJob(connection);
-            await connection.NotifyAsync(CryptonoteStratumMethods.JobNotify, job);
+            if(job != null)
+                await connection.NotifyAsync(CryptonoteStratumMethods.JobNotify, job);
         }));
     }
 
@@ -502,16 +509,11 @@ public class CryptonotePool : PoolBase
 
     public override double ShareMultiplier => 1;
 
-    protected override async Task OnVarDiffUpdateAsync(StratumConnection connection, double newDiff, CancellationToken ct)
+    private protected override async Task RetargetWorkerAsync(StratumConnection connection, bool idle, CancellationToken ct)
     {
-        await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
-
-        if(connection.Context.ApplyPendingDifficulty())
-        {
-            // re-send job
-            var job = CreateWorkerJob(connection);
-            await connection.NotifyAsync(CryptonoteStratumMethods.JobNotify, job);
-        }
+        var source = manager.GetJobForStratum();
+        if(TryRetargetForJob(connection, source, idle, ct))
+            await connection.NotifyAsync(CryptonoteStratumMethods.JobNotify, PrepareWorkerJob(connection, source));
     }
 
     #endregion // Overrides

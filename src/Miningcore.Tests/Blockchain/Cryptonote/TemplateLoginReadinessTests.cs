@@ -54,7 +54,8 @@ public class TemplateLoginReadinessTests
         var snapshots = 0;
         worker.AfterApplyPendingDifficulty = () =>
         {
-            // Inside CreateWorkerJob, before it reads the manager's template.
+            // Inside CreateWorkerJob, with a template selected but before native preparation.
+            Assert.NotNull(worker.SelectedCandidateLimit);
             Assert.True(worker.IsAuthorized);
             Assert.Equal(0, worker.AssignmentGate.CurrentCount);
             Assert.False(f.Connection.TryReceiveQueuedMessage(out _));

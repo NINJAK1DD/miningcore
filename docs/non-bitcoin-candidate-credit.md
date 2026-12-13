@@ -77,6 +77,14 @@ target protocols (CryptoNote, Conceal, Beam, Ergo, Alephium, Zano and Ethereum V
 changes before snapshot construction and target projection. Other protocols keep
 their existing difficulty-before-job publication boundary.
 
+On Alephium, CryptoNote, Conceal and Zano the worker picks one published
+template under its assignment gate. The same template supplies the VarDiff
+limit, encoded work and retained credit identity, even if the manager advances
+during calculation or native blob preparation. A later assignment samples
+again. This does not extend stale-job acceptance: CryptoNote, Conceal and
+Zano still check the submitting job against the current template. Alephium
+continues to retain a bounded set of worker jobs across chain pairs.
+
 Automatic bounds honor configured minima, any existing protocol/device minima,
 and integer target requirements. An empty range pauses retargeting and emits a warning/telemetry;
 it does not lower an explicit floor. Static or device assignments above the

@@ -154,11 +154,14 @@ now withhold miner identities, as do PPLNS discarded-share logs. Use restricted
 access to `blocks.miner` for the finder and `balance_changes.address` for
 credited recipients; do not copy private addresses into support logs.
 
-**Stable qualification gate:** do not sign off Alephium, CryptoNote, Conceal
-or Zano until [#319](https://github.com/NINJAK1DD/miningcore/issues/319)
-verifies that the automatic difficulty ceiling, advertised target, worker job
-and retained assignment use one template across concurrent template changes.
-Credit caps cannot recover proofs a miner never submitted.
+**Alephium, CryptoNote, Conceal and Zano** ([#319](https://github.com/NINJAK1DD/miningcore/issues/319)):
+each worker assignment now uses one template for its automatic difficulty
+ceiling, advertised target and retained work. Previously a concurrent template
+change could pair a new job with an older, harder target. Credit caps cannot
+recover proofs a miner never submitted; no production loss was established.
+No configuration or database change is required. Review explicit difficulty
+and minimum settings against [candidate limits](non-bitcoin-candidate-credit.md):
+an incompatible floor still warns rather than being silently lowered.
 
 Equal recorded timestamps do not prove which round earned a share. A confirmed
 classification meeting an unresolved equal-time candidate is quarantined, not

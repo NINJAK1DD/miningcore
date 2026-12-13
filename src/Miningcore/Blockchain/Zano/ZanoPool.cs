@@ -721,23 +721,17 @@ public class ZanoPool : PoolBase
 
     private object[] CreateWorkerJob(StratumConnection connection, out bool changedDifficulty)
     {
-        changedDifficulty = connection.Context.ApplyPendingDifficulty();
-        return CreateWorkerJobForCurrentAssignment(connection);
+        var source = manager.GetJobForStratum();
+        changedDifficulty = source != null && connection.Context.ApplyPendingDifficultyForJob(source);
+        return source == null ? null : PrepareWorkerJob(connection, source);
     }
 
-    // The caller owns the assignment gate and has already applied its deferred
-    // assignment once. Template updates cannot silently apply another retarget.
-    private object[] CreateWorkerJobForCurrentAssignment(StratumConnection connection)
+    private static object[] PrepareWorkerJob(StratumConnection connection, ZanoJob source)
     {
         var context = connection.ContextAs<ZanoWorkerContext>();
-        WarnAboveCandidateTarget(connection);
-        var job = manager.PrepareWorkerJob(context.Difficulty);
-
-        logger.Debug(() => $"JobId: {job.Id} - Target: {job.Target} - Height: {job.Height} - SeedHash: {job.SeedHash}");
-
-        // should never happen
-        if(string.IsNullOrEmpty(job.Id) || string.IsNullOrEmpty(job.Target))
-            return null;
+        var job = source.PrepareWorkerJob(context.Difficulty);
+        if(job == null || string.IsNullOrEmpty(job.Id) || string.IsNullOrEmpty(job.Target))
+            throw new InvalidOperationException("Failed to prepare Zano work");
 
         var result = new object[]
         {
@@ -767,38 +761,28 @@ public class ZanoPool : PoolBase
 
         await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
         {
-            var context = connection.ContextAs<ZanoWorkerContext>();
-
             var job = CreateWorkerJob(connection, out var changedDifficulty);
-
-            switch(context.ProtocolVersion)
-            {
-                case 1:
-                    // Nicehash's stupid validator insists on "error" property present
-                    // in successful responses which is a violation of the JSON-RPC spec
-                    // [Respect the goddamn standards Nicehack :(]
-                    var response = new JsonRpcResponse<object[]>(job);
-
-                    if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-                    {
-                        response.Extra = new Dictionary<string, object>();
-                        response.Extra["error"] = null;
-                    }
-
-                    // notify
-                    await connection.PushV1WorkAsync(response);
-                    break;
-
-                case 2:
-                    // varDiff: if the client has a pending difficulty change, apply it now
-                    if(changedDifficulty)
-                        await connection.NotifyAsync(ZanoStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-
-                    // notify
-                    await connection.NotifyAsync(ZanoStratumMethods.MiningNotify, job);
-                    break;
-            }
+            if(job != null)
+                await PublishJobAsync(connection, job, changedDifficulty);
         }));
+    }
+
+    private async Task PublishJobAsync(StratumConnection connection, object[] job, bool changedDifficulty)
+    {
+        var context = connection.ContextAs<ZanoWorkerContext>();
+        if(context.ProtocolVersion == 1)
+        {
+            var response = new JsonRpcResponse<object[]>(job);
+            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+                response.Extra = new Dictionary<string, object> { ["error"] = null };
+            await connection.PushV1WorkAsync(response);
+        }
+        else if(context.ProtocolVersion == 2)
+        {
+            if(changedDifficulty)
+                await connection.NotifyAsync(ZanoStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+            await connection.NotifyAsync(ZanoStratumMethods.MiningNotify, job);
+        }
     }
 
     #region Overrides
@@ -1029,42 +1013,11 @@ public class ZanoPool : PoolBase
 
     public override double ShareMultiplier => coin.ShareMultiplier;
 
-    protected override async Task OnVarDiffUpdateAsync(StratumConnection connection, double newDiff, CancellationToken ct)
+    private protected override async Task RetargetWorkerAsync(StratumConnection connection, bool idle, CancellationToken ct)
     {
-        await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
-
-        if(connection.Context.ApplyPendingDifficulty())
-        {
-            var context = connection.ContextAs<ZanoWorkerContext>();
-
-            var job = CreateWorkerJobForCurrentAssignment(connection);
-
-            switch(context.ProtocolVersion)
-            {
-                case 1:
-                    // Nicehash's stupid validator insists on "error" property present
-                    // in successful responses which is a violation of the JSON-RPC spec
-                    // [Respect the goddamn standards Nicehack :(]
-                    var response = new JsonRpcResponse<object[]>(job);
-
-                    if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-                    {
-                        response.Extra = new Dictionary<string, object>();
-                        response.Extra["error"] = null;
-                    }
-
-                    // re-send job
-                    await connection.PushV1WorkAsync(response);
-                    break;
-
-                case 2:
-                    await connection.NotifyAsync(ZanoStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-
-                    // re-send job
-                    await connection.NotifyAsync(ZanoStratumMethods.MiningNotify, job);
-                    break;
-            }
-        }
+        var source = manager.GetJobForStratum();
+        if(TryRetargetForJob(connection, source, idle, ct))
+            await PublishJobAsync(connection, PrepareWorkerJob(connection, source), true);
     }
 
     #endregion // Overrides
