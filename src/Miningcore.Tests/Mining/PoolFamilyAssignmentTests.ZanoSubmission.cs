@@ -64,9 +64,15 @@ public partial class PoolFamilyAssignmentTests
             {
                 var invalid = JObject.FromObject(template).ToObject<GetBlockTemplateResponse>();
                 corrupt(invalid);
-                var bad = new ZanoJob(invalid, new byte[4], (ZanoCoinTemplate) f.Pool.Config.Template,
-                    f.Pool.Config, new ClusterConfig(), invalid.PreviousBlockhash, cache);
-                Assert.Throws<InvalidDataException>(() => f.ZanoManager.VerifyWorkDomain(bad));
+                Assert.Throws<InvalidDataException>(() =>
+                {
+                    // Match startup: malformed metadata must fail before
+                    // cache selection and candidate-credit initialization.
+                    ZanoJob.ValidateMetadata(invalid);
+                    var bad = new ZanoJob(invalid, new byte[4], (ZanoCoinTemplate) f.Pool.Config.Template,
+                        f.Pool.Config, new ClusterConfig(), invalid.PreviousBlockhash, cache);
+                    f.ZanoManager.VerifyWorkDomain(bad);
+                });
             }
             Reject(x => x.Status = "BUSY");
             Reject(x => x.Difficulty = 0);
