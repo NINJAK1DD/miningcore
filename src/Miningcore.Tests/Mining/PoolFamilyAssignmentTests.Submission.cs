@@ -8,6 +8,7 @@ using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.JsonRpc;
 using Miningcore.Native;
+using Miningcore.Stratum;
 using Newtonsoft.Json.Linq;
 using NSubstitute;
 using Xunit;
@@ -85,9 +86,16 @@ public partial class PoolFamilyAssignmentTests
         Assert.Equal(1, worker.Stats.ValidShares);
         Assert.NotNull(worker.VarDiff.LastUpdate);
         await f.DispatchRequest(new JsonRpcRequest(method, parameters, 3));
-        Assert.NotNull(f.Messages.Single(m => (int?)m["id"] == 3)["error"]);
+        var alephium = method == AlephiumStratumMethods.SubmitShare;
+        f.AssertError(3, alephium ? (StratumError) AlephiumStratumError.DuplicatedShare : StratumError.MinusOne,
+            "duplicate share");
         Assert.Equal(1, worker.Stats.InvalidShares);
         Assert.Equal(1, worker.Stats.ValidShares);
+        await f.DispatchRequest(alephium
+            ? new JsonRpcRequest(AlephiumStratumMethods.Noop, Array.Empty<object>(), 4)
+            : new JsonRpcRequest("getjob", new { id = f.Connection.ConnectionId }, 4));
+        f.AssertOneSuccess(4);
+        Assert.True(worker.IsAuthorized && f.Connection.IsAlive);
         f.ShareBus.Received(1).SendMessage(Arg.Any<Share>());
         f.ShareBus.Received().SendMessage(Arg.Is<Share>(s => s.Difficulty == 10 && !s.IsBlockCandidate));
     }

@@ -531,6 +531,23 @@ instead. The regex is now private; override the parser if the protocol needs a d
 
 ## Unreleased (after v0.4.0-rc.3): Miner targets and first work
 
+**Custom pool developers:** the public `PrepareWorkerJob` helpers on
+`CryptonoteJobManager`, `ConcealJobManager` and `ZanoJobManager` have been
+removed. Under the worker assignment gate, call `manager.GetJobForStratum()`
+once. If there is no template, defer the assignment without consuming pending
+difficulty. Otherwise use that same source for the ceiling and call
+`source.PrepareWorkerJob(workerJob, out blob, out target)` (CryptoNote and
+Conceal) or `source.PrepareWorkerJob(context.Difficulty)` (Zano).
+Alephium uses `source.ForWorker(...)`. All four pools now retarget through
+`RetargetWorkerAsync`, bypassing overrides of `MaximumVarDiff` and
+`OnVarDiffUpdateAsync` on this path. The replacement hook is `private protected`:
+port custom retarget logic into a derived pool in the Miningcore assembly;
+an external subclass cannot override it.
+
+**Zano production gate:** keep pooled Zano offline until the separate
+[proof ownership and credit qualification](https://github.com/NINJAK1DD/miningcore/issues/334)
+is complete. Template binding alone does not establish duplicate protection.
+
 **Alephium, CryptoNote, Conceal and Zano** ([#319](https://github.com/NINJAK1DD/miningcore/issues/319)):
 each worker assignment now uses one template for its automatic difficulty
 ceiling, advertised target and retained work. Previously a concurrent template
