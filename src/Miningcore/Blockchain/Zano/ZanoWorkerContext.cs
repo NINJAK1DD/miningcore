@@ -63,8 +63,16 @@ public class ZanoWorkerContext : WorkerContextBase
             var previous = last?.Assignment == issued ? last.Previous : last?.Assignment;
             next[0] = new Binding(job, issued, previous);
             Array.Copy(prior, 0, next, 1, next.Length - 1);
-            if(!enqueue().IsCompletedSuccessfully)
-                throw new InvalidOperationException("Zano work requires synchronous queue admission");
+            try
+            {
+                if(!enqueue().IsCompletedSuccessfully)
+                    throw new InvalidOperationException("Zano work requires synchronous queue admission");
+            }
+            catch
+            {
+                ForgetBlobDifficulty(job.DifficultyTemplate, job.ExtraNonce);
+                throw;
+            }
             validJobs.Enqueue(job);
             while(validJobs.Count > next.Length)
             {

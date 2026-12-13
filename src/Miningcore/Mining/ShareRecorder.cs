@@ -458,12 +458,20 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         if(!Blockchain.Zano.ZanoJobManager.TryReadProof(row, out _))
             throw new InvalidDataException("Invalid Zano candidate evidence");
 
-        await cf.RunTx(async (con, tx) =>
+        try
         {
-            await PinIntakeAsync(con, tx, ct);
-            if(!await blockRepo.InsertAsync(con, tx, row, ct))
-                throw new InvalidDataException("Zano candidate already recorded; refusing resubmission");
-        }, ct: ct, classifyCommitOutcome: true);
+            await cf.RunTx(async (con, tx) =>
+            {
+                await PinIntakeAsync(con, tx, ct);
+                if(!await blockRepo.InsertAsync(con, tx, row, ct))
+                    throw new InvalidDataException("Zano candidate already recorded; refusing resubmission");
+            }, ct: ct, classifyCommitOutcome: true, resourceCleanupTimeout: TimeSpan.FromSeconds(2));
+        }
+        catch(TransactionCommittedCleanupException cleanup)
+        {
+            // Only cleanup failed. RunTx received the commit acknowledgement.
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ShareRecorder.ZanoCommittedCleanup", failure: cleanup);
+        }
         return row;
     }
 

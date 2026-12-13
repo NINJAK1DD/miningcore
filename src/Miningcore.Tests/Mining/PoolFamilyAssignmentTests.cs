@@ -1137,6 +1137,12 @@ public partial class PoolFamilyAssignmentTests : TestBase
         private readonly IBanManager bans = Substitute.For<IBanManager>();
         internal int DaemonCalls => daemon.Calls;
         internal bool LoseSubmissionReply { set => daemon.LoseSubmissionReply = value; }
+        internal Action OnSubmission { set => daemon.OnSubmission = value; }
+        internal CancellationToken RequestToken { get; private set; }
+        internal void EndPeer() => client.Client.Shutdown(SocketShutdown.Send);
+        internal void StopHost() => stop.Cancel();
+        internal Task SendFrame(JsonRpcRequest request) =>
+            client.GetStream().WriteAsync(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(request) + "\n")).AsTask();
         internal readonly IBlockCandidateRecorder Candidates = Substitute.For<IBlockCandidateRecorder>();
         internal ZanoJobManager ZanoManager => (ZanoJobManager) manager;
         private TaskCompletionSource flushed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1178,6 +1184,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
                 b.RegisterInstance(Substitute.For<IBlockRepository>());
                 b.RegisterInstance(Substitute.For<IShareRepository>());
                 b.RegisterInstance(Candidates);
+                if(family == "Zano") b.RegisterInstance(ShareBus);
                 b.RegisterInstance(factory);
             });
             var extraNonce = Substitute.For<IExtraNonceProvider>();
@@ -1301,6 +1308,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
             dispatch = Connection.DispatchAsync(socket, stop.Token, new StratumEndpoint(endpoint, port),
                 (IPEndPoint) socket.RemoteEndPoint, null, async (connection, request, ct) =>
                 {
+                    RequestToken = ct;
                     RequestEntered.TrySetResult();
                     try { await (Task) onRequest.Invoke(Pool, new object[] { connection,
                         new Timestamped<JsonRpcRequest>(request, clock.Now), ct }); requestHandled?.TrySetResult(); }
@@ -1733,6 +1741,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
     {
         internal int Calls;
         internal volatile bool LoseSubmissionReply;
+        internal Action OnSubmission;
         internal string XelisAlgorithm = "xel/v1";
         private readonly TcpListener listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource stop = new();
@@ -1754,6 +1763,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
                     var data = new char[length];
                     await reader.ReadBlockAsync(data, stop.Token);
                     Interlocked.Increment(ref Calls);
+                    OnSubmission?.Invoke();
                     if(LoseSubmissionReply) continue;
                     var id = JObject.Parse(new string(data))["id"];
                     var response = Encoding.UTF8.GetBytes(new JObject { ["id"] = id, ["result"] = new JObject

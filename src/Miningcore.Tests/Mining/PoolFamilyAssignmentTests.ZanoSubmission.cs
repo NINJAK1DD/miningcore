@@ -440,8 +440,19 @@ public partial class PoolFamilyAssignmentTests
         await Send(43);
         Assert.Equal(1, worker.Stats.InvalidShares);
         var current = worker.GetJob(header);
-        Assert.Throws<IOException>(() => worker.Publish(source.PrepareWorkerJob(worker.Difficulty), 4,
-            () => throw new IOException("send queue closed")));
+        var registry = (System.Collections.IDictionary) typeof(WorkerContextBase)
+            .GetField("blobDifficulties", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            .GetValue(worker);
+        var count = registry.Count;
+        Assert.True(count > 0);
+        for(var i = 0; i < 10; i++)
+        {
+            var denied = source.PrepareWorkerJob(worker.Difficulty);
+            Assert.Throws<IOException>(() => worker.Publish(denied, 4, () => throw new IOException("send queue closed")));
+            Assert.DoesNotContain(denied, worker.validJobs);
+            Assert.Equal(count, registry.Count);
+            Assert.False(registry.Contains(((object) source, denied.ExtraNonce)));
+        }
         Assert.Same(current, worker.GetJob(header));
     }
 
@@ -480,22 +491,88 @@ public partial class PoolFamilyAssignmentTests
     }
 
     [Fact]
+    public async Task ZanoCandidateSurvivesDisconnectAndShutdown()
+    {
+        foreach(var stage in new[] { "reservation", "committed", "submission", "shutdown" })
+        {
+            await using var f = await Fixture.Create(this, "Zano");
+            using var cache = new ZanoProofCache { Difficulty = 2000 };
+            f.InstallTemplate(new ZanoProofJob(cache));
+            await f.Broadcast();
+            await f.Flush();
+            var worker = f.Connection.ContextAs<ZanoWorkerContext>();
+            worker.Miner = "winner";
+            var job = worker.validJobs.Single();
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var commits = 0;
+            f.Candidates.ReserveZanoCandidateAsync(Arg.Any<Share>(), Arg.Any<CancellationToken>()).Returns(async call =>
+            {
+                var token = call.Arg<CancellationToken>();
+                var share = call.Arg<Share>();
+                Assert.Equal("winner", share.Miner);
+                Assert.True(token.CanBeCanceled);
+                if(stage == "committed") commits++;
+                if(stage != "submission")
+                {
+                    entered.TrySetResult();
+                    await resume.Task.WaitAsync(Timeout, token);
+                }
+                token.ThrowIfCancellationRequested();
+                if(stage != "committed") commits++;
+                return new Miningcore.Persistence.Model.Block { Hash = share.BlockHash };
+            });
+            if(stage == "submission")
+                f.OnSubmission = () =>
+                {
+                    entered.TrySetResult();
+                    resume.Task.Wait(Timeout);
+                };
+            const string nonce = "0000000000000001";
+            await f.SendFrame(new JsonRpcRequest("mining.submit",
+                new[] { "winner", job.Id, nonce, job.Id, new string('0', 64) }, 63));
+            try
+            {
+                await entered.Task.WaitAsync(Timeout);
+                var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var observed = f.RequestToken.Register(() => cancelled.TrySetResult());
+                if(stage == "shutdown") f.StopHost(); else f.EndPeer();
+                await cancelled.Task.WaitAsync(Timeout);
+                Assert.Equal("duplicate share", (await Assert.ThrowsAsync<StratumException>(async () =>
+                    await f.ZanoManager.SubmitShareAsync(f.Connection, new ZanoSubmitShareRequest { Nonce = nonce },
+                        job, default))).Message);
+            }
+            finally { resume.TrySetResult(); }
+            await f.WaitDisconnected();
+            Assert.Equal(1, commits);
+            Assert.Equal(1, f.DaemonCalls);
+            f.ShareBus.Received(1).SendMessage(Arg.Is<Share>(s => s.BlockRecordEmitted && s.Miner == "winner" && s.IsBlockCandidate));
+        }
+    }
+
+    [Fact]
     public async Task ZanoReservationFailureCannotReachDaemon()
     {
-        await using var f = await Fixture.Create(this, "Zano");
-        using var cache = new ZanoProofCache { Difficulty = 2000 };
-        f.InstallTemplate(new ZanoProofJob(cache));
-        await f.Broadcast();
-        await f.Flush();
-        var worker = f.Connection.ContextAs<ZanoWorkerContext>();
-        worker.Miner = "finder";
-        f.Candidates.ReserveZanoCandidateAsync(Arg.Any<Share>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromException<Miningcore.Persistence.Model.Block>(new IOException("unknown commit outcome")));
-        async Task<Share> Send() => await f.ZanoManager.SubmitShareAsync(f.Connection,
-            new ZanoSubmitShareRequest { Nonce = "0000000000000001" }, worker.validJobs.Single(), default);
-        await Assert.ThrowsAsync<IOException>(Send);
-        Assert.Equal("duplicate share", (await Assert.ThrowsAsync<StratumException>(Send)).Message);
-        Assert.Equal(0, f.DaemonCalls);
+        foreach(var failure in new Exception[] { new IOException("storage unavailable"),
+            new InvalidDataException("denied"), new OperationCanceledException(),
+            new TransactionCommitOutcomeUncertainException("unknown outcome", new IOException()) })
+        {
+            await using var f = await Fixture.Create(this, "Zano");
+            using var cache = new ZanoProofCache { Difficulty = 2000 };
+            f.InstallTemplate(new ZanoProofJob(cache));
+            await f.Broadcast();
+            await f.Flush();
+            var worker = f.Connection.ContextAs<ZanoWorkerContext>();
+            worker.Miner = "finder";
+            f.Candidates.ReserveZanoCandidateAsync(Arg.Any<Share>(), Arg.Any<CancellationToken>())
+                .Returns(Task.FromException<Miningcore.Persistence.Model.Block>(failure));
+            async Task<Share> Send() => await f.ZanoManager.SubmitShareAsync(f.Connection,
+                new ZanoSubmitShareRequest { Nonce = "0000000000000001" }, worker.validJobs.Single(), default);
+            Assert.Same(failure, await Record.ExceptionAsync(Send));
+            f.ShareBus.Received(1).SendMessage(Arg.Any<Miningcore.Notifications.Messages.AdminNotification>());
+            Assert.Equal("duplicate share", (await Assert.ThrowsAsync<StratumException>(Send)).Message);
+            Assert.Equal(0, f.DaemonCalls);
+        }
     }
 
     [Fact]

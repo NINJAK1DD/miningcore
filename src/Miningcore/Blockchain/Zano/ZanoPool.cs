@@ -40,6 +40,8 @@ public class ZanoPool : PoolBase
         NicehashService nicehashService) :
         base(ctx, serializerSettings, cf, statsRepo, mapper, clock, messageBus, rmsm, nicehashService)
     {
+        // Allow both bounded candidate stages plus transaction cleanup.
+        ConnectionDrainTimeout = ZanoJobManager.CandidateStageTimeout * 2 + TimeSpan.FromSeconds(5);
     }
 
     private long currentJobId;

@@ -50,6 +50,28 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
     private static string NewDomain() => "mc-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
     private string workDomain = NewDomain();
     private bool workWithdrawn;
+    internal static readonly TimeSpan CandidateStageTimeout = TimeSpan.FromSeconds(10);
+    private static readonly Prometheus.Counter reservationFailures = Prometheus.Metrics.CreateCounter(
+        "miningcore_zano_candidate_reservation_failures_total", "Unconfirmed Zano finder reservations", "pool");
+    private static readonly Prometheus.Gauge issuedAt = Prometheus.Metrics.CreateGauge(
+        "miningcore_zano_template_issued_seconds", "Current Zano work Unix timestamp, zero when withdrawn", "pool");
+    private static readonly Prometheus.Gauge accepted = Prometheus.Metrics.CreateGauge(
+        "miningcore_zano_template_nonces", "Accepted nonces on current work at last template poll", "pool");
+
+    private void ObserveTemplate(bool changed)
+    {
+        try
+        {
+            var job = Volatile.Read(ref currentJob);
+            if(changed)
+                issuedAt.WithLabels(poolConfig.Id).Set(job == null ? 0 : DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            accepted.WithLabels(poolConfig.Id).Set(job?.AcceptedNonces.Count ?? 0);
+        }
+        catch(Exception ex)
+        {
+            RpcConsumerDiagnostics.Write(logger, LogLevel.Debug, "ZanoJobManager.ObserveTemplate", failure: ex);
+        }
+    }
     private DaemonEndpointConfig[] daemonEndpoints;
     private RpcClient rpc;
     private RpcClient walletRpc;
@@ -123,6 +145,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                     logger.Debug(() => $"Template update {blockTemplate.Height}");
             }
 
+            ObserveTemplate(isNew);
             return isNew;
         }
 
@@ -137,6 +160,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             if(!workWithdrawn)
             {
                 workWithdrawn = true;
+                ObserveTemplate(true);
                 RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Fatal, "ZanoJobManager.UpdateJob", failure: ex);
                 messageBus.SendMessage(new AdminNotification("Zano work withdrawn",
                     $"Pool {poolConfig.Id}: work paused. Check daemon parent, template and extra_text commitment (#334)."));
@@ -238,8 +262,9 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
     {
         try
         {
+            using var timeout = new CancellationTokenSource(CandidateStageTimeout);
             return Outcome(await rpc.ExecuteAsync<SubmitResponse>(logger, ZanoCommands.SubmitBlock,
-                CancellationToken.None, new[] { blobHex }));
+                timeout.Token, new[] { blobHex }));
         }
         catch(Exception ex)
         {
@@ -347,7 +372,31 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             // still published once; it must never insert another block row.
             share.TransactionConfirmationData = $"zano-v1:{workerJob.Id.StripHexPrefix()}:{nonce:x16}:{share.BlockHash}";
             Payments.OrdinaryRewardPolicy.StampCandidate(poolConfig, share);
-            var reservation = await ctx.Resolve<IBlockCandidateRecorder>().ReserveZanoCandidateAsync(share, ct);
+            // From TryAdd onward the manager owns the proof. Keep both stages
+            // awaited by the dispatch drain, independent of the peer's token.
+            Persistence.Model.Block reservation;
+            try
+            {
+                using var timeout = new CancellationTokenSource(CandidateStageTimeout);
+                reservation = await ctx.Resolve<IBlockCandidateRecorder>().ReserveZanoCandidateAsync(share, timeout.Token)
+                    ?? throw new InvalidDataException("Missing Zano reservation");
+            }
+            catch(Exception ex)
+            {
+                RpcConsumerDiagnostics.Write(logger, LogLevel.Error, "ZanoJobManager.ReserveCandidate", failure: ex);
+                try
+                {
+                    messageBus.SendMessage(new AdminNotification("Zano candidate not submitted",
+                        $"Pool {poolConfig.Id}: reservation not confirmed at height {share.BlockHeight}. " +
+                        "Check PostgreSQL and pending claims. Do not retry the proof."));
+                    reservationFailures.WithLabels(poolConfig.Id).Inc();
+                }
+                catch(Exception notification)
+                {
+                    RpcConsumerDiagnostics.Write(logger, LogLevel.Error, "ZanoJobManager.ReservationAlert", failure: notification);
+                }
+                throw;
+            }
             share.BlockRecordEmitted = true;
 
             var outcome = await SubmitBlockAsync(blobHex);
