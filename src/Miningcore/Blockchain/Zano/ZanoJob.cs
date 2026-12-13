@@ -69,6 +69,15 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
 
     internal void ValidateWorkDomain(ReadOnlySpan<byte> domain)
     {
+        if(BlockTemplate.Status != "OK" || BlockTemplate.Difficulty <= 0 ||
+            !ProofHex.IsExact(BlockTemplate.PreviousBlockhash, 64) ||
+            !string.Equals(PrevHash, BlockTemplate.PreviousBlockhash, StringComparison.OrdinalIgnoreCase) ||
+            !ProofHex.IsExact(BlockTemplate.SeedHash, 64) ||
+            !Convert.FromHexString(BlockTemplate.SeedHash).AsSpan().SequenceEqual(progpowHasher.SeedHash) ||
+            !ProofHex.IsHex(BlockTemplate.Blob) || BlockTemplate.Blob.Length % 2 != 0 ||
+            !ZanonoteBindings.VerifyTemplate(blobTemplate, Convert.FromHexString(PrevHash), BlockTemplate.Height))
+            throw new InvalidDataException("Inconsistent Zano template, parent, generation height or ProgPoWZ seed (#334)");
+
         var offset = blobTemplate.AsSpan().IndexOf(domain);
         if(domain.IsEmpty || offset < 0 || blobTemplate.AsSpan(offset + 1).IndexOf(domain) >= 0)
             throw new InvalidDataException("Zano template must contain the requested extra_text exactly once (#334)");

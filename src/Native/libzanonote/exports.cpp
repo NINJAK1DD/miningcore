@@ -46,6 +46,29 @@ extern "C" MODULE_API bool convert_blob_export(const char* input, unsigned int i
     return true;
 }
 
+// Check the actual generation input and parent, not offsets inferred from
+// today's wire format. Never propagate native exceptions across P/Invoke.
+extern "C" MODULE_API bool verify_template_export(const char* input, unsigned int inputSize,
+    const unsigned char* parent, uint32_t height)
+{
+    if (!input || !inputSize || !parent || !height)
+        return false;
+    try
+    {
+        currency::block block = AUTO_VAL_INIT(block);
+        static_assert(sizeof(block.prev_id) == 32);
+        const blobdata blob(input, inputSize);
+        return currency::parse_and_validate_block_from_blob(blob, block) &&
+            currency::get_block_height(block) == height &&
+            memcmp(&block.prev_id, parent, sizeof(block.prev_id)) == 0 &&
+            currency::block_to_blob(block) == blob;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 extern "C" MODULE_API bool get_blob_id_export(const char* input, unsigned int inputSize, unsigned char *output)
 {
     blobdata input_blob = std::string(input, inputSize);

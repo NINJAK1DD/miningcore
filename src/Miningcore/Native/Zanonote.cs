@@ -23,6 +23,16 @@ public static unsafe class ZanonoteBindings
     [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool get_block_id(byte* input, int inputSize, byte* output);
 
+    [DllImport("libzanonote", EntryPoint = "verify_template_export", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    private static extern bool verify_template(byte* input, int inputSize, byte* parent, uint height);
+
+    internal static bool VerifyTemplate(ReadOnlySpan<byte> blob, ReadOnlySpan<byte> parent, uint height)
+    {
+        fixed(byte* input = blob, expected = parent)
+            return parent.Length == 32 && verify_template(input, blob.Length, expected, height);
+    }
+
     public static byte[] ConvertBlob(ReadOnlySpan<byte> data, int size)
     {
         Contract.Requires<ArgumentException>(size > 0 && size <= data.Length);

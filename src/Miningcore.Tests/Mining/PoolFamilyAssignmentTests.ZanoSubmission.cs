@@ -60,6 +60,24 @@ public partial class PoolFamilyAssignmentTests
             var source = new ZanoJob(template, new byte[4], (ZanoCoinTemplate) f.Pool.Config.Template,
                 f.Pool.Config, new ClusterConfig(), template.PreviousBlockhash, cache);
             f.ZanoManager.VerifyWorkDomain(source);
+            void Reject(Action<GetBlockTemplateResponse> corrupt)
+            {
+                var invalid = JObject.FromObject(template).ToObject<GetBlockTemplateResponse>();
+                corrupt(invalid);
+                var bad = new ZanoJob(invalid, new byte[4], (ZanoCoinTemplate) f.Pool.Config.Template,
+                    f.Pool.Config, new ClusterConfig(), invalid.PreviousBlockhash, cache);
+                Assert.Throws<InvalidDataException>(() => f.ZanoManager.VerifyWorkDomain(bad));
+            }
+            Reject(x => x.Status = "BUSY");
+            Reject(x => x.PreviousBlockhash = new string('a', 64));
+            Reject(x => x.Height++);
+            Reject(x => x.SeedHash = null);
+            Reject(x => x.SeedHash = new string('a', 64));
+            Reject(x => x.SeedHash = new string('g', 64));
+            Reject(x => x.SeedHash = new string('0', 62));
+            Reject(x => x.Blob += "00");
+            Reject(x => x.Blob = "zz" + x.Blob[2..]);
+            Reject(x => x.Blob += "0");
             f.InstallTemplate(source);
             return source;
         }
@@ -361,7 +379,7 @@ public partial class PoolFamilyAssignmentTests
         Assert.True(await manager.Observe(101, 'b'));
         Assert.NotSame(original, manager.GetJobForStratum());
         Assert.True(await manager.Observe(100, 'c'));
-        Assert.False(await manager.Observe(101, 'd', true));
+        Assert.False(await manager.Observe(100, 'c', true)); // even an unchanged RPC parent can be inconsistent
         Assert.Null(manager.GetJobForStratum());
         Assert.False(await manager.Observe(101, 'd', true));
         Assert.Single(f.Errors.Logs);

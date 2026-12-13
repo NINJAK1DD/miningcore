@@ -1093,7 +1093,8 @@ public partial class PoolFamilyAssignmentTests : TestBase
         internal Task<bool> Observe(uint height, char parent, bool invalid = false) =>
             UpdateJob(default, json: JsonConvert.SerializeObject(new { result = new
             {
-                height, prev_hash = new string(parent, 64), difficulty = 1000, blocktemplate_blob = invalid ? "ff" : "00"
+                height, prev_hash = new string(parent, 64), status = "OK", seed = new string('0', 64),
+                difficulty = 1000, blocktemplate_blob = invalid ? "ff" : "00"
             }}));
 
         internal override Task<ZanoJob> BuildVerifiedJobAsync(

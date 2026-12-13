@@ -76,8 +76,11 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             var blockTemplate = response.Response;
             var job = GetJobForStratum();
             var parent = blockTemplate?.PreviousBlockhash;
-            if(!ProofHex.IsExact(parent, 64) || blockTemplate.Height == 0)
-                throw new InvalidDataException("Missing Zano parent or height");
+            if(!ProofHex.IsExact(parent, 64) || blockTemplate.Height is 0 or > int.MaxValue ||
+                blockTemplate.Status != "OK" || blockTemplate.Difficulty <= 0 ||
+                !ProofHex.IsExact(blockTemplate.SeedHash, 64) ||
+                !ProofHex.IsHex(blockTemplate.Blob) || blockTemplate.Blob.Length % 2 != 0)
+                throw new InvalidDataException("Invalid Zano template metadata");
             var newHash = parent.ToLowerInvariant();
             var isNew = job == null || job.BlockTemplate.Height != blockTemplate.Height || newHash != job.PrevHash;
 
@@ -110,6 +113,10 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
 
             else
             {
+                // A stale or inconsistent RPC parent must not conceal a
+                // transition. Verify even unchanged polls, retaining the
+                // original nonce owner rather than issuing another job.
+                await BuildVerifiedJobAsync(blockTemplate, newHash, ct);
                 if(via != null)
                     logger.Debug(() => $"Template update {blockTemplate.Height} [{via}]");
                 else
@@ -119,7 +126,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             return isNew;
         }
 
-        catch(OperationCanceledException)
+        catch(OperationCanceledException) when(ct.IsCancellationRequested)
         {
             // ignored
         }
@@ -546,11 +553,9 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                     logger.Info(() => "Loading current light cache ...");
 
                     var template = blockTemplate.Response;
-                    var cache = await coin.ProgpowHasher.GetCacheAsync(logger, (int) template.Height, ct);
                     try
                     {
-                        VerifyWorkDomain(new ZanoJob(template, instanceId, coin, poolConfig, clusterConfig,
-                            template.PreviousBlockhash, cache));
+                        await BuildVerifiedJobAsync(template, template.PreviousBlockhash, ct);
                     }
                     catch(InvalidDataException ex)
                     {
