@@ -233,7 +233,11 @@ For a full native run, check the TRX with
 `python3 scripts/release/test-native-family-evidence.py build/test-lab/ubuntu-test-lab.trx`.
 This requires all six template-binding cases (#319): Alephium, CryptoNote, Conceal,
 both Zano V1 login methods and Zano V2. They exercise TCP responses with controlled
-template changes, not live upstream networks. A filtered run is not full evidence.
+template changes, not live upstream networks. Also require the submission cases:
+CryptoNote/Conceal generate native proofs, Alephium injects a deterministic hash,
+and Zano uses controlled ProgPoW outputs, real native rejection of malformed
+templates and loopback candidate RPC. No funds or external wallets are involved.
+A filtered run is not full evidence.
 
 The runner also invokes `test-recovery-socket-copy.py`: two private
 PostgreSQL instances at the same port exercise interrupted journal recovery with a

@@ -87,6 +87,8 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
 
                 // init job
                 job = new ZanoJob(blockTemplate, instanceId, coin, poolConfig, clusterConfig, newHash, progpowHasher);
+                // Reject malformed upstream work once, before replacing the last good template.
+                job.ValidateHeader();
                 Volatile.Write(ref currentJob, job);
 
                 // update stats
@@ -292,12 +294,17 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         if(job == null || !ReferenceEquals(job, Volatile.Read(ref currentJob)) || workerJob.Height != job.Height)
             throw new StratumException(StratumError.MinusOne, "block expired");
 
-        if(workerJob.Submissions.ContainsKey(request.Nonce))
+        if(!ReferenceEquals(context.GetJob(workerJob.Id), workerJob))
+            throw new StratumException(StratumError.JobNotFound, "invalid jobid");
+        if(!ProofHex.IsExact(request.Nonce, 16) ||
+            !ulong.TryParse(request.Nonce, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var nonce))
+            throw new StratumException(StratumError.MinusOne, "malformed nonce");
+        if(job.AcceptedNonces.ContainsKey(nonce))
             throw new StratumException(StratumError.MinusOne, "duplicate share");
 
         // validate & process
         var (share, blobHex) = job.ProcessShare(logger, request.Nonce, workerJob.ExtraNonce, worker);
-        if(!workerJob.Submissions.TryAdd(request.Nonce, true))
+        if(!job.AcceptedNonces.TryAdd(nonce, 0))
             throw new StratumException(StratumError.MinusOne, "duplicate share");
 
         // enrich share with common data

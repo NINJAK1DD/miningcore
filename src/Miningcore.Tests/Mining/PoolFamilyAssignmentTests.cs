@@ -1120,6 +1120,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
         private ILogger logger;
         private readonly IBanManager bans = Substitute.For<IBanManager>();
         internal int DaemonCalls => daemon.Calls;
+        internal ZanoJobManager ZanoManager => (ZanoJobManager) manager;
         private TaskCompletionSource flushed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private TaskCompletionSource requestHandled;
         internal TaskCompletionSource RequestEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1233,7 +1234,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
             }
             else if(family is "Warthog")
                 SetField(manager, "restClient", new Miningcore.Rest.SimpleRestClient(factory, "http://fixture"));
-            else if(family is not ("Ethereum" or "Kaspa" or "Conceal" or "Cryptonote" or "Zano"))
+            else if(family is not ("Ethereum" or "Kaspa" or "Conceal" or "Cryptonote"))
                 SetField(manager, "rpc", rpc);
             job = ReadyJob(family, config, cluster);
             NonBitcoinCandidateCreditTests.ConfigurePolicy(job);
@@ -1728,7 +1729,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
                     Interlocked.Increment(ref Calls);
                     var id = JObject.Parse(new string(data))["id"];
                     var response = Encoding.UTF8.GetBytes(new JObject { ["id"] = id, ["result"] = new JObject
-                        { ["isvalid"] = true, ["is_valid"] = true, ["type"] = "regular", ["address"] = "fixture",
+                        { ["status"] = "OK", ["isvalid"] = true, ["is_valid"] = true, ["type"] = "regular", ["address"] = "fixture",
                           ["difficulty"] = "100", ["algorithm"] = XelisAlgorithm, ["topoheight"] = 1,
                           ["template"] = new string('0', 256), ["miner_work"] = new string('a', 224) }, ["error"] = null }.ToString(Formatting.None));
                     var headers = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {response.Length}\r\nConnection: close\r\n\r\n");

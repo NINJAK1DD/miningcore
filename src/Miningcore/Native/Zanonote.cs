@@ -8,20 +8,24 @@ namespace Miningcore.Native;
 public static unsafe class ZanonoteBindings
 {
     [DllImport("libzanonote", EntryPoint = "convert_blob_export", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool convert_blob(byte* input, int inputSize, byte* output, ref int outputSize);
 
     [DllImport("libzanonote", EntryPoint = "convert_block_export", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool convert_block(byte* input, int inputSize, byte* output, ref int outputSize, ulong nonce);
 
     [DllImport("libzanonote", EntryPoint = "get_blob_id_export", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool get_blob_id(byte* input, int inputSize, byte* output);
 
     [DllImport("libzanonote", EntryPoint = "get_block_id_export", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool get_block_id(byte* input, int inputSize, byte* output);
 
     public static byte[] ConvertBlob(ReadOnlySpan<byte> data, int size)
     {
-        Contract.Requires<ArgumentException>(data.Length > 0);
+        Contract.Requires<ArgumentException>(size > 0 && size <= data.Length);
 
         fixed (byte* input = data)
         {
@@ -73,7 +77,7 @@ public static unsafe class ZanonoteBindings
 
     public static byte[] ConvertBlock(ReadOnlySpan<byte> data, int size, ulong nonce)
     {
-        Contract.Requires<ArgumentException>(data.Length > 0);
+        Contract.Requires<ArgumentException>(size > 0 && size <= data.Length);
 
         fixed (byte* input = data)
         {
@@ -131,7 +135,8 @@ public static unsafe class ZanonoteBindings
         {
             fixed (byte* output = result)
             {
-                get_blob_id(input, data.Length, output);
+                if(data.IsEmpty || !get_blob_id(input, data.Length, output))
+                    throw new InvalidDataException("Native Zano blob ID calculation failed");
             }
         }
     }
@@ -144,7 +149,8 @@ public static unsafe class ZanonoteBindings
         {
             fixed (byte* output = result)
             {
-                get_block_id(input, data.Length, output);
+                if(data.IsEmpty || !get_block_id(input, data.Length, output))
+                    throw new InvalidDataException("Native Zano block ID calculation failed");
             }
         }
     }

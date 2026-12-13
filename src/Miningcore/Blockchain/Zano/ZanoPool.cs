@@ -21,6 +21,7 @@ using Miningcore.Persistence.Repositories;
 using Miningcore.Stratum;
 using Miningcore.Time;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using static Miningcore.Util.ActionUtils;
 
 namespace Miningcore.Blockchain.Zano;
@@ -220,6 +221,45 @@ public class ZanoPool : PoolBase
         return connection.RespondAsync(response);
     }
 
+    private ValueTask<Share> SubmitWorkAsync(StratumConnection connection, JsonRpcRequest request, bool v1, CancellationToken ct)
+    {
+        // Do not let Json.NET coerce numbers, objects or nulls into proof fields.
+        var count = v1 ? 3 : 5;
+        var fields = request.Params switch
+        {
+            JArray items when items.Count == count && items.All(x => x.Type == JTokenType.String) =>
+                items.Values<string>().ToArray(),
+            string[] values when values.Length == count => values,
+            _ => null
+        };
+        if(fields == null || fields.Any(string.IsNullOrWhiteSpace))
+            throw new StratumException(StratumError.MinusOne, "invalid request");
+
+        static string Hex(string value, int width)
+        {
+            if(value.Length == width + 2 && value.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                value = value[2..];
+            if(!ProofHex.IsExact(value, width))
+                throw new StratumException(StratumError.MinusOne, "invalid request");
+            return value.ToLowerInvariant();
+        }
+
+        var jobId = Hex(fields[1], 64);
+        var nonce = Hex(fields[v1 ? 0 : 2], 16);
+        var hash = Hex(fields[^1], 64);
+        if(!v1 && Hex(fields[3], 64) != jobId)
+            throw new StratumException(StratumError.MinusOne, "invalid request");
+
+        var context = connection.ContextAs<ZanoWorkerContext>();
+        var job = context.GetJob("0x" + jobId) ??
+            throw new StratumException(StratumError.MinusOne, "invalid jobid");
+        context.LastActivity = clock.Now;
+        return manager.SubmitShareAsync(connection, new ZanoSubmitShareRequest
+        {
+            JobId = jobId, Nonce = nonce, Hash = hash
+        }, job, ct);
+    }
+
     private async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         var request = tsRequest.Value;
@@ -243,33 +283,7 @@ public class ZanoPool : PoolBase
                 return;
             }
 
-            var requestParams = request.ParamsAs<string[]>();
-
-            if(requestParams == null || requestParams.Length < 3 || requestParams.Any(string.IsNullOrEmpty))
-                throw new StratumException(StratumError.MinusOne, "invalid request");
-
-            // recognize activity
-            context.LastActivity = clock.Now;
-
-            ZanoWorkerJob job;
-
-            lock(context)
-            {
-                var jobId = requestParams[1];
-
-                if((job = context.GetJob(jobId)) == null)
-                    throw new StratumException(StratumError.MinusOne, "invalid jobid");
-            }
-
-            var submitRequest = new ZanoSubmitShareRequest
-            {
-                JobId = requestParams[1].StripHexPrefix(),
-                Nonce = requestParams[2].StripHexPrefix(),
-                Hash = requestParams[4].StripHexPrefix()
-            };
-
-            // submit
-            var share = await manager.SubmitShareAsync(connection, submitRequest, job, ct);
+            var share = await SubmitWorkAsync(connection, request, v1: false, ct);
 
             // Nicehash's stupid validator insists on "error" property present
             // in successful responses which is a violation of the JSON-RPC spec
@@ -643,37 +657,7 @@ public class ZanoPool : PoolBase
                 return;
             }
 
-            var requestParams = request.ParamsAs<string[]>();
-
-            if(requestParams == null || requestParams.Length < 3 || requestParams.Any(string.IsNullOrEmpty))
-                throw new StratumException(StratumError.MinusOne, "invalid request");
-
-            // recognize activity
-            context.LastActivity = clock.Now;
-
-            ZanoWorkerJob job;
-
-            lock(context)
-            {
-                var jobId = requestParams[1];
-
-                if((job = context.GetJob(jobId)) == null)
-                    throw new StratumException(StratumError.MinusOne, "invalid jobid");
-            }
-
-            var submitRequest = new ZanoSubmitShareRequest
-            {
-                JobId = requestParams[1].StripHexPrefix(),
-                Nonce = requestParams[0].StripHexPrefix(),
-                Hash = requestParams[2].StripHexPrefix()
-            };
-
-            // dupe check
-            if(!job.Submissions.TryAdd(submitRequest.Nonce, true))
-                throw new StratumException(StratumError.MinusOne, "duplicate share");
-
-            // submit
-            var share = await manager.SubmitShareAsync(connection, submitRequest, job, ct);
+            var share = await SubmitWorkAsync(connection, request, v1: true, ct);
 
             // Nicehash's stupid validator insists on "error" property present
             // in successful responses which is a violation of the JSON-RPC spec
@@ -731,12 +715,14 @@ public class ZanoPool : PoolBase
         return source == null ? null : PrepareWorkerJob(connection, source);
     }
 
-    private static object[] PrepareWorkerJob(StratumConnection connection, ZanoJob source)
+    private object[] PrepareWorkerJob(StratumConnection connection, ZanoJob source)
     {
         var context = connection.ContextAs<ZanoWorkerContext>();
         var job = source.PrepareWorkerJob(context.Difficulty);
         if(job == null || string.IsNullOrEmpty(job.Id) || string.IsNullOrEmpty(job.Target))
             throw new InvalidOperationException("Failed to prepare Zano work");
+
+        logger.Debug(() => $"JobId: {job.Id} - Target: {job.Target} - Height: {job.Height} - SeedHash: {job.SeedHash}");
 
         var result = new object[]
         {
@@ -746,11 +732,7 @@ public class ZanoPool : PoolBase
             job.Height
         };
 
-        // update context
-        lock(context)
-        {
-            context.AddJob(job, 4);
-        }
+        context.AddJob(job, 4);
 
         return result;
     }

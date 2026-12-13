@@ -540,8 +540,16 @@ No configuration or database change is required. Review explicit difficulty
 and minimum settings against [candidate limits](non-bitcoin-candidate-credit.md):
 an incompatible floor still warns rather than being silently lowered.
 Polling without a template returns a temporary work-unavailable error; retry
-without reconnecting. Zano pooled production qualification still requires
-verification of duplicate detection and same-header retarget credit.
+without reconnecting.
+
+**Zano:** V1 no longer pre-registers a nonce and rejects its own first share.
+Both protocols validate submission fields and register successful proofs once
+per template, across polls, workers and retargets. Same-header work uses
+[the assignment at server receipt](difficulty-assignment-grace.md); a proof
+arriving after a retarget is judged at the new target. Malformed daemon blobs
+are rejected before publication. Before stable qualification, soak V1 and V2
+against a compatible daemon, including retargets, duplicate rates and candidate
+acceptance. The lab uses controlled proof outputs and a loopback RPC server.
 
 On Bitcoin-family, Handshake, Nexa, ProgPoW, Satoshicash, Equihash and Ergo ports using NiceHash autodifficulty,
 check the first usable job in either handshake order: an accepted password

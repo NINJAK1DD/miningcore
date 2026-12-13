@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 namespace Miningcore.Blockchain.Zano;
 
 public class ZanoWorkerJob
@@ -17,6 +15,4 @@ public class ZanoWorkerJob
     public double Difficulty { get; set; }
     public string Target { get; set; }
     public string SeedHash { get; set; }
-
-    public readonly ConcurrentDictionary<string, bool> Submissions = new(StringComparer.OrdinalIgnoreCase);
 }

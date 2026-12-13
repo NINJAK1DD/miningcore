@@ -334,13 +334,29 @@ public class WorkerContextBase
         }
     }
 
-    internal void RegisterBlobDifficulty(object template, uint extraNonce)
+    internal IssuedDifficulty RegisterBlobDifficulty(object template, uint extraNonce)
     {
         CandidateShareCredit.Prepare(template);
         lock(assignmentSync)
         {
             assignment ??= new IssuedDifficulty(ValidateAssignment(Difficulty), assignmentTimeProvider, assignmentSession, difficultyGrace);
-            blobDifficulties.TryAdd((template, extraNonce), assignment);
+            if(blobDifficulties.TryGetValue((template, extraNonce), out var prior))
+                return prior;
+            blobDifficulties.Add((template, extraNonce), assignment);
+            return assignment;
+        }
+    }
+
+    // A buffered frame may outlive eviction from the live blob registry. Never
+    // substitute the current assignment or let proof strength choose the epoch.
+    private protected double ValidateReceivedDifficulty(IssuedDifficulty issued, double proof, bool candidate, object template)
+    {
+        lock(assignmentSync)
+        {
+            if(assignmentsClosed || !ReferenceEquals(issued.Session, assignmentSession) ||
+                !issued.TryValidate(proof, candidate, out var credit, shareReceipt.Value))
+                throw new StratumException(StratumError.LowDifficultyShare, "low difficulty or expired assignment");
+            return candidate ? CandidateShareCredit.Cap(credit, CandidateShareCredit.Limit(template)) : credit;
         }
     }
 

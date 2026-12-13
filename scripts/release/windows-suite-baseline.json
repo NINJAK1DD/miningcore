@@ -1267,6 +1267,16 @@
     },
     {
       "class": "Miningcore.Tests.Mining.PoolFamilyAssignmentTests",
+      "method": "ZanoInvalidNativeHeaderNeverRegistersWork",
+      "case": "ZanoInvalidNativeHeaderNeverRegistersWork"
+    },
+    {
+      "class": "Miningcore.Tests.Mining.PoolFamilyAssignmentTests",
+      "method": "ZanoWireRejectsMalformedAndCreditsOnceAcrossReissues",
+      "case": "ZanoWireRejectsMalformedAndCreditsOnceAcrossReissues"
+    },
+    {
+      "class": "Miningcore.Tests.Mining.PoolFamilyAssignmentTests",
       "method": "NativeCandidateCeilingsBoundQueuedAndFallingAssignmentsOnTcp",
       "case": "NativeCandidateCeilingsBoundQueuedAndFallingAssignmentsOnTcp"
     },
