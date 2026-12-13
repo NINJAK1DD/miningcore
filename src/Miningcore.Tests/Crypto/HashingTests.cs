@@ -298,6 +298,7 @@ public class HashingTests : TestBase
                         "convert_block_export",
                         "get_blob_id_export",
                         "verify_template_export",
+                        "decode_zano_address_export",
                         "get_block_id_export",
                     })
             {
