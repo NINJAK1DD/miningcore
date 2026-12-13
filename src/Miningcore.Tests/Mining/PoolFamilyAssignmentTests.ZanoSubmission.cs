@@ -9,6 +9,8 @@ using Miningcore.Blockchain.Zano.DaemonResponses;
 using Miningcore.Blockchain.Zano.StratumRequests;
 using Miningcore.Configuration;
 using Miningcore.Crypto.Hashing.Progpow;
+using Miningcore.Extensions;
+using Miningcore.Rpc;
 using Miningcore.JsonRpc;
 using Miningcore.Mining;
 using Miningcore.Stratum;
@@ -21,6 +23,103 @@ namespace Miningcore.Tests.Mining;
 
 public partial class PoolFamilyAssignmentTests
 {
+    private sealed class ZanoTestnetFactAttribute : FactAttribute
+    {
+        public ZanoTestnetFactAttribute()
+        {
+            if(!OperatingSystem.IsLinux() || string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("MININGCORE_ZANO_LAB")))
+                Skip = "Requires the isolated Zano testnet fixture";
+        }
+    }
+
+    [ZanoTestnetFact]
+    public async Task ZanoTestnetMiner_BindsWorkToManagerAndSubmitsNativeCandidates()
+    {
+        var fixture = JObject.Parse(await File.ReadAllTextAsync(Environment.GetEnvironmentVariable("MININGCORE_ZANO_LAB")))["zano"];
+        var logger = LogManager.GetLogger("zano-testnet");
+        using var cache = new Miningcore.Crypto.Hashing.Progpow.ProgpowZ.Cache(0);
+        await cache.GenerateAsync(logger, CancellationToken.None);
+        async Task<ZanoJob> Work(Fixture f)
+        {
+            f.Pool.Config.Address = (string) fixture["address"];
+            f.Pool.Config.Template = ModuleInitializer.CoinTemplates["zano"];
+            SetField(f.ZanoManager, "coin", f.Pool.Config.Template);
+            SetField(f.ZanoManager, "networkType", ZanoNetworkType.Test);
+            Assert.False(f.ZanoManager.ValidateAddress("not-an-address"));
+            Assert.False(f.ZanoManager.ValidateAddress(
+                "48nhyWcSey31ngSEhV8j8NPm6B8PistCQJBjjDjmTvRSTWYg6iocAw131vE2JPh3ps33vgQDKLrUx3fcErusYWcMJBxpm1d"));
+            var rpc = new RpcClient(new DaemonEndpointConfig { Host = "127.0.0.1",
+                Port = (int) fixture["daemonPort"], HttpPath = "json_rpc" }, jsonSerializerSettings, f.ShareBus, f.Pool.Config.Id);
+            SetField(f.ZanoManager, "rpc", rpc);
+            var response = await f.ZanoManager.GetBlockTemplateAsync(CancellationToken.None);
+            Assert.Null(response.Error);
+            var template = response.Response;
+            Assert.InRange(template.Height, 1u, 100u);
+            Assert.Equal(1, template.Difficulty);
+            var source = new ZanoJob(template, new byte[4], (ZanoCoinTemplate) f.Pool.Config.Template,
+                f.Pool.Config, new ClusterConfig(), template.PreviousBlockhash, cache);
+            f.ZanoManager.VerifyWorkDomain(source);
+            f.InstallTemplate(source);
+            return source;
+        }
+
+        foreach(var v1 in new[] { true, false })
+        {
+            await using var miner = await Fixture.Create(this, "Zano");
+            var current = await Work(miner);
+            await using(var other = await Fixture.Create(this, "Zano"))
+            {
+                var sibling = await Work(other);
+                Assert.Equal(current.Height, sibling.Height);
+                Assert.Throws<InvalidDataException>(() => other.ZanoManager.VerifyWorkDomain(current));
+                Assert.NotEqual(current.PrepareWorkerJob(1).Id, sibling.PrepareWorkerJob(1).Id);
+            }
+            await using(var restarted = await Fixture.Create(this, "Zano"))
+                Assert.Throws<InvalidDataException>(() => restarted.ZanoManager.VerifyWorkDomain(current));
+
+            var finder = (string) fixture["recipient"];
+            var method = v1 ? "login" : "mining.authorize";
+            await miner.PrepareFreshLogin(method);
+            await miner.DispatchRequest(new JsonRpcRequest(method, v1
+                ? (object) new { login = finder + ".worker", pass = "x", agent = "cpu-lab" }
+                : new[] { finder + ".worker", "x" }, 29));
+            miner.AssertOneSuccess(29);
+            if(v1) await miner.ZanoGetJob();
+            var work = v1 ? miner.Messages.Single(m => (int?)m["id"] == 30)["result"] :
+                miner.Messages.Single(m => (string)m["method"] == "mining.notify")["params"];
+            var header = (string) work[0];
+            await using(var replacement = await Fixture.Create(this, "Zano"))
+            {
+                var newWork = await Work(replacement);
+                Assert.NotEqual(header, newWork.PrepareWorkerJob(1).Id);
+                replacement.UseWire();
+                await replacement.Broadcast();
+                await replacement.Flush();
+                await replacement.DispatchRequest(new JsonRpcRequest("mining.submit",
+                    new[] { "worker", header, "0000000000000001", header, new string('0', 64) }, 39));
+                replacement.AssertError(39, StratumError.MinusOne, "invalid jobid");
+                replacement.ShareBus.DidNotReceive().SendMessage(Arg.Any<Share>());
+            }
+            // CPU miner: solve only the advertised work. The independent
+            // daemon, not a fixture hasher, decides whether the block is valid.
+            Assert.True(cache.Compute(logger, (int) current.BlockTemplate.Height,
+                header[2..].HexToByteArray(), 1, out var mix, out _));
+            const string nonce = "0000000000000001";
+            Task Submit(int id) => miner.DispatchRequest(v1
+                ? new JsonRpcRequest("eth_submitWork", new[] { nonce, header, mix.ToHexString() }, id)
+                : new JsonRpcRequest("mining.submit", new[] { "worker", header, nonce, header, mix.ToHexString() }, id));
+            await Submit(31);
+            miner.AssertOneSuccess(31);
+            miner.ShareBus.Received(1).SendMessage(Arg.Is<Share>(s => s.IsBlockCandidate &&
+                s.TransactionConfirmationData != null && s.Miner == finder));
+            var after = await miner.ZanoManager.GetBlockTemplateAsync(CancellationToken.None);
+            Assert.Equal(current.BlockTemplate.Height + 1, after.Response.Height);
+            await Submit(32);
+            miner.AssertError(32, StratumError.MinusOne, "duplicate share");
+            miner.ShareBus.Received(1).SendMessage(Arg.Any<Share>());
+        }
+    }
+
     private sealed class ZanoProofCache : IProgpowCache
     {
         public byte[] SeedHash { get; set; } = new byte[32];
@@ -183,26 +282,71 @@ public partial class PoolFamilyAssignmentTests
     }
 
     [Fact]
+    public async Task ZanoWireRejectsReplayAcrossWorkersAndProtocols()
+    {
+        await using var first = await Fixture.Create(this, "Zano", "first");
+        await using var next = await Fixture.Create(this, "Zano", "next");
+        using var cache = new ZanoProofCache();
+        var source = new ZanoProofJob(cache);
+        first.InstallTemplate(source);
+        SetField(next.Pool, "manager", first.ZanoManager);
+        first.UseWire();
+        next.UseWire();
+        var v1 = first.Connection.ContextAs<ZanoWorkerContext>();
+        var v2 = next.Connection.ContextAs<ZanoWorkerContext>();
+        v1.ProtocolVersion = 1;
+        v1.Miner = "first";
+        v2.Miner = "next";
+        await first.ZanoGetJob();
+        first.AssertOneSuccess(30);
+        var original = v1.validJobs.Single();
+        var header = original.Id;
+        var mix = new string('0', 64);
+        await first.DispatchRequest(new JsonRpcRequest("eth_submitWork", new[] { "0x00000000000000ab", header, mix }, 31));
+        first.AssertOneSuccess(31);
+        first.ShareBus.Received(1).SendMessage(Arg.Is<Share>(s => s.Miner == "first" && !s.IsBlockCandidate));
+
+        await next.Broadcast();
+        await next.Flush();
+        var issued = v2.validJobs.Single();
+        Assert.Equal(header, issued.Id);
+        Assert.NotEqual(original.ExtraNonce, issued.ExtraNonce);
+        Task Submit(int id, string nonce) => next.DispatchRequest(new JsonRpcRequest("mining.submit",
+            new[] { "next", header, nonce, header, mix }, id));
+        await Submit(32, "00000000000000AB");
+        next.AssertError(32, StratumError.MinusOne, "duplicate share");
+        next.ShareBus.DidNotReceive().SendMessage(Arg.Any<Share>());
+        Assert.Equal(0, v2.Stats.ValidShares);
+        await Submit(33, "00000000000000AC");
+        next.AssertOneSuccess(33);
+        next.ShareBus.Received(1).SendMessage(Arg.Is<Share>(s => s.Miner == "next" && !s.IsBlockCandidate));
+        Assert.Equal(2, source.AcceptedNonces.Count);
+    }
+
+    [Fact]
     public async Task ZanoRacingCandidatesHaveOneSubmissionOwner()
     {
         await using var f = await Fixture.Create(this, "Zano");
+        await using var peer = await Fixture.Create(this, "Zano", "peer");
         using var barrier = new Barrier(2);
         using var cache = new ZanoProofCache { Difficulty = 2000, Rendezvous = barrier };
         f.InstallTemplate(new ZanoProofJob(cache));
+        SetField(peer.Pool, "manager", f.ZanoManager);
         await f.Broadcast();
         await f.Flush();
-        var worker = f.Connection.ContextAs<ZanoWorkerContext>();
-        var job = worker.validJobs.Single();
-        async Task<bool> Send()
+        await peer.Broadcast();
+        await peer.Flush();
+        async Task<bool> Send(Fixture miner)
         {
+            var job = miner.Connection.ContextAs<ZanoWorkerContext>().validJobs.Single();
             try
             {
                 var request = new ZanoSubmitShareRequest { Nonce = "0000000000000001" };
-                return (await f.ZanoManager.SubmitShareAsync(f.Connection, request, job, CancellationToken.None)).IsBlockCandidate;
+                return (await f.ZanoManager.SubmitShareAsync(miner.Connection, request, job, CancellationToken.None)).IsBlockCandidate;
             }
             catch(StratumException ex) when(ex.Message == "duplicate share") { return false; }
         }
-        Assert.Single(await Task.WhenAll(Task.Run(Send), Task.Run(Send)), ok => ok);
+        Assert.Single(await Task.WhenAll(Task.Run(() => Send(f)), Task.Run(() => Send(peer))), ok => ok);
         Assert.Equal(1, f.DaemonCalls);
     }
 }

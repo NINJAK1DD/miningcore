@@ -416,6 +416,23 @@ python3 scripts/test-lab/with-wallets.py --root "$wallet_root" -- \
   --logger 'trx;LogFileName=live-wallets.trx' --results-directory build/test-lab
 ```
 
+For [Zano SOLO qualification](../../docs/zano-solo.md), use the same verified
+testnet build and a fresh disposable chain. This separate mode does not
+enable or replace the wallet compatibility matrix:
+
+```bash
+python3 scripts/test-lab/with-wallets.py --root "$wallet_root" --zano-mining-only -- \
+  dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build --no-restore \
+  --filter 'FullyQualifiedName~ZanoTestnetMiner' \
+  --logger 'trx;LogFileName=zano-mining.trx' --results-directory build/test-lab
+```
+
+Require one pass and no skip. The fixture binds loopback only, funds private
+wallets and supplies a private manifest. The test uses a CPU miner with the
+native ProgPoWZ library and a difficulty-one daemon, not a third-party GPU
+miner. It checks V1/V2 TCP submissions, duplicate rejection and separate
+manager lifetimes. Do not supply an external wallet or mainnet endpoint.
+
 These package names are for the documented Ubuntu 26.04 lab. Build Miningcore first
 with the verified SDK and export the ordinary lab daemon variables, including
 `MININGCORE_TEST_BITCOIND`, as described above. To include the matrix in the full

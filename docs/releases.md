@@ -544,16 +544,21 @@ Alephium uses `source.ForWorker(...)`. All four pools now retarget through
 port custom retarget logic into a derived pool in the Miningcore assembly;
 an external subclass cannot override it.
 
-**Zano production gate:** keep pooled Zano offline until the separate
-[proof ownership and credit qualification](https://github.com/NINJAK1DD/miningcore/issues/334)
-is complete. Template binding alone does not establish duplicate protection.
+**Temporary Zano startup restriction ([#334](https://github.com/NINJAK1DD/miningcore/issues/334)):**
+enabled Zano requires explicit SOLO, local Stratum, PostgreSQL and direct
+daemon templates. No relay or external template stream. This applies even
+with payments paused or disabled. Disable the affected pool, preserve its
+history and [follow the cutover guide](zano-solo.md) before upgrading.
+Never switch an existing pooled ledger to SOLO. New awards require the
+ordinary reward policy migration; unstamped legacy blocks prevent startup.
 
 **Alephium, CryptoNote, Conceal and Zano** ([#319](https://github.com/NINJAK1DD/miningcore/issues/319)):
 each worker assignment now uses one template for its automatic difficulty
 ceiling, advertised target and retained work. Previously a concurrent template
 change could pair a new job with an older, harder target. Credit caps cannot
 recover proofs a miner never submitted; no production loss was established.
-No configuration or database change is required. Review explicit difficulty
+Template binding itself needs no configuration or database change. The
+separate Zano restriction above still applies. Review explicit difficulty
 and minimum settings against [candidate limits](non-bitcoin-candidate-credit.md):
 an incompatible floor still warns rather than being silently lowered.
 Polling without a template returns a temporary work-unavailable error; retry
@@ -566,7 +571,8 @@ per template, across polls, workers and retargets. Same-header work uses
 arriving after a retarget is judged at the new target. Malformed daemon blobs
 are rejected before publication. Before stable qualification, soak V1 and V2
 against a compatible daemon, including retargets, duplicate rates and candidate
-acceptance. The lab uses controlled proof outputs and a loopback RPC server.
+acceptance. In addition to controlled proofs, the optional private testnet
+lab submits native CPU proofs to a real daemon.
 
 On Bitcoin-family, Handshake, Nexa, ProgPoW, Satoshicash, Equihash and Ergo ports using NiceHash autodifficulty,
 check the first usable job in either handshake order: an accepted password

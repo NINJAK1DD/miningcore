@@ -32,7 +32,8 @@ ERGO_FACTS = (
     "ErgoExactNetworkDifficultyPersistsReplaysAndScoresPartialPplnsWindows",
 )
 ASSIGNMENT_FACTS = ("AlephiumAssignmentPinsTemplateThroughRetarget", "AlephiumWireSubmissionCreditsOnlyOnce",
-                    "ZanoReceiptPinsCreditAcrossRetargetsAndEviction", "ZanoRacingCandidatesHaveOneSubmissionOwner")
+                    "ZanoReceiptPinsCreditAcrossRetargetsAndEviction", "ZanoRacingCandidatesHaveOneSubmissionOwner",
+                    "ZanoWireRejectsReplayAcrossWorkersAndProtocols")
 REQUIRED_FACTS = ERGO_FACTS + ASSIGNMENT_FACTS + (
     "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
     "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart",

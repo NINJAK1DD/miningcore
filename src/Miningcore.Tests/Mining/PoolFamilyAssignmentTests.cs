@@ -1133,12 +1133,12 @@ public partial class PoolFamilyAssignmentTests : TestBase
         internal PoolBase Pool { get; private set; }
         internal StratumConnection Connection { get; private set; }
 
-        internal static async Task<Fixture> Create(PoolFamilyAssignmentTests test, string family)
+        internal static async Task<Fixture> Create(PoolFamilyAssignmentTests test, string family, string connectionId = "concrete")
         {
             var fixture = new Fixture();
             try
             {
-                fixture.Initialize(test, family);
+                fixture.Initialize(test, family, connectionId);
                 return fixture;
             }
             catch
@@ -1148,7 +1148,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
             }
         }
 
-        private void Initialize(PoolFamilyAssignmentTests test, string family)
+        private void Initialize(PoolFamilyAssignmentTests test, string family, string connectionId)
         {
             this.family = family;
             serializerSettings = test.jsonSerializerSettings;
@@ -1243,19 +1243,19 @@ public partial class PoolFamilyAssignmentTests : TestBase
                 ((XelisJob) job).BindEpoch(XelisEpoch());
             if(family == "Equihash")
                 SetProperty(manager, "ChainConfig", ((EquihashCoinTemplate) coin).GetNetwork(NBitcoin.ChainName.Mainnet));
-            Connect(endpoint, port);
+            Connect(endpoint, port, connectionId);
             Assert.Null(VarDiffManager.Update(Connection.Context, options, clock));
             Time.Timestamp = 5 * TimeSpan.TicksPerSecond;
         }
 
-        private void Connect(IPEndPoint endpoint, PoolEndpoint port)
+        private void Connect(IPEndPoint endpoint, PoolEndpoint port, string connectionId = "concrete")
         {
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             var socketEndpoint = (IPEndPoint) listener.LocalEndpoint;
             client.Connect(socketEndpoint);
             var socket = listener.AcceptSocket();
-            Connection = new StratumConnection(logger, streams, clock, "concrete", false);
+            Connection = new StratumConnection(logger, streams, clock, connectionId, false);
             Invoke(Pool, "OnConnect", Connection, endpoint);
             var worker = Connection.Context;
             worker.IsSubscribed = worker.IsAuthorized = true;

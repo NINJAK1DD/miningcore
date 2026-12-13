@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Autofac;
 using Dapper;
+using Miningcore.Blockchain.Zano;
 using Miningcore.Configuration;
 using Miningcore.Messaging;
 using Miningcore.Mining;
@@ -23,6 +24,71 @@ namespace Miningcore.Tests.Payments;
 
 public partial class WalletPayoutControlIntegrationTests
 {
+    [PostgresIntegrationFact]
+    public async Task ZanoSolo_HoldsLegacyLiabilitiesAndPaysOnlyBoundFinderOnce()
+    {
+        await using var db = await Database.Create();
+        await db.SetPaused(false);
+        using var services = new ContainerBuilder().Build();
+        var mapper = AutoMapperFactory.CreateMapper();
+        var blocks = new BlockRepository(mapper);
+        var shares = new ShareRepository(mapper);
+        var balances = new BalanceRepository(mapper);
+        var cluster = CapacityConfig();
+        var cfg = cluster.Pools.Single();
+        cfg.Template = ModuleInitializer.CoinTemplates["zano"];
+        cfg.PaymentProcessing.PayoutScheme = PayoutScheme.SOLO;
+        var pool = Substitute.For<IMiningPool>();
+        pool.Config.Returns(cfg);
+        var handler = Substitute.For<IPayoutHandler>();
+        handler.UpdateBlockRewardBalancesAsync(default, default, default, default, default).ReturnsForAnyArgs(20m);
+        foreach(var legacy in new[] { true, false })
+        {
+            var id = cfg.Id = legacy ? "old-zano" : "new-zano";
+            OrdinaryRewardPolicy.Install(cluster);
+            var policy = cfg.OrdinaryRewardPolicy;
+            Assert.NotNull(policy);
+            cfg.PaymentProcessing.Enabled = false;
+            Assert.Equal(policy, OrdinaryRewardPolicy.Capture(cfg));
+            cfg.PaymentProcessing.Enabled = true;
+            await ZanoDeployment.VerifyHistoryAsync(db.Admin, cfg, default);
+            if(legacy)
+            {
+                await db.Admin.ExecuteAsync("INSERT INTO balances(poolid,address,amount,created,updated) VALUES(@id,'alice',9,now(),now())", new { id });
+                await Assert.ThrowsAsync<PoolStartupException>(() => ZanoDeployment.VerifyHistoryAsync(db.Admin, cfg, default));
+            }
+            await db.Admin.ExecuteAsync(@"INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
+                VALUES(@id,'finder','',100,1,1,now()-interval '1 minute')", new { id });
+            var share = new Miningcore.Blockchain.Share { PoolId = id, BlockHeight = 101, Created = DateTime.UtcNow,
+                IsBlockCandidate = true, Miner = "finder", BlockReward = 20, NetworkDifficulty = 1, TransactionConfirmationData = "proof" };
+            if(!legacy) OrdinaryRewardPolicy.StampCandidate(cfg, share);
+            var block = mapper.Map<Block>(share);
+            block.Status = BlockStatus.Pending;
+            Assert.True(await blocks.InsertAsync(db.Admin, null, block));
+            var row = Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Admin, id));
+            row.Status = BlockStatus.Confirmed;
+            for(var restart = 0; restart < 2; restart++)
+            {
+                if(legacy)
+                    await Assert.ThrowsAsync<PoolStartupException>(() => ZanoDeployment.VerifyHistoryAsync(db.Admin, cfg, default));
+                else
+                    await ZanoDeployment.VerifyHistoryAsync(db.Admin, cfg, default);
+                await using var lease = new PostgresPayoutManagerLease(db.Factory);
+                Assert.True(await lease.TryAcquireAsync(default));
+                var manager = new PayoutManager(services, db.Factory, blocks, shares, balances, cluster, new MessageBus(), lease, new ProcessStatus());
+                await manager.RunBlockUpdateTransactionAsync(cfg, row, (c, t) =>
+                    manager.ApplyConfirmedBlockAsync(c, t, pool, row, handler, new SOLOPaymentScheme(shares, balances), default));
+                if(legacy) await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
+            }
+            Assert.Equal(legacy ? ("alice", 9m) : ("finder", 20m), await db.Admin.QuerySingleAsync<(string, decimal)>(
+                "SELECT address,amount FROM balances WHERE poolid=@id", new { id }));
+            Assert.Equal(legacy ? "pending" : "confirmed", await db.Admin.QuerySingleAsync<string>(
+                "SELECT status FROM blocks WHERE poolid=@id", new { id }));
+            Assert.Equal(1, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id", new { id }));
+        }
+        await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default, default, default);
+    }
+
     [WalletControlFact]
     public async Task SoloCleanup_ProductionEffortMatchesRetentionWindow()
     {

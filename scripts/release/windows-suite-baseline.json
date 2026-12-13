@@ -1272,6 +1272,11 @@
     },
     {
       "class": "Miningcore.Tests.Mining.PoolFamilyAssignmentTests",
+      "method": "ZanoTestnetMiner_BindsWorkToManagerAndSubmitsNativeCandidates",
+      "case": "ZanoTestnetMiner_BindsWorkToManagerAndSubmitsNativeCandidates"
+    },
+    {
+      "class": "Miningcore.Tests.Mining.PoolFamilyAssignmentTests",
       "method": "ZanoWireRejectsMalformedAndCreditsOnceAcrossReissues",
       "case": "ZanoWireRejectsMalformedAndCreditsOnceAcrossReissues"
     },
@@ -1444,6 +1449,11 @@
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "CustodialPolicy_PendingTransitionSurvivesRestart",
       "case": "CustodialPolicy_PendingTransitionSurvivesRestart"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "ZanoSolo_HoldsLegacyLiabilitiesAndPaysOnlyBoundFinderOnce",
+      "case": "ZanoSolo_HoldsLegacyLiabilitiesAndPaysOnlyBoundFinderOnce"
     },
     {
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",

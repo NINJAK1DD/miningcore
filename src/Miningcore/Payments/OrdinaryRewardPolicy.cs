@@ -13,11 +13,11 @@ namespace Miningcore.Payments;
 // reconstruct a reward or to infer the terms of an unstamped legacy row.
 internal static class OrdinaryRewardPolicy
 {
-    internal static bool IsCustodialCoin(PoolConfig pool) => pool.Template is BitcoinTemplate coin &&
+    internal static bool IsCustodialCoin(PoolConfig pool) => pool.Template is ZanoCoinTemplate || pool.Template is BitcoinTemplate coin &&
         coin.Symbol?.ToUpperInvariant() is "BTC" or "BCH" or "LTC" or "DOGE";
 
     private static bool RequiresTerms(PoolConfig pool) =>
-        IsCustodialCoin(pool) && pool.PaymentProcessing?.Enabled == true;
+        pool.Template is ZanoCoinTemplate || IsCustodialCoin(pool) && pool.PaymentProcessing?.Enabled == true;
 
     internal static string MiningOnly(PoolConfig pool) =>
         IsCustodialCoin(pool) && !RequiresTerms(pool)
@@ -47,11 +47,13 @@ internal static class OrdinaryRewardPolicy
             return null;
 
         var payment=pool.PaymentProcessing;
+        if(pool.Template is ZanoCoinTemplate && payment?.PayoutScheme != PayoutScheme.SOLO)
+            throw new PoolStartupException("Zano requires original SOLO terms pending #334; preserve pooled receipts.", pool.Id);
         var settings=payment.PayoutScheme is PayoutScheme.PPLNS or PayoutScheme.PPLNSBF
             ? PplnsSettings.Resolve(payment) : null;
         static string Number(decimal value) => value.ToString("G29",CultureInfo.InvariantCulture);
         var terms=System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
-            pool.Id, Coin=pool.Template.Symbol.ToUpperInvariant(), Scheme=payment.PayoutScheme.ToString(),
+            pool.Id, Coin=pool.Template is ZanoCoinTemplate ? "ZANO" : pool.Template.Symbol.ToUpperInvariant(), Scheme=payment.PayoutScheme.ToString(),
             Factor=Number(settings?.Factor ?? 0), Finder=Number(settings?.BlockFinderPercentage ?? 0),
             Recipients=(pool.RewardRecipients ?? []).OrderBy(x=>x.Address,StringComparer.Ordinal)
                 .ThenBy(x=>x.Type).ThenBy(x=>x.Percentage)

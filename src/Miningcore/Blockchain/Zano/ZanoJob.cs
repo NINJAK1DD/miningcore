@@ -67,6 +67,23 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
 
     internal void ValidateHeader() => _ = EncodeBlob(0);
 
+    internal void ValidateWorkDomain(ReadOnlySpan<byte> domain)
+    {
+        var offset = blobTemplate.AsSpan().IndexOf(domain);
+        if(domain.IsEmpty || offset < 0 || blobTemplate.AsSpan(offset + 1).IndexOf(domain) >= 0)
+            throw new InvalidDataException("Zano template must contain the requested extra_text exactly once (#334)");
+
+        // A byte string appended outside the native mining commitment would
+        // give a false sense of isolation. Probe a copy, never the issued work.
+        var header = EncodeBlob(0);
+        var probe = (byte[]) blobTemplate.Clone();
+        probe[offset + domain.Length - 1] ^= 1;
+        Span<byte> changed = stackalloc byte[ZanoConstants.EncodeBlobSize];
+        ZanonoteBindings.GetBlobId(probe, changed);
+        if(changed.SequenceEqual(header))
+            throw new InvalidDataException("Zano mining header does not commit to extra_text (#334)");
+    }
+
     protected virtual byte[] EncodeBlob(uint workerExtraNonce)
     {
         byte[] blobHash = new byte[ZanoConstants.EncodeBlobSize];

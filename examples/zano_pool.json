@@ -62,7 +62,8 @@
     },
     "pools": [
         {
-            "id": "zano1",
+            // Temporary #334 restriction: use a fresh ID, never a pooled ledger.
+            "id": "zano-solo",
             "enabled": true,
             "coin": "zano",
             "address": "CHANGE_ME_ZANO_POOL_WALLET_ADDRESS",
@@ -132,10 +133,7 @@
             "paymentProcessing": {
                 "enabled": true,
                 "minimumPayment": 0.1,
-                "payoutScheme": "PPLNS",
-                "payoutSchemeConfig": {
-                    "factor": 0.5
-                }
+                "payoutScheme": "SOLO"
             }
         }
     ]

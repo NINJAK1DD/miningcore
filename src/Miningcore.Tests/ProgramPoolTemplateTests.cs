@@ -9,6 +9,7 @@ using Autofac;
 using Autofac.Extensions.DependencyInjection;
 using AutoMapper;
 using Miningcore.Blockchain;
+using Miningcore.Blockchain.Zano;
 using Miningcore.Configuration;
 using Miningcore.Messaging;
 using Miningcore.Mining;
@@ -32,6 +33,54 @@ namespace Miningcore.Tests;
 [Collection(IntegrationDeadlineCollection.Name)]
 public partial class ProgramPoolTemplateTests
 {
+    [Fact]
+    public void ZanoDeployment_UsesResolvedFamilyNotWalletSwitchesOrCoinName()
+    {
+        var pool = new PoolConfig { Id = "custom-z", Coin = "alias", Enabled = true, EnableInternalStratum = true };
+        var cluster = new ClusterConfig { Pools = [pool], Persistence = new() { Postgres = new() } };
+        Program.AssignPoolTemplates(cluster.Pools, new Dictionary<string, CoinTemplate> { ["alias"] = new ZanoCoinTemplate() });
+        void Refused()
+        {
+            var ex = Assert.Throws<PoolStartupException>(() => ZanoDeployment.Validate(cluster));
+            Assert.Contains("#334", ex.Message);
+            Assert.Contains(pool.Id, ex.Message);
+        }
+        Refused();
+        foreach(var scheme in Enum.GetValues<PayoutScheme>().Append((PayoutScheme) 0).Append((PayoutScheme) 999))
+        foreach(var local in new[] { false, true })
+        foreach(var global in new[] { false, true })
+        foreach(var paused in new[] { false, true })
+        {
+            pool.PaymentProcessing = new() { Enabled = local, PayoutScheme = scheme };
+            cluster.PaymentProcessing = new() { Enabled = global, Paused = paused };
+            if(scheme == PayoutScheme.SOLO)
+                ZanoDeployment.Validate(cluster);
+            else
+                Refused();
+            Assert.Equal(scheme, pool.PaymentProcessing.PayoutScheme);
+        }
+        pool.PaymentProcessing.PayoutScheme = PayoutScheme.SOLO;
+        pool.EnableInternalStratum = false;
+        Refused();
+        pool.EnableInternalStratum = true;
+        cluster.ShareRelay = new();
+        Refused();
+        cluster.ShareRelay = null;
+        cluster.ShareRelays = [new()];
+        Refused();
+        cluster.ShareRelays = null;
+        pool.Extra = new Dictionary<string, object> { ["btStream"] = new Newtonsoft.Json.Linq.JObject() };
+        Refused();
+        pool.Extra = null;
+        cluster.Persistence = null;
+        Refused();
+        pool.Enabled = false;
+        pool.PaymentProcessing.PayoutScheme = PayoutScheme.PPLNS;
+        cluster.Pools = [pool, new PoolConfig { Enabled = true, Coin = "zano", Template = new BitcoinTemplate(),
+            PaymentProcessing = new() { PayoutScheme = PayoutScheme.PROP } }];
+        ZanoDeployment.Validate(cluster);
+    }
+
     [Fact]
     public async Task RecoveryMode_StopsHostAndSkipsNormalBackgroundServices()
     {

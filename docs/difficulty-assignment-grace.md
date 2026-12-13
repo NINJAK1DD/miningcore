@@ -113,6 +113,8 @@ cannot claim the old target, even during grace: the wire carries no generation
 identifier. This includes proofs still in transit. Neither proof strength nor
 a miner timestamp picks the assignment. All workers on that template share
 one accepted-nonce set; polling cannot reset it. A new template has its own set.
+Managers request distinct coinbase text on startup and check its commitment
+before publishing. See the [temporary Zano SOLO boundary](zano-solo.md).
 
 Generic snapshot metadata uses weak keys; active job count and eviction
 still come from each existing worker registry. Difficulty changes do not renew

@@ -44,6 +44,10 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
     }
 
     private byte[] instanceId;
+    // The local nonce registry cannot follow a restart or another manager.
+    // Ask the daemon to commit a fresh domain in the coinbase, not the PoW
+    // nonce field. Never patch the actual template returned for submission.
+    private readonly string workDomain = "mc-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
     private DaemonEndpointConfig[] daemonEndpoints;
     private RpcClient rpc;
     private RpcClient walletRpc;
@@ -76,6 +80,10 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
 
             if(isNew)
             {
+                var progpowHasher = await coin.ProgpowHasher.GetCacheAsync(logger, (int) blockTemplate.Height, ct);
+                job = new ZanoJob(blockTemplate, instanceId, coin, poolConfig, clusterConfig, newHash, progpowHasher);
+                // Verify before announcing the height or replacing known good work.
+                VerifyWorkDomain(job);
                 messageBus.NotifyChainHeight(poolConfig.Id, blockTemplate.Height, poolConfig.Template);
 
                 if(via != null)
@@ -83,12 +91,6 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                 else
                     logger.Info(() => $"Detected new block {blockTemplate.Height}");
 
-                var progpowHasher = await coin.ProgpowHasher.GetCacheAsync(logger, (int) blockTemplate.Height, ct);
-
-                // init job
-                job = new ZanoJob(blockTemplate, instanceId, coin, poolConfig, clusterConfig, newHash, progpowHasher);
-                // Reject malformed upstream work once, before replacing the last good template.
-                job.ValidateHeader();
                 Volatile.Write(ref currentJob, job);
 
                 // update stats
@@ -123,11 +125,14 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         return false;
     }
 
-    private async Task<RpcResponse<GetBlockTemplateResponse>> GetBlockTemplateAsync(CancellationToken ct)
+    internal void VerifyWorkDomain(ZanoJob job) => job.ValidateWorkDomain(Encoding.ASCII.GetBytes(workDomain));
+
+    internal async Task<RpcResponse<GetBlockTemplateResponse>> GetBlockTemplateAsync(CancellationToken ct)
     {
         var request = new GetBlockTemplateRequest
         {
             WalletAddress = poolConfig.Address,
+            ExtraData = workDomain,
             ReserveSize = ZanoConstants.ReserveSize
         };
 
@@ -254,30 +259,22 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
 
         var addressPrefix = CryptonoteBindings.DecodeAddress(address);
         var addressIntegratedPrefix = CryptonoteBindings.DecodeIntegratedAddress(address);
+        // Zero signals decode failure, not a match for an unset testnet prefix.
         var coin = poolConfig.Template.As<ZanoCoinTemplate>();
-
-        switch(networkType)
+        return networkType switch
         {
-            case ZanoNetworkType.Main:
-                if(addressPrefix != coin.AddressPrefix &&
-                   addressPrefix != coin.AuditableAddressPrefix &&
-                   addressIntegratedPrefix != coin.AddressPrefixIntegrated &&
-                   addressIntegratedPrefix != coin.AddressV2PrefixIntegrated &&
-                   addressIntegratedPrefix != coin.AuditableAddressIntegratedPrefix)
-                    return false;
-                break;
-
-            case ZanoNetworkType.Test:
-                if(addressPrefix != coin.AddressPrefixTestnet &&
-                   addressPrefix != coin.AuditableAddressPrefixTestnet &&
-                   addressIntegratedPrefix != coin.AddressPrefixIntegratedTestnet &&
-                   addressIntegratedPrefix != coin.AddressV2PrefixIntegratedTestnet &&
-                   addressIntegratedPrefix != coin.AuditableAddressIntegratedPrefixTestnet)
-                    return false;
-                break;
-        }
-
-        return true;
+            ZanoNetworkType.Main =>
+                addressPrefix != 0 && (addressPrefix == coin.AddressPrefix || addressPrefix == coin.AuditableAddressPrefix) ||
+                addressIntegratedPrefix != 0 && (addressIntegratedPrefix == coin.AddressPrefixIntegrated ||
+                    addressIntegratedPrefix == coin.AddressV2PrefixIntegrated ||
+                    addressIntegratedPrefix == coin.AuditableAddressIntegratedPrefix),
+            ZanoNetworkType.Test =>
+                addressPrefix != 0 && (addressPrefix == coin.AddressPrefixTestnet || addressPrefix == coin.AuditableAddressPrefixTestnet) ||
+                addressIntegratedPrefix != 0 && (addressIntegratedPrefix == coin.AddressPrefixIntegratedTestnet ||
+                    addressIntegratedPrefix == coin.AddressV2PrefixIntegratedTestnet ||
+                    addressIntegratedPrefix == coin.AuditableAddressIntegratedPrefixTestnet),
+            _ => false
+        };
     }
 
     public BlockchainStats BlockchainStats { get; } = new();
@@ -331,6 +328,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                 OnBlockFound();
 
                 share.TransactionConfirmationData = share.BlockHash;
+                Payments.OrdinaryRewardPolicy.StampCandidate(poolConfig, share);
             }
 
             else
@@ -523,7 +521,19 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                 {
                     logger.Info(() => "Loading current light cache ...");
 
-                    await coin.ProgpowHasher.GetCacheAsync(logger, (int) blockTemplate.Response.Height, ct);
+                    var template = blockTemplate.Response;
+                    var cache = await coin.ProgpowHasher.GetCacheAsync(logger, (int) template.Height, ct);
+                    try
+                    {
+                        VerifyWorkDomain(new ZanoJob(template, instanceId, coin, poolConfig, clusterConfig,
+                            template.PreviousBlockhash, cache));
+                    }
+                    catch(InvalidDataException ex)
+                    {
+                        throw new TrustedPoolStartupException(
+                            "Zano requires a valid daemon template committing to extra_text (#334). See docs/zano-solo.md.",
+                            poolConfig.Id, ex);
+                    }
 
                     logger.Info(() => "Loaded current light cache");
                     break;
