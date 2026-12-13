@@ -545,11 +545,17 @@ jobs:
       - name: Test administrative API systemd permissions
         run: bash scripts/release/test-admin-api-systemd-permissions.sh
 
-      - name: Validate release installation documentation on target userspace
-        run: bash scripts/release/test-release-install-docs.sh
+      - name: Validate installation docs and recoverable publication on target userspace
+        run: |
+          bash scripts/release/test-release-install-docs.sh &
+          docs_pid=$!
+          bash scripts/release/test-release-publication-state.sh &
+          publication_pid=$!
 
-      - name: Test recoverable release publication state
-        run: bash scripts/release/test-release-publication-state.sh
+          status=0
+          wait "$docs_pid" || status=1
+          wait "$publication_pid" || status=1
+          exit "$status"
 
       - name: Validate release tag
         if: startsWith(github.ref, 'refs/tags/')
@@ -853,7 +859,9 @@ jobs:
 
   container-check:
     name: Test packaged container
-    needs: collect-release-assets
+    # Test the inspected primary archive while the collector verifies both targets.
+    # Publication requires the collector, archive runtime checks and this job.
+    needs: [ resolve-release, build-release ]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -864,10 +872,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download tested release assets
+      - name: Download inspected Ubuntu 26.04 archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-assets
+          name: release-archive-ubuntu-26.04
           path: dist
 
       - name: Setup .NET for container runtime test
@@ -884,10 +892,12 @@ jobs:
 
       - name: Prepare container context
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.resolve-release.outputs.version }}
         run: |
           set -euo pipefail
           mkdir container-context
-          tar -xzf dist/miningcore-*-linux-x64-ubuntu-26.04.tar.gz \
+          tar -xzf "dist/miningcore-${RELEASE_VERSION}-linux-x64-ubuntu-26.04.tar.gz" \
             --strip-components=1 -C container-context
 
       - name: Setup Docker Buildx

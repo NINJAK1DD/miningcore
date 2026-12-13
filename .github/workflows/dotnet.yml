@@ -29,9 +29,6 @@ concurrency:
 # Advance this published servicing SDK in all three workflows together.
 env:
   CI_DOTNET_SDK: '10.0.405'
-  PPS_CAPACITY_TEST: Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests.PpsCapacity_Sustains1000PerSecondAndRecovers10000ShareBurst
-  PPS_RELAY_CAPACITY_TEST: Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests.PpsRelayCapacity_Sustains1000PerSecondAndRecovers10000ShareBurst
-  PAYOUT_SOAK_TEST: Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests.ExtendedPausedRelay_PersistsPpsAndMonitorsBoundedQueuesAndBacklog
 
 jobs:
   build:
@@ -63,28 +60,6 @@ jobs:
         persist-credentials: false
         fetch-depth: 0
 
-    - name: Validate administrative API documentation
-      shell: bash
-      run: bash scripts/release/test-admin-api-docs.sh
-
-    - name: Validate wallet-backup documentation
-      shell: bash
-      run: bash scripts/release/test-wallet-backup-docs.sh
-
-    # Keep one mandatory shell matrix; minimal release containers may still skip
-    # optional shells, but this lane must execute all three cleanup consumers.
-    - name: Install documentation shell matrix
-      shell: bash
-      run: |
-        sudo apt-get -o Acquire::Retries=3 update
-        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bash dash zsh cmark-gfm
-
-    - name: Validate release installation documentation
-      shell: bash
-      env:
-        MININGCORE_REQUIRE_SHELL_MATRIX: '1'
-      run: bash scripts/release/test-release-install-docs.sh
-
     - name: Check generated PPS arithmetic migration
       run: python3 scripts/release/sync-pps-arithmetic-migration.py --check
 
@@ -104,10 +79,6 @@ jobs:
 
     - name: Test fail-closed payout pause pre-start check
       run: python3 scripts/release/test-payout-pause-support.py
-
-    - name: Validate documentation links
-      shell: bash
-      run: python3 scripts/release/test-doc-links.py
 
     - name: Test published PKCS dependency validation
       run: python3 scripts/release/test-published-pkcs.py
@@ -131,10 +102,6 @@ jobs:
     - name: Guard Stratum direct logging boundaries
       shell: bash
       run: python3 scripts/release/test-stratum-diagnostic-sources.py
-
-    - name: Test Bash and PowerShell configuration diagnostic snapshot helpers
-      shell: bash
-      run: python3 scripts/release/test-config-diagnostics-snapshot.py
 
     - name: Test Linux native build failure propagation
       shell: bash
@@ -209,10 +176,6 @@ jobs:
       run: |
         shellcheck scripts/release/test-ubuntu-apphost-discovery.sh
         python3 scripts/release/test-apphost-discovery-fixtures.py
-
-    - name: Test Linux release package target contract
-      shell: bash
-      run: bash scripts/release/test-linux-package-targets.sh
 
     - name: Lint Linux release image-pin scripts
       shell: bash
@@ -487,9 +450,10 @@ jobs:
         LD_LIBRARY_PATH: ${{ github.workspace }}/src/Miningcore/bin/Debug/net10.0:${{ github.workspace }}/src/Miningcore.Tests/bin/Debug/net10.0
         MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
       run: |
+        filter=$(python3 scripts/release/linux-payout-tests.py --exclude)
         dotnet test --logger:"console;verbosity=detailed" --logger:"trx;LogFileName=linux-full.trx" \
           --results-directory "$GITHUB_WORKSPACE/build/ci-tests" --no-build --verbosity normal \
-          --filter "FullyQualifiedName!=$PAYOUT_SOAK_TEST&FullyQualifiedName!=$PPS_CAPACITY_TEST&FullyQualifiedName!=$PPS_RELAY_CAPACITY_TEST" src
+          --filter "$filter" src
         python3 scripts/release/test-native-family-evidence.py --self-test "$GITHUB_WORKSPACE/build/ci-tests/linux-full.trx"
 
     - name: Report captured floating-point diagnostics
@@ -539,7 +503,7 @@ jobs:
       with:
         dotnet-version: ${{ env.CI_DOTNET_SDK }}
 
-    - name: Run payout pause soak and PPS capacity tests
+    - name: Run payout soak, capacity and recovery tests
       id: payout_soak
       shell: bash
       env:
@@ -548,25 +512,13 @@ jobs:
         MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
       run: |
         results="$GITHUB_WORKSPACE/build/ci-tests"
+        filter=$(python3 scripts/release/linux-payout-tests.py --include)
         dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj \
-          --filter "FullyQualifiedName=$PAYOUT_SOAK_TEST|FullyQualifiedName=$PPS_CAPACITY_TEST|FullyQualifiedName=$PPS_RELAY_CAPACITY_TEST" \
+          --filter "$filter" \
           --logger "console;verbosity=detailed" --logger "trx;LogFileName=payout-soak.trx" \
           --results-directory "$results"
 
-        # VSTest can exit successfully when a test skips or the filter selects nothing.
-        python3 - "$results/payout-soak.trx" <<'PY'
-        import os
-        import sys
-        import xml.etree.ElementTree as ET
-
-        names = ('PAYOUT_SOAK_TEST', 'PPS_CAPACITY_TEST', 'PPS_RELAY_CAPACITY_TEST')
-        expected = sorted((os.environ[key].rsplit('.', 1)[-1], 'Passed') for key in names)
-        results = ET.parse(sys.argv[1]).findall('./{*}Results/{*}UnitTestResult')
-        actual = sorted((result.get('testName', '').rsplit('.', 1)[-1], result.get('outcome', ''))
-                        for result in results)
-        if actual != expected:
-            sys.exit(f'::error::Expected {expected}, got {actual}')
-        PY
+        python3 scripts/release/linux-payout-tests.py --verify "$results/payout-soak.trx"
 
     - name: Preserve payout soak result
       if: ${{ !cancelled() && steps.payout_soak.outcome != 'skipped' }}
@@ -575,6 +527,53 @@ jobs:
         name: payout-soak-test-results
         path: build/ci-tests/payout-soak.trx
         retention-days: 7
+
+  docs-and-packaging:
+    name: Validate Linux documentation and packaging
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+
+    - name: Validate administrative API documentation
+      shell: bash
+      run: bash scripts/release/test-admin-api-docs.sh
+
+    - name: Validate wallet-backup documentation
+      shell: bash
+      run: bash scripts/release/test-wallet-backup-docs.sh
+
+    # Keep one mandatory shell matrix; minimal release containers may still skip
+    # optional shells, but this lane must execute all three cleanup consumers.
+    - name: Install documentation shell matrix
+      shell: bash
+      run: |
+        sudo apt-get -o Acquire::Retries=3 update
+        sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends bash dash zsh cmark-gfm
+
+    - name: Validate release installation documentation
+      shell: bash
+      env:
+        MININGCORE_REQUIRE_SHELL_MATRIX: '1'
+      run: bash scripts/release/test-release-install-docs.sh
+
+    - name: Validate documentation links
+      shell: bash
+      run: python3 scripts/release/test-doc-links.py
+
+    - name: Test Bash and PowerShell configuration diagnostic snapshot helpers
+      shell: bash
+      run: python3 scripts/release/test-config-diagnostics-snapshot.py
+
+    - name: Test Linux release package target contract
+      shell: bash
+      run: bash scripts/release/test-linux-package-targets.sh
 
   pps-postgres-compatibility:
     name: PPS schema on PostgreSQL ${{ matrix.postgres }}
