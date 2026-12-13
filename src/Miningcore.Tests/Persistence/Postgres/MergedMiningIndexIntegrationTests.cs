@@ -75,6 +75,11 @@ public class MergedMiningIndexIntegrationTests
             ");
             Assert.True(await repository.HasRecoveryImportSchemaAsync(connection,
                 CancellationToken.None));
+            await connection.ExecuteAsync("CREATE TABLE child_manifest () INHERITS(share_recovery_imports); INSERT INTO child_manifest VALUES('child','file',1,now())");
+            Assert.False(await repository.HasRecoveryImportSchemaAsync(connection,default));
+            using(var tx=connection.BeginTransaction())
+                await Assert.ThrowsAsync<InvalidDataException>(()=>repository.LockRecoveryManifestAsync(connection,tx,"child","file",1));
+            await connection.ExecuteAsync("DROP TABLE child_manifest");
 
             await connection.ExecuteAsync(@"
                 DROP TABLE share_recovery_imports;

@@ -69,6 +69,12 @@ public class BitcoinPoolFailStopTests
             "direct-worker", false);
         connection.SetContext(worker);
         pool.AddConnection(connection);
+        // Registration precedes worker initialization. Fail-stop must retire
+        // this socket too, even though it is ineligible for every work sweep.
+        var initializing = new StratumConnection(
+            NLog.LogManager.GetCurrentClassLogger(), streams, clock,
+            "initializing-worker", false);
+        pool.AddConnection(initializing);
         var failure = new PoolStartupException(
             "direct template contract changed", config.Id);
 
@@ -76,6 +82,8 @@ public class BitcoinPoolFailStopTests
         pool.HandleJobPipelineFailure(failure);
 
         Assert.True(pool.DirectJobPipelineFailed);
+        Assert.True(initializing.IsDisconnectRequested);
+        Assert.True(connection.IsDisconnectRequested);
         Assert.Empty(worker.validJobs);
         failStop.Received(1).BeginFailStop(ProcessExitCodes.GeneralFailure);
         messageBus.Received(1).SendMessage(

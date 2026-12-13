@@ -85,9 +85,20 @@ From the repository root, as the ordinary lab user:
 
 ```sh
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-operator-schema-privileges.py
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-merged-route-restore.py
 ```
 
-The PostgreSQL 15–18 compatibility jobs also run this fixture with each major's
+The full disposable lab and PostgreSQL 15–18 CI lanes pass the restored database to
+`MergedEntitlement_UsesRecordedPolicy`, which settles the restored PROP round
+twice through the payout manager and verifies exactly one 25/75 allocation.
+The standalone Python command checks SQL, not live settlement. It also runs
+the relay resolver via `psql -X -1` against fresh and upgraded RC.3 databases
+on each major. Use a checkout containing the RC.3 commit (`8dc11d24a`).
+The drill checks the ordinary-only, merged SOLO, winning-share and combined
+layouts, repeat approvals, contradictory evidence and UTC parsing under two
+session settings. Expected refusal cases must leave the ledger unchanged.
+
+The PostgreSQL 15–18 compatibility jobs also run the operator provisioning fixture with each major's
 own server and client. To reproduce one lane with Docker, run
 `bash scripts/test-lab/test-operator-schema-matrix.sh 15` (or 16, 17, 18).
 It uses pinned official PostgreSQL image digests and the host's Python 3; the test
@@ -220,6 +231,34 @@ managed/native build, audits warnings and runs the complete .NET suite with real
 coin-daemon and PostgreSQL fixtures enabled. PostgreSQL TLS fixtures cannot run as
 root. Results are in `build/test-lab/build.log` and `build/test-lab/ubuntu-test-lab.trx`.
 Pass ordinary `dotnet test` options after the script path when focused checks are needed.
+The runner also invokes `test-recovery-socket-copy.py`: two private
+PostgreSQL instances at the same port exercise interrupted journal recovery with a
+physical database copy, an alias redirected with a live connector, a pooled reopen and a
+legacy v3 parent-directory endpoint. Only the original ledger may complete the import.
+The native lab additionally tests a pending v7 TCP import with a physical copy
+taking over the identical SCRAM-protected loopback listener. The fixture checks
+hosted recorder shutdown, Beam intake resumption, and threshold updates through
+wallet selection against the active ledger.
+Compatibility CI also runs this fixture on PostgreSQL 15–18 using the job's service image
+in a separate network-disabled container; no additional database installation is needed.
+The same-listener **TCP recovery** takeover runs in the native Linux lab, not in those
+network-disabled containers. The payout-routing relay uses SCRAM and connects to private
+PostgreSQL loopback listeners (via docker exec in the network-disabled lanes). A separate
+TCP-to-Unix relay must refuse local payout ownership: PostgreSQL cannot attest a TCP
+endpoint on that connection. The fixture administrator uses a separate private credential.
+The restart drill also rebinds a mixed journal containing work from two server starts
+and verifies that only the original database receives one manifest and the expected shares.
+Restart coverage includes a multi-batch manifest-absent journal and rejection of
+source-only restores after archive durability. The wallet-control integration
+suite separately exercises same-database schema changes during settlement,
+PPS accounting, Pearl holds/intents and API threshold updates.
+
+For changes to the fresh installer or Beam decision migration, also run
+`bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-beam-install.py`
+from the same checkout. This uses psql and a separate disposable cluster to
+verify fresh-install rollback and retry, refusal of an incomplete decision
+archive, exact receipt binding across same-height claims, preservation of
+ordinary share credit, and idempotent migration of reviewed historical cases.
 
 By default, `with-postgres.sh` creates a disposable PostgreSQL cluster on a random
 loopback port and removes it after the command finishes. Its randomly authenticated test-only `miningcore`
@@ -425,6 +464,23 @@ wallet matrix and filter `FullyQualifiedName~LiveZcashFragmentedFunds`.
 
 ## PPS capacity and relay saturation
 
+For stable qualification, compare the release candidate with the deployed baseline
+on the same lab hardware, database layout and offered share rate. Record accepted
+shares/second, recorder queue depth and p95 time to durable acknowledgement, first
+without a payout scan and then during one. Compare a mixed BTC/LTC/DOGE run
+separately from Beam: its proof reservations have a different write cost. A
+passing correctness suite is not a throughput or production-soak result.
+For Beam, populate a disposable ledger to a representative number of historical allocated
+windows and confirmed blocks, then repeat with a settlement backlog. Record the row counts,
+the conflict query's `EXPLAIN (ANALYZE, BUFFERS)` plan and actual rows visited, and p95
+end-to-end batch admission latency during a payout scan. Measure without a real wallet send;
+an empty fixture does not establish a production latency bound.
+To collect a synthetic reference point, set `MININGCORE_TEST_BEAM_ADMISSION_REPORT` to an
+absolute, unused output filename and run `NonOwnerRuntime_PreflightAdmissionMetadataAndApiContract`
+under the documented PostgreSQL fixture. It records actual query plans and the p95 of 40
+warmed admissions for 25,000 allocated heights, first with no backlog, then with 5,000
+pending blocks. It completes each test batch without invoking a wallet.
+
 ### Pearl precommitted PPS relay regression
 
 After building the same source in the Linux checkout, export `MININGCORE_TEST_PEARL_WORKER`
@@ -470,6 +526,24 @@ TRX, PostgreSQL `pidstat` samples and `iostat` device samples. Device measuremen
 describe the WSL virtual disk and may include other host activity; they are not a
 production storage SLA. Repeat on the intended deployment hardware before sizing
 it beyond the measured workload.
+
+To measure the combined checkout and transaction-verification cost, run the local PPS capacity
+case twice on an otherwise idle lab, with `MININGCORE_TEST_PPS_LOCAL_LEDGER=pooled`
+and then `witnessed`. Both use connection pooling; only the second acquires the
+live payout lease, verifies its ownership on recorder checkout and pins the PPS tables before writing. Retain the
+sustained rate, p95 acknowledgement latency and queue high-water mark from both runs.
+
+On 7 December 2026 both modes recorded 60,000 local PPS shares in 60 seconds,
+then drained a 10,000-share burst. The same loopback PostgreSQL lab ran them sequentially:
+
+| Recorder | Sustained ack p95 / p99 | Sustained queue peak (of 65,536) | Drain after burst submission |
+| --- | ---: | ---: | ---: |
+| Pooled, no payout owner | 4.96 / 6.41 ms | 103 | 0.835 s |
+| Pooled, verified payout owner | 9.91 / 11.96 ms | 105 | 0.909 s |
+
+Both queues returned to zero, with exact share counts and liabilities, no overflow,
+and no recovery fallback. These are local measurements, not a latency guarantee
+for a pool using a remote PostgreSQL primary.
 
 `PpsRelayOverload_BoundsMemoryAndPreservesAcknowledgedLiabilities` independently
 holds transport processing, saturates an eight-message test queue with no receiver,
@@ -646,6 +720,53 @@ checksum/version from `.github/workflows/dotnet.yml`, keep it in the isolated la
 suite through `with-postgres.sh`. This includes uncertain wallet submissions, mempool loss,
 restart/revalidation and duplicate-payment checks. Record remaining optional daemon/hardware
 skips individually; a passing PostgreSQL recovery test does not replace wallet reconciliation.
+
+For allocator qualification, after a fresh lab build run:
+
+```bash
+MININGCORE_WINDOW_SCALE=1 dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj \
+  --no-build --no-restore --filter FullyQualifiedName~WindowAllocationLoadTests \
+  --logger 'console;verbosity=detailed'
+```
+
+The rotating workload covers 100,000, one million and ten million shares,
+5,000 miners and up to 10,000 distinct fractional retargets. It checks earned
+units and near-equal remainders. Compare elapsed time and allocated bytes on
+the same isolated host. These are allocator measurements, not end-to-end
+payout throughput or peak resident memory. Separately exercise concurrent
+recording and settlement in the wallet-control suite. During scale rehearsal
+record wallet admission retries, transaction and reward-policy query latency,
+SOLO cleanup plans and retained rows, and relay staging fsync latency. Use an
+offline copy with representative block history for resolver timing; never
+run the resolver concurrently with writers or against production as a test.
+Before stable promotion, repeat on the merge SHA. Capture peak process RSS
+and GC pauses alongside end-to-end settlement time with concurrent intake.
+Compare short and long approval chains, including an incomplete-history
+refusal. In the isolated staging drill, exercise slow durable storage and
+stop with both recorder and database backlogs. Record shutdown duration,
+verify the restart fence for interrupted staging, then reconcile every
+receipt and balance change before resuming. Keep this evidence separate
+from the allocator-only results.
+
+For PROP page deletion performance, run `python3 scripts/test-lab/benchmark-prop-pages.py`
+on a disposable Docker host with the four PostgreSQL images from the operator matrix
+already cached. This optional drill creates isolated containers, uses up to five million
+synthetic rows per run and removes each container and its volumes on exit. It measures
+the production deletion predicate, not end-to-end allocator throughput. Check TID pages,
+buffers, temporary writes, transaction time and the concurrent insert; compare runs on
+the same hardware. The separate managed suite verifies actual payouts and rollback.
+The cursor drill runs separately on plain and partitioned tables. It consumes
+100,000 locked rows, commits an eligible insert from a second connection,
+then consumes only the final two original rows. The late insert, higher
+height and unrelated pool must survive COMMIT on all four PostgreSQL versions.
+
+After building the Ubuntu lab, run the Beam proof-history contention probe with
+`TMPDIR=/proc DOTNET_EnableDiagnostics=0 dotnet src/Miningcore.Tests.ProcessHost/bin/Debug/net10.0/Miningcore.Tests.ProcessHost.dll beam-history`.
+It archives a credited puzzle, fills eight active heights and compares four
+concurrent readers with and without 4,096 overflow digests. It reports the live
+managed heap after collection (whole process, not just the index). Both modes must work without writable temp storage. The
+reported throughput and 99th-percentile latency cover index lookups, not native
+proof verification or end-to-end pool throughput; they are not CI timing gates.
 
 The single-node Bitcoin Core/Knots wallet fixture uses loopback RPC without
 automatic peer connections, DNS seeding or fixed seeds. Disabling inbound P2P

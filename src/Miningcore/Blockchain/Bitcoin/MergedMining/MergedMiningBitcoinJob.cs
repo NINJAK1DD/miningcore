@@ -14,6 +14,9 @@ namespace Miningcore.Blockchain.Bitcoin.MergedMining;
 
 public class MergedMiningShareResult
 {
+    internal bool PooledAdmissionFailed { get; set; }
+    internal Share ParentReservation { get; set; }
+    internal Share AuxiliaryReservation { get; set; }
     public Share Share { get; init; }
     public string ParentBlockHex { get; init; }
     public string ParentHeaderHex { get; init; }
@@ -29,6 +32,11 @@ public class MergedMiningBitcoinJob : BitcoinJob
 
     public AuxBlockTemplate AuxiliaryBlockTemplate { get; protected set; }
     public double AuxiliaryDifficulty { get; private set; }
+
+    internal override bool RequiresCleanJobsAfter(BitcoinJob previous) =>
+        base.RequiresCleanJobsAfter(previous) || previous is not MergedMiningBitcoinJob merged ||
+        MergedMiningBitcoinJobManager.ClassifyAuxiliaryTemplateChange(merged.AuxiliaryBlockTemplate,
+            AuxiliaryBlockTemplate) != AuxiliaryTemplateChange.None;
 
     public void InitMerged(BlockTemplate blockTemplate, AuxBlockTemplate auxiliaryBlockTemplate, string jobId,
         PoolConfig pc, BitcoinPoolConfigExtra extraPoolConfig, ClusterConfig cc, IMasterClock clock,

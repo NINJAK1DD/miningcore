@@ -42,17 +42,10 @@ public class ProgpowPool : PoolBase
     private ProgpowJobManager manager;
     private ProgpowCoinTemplate coin;
     
-    private string createEncodeTarget(double difficulty)
-    {
-        switch(coin.Symbol)
-        {
-            case "FIRO":
-                return ProgpowUtils.FiroEncodeTarget(difficulty);
-            
-            default:
-                return ProgpowUtils.RavencoinEncodeTarget(difficulty);
-        }
-    }
+    // The manager's concrete job type owns the scoring unit, including FIRO derivatives.
+    private (System.Numerics.BigInteger Unit, double Multiplier) shareTarget;
+    private string createEncodeTarget(double difficulty) =>
+        UInt256ShareTarget.Hex(shareTarget.Unit, difficulty, shareTarget.Multiplier);
 
     protected virtual async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
@@ -64,62 +57,67 @@ public class ProgpowPool : PoolBase
         var context = connection.ContextAs<ProgpowWorkerContext>();
         var requestParams = request.ParamsAs<string[]>();
 
-        var data = new object[]
-        {
-            new object[]
-            {
-                new object[] { ProgpowStratumMethods.SetDifficulty, connection.ConnectionId },
-                new object[] { ProgpowStratumMethods.MiningNotify, connection.ConnectionId }
-            }
-        }
-        .Concat(manager.GetSubscriberData(connection))
-        .ToArray();
-
-        // Nicehash's stupid validator insists on "error" property present
-        // in successful responses which is a violation of the JSON-RPC spec
-        // [Respect the goddamn standards Nicehack :(]
-        var response = new JsonRpcResponse<object[]>(data, request.Id);
-
-        if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-        {
-            response.Extra = new Dictionary<string, object>();
-            response.Extra["error"] = null;
-        }
-
-        await connection.RespondAsync(response);
-
-        // setup worker context
-        context.IsSubscribed = true;
-        context.UserAgent = requestParams.FirstOrDefault()?.Trim();
-
-        // Nicehash support
-        var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
-
         var assignmentGate = await EnterAssignmentAsync(connection, ct);
         try
         {
             assignmentGate.Activate();
             ct.ThrowIfCancellationRequested();
-            if(nicehashDiff.HasValue)
-            {
-                logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                return;
 
-                context.VarDiff = null; // disable vardiff
-                context.SetDifficulty(nicehashDiff.Value, DifficultyOrigin.Static);
+            // A repeated subscription replaces the extranonce of the prior session.
+            context.IsSubscribed = false;
+            var data = new object[]
+            {
+                new object[]
+                {
+                    new object[] { ProgpowStratumMethods.SetDifficulty, connection.ConnectionId },
+                    new object[] { ProgpowStratumMethods.MiningNotify, connection.ConnectionId }
+                }
+            }
+            .Concat(manager.GetSubscriberData(connection))
+            .ToArray();
+
+            // NiceHash and ASICBoost clients require an explicit null error on success.
+            var userAgent = requestParams.FirstOrDefault()?.Trim();
+            var response = new JsonRpcResponse<object[]>(data, request.Id);
+
+            if(WorkerContextBase.IsNicehashAgent(userAgent) || poolConfig.EnableAsicBoost == true)
+            {
+                response.Extra = new Dictionary<string, object>();
+                response.Extra["error"] = null;
             }
 
-            // Initial work starts a clean job set independently of prior broadcasts.
-            var minerJobParams = CreateWorkerJob(connection, true);
-            // send initial update
-            await connection.NotifyAsync(ProgpowStratumMethods.SetDifficulty, new object[] { createEncodeTarget(context.Difficulty) });
-            await connection.NotifyAsync(ProgpowStratumMethods.MiningNotify, minerJobParams);
+            await connection.RespondAsync(response);
+
+            // setup worker context
+            context.UserAgent = userAgent;
+
+            // Socket requests are serial. Sweeps may run during the lookup, but
+            // this worker is ineligible until the first assignment is ready.
+            assignmentGate.Release();
+            assignmentGate = null;
+            var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+            assignmentGate = await EnterAssignmentAsync(connection, ct);
+            assignmentGate.Activate();
+            ct.ThrowIfCancellationRequested();
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                return;
+
+            context.CompleteSubscriptionDifficulty(nicehashDiff);
+            if(nicehashDiff.HasValue)
+                logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using difficulty {context.Difficulty}");
+
+            context.IsSubscribed = true;
+            await PublishJobUpdateAsync(connection, true, announceInitialDifficulty: true);
         }
         catch(Exception ex)
         {
+            context.IsSubscribed = false;
             FailAssignmentPublication(connection, ex, ct);
             throw;
         }
-        finally { assignmentGate.Release(); }
+        finally { assignmentGate?.Release(); }
     }
 
     protected virtual async Task OnAuthorizeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -141,51 +139,54 @@ public class ProgpowPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that minerName is an address
-        context.IsAuthorized = await manager.ValidateAddressAsync(minerName, ct);
-        context.Miner = minerName;
-        context.Worker = workerName;
+        var validAddress = await manager.ValidateAddressAsync(minerName, ct);
 
-        if(context.IsAuthorized)
+        if(validAddress)
         {
-            // Nicehash's stupid validator insists on "error" property present
-            // in successful responses which is a violation of the JSON-RPC spec
-            // [Respect the goddamn standards Nicehack :(]
-            var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
-
-            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-            {
-                response.Extra = new Dictionary<string, object>();
-                response.Extra["error"] = null;
-            }
-
-            // respond
-            await connection.RespondAsync(response);
-
-            // log association
-            logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
+            if(await RejectUnrepresentableLoginDifficultyAsync(connection, request.Id, staticDiff, ct))
+                return;
 
             var assignmentGate = await EnterAssignmentAsync(connection, ct);
             try
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
-                // Static diff
-                if(staticDiff.HasValue &&
-                   (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
-                       context.VarDiff == null && staticDiff.Value > context.Difficulty))
-                {
-                    context.VarDiff = null; // disable vardiff
-                    context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
+                if(connection.IsDisconnectRequested)
+                    return;
 
+                context.AuthorizeIdentity(minerName, workerName);
+
+                var response = new JsonRpcResponse<object>(true, request.Id);
+
+                if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+                {
+                    response.Extra = new Dictionary<string, object>();
+                    response.Extra["error"] = null;
+                }
+
+                await connection.RespondAsync(response);
+
+                // Static diff
+                var changeDifficulty = context.TryApplyPasswordDifficulty(staticDiff);
+                if(changeDifficulty)
+                {
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
 
                     await connection.NotifyAsync(ProgpowStratumMethods.SetDifficulty, new object[] { createEncodeTarget(context.Difficulty) });
-                    if(context.IsSubscribed)
-                        await connection.NotifyAsync(ProgpowStratumMethods.MiningNotify, CreateWorkerJob(connection, false));
                 }
+
+                if(context.IsSubscribed)
+                {
+                    // A broadcast between subscription and authorization may have skipped this worker.
+                    var template = manager.GetJobForStratum();
+                    var catchUp = context.LastAssignedTemplate?.JobId != template.JobId;
+                    if(changeDifficulty || catchUp)
+                        await PublishJobUpdateAsync(connection, catchUp, template);
+                }
+
+                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
             catch(Exception ex)
             {
@@ -197,9 +198,11 @@ public class ProgpowPool : PoolBase
 
         else
         {
-            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, context.IsAuthorized);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
+            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -210,13 +213,12 @@ public class ProgpowPool : PoolBase
         }
     }
 
-    private object CreateWorkerJob(StratumConnection connection, bool update)
+    private object CreateWorkerJob(StratumConnection connection, bool update, ProgpowJob template)
     {
-        WarnAboveCandidateTarget(connection);
         var context = connection.ContextAs<ProgpowWorkerContext>();
         var job = new ProgpowWorkerJob(NextJobId(), context.ExtraNonce1);
 
-        manager.PrepareWorkerJob(job, out var headerHash);
+        template.PrepareWorkerJob(job, out var headerHash);
         // This snapshot's ID is pool-local; the worker job carries the wire identity.
         job.Job = (ProgpowJob) job.Job.ForWorker(context, preserveId: true);
 
@@ -226,7 +228,7 @@ public class ProgpowPool : PoolBase
              headerHash,
              job.SeedHash,
              createEncodeTarget(context.Difficulty),
-             update,
+             update || template.RequiresCleanJobsAfter(context.LastAssignedTemplate),
              job.Height,
              job.Bits
         };
@@ -235,6 +237,7 @@ public class ProgpowPool : PoolBase
         lock(context)
         {
             context.AddJob(job, manager.maxActiveJobs);
+            context.LastAssignedTemplate = template;
         }
 
         return result;
@@ -325,22 +328,20 @@ public class ProgpowPool : PoolBase
     {
         logger.Info(() => $"Broadcasting jobs");
 
-        var notification = (ProgpowJobParams) job;
-        // Bind this broadcast to its own flag while miner callbacks are running.
-        var cleanJobs = notification.CleanJobs;
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
+            PublishJobUpdateAsync(connection, cleanJob: false)));
+    }
 
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, _) =>
-        {
-            var context = connection.ContextAs<ProgpowWorkerContext>();
+    // Select once under the assignment gate: policy, wire target and retained job share this source.
+    private async Task PublishJobUpdateAsync(StratumConnection connection, bool cleanJob, ProgpowJob template = null,
+        bool announceInitialDifficulty = false)
+    {
+        var context = connection.ContextAs<ProgpowWorkerContext>();
+        template ??= manager.GetJobForStratum();
+        if(context.ApplyPendingDifficultyForJob(template) || announceInitialDifficulty)
+            await connection.NotifyAsync(ProgpowStratumMethods.SetDifficulty, new object[] { createEncodeTarget(context.Difficulty) });
 
-            if(context.ApplyPendingDifficulty())
-                await connection.NotifyAsync(ProgpowStratumMethods.SetDifficulty, new object[] { createEncodeTarget(context.Difficulty) });
-
-            var minerJobParams = CreateWorkerJob(connection, cleanJobs);
-
-            // send job
-            await connection.NotifyAsync(ProgpowStratumMethods.MiningNotify, minerJobParams);
-        }));
+        await connection.NotifyAsync(ProgpowStratumMethods.MiningNotify, CreateWorkerJob(connection, cleanJob, template));
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -353,6 +354,9 @@ public class ProgpowPool : PoolBase
 
         return result;
     }
+
+    protected override bool IsWorkerReadyForSweep(StratumConnection connection) =>
+        base.IsWorkerReadyForSweep(connection) && connection.Context.IsSubscribed;
 
     protected override bool UsesCandidateDifficultyPolicy => true;
     protected override double CandidateAssignmentLimit => manager?.CandidateDifficultyLimit ?? double.MaxValue;
@@ -376,6 +380,10 @@ public class ProgpowPool : PoolBase
     public override void Configure(PoolConfig pc, ClusterConfig cc)
     {
         coin = pc.Template.As<ProgpowCoinTemplate>();
+        if(!double.IsFinite(coin.ShareMultiplier) || coin.ShareMultiplier <= 0)
+            throw new TrustedPoolStartupException("ProgPoW shareMultiplier must be finite and positive", pc.Id);
+        shareTarget = (ProgpowJobManager.CreateJob(coin.Symbol).ShareDifficultyOne, coin.ShareMultiplier);
+        UInt256ShareTarget.ValidatePorts(pc, UInt256ShareTarget.MaximumDifficulty(shareTarget.Unit, shareTarget.Multiplier));
 
         base.Configure(pc, cc);
     }
@@ -420,7 +428,10 @@ public class ProgpowPool : PoolBase
 
     protected override WorkerContextBase CreateWorkerContext()
     {
-        return new ProgpowWorkerContext();
+        return new ProgpowWorkerContext
+        {
+            WireTargetMaximumDifficulty = UInt256ShareTarget.MaximumDifficulty(shareTarget.Unit, shareTarget.Multiplier)
+        };
     }
 
     protected override async Task OnRequestAsync(StratumConnection connection,
@@ -429,6 +440,7 @@ public class ProgpowPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
 
         try
@@ -469,7 +481,7 @@ public class ProgpowPool : PoolBase
 
         catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex);
         }
     }
 
@@ -477,10 +489,11 @@ public class ProgpowPool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        if(connection.Context.ApplyPendingDifficulty())
+        var template = manager.GetJobForStratum();
+        if(connection.Context.ApplyPendingDifficultyForJob(template))
         {
             // A difficulty change preserves work from the current block.
-            var minerJobParams = CreateWorkerJob(connection, false);
+            var minerJobParams = CreateWorkerJob(connection, false, template);
             await connection.NotifyAsync(ProgpowStratumMethods.SetDifficulty, new object[] { createEncodeTarget(connection.Context.Difficulty) });
             await connection.NotifyAsync(ProgpowStratumMethods.MiningNotify, minerJobParams);
         }

@@ -1,5 +1,7 @@
 using System;
 using System.Data;
+using System.Linq;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Miningcore.Configuration;
@@ -30,8 +32,8 @@ public class MergedMiningPooledSchemeTests
             {ShareDifficulty = 1_000_000, ActualDifficulty = 1_000_000};
         var second = CreateShare("pearl", "miner-b", 75, 100, block.Created.AddSeconds(-1)) with
             {ShareDifficulty = 100, ActualDifficulty = 100};
-        fixture.ShareRepository.ReadSharesBeforeAsync(fixture.ReadConnection, "pearl", block.Created,
-            true, Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[] {first, second});
+        fixture.ShareRepository.ReadRewardPageAsync(fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(), "pearl", block.Created,
+            Arg.Any<bool>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[] {first, second});
         IPayoutScheme scheme = kind == PayoutScheme.PPLNS
             ? new PPLNSPaymentScheme(fixture.ConnectionFactory, fixture.ShareRepository, fixture.BlockRepository, fixture.BalanceRepository)
             : new PROPPaymentScheme(fixture.ConnectionFactory, fixture.ShareRepository, fixture.BlockRepository, fixture.BalanceRepository);
@@ -54,8 +56,8 @@ public class MergedMiningPooledSchemeTests
         var parentBlock = CreateBlock("ltc", 200);
         var auxiliaryBlock = CreateBlock("doge", 300);
 
-        fixture.ShareRepository.ReadSharesBeforeAsync(fixture.ReadConnection,
-                "ltc", parentBlock.Created, true, Arg.Any<int>(),
+        fixture.ShareRepository.ReadRewardPageAsync(fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(),
+                "ltc", parentBlock.Created, Arg.Any<bool>(), Arg.Any<int>(),
                 Arg.Any<CancellationToken>())
             .Returns(new[]
             {
@@ -63,8 +65,8 @@ public class MergedMiningPooledSchemeTests
                 CreateShare("ltc", "ltc-b", 75, 100,
                     parentBlock.Created.AddSeconds(-1)),
             });
-        fixture.ShareRepository.ReadSharesBeforeAsync(fixture.ReadConnection,
-                "doge", auxiliaryBlock.Created, true, Arg.Any<int>(),
+        fixture.ShareRepository.ReadRewardPageAsync(fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(),
+                "doge", auxiliaryBlock.Created, Arg.Any<bool>(), Arg.Any<int>(),
                 Arg.Any<CancellationToken>())
             .Returns(new[]
             {
@@ -96,11 +98,11 @@ public class MergedMiningPooledSchemeTests
         await fixture.BalanceRepository.Received(1).AddAmountAsync(
             fixture.WriteConnection, fixture.Transaction, "doge", "doge-b",
             5_000m, Arg.Any<string>());
-        await fixture.ShareRepository.Received(1).DeleteSharesBeforeInclusiveAsync(
-            fixture.WriteConnection, fixture.Transaction, "ltc", parentBlock.Created,
+        await fixture.ShareRepository.Received(1).OpenPropRewardCursorAsync(
+            fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(), "ltc", parentBlock.Created,
             Arg.Any<CancellationToken>());
-        await fixture.ShareRepository.Received(1).DeleteSharesBeforeInclusiveAsync(
-            fixture.WriteConnection, fixture.Transaction, "doge", auxiliaryBlock.Created,
+        await fixture.ShareRepository.Received(1).OpenPropRewardCursorAsync(
+            fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(), "doge", auxiliaryBlock.Created,
             Arg.Any<CancellationToken>());
     }
 
@@ -113,8 +115,8 @@ public class MergedMiningPooledSchemeTests
         var parentBlock = CreateBlock("ltc", 200);
         var auxiliaryBlock = CreateBlock("doge", 300);
 
-        fixture.ShareRepository.ReadSharesBeforeAsync(fixture.ReadConnection,
-                "ltc", parentBlock.Created, true, Arg.Any<int>(),
+        fixture.ShareRepository.ReadRewardPageAsync(fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(),
+                "ltc", parentBlock.Created, Arg.Any<bool>(), Arg.Any<int>(),
                 Arg.Any<CancellationToken>())
             .Returns(new[]
             {
@@ -122,8 +124,8 @@ public class MergedMiningPooledSchemeTests
                 CreateShare("ltc", "ltc-b", 40, 100,
                     parentBlock.Created.AddSeconds(-1)),
             });
-        fixture.ShareRepository.ReadSharesBeforeAsync(fixture.ReadConnection,
-                "doge", auxiliaryBlock.Created, true, Arg.Any<int>(),
+        fixture.ShareRepository.ReadRewardPageAsync(fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(),
+                "doge", auxiliaryBlock.Created, Arg.Any<bool>(), Arg.Any<int>(),
                 Arg.Any<CancellationToken>())
             .Returns(new[]
             {
@@ -177,27 +179,85 @@ public class MergedMiningPooledSchemeTests
     }
 
     [Theory]
+    [InlineData(PayoutScheme.PPLNSBF, "{'blockFinderPercentage':-10}", -1, 0)]
+    [InlineData(PayoutScheme.PPLNSBF, "{'blockFinderPercentage':101}", -1, 0)]
+    [InlineData(PayoutScheme.PPLNSBF, "{'factor':-1}", -1, 0)]
+    [InlineData(PayoutScheme.PPLNSBF, "{'blockFinderPercentage':100}", 2, 100)]
+    [InlineData(PayoutScheme.PPLNSBF, "{'blockFinderPercentage':0}", 2, 0)]
+    [InlineData(PayoutScheme.PPLNSBF, "{'factor':2}", 2, 5)]
+    [InlineData(PayoutScheme.PPLNS, null, 2, 0)]
+    [InlineData(PayoutScheme.PPLNS, "{}", 2, 0)]
+    [InlineData(PayoutScheme.PPLNS, "{'factor':4}", 4, 0)]
+    [InlineData(PayoutScheme.PPLNS, "{'factor':0}", -1, 0)]
+    public async Task WindowSettings_AgreeAtStartupInApiAndInBookedBalances(PayoutScheme kind,string json,int factor,int percentage)
+    {
+        var f=CreateFixture();
+        var pool=CreatePool("window-settings",kind);
+        var payment=pool.Config.PaymentProcessing;
+        payment.PayoutSchemeConfig=json==null ? null : JObject.Parse(json);
+        var id=pool.Config.Id;
+        var block=CreateBlock(id,10);
+        block.Miner="finder";
+        f.ShareRepository.ReadRewardPageAsync(f.WriteConnection,f.Transaction,Arg.Any<Guid>(),id,block.Created,
+            Arg.Any<bool>(),Arg.Any<int>(),Arg.Any<CancellationToken>()).Returns(new[]{
+                CreateShare(id,"first",1,1,block.Created),CreateShare(id,"second",1,1,block.Created.AddSeconds(-1))});
+        IPayoutScheme scheme=kind==PayoutScheme.PPLNS ? new PPLNSPaymentScheme(f.ConnectionFactory,f.ShareRepository,f.BlockRepository,f.BalanceRepository)
+            : new PPLNSBFPaymentScheme(f.ConnectionFactory,f.ShareRepository,f.BlockRepository,f.BalanceRepository);
+        Task Settle()=>scheme.UpdateBalancesAsync(f.WriteConnection,f.Transaction,pool,f.PayoutHandler,block,50m,default);
+        var errors=new PoolConfigValidator().Validate(pool.Config).Errors.Where(e=>e.ErrorMessage.Contains("payoutSchemeConfig")).ToArray();
+        if(factor<0)
+        {
+            Assert.NotEmpty(errors);
+            await Assert.ThrowsAsync<System.IO.InvalidDataException>(Settle);
+            await f.BalanceRepository.DidNotReceiveWithAnyArgs().AddAmountAsync(default,default,default,default,default,default);
+            return;
+        }
+        Assert.Empty(errors);
+        var info=new Miningcore.Api.Responses.PoolInfo {PaymentProcessing=new()};
+        Miningcore.Api.Controllers.PoolApiController.ConfigurePayoutSchemeConfig(info,payment);
+        Assert.Equal((decimal?)factor,info.PaymentProcessing.PayoutSchemeConfig.Factor);
+        Assert.Equal(kind==PayoutScheme.PPLNSBF?(decimal?)percentage:null,info.PaymentProcessing.PayoutSchemeConfig.BlockFinderPercentage);
+        await Settle();
+        var credits=f.BalanceRepository.ReceivedCalls().Where(c=>c.GetMethodInfo().Name=="AddAmountAsync")
+            .ToDictionary(c=>(string)c.GetArguments()[3],c=>(decimal)c.GetArguments()[4]);
+        var bonus=percentage/2m;
+        Assert.Equal(bonus,credits.GetValueOrDefault("finder"));
+        foreach(var miner in new[]{"first","second"}) Assert.Equal((50m-bonus)/factor,credits.GetValueOrDefault(miner));
+        Assert.All(credits.Values,x=>Assert.True(x>0));
+        Assert.True(credits.Values.Sum()<=50m);
+    }
+
+    [Theory]
     [InlineData(1e100, 1)]
     [InlineData(double.MaxValue, 1e-200)]
-    public async Task PplnsBf_LargeLegacyRatioCannotOverflowWindowOrFinderReward(double difficulty, double network)
+    [InlineData(2, 1, null)]
+    [InlineData(2, 1, "{'factor':2}")]
+    [InlineData(2, 1, "{'blockFinderPercentage':5}")]
+    [InlineData(2, 1, "{'blockFinderPercentage':0}", 0)]
+    public async Task PplnsBf_LargeLegacyRatioCannotOverflowWindowOrFinderReward(double difficulty, double network,
+        string config="{'factor':2,'blockFinderPercentage':5}", int bonus=5)
     {
         var fixture = CreateFixture();
         var pool = CreatePool("large-bf", PayoutScheme.PPLNSBF, 2m);
-        pool.Config.PaymentProcessing.PayoutSchemeConfig = JObject.FromObject(new { Factor = 2m, BlockFinderPercentage = 5m });
+        pool.Config.PaymentProcessing.PayoutSchemeConfig = config==null ? null : JObject.Parse(config);
         var id = pool.Config.Id;
         var block = CreateBlock(id, 100);
         block.Miner = "finder";
-        fixture.ShareRepository.ReadSharesBeforeAsync(fixture.ReadConnection, id, block.Created,
-            true, Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[]
+        fixture.ShareRepository.ReadRewardPageAsync(fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(), id, block.Created,
+            Arg.Any<bool>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[]
             { CreateShare(id, "miner", difficulty, network, block.Created) });
         var scheme = new PPLNSBFPaymentScheme(fixture.ConnectionFactory, fixture.ShareRepository,
             fixture.BlockRepository, fixture.BalanceRepository);
         await scheme.UpdateBalancesAsync(fixture.WriteConnection, fixture.Transaction, pool,
             fixture.PayoutHandler, block, 50m, CancellationToken.None);
         await fixture.BalanceRepository.Received(1).AddAmountAsync(fixture.WriteConnection,
-            fixture.Transaction, id, "miner", 47.5m, Arg.Any<string>());
-        await fixture.BalanceRepository.Received(1).AddAmountAsync(fixture.WriteConnection,
-            fixture.Transaction, id, "finder", 2.5m, Arg.Any<string>());
+            fixture.Transaction, id, "miner", 50m-bonus/2m, Arg.Any<string>());
+        if(bonus!=0)
+            await fixture.BalanceRepository.Received(1).AddAmountAsync(fixture.WriteConnection,
+                fixture.Transaction, id, "finder", bonus/2m, Arg.Any<string>());
+        else
+            await fixture.BalanceRepository.DidNotReceive().AddAmountAsync(fixture.WriteConnection,
+                fixture.Transaction, id, "finder", Arg.Any<decimal>(), Arg.Any<string>());
     }
 
     [Theory]
@@ -213,8 +273,8 @@ public class MergedMiningPooledSchemeTests
         var block = CreateBlock(id, 100);
         var small = CreateShare(id, "small", difficulty, network, block.Created);
         var large = CreateShare(id, "large", difficulty * 2, network, block.Created.AddSeconds(-1));
-        fixture.ShareRepository.ReadSharesBeforeAsync(fixture.ReadConnection, id, block.Created,
-            true, Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(reverse ? new[] { large, small } : new[] { small, large });
+        fixture.ShareRepository.ReadRewardPageAsync(fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(), id, block.Created,
+            Arg.Any<bool>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(reverse ? new[] { large, small } : new[] { small, large });
         var scheme = new PROPPaymentScheme(fixture.ConnectionFactory, fixture.ShareRepository,
             fixture.BlockRepository, fixture.BalanceRepository);
         await scheme.UpdateBalancesAsync(fixture.WriteConnection, fixture.Transaction, pool,
@@ -232,8 +292,8 @@ public class MergedMiningPooledSchemeTests
         var pool = CreatePool("prop-diagnostics", PayoutScheme.PROP);
         var id = pool.Config.Id;
         var block = CreateBlock(id, 100);
-        fixture.ShareRepository.ReadSharesBeforeAsync(fixture.ReadConnection, id, block.Created,
-            true, Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[]
+        fixture.ShareRepository.ReadRewardPageAsync(fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(), id, block.Created,
+            Arg.Any<bool>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[]
             {
                 CreateShare(id, "a", double.MaxValue, 1, block.Created),
                 CreateShare(id, "a", double.MaxValue, 1, block.Created.AddSeconds(-1)),
@@ -263,8 +323,8 @@ public class MergedMiningPooledSchemeTests
         var id = pool.Config.Id;
         var block = CreateBlock(id, 100);
         block.Miner = "finder";
-        fixture.ShareRepository.ReadSharesBeforeAsync(fixture.ReadConnection, id, block.Created,
-            true, Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[]
+        fixture.ShareRepository.ReadRewardPageAsync(fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(), id, block.Created,
+            Arg.Any<bool>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[]
                 { CreateShare(id, "miner\"\n", difficulty, network, block.Created) with
                     { BlockHeight = 77, IpAddress = "private-ip", UserAgent = "private-agent" } });
         IPayoutScheme scheme = kind switch
@@ -300,8 +360,8 @@ public class MergedMiningPooledSchemeTests
         var block = CreateBlock(id, 100);
         block.Miner = "finder";
         fixture.PayoutHandler.AdjustShareDifficulty(2).Returns(0d);
-        fixture.ShareRepository.ReadSharesBeforeAsync(fixture.ReadConnection, id, block.Created,
-            true, Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[]
+        fixture.ShareRepository.ReadRewardPageAsync(fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(), id, block.Created,
+            Arg.Any<bool>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[]
                 { CreateShare(id, "miner", 2, 1, block.Created) });
         IPayoutScheme scheme = kind switch
         {
@@ -357,8 +417,8 @@ public class MergedMiningPooledSchemeTests
         var block = CreateBlock("large-pplns", 100);
         var id = pool.Config.Id;
         var page = new[] { CreateShare(id, "miner", difficulty, network, block.Created) };
-        fixture.ShareRepository.ReadSharesBeforeAsync(fixture.ReadConnection, id, block.Created,
-            true, Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[]
+        fixture.ShareRepository.ReadRewardPageAsync(fixture.WriteConnection, fixture.Transaction, Arg.Any<Guid>(), id, block.Created,
+            Arg.Any<bool>(), Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(new[]
                 { page[0] });
         var scheme = new PPLNSPaymentScheme(fixture.ConnectionFactory, fixture.ShareRepository,
             fixture.BlockRepository, fixture.BalanceRepository);

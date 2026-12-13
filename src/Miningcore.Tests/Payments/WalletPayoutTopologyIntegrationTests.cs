@@ -170,6 +170,11 @@ public partial class WalletPayoutControlIntegrationTests
         await using var wallet = await Node.StartAsync(true, initialBlocks: 180);
         var cluster = TopologyConfig(wallet, await wallet.GetNewAddressAsync(), false);
         await SeedBlocks(db, wallet, cluster.Pools[0], backlog);
+        // Model independent SOLO winners whose RPC replies arrived out of order.
+        // Both are mature in the first cycle, so even a fast runner must exercise
+        // a completed height with a later receipt time than the next winner.
+        await db.Admin.ExecuteAsync(@"UPDATE blocks SET created=(SELECT created FROM blocks WHERE blockheight=2)
+            + interval '1 microsecond' WHERE blockheight=1");
         await db.SetPaused(false);
         await using var active = await TopologyProcess.Start(db, cluster);
         await Until(async () => await PaymentCount(db) >= 1);
@@ -262,6 +267,10 @@ public partial class WalletPayoutControlIntegrationTests
     private static async Task SeedBlocks(Database db, Node wallet, PoolConfig pool, int count)
     {
         var blocks = new BlockRepository(AutoMapperFactory.CreateMapper());
+        // The live producer stamps each award. Unstamped historical rows
+        // cannot prove independent SOLO entitlement across maturity waves.
+        var terms = OrdinaryRewardPolicy.Capture(pool);
+        Assert.NotNull(terms);
         for(var height = 1; height <= count; height++)
         {
             var hash = (await wallet.RootRpcAsync("getblockhash", height)).Value<string>();
@@ -270,6 +279,7 @@ public partial class WalletPayoutControlIntegrationTests
             await blocks.InsertAsync(db.Admin, transaction, new Block
             {
                 PoolId = pool.Id, Type = "block", Hash = hash, BlockHeight = (ulong) height,
+                OrdinaryRewardPolicy = terms,
                 TransactionConfirmationData = block["tx"][0].Value<string>(), Status = BlockStatus.Pending,
                 Miner = pool.Address, Created = DateTime.UtcNow.AddHours(-1),
                 Effort = 1, MinerEffort = 1, NetworkDifficulty = 1,

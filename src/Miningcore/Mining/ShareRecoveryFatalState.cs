@@ -104,11 +104,24 @@ public sealed class ShareRecoveryFatalState : IShareRecoveryFatalState
         "databaseError", "journalError",
     };
 
+    internal static string PendingRelayPath(string recoveryFilename) =>
+        Path.GetFullPath(recoveryFilename) + ".relay-pending";
+
     public void EnsureStartupAllowed()
     {
         try
         {
             using var mutationLock = AcquireMutationLock();
+            var pending = PendingRelayPath(RecoveryFilename);
+            try
+            {
+                using var evidence = RecoveryJournalPathSafety.OpenRegularFileNoFollow(pending, FileMode.Open,
+                    FileAccess.Read, FileShare.Read, FileOptions.None, "Pending relay evidence");
+                throw new PoolStartupException($"Interrupted relay dispute: {pending}. Pause remote payouts, preserve " +
+                    "the batch and reconcile all endpoint inboxes and database holds before restart (docs/share-relays.md).");
+            }
+            catch(FileNotFoundException) { }
+            catch(DirectoryNotFoundException) { }
             var markerEntryWasPresent = EnsureFatalStateDirectoryAccessible();
             terminalState.DirectorySync = DirectorySync;
             importState.DirectorySync = DirectorySync;

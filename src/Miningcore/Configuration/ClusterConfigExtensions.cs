@@ -166,7 +166,7 @@ public partial class EquihashCoinTemplate
                 if(string.IsNullOrEmpty(Diff1))
                     throw new InvalidOperationException("Diff1 has not yet been initialized");
 
-                return BigInteger.Parse(Diff1, NumberStyles.HexNumber);
+                return BigInteger.Parse("0" + Diff1, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
             });
         }
 

@@ -133,68 +133,78 @@ public class AlephiumPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that minerName is an address
-        context.IsAuthorized = await manager.ValidateAddress(minerName, ct);
-        context.Miner = minerName;
-        context.Worker = workerName;
+        var validAddress = await manager.ValidateAddress(minerName, ct);
 
-        if(context.IsAuthorized)
+        if(validAddress)
         {
-            // Despite having a subscribe method in their stratum RPC protocol: https://wiki.alephium.org/mining/alephium-stratum/, no mining software seems to use it, everyone just go straight to authorize, so we need to handle it somehow :/
-            if(!context.IsSubscribed)
-            {
-                // setup worker context
-                context.IsSubscribed = true;
-                // If the user agent was set by a mining.hello, we don't want to overwrite that (to match actual protocol)
-                if (string.IsNullOrEmpty(context.UserAgent))
-                {
-                    context.UserAgent = requestParams?.Length > 2 ? requestParams[2] : requestParams.FirstOrDefault()?.Trim();
-                }
-            }
-
-            // Nicehash's stupid validator insists on "error" property present
-            // in successful responses which is a violation of the JSON-RPC spec
-            // [Respect the goddamn standards Nicehack :(]
-            var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
-
-            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-            {
-                response.Extra = new Dictionary<string, object>();
-                response.Extra["error"] = null;
-            }
-
-            // respond
-            await connection.RespondAsync(response);
-
-            // send extranonce
-            await connection.NotifyAsync(AlephiumStratumMethods.SetExtraNonce, manager.GetSubscriberData(connection));
-
-            // log association
-            logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
+            // Some miners authorize without subscribing. Use their agent for the NiceHash lookup.
+            if(!context.IsSubscribed && string.IsNullOrEmpty(context.UserAgent))
+                context.UserAgent = requestParams?.Length > 2 ? requestParams[2] : requestParams?.FirstOrDefault()?.Trim();
 
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
 
-            // Nicehash support
-            var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+            var response = new JsonRpcResponse<object>(true, request.Id);
+            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+                response.Extra = new Dictionary<string, object> { ["error"] = null };
 
-            if(nicehashDiff.HasValue)
+            var ackBeforeLookup = context.IsNicehash && clusterConfig.Nicehash?.EnableAutoDiff == true;
+            WorkerAssignmentLease assignmentGate;
+            try
             {
-                if(!staticDiff.HasValue || nicehashDiff > staticDiff)
+                if(ackBeforeLookup)
                 {
-                    logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
-
-                    staticDiff = nicehashDiff;
+                    // Drain prior work before acknowledging a re-login; the remote lookup must not hold the gate.
+                    if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                        return;
+                    ct.ThrowIfCancellationRequested();
+                    if(connection.IsDisconnectRequested)
+                        return;
+                    await connection.RespondAsync(response);
                 }
 
-                else
-                    logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using miner supplied difficulty of {staticDiff.Value}");
+                // Nicehash support
+                var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+
+                if(nicehashDiff.HasValue)
+                {
+                    if(!staticDiff.HasValue || nicehashDiff > staticDiff)
+                    {
+                        logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
+
+                        staticDiff = nicehashDiff;
+                    }
+
+                    else
+                        logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using miner supplied difficulty of {staticDiff.Value}");
+                }
+
+                assignmentGate = await EnterAssignmentAsync(connection, ct);
+            }
+            catch(Exception ex) when(ackBeforeLookup || ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                // No new assignment owns the gate yet. End the failed login without sending another reply.
+                Guard(() => Disconnect(connection));
+                Guard(context.CloseDifficultyAssignments);
+                throw;
             }
 
-            var assignmentGate = await EnterAssignmentAsync(connection, ct);
             try
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
+                if(connection.IsDisconnectRequested)
+                    return;
+
+                context.IsSubscribed = true;
+                context.AuthorizeIdentity(minerName, workerName);
+
+                if(!ackBeforeLookup)
+                    await connection.RespondAsync(response);
+
+                // send extranonce
+                await connection.NotifyAsync(AlephiumStratumMethods.SetExtraNonce, manager.GetSubscriberData(connection));
+
                 // Static diff
                 if(staticDiff.HasValue &&
                    (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
@@ -210,6 +220,8 @@ public class AlephiumPool : PoolBase
 
                 // send intial update
                 await SendJob(connection, context, minerJobParams);
+
+                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
             catch(Exception ex)
             {
@@ -221,9 +233,11 @@ public class AlephiumPool : PoolBase
 
         else
         {
-            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, context.IsAuthorized);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
+            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -439,6 +453,7 @@ public class AlephiumPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
         var context = connection.ContextAs<AlephiumWorkerContext>();
 
@@ -507,12 +522,15 @@ public class AlephiumPool : PoolBase
         
         catch(AlephiumStratumException ex)
         {
-            await connection.RespondAsync(new JsonRpcResponse(new JsonRpcError((int) ex.Code, ex.Message, null), request.Id, false));
+            if(CloseAfterStartedResponse(connection, responseSequence))
+                throw;
+            if(!connection.IsDisconnectRequested && !connection.IsTransportStopping)
+                await connection.RespondAsync(new JsonRpcResponse(new JsonRpcError((int) ex.Code, ex.Message, null), request.Id, false));
         }
 
         catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex);
         }
     }
 

@@ -53,7 +53,8 @@ internal sealed class ShareRecoveryImportState
             $"Recovery source {RecoveryFilename} has an unfinished {marker.Phase.ToString().ToLowerInvariant()} " +
             $"import-retirement operation recorded at {Filename}. Resume recovery with the same " +
             "source and configuration; refusing normal startup or journal append until the " +
-            "committed source is durably retired.");
+            "committed source is durably retired." +
+            (marker.Ledger == null ? " Finish this unscoped import on its original version and database before upgrading; do not delete the marker." : ""));
     }
 
     public void EnsureCurrent(ImportMarker expected)
@@ -68,9 +69,13 @@ internal sealed class ShareRecoveryImportState
 
     public ImportMarker Begin(string fileHash, int recordCount,
         string archiveFilename, long? terminalSequence = null,
-        string terminalDigest = null, bool terminalAnchorRequired = false)
+        string terminalDigest = null, bool terminalAnchorRequired = false, string ledger = null, string origins = null,bool preview=false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fileHash);
+        if(ledger != null && !ValidLedger(ledger))
+            throw new InvalidDataException("Invalid recovery ledger identity");
+        if(origins != null && (!RecoveryJournalOrigins.ValidBinding(origins) || ledger == null || !(IsLiveSocketLedger(ledger) || IsLiveTcpLedger(ledger))))
+            throw new InvalidDataException("Invalid recovery origin binding");
         ArgumentException.ThrowIfNullOrWhiteSpace(archiveFilename);
         if(recordCount < 0)
             throw new ArgumentOutOfRangeException(nameof(recordCount));
@@ -78,9 +83,10 @@ internal sealed class ShareRecoveryImportState
         var existing = TryRead();
         if(existing != null)
         {
+            if(preview) throw new InvalidDataException("A recovery marker appeared during inspection; retry");
             if(!string.Equals(existing.FileHash, fileHash,
                    StringComparison.OrdinalIgnoreCase) ||
-               existing.RecordCount != recordCount)
+               existing.RecordCount != recordCount || existing.Ledger != ledger || existing.Origins != origins)
                 throw new InvalidDataException(
                     $"Recovery import marker {Filename} identifies different source content. " +
                     "Preserve the source and marker for reconciliation.");
@@ -93,7 +99,8 @@ internal sealed class ShareRecoveryImportState
         var marker = new ImportMarker(ImportPhase.Pending,
             fileHash.ToUpperInvariant(), recordCount,
             Path.GetFullPath(archiveFilename), terminalSequence,
-            terminalDigest?.ToUpperInvariant(), terminalAnchorRequired);
+            terminalDigest?.ToUpperInvariant(), terminalAnchorRequired, ledger, Origins:origins);
+        if(preview) return marker;
         try
         {
             Write(marker, false);
@@ -107,7 +114,7 @@ internal sealed class ShareRecoveryImportState
 
             if(!string.Equals(existing.FileHash, fileHash,
                    StringComparison.OrdinalIgnoreCase) ||
-               existing.RecordCount != recordCount)
+               existing.RecordCount != recordCount || existing.Ledger != ledger || existing.Origins != origins)
                 throw new InvalidDataException(
                     $"Recovery import marker {Filename} was concurrently created for different " +
                     "source content. Preserve the source and marker for reconciliation.");
@@ -119,6 +126,27 @@ internal sealed class ShareRecoveryImportState
     public ImportMarker MarkCommitted(ImportMarker marker)
     {
         return Advance(marker, ImportPhase.Committed);
+    }
+
+    internal void Rebind(ImportMarker marker,string destination,string evidence,string confirmation,string origins=null)
+    {
+        EnsureCurrent(marker);
+        // Append-only intent first: even a crash before atomic marker replacement
+        // leaves both identities and the operator's attestation available for audit.
+        var audit=Filename+".rebind-"+Guid.NewGuid().ToString("N");
+        using(var stream=new FileStream(audit,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+        {
+            stream.Write(Encoding.UTF8.GetBytes($"recovery-rebind-v1\nutc={DateTime.UtcNow:O}\nphase={marker.Phase}\nfileHash={marker.FileHash}\nrecords={marker.RecordCount}\nold={marker.Ledger}\nnew={destination}\nevidence={evidence}\nconfirmation={confirmation}\n"));
+            stream.Flush(true);
+            if(origins != null)
+            {
+                stream.Write(Encoding.UTF8.GetBytes($"oldOrigins={marker.Origins}\nnewOrigins={origins}\n"));
+                stream.Flush(true);
+            }
+        }
+        DirectorySync(Path.GetDirectoryName(Filename)!);
+        EnsureCurrent(marker);
+        Write(marker with {Ledger=destination, Origins=origins, RequireManifest=marker.RequireManifest || evidence=="manifest-present"},true);
     }
 
     public ImportMarker RecordTerminalState(ImportMarker marker,
@@ -187,7 +215,12 @@ internal sealed class ShareRecoveryImportState
             $".{Path.GetFileName(Filename)}.{Guid.NewGuid():N}.tmp");
         var archiveBytes = Encoding.UTF8.GetBytes(marker.ArchiveFilename);
         var content = string.Join('\n',
-            "miningcore-share-recovery-import-v2",
+            marker.Origins != null ? "miningcore-share-recovery-import-v8" :
+            marker.Ledger == null ? "miningcore-share-recovery-import-v2" :
+                marker.Ledger.Length==64 ? "miningcore-share-recovery-import-v3" :
+                IsLiveTcpLedger(marker.Ledger) ? "miningcore-share-recovery-import-v7" :
+                IsLiveSocketLedger(marker.Ledger) ? "miningcore-share-recovery-import-v6" :
+                IsSocketLedger(marker.Ledger) ? "miningcore-share-recovery-import-v5" : "miningcore-share-recovery-import-v4",
             $"recoveryPathSha256={ShareRecoveryFatalState.ComputeRecoveryPathHash(RecoveryFilename)}",
             $"phase={marker.Phase.ToString().ToLowerInvariant()}",
             $"fileHash={marker.FileHash.ToUpperInvariant()}",
@@ -196,6 +229,12 @@ internal sealed class ShareRecoveryImportState
             $"terminalAnchorRequired={marker.TerminalAnchorRequired.ToString().ToLowerInvariant()}",
             $"terminalSequence={marker.TerminalSequence?.ToString(CultureInfo.InvariantCulture) ?? "(none)"}",
             $"terminalDigest={marker.TerminalDigest ?? "(none)"}", string.Empty);
+        if(marker.Ledger != null)
+            content += $"ledger={marker.Ledger}\n";
+        if(marker.Origins != null)
+            content += $"origins={marker.Origins}\n";
+        if(marker.RequireManifest)
+            content += "requireCommittedManifest=true\n";
 
         try
         {
@@ -228,10 +267,37 @@ internal sealed class ShareRecoveryImportState
     {
         var lines = RecoveryStateFile.ReadAllLinesStable(stream, Filename,
             EnumerateEntries);
+        string origins=null;
+        if(lines.Length>0 && lines[0]=="miningcore-share-recovery-import-v8")
+        {
+            if(lines.Length is not (11 or 12) || !lines[9].StartsWith("ledger=",StringComparison.Ordinal) ||
+                !(IsLiveSocketLedger(lines[9][7..]) || IsLiveTcpLedger(lines[9][7..])) ||
+                !lines[10].StartsWith("origins=",StringComparison.Ordinal) || !RecoveryJournalOrigins.ValidBinding(origins=lines[10][8..]))
+                throw new InvalidDataException("Malformed recovery origin binding; preserve source and marker");
+            lines=[..lines[..10],..lines[11..]];
+            lines[0]=IsLiveSocketLedger(lines[9][7..]) ? "miningcore-share-recovery-import-v6" : "miningcore-share-recovery-import-v7";
+        }
+        var requireManifest=lines.Length==11 && lines[10]=="requireCommittedManifest=true" &&
+            lines[0] is "miningcore-share-recovery-import-v6" or "miningcore-share-recovery-import-v7";
+        if(requireManifest) lines=lines[..10];
         var legacy = lines.Length == 6 &&
             lines[0] == "miningcore-share-recovery-import-v1";
         var current = lines.Length == 9 &&
             lines[0] == "miningcore-share-recovery-import-v2";
+        var bound = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v3";
+        string ledger = null;
+        var scoped = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v4";
+        var socket = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v5";
+        var liveSocket = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v6";
+        var liveTcp = lines.Length == 10 && lines[0] == "miningcore-share-recovery-import-v7";
+        if(bound || scoped || socket || liveSocket || liveTcp)
+        {
+            if(!lines[9].StartsWith("ledger=", StringComparison.Ordinal) || !ValidLedger(ledger = lines[9][7..]) ||
+               bound != (ledger.Length==64) || socket != IsSocketLedger(ledger) ||
+               liveSocket != IsLiveSocketLedger(ledger) || liveTcp != IsLiveTcpLedger(ledger))
+                throw new InvalidDataException("Malformed recovery ledger identity; preserve source and marker");
+            current = true;
+        }
         if(!legacy && !current ||
            !lines[1].StartsWith("recoveryPathSha256=", StringComparison.Ordinal) ||
            !lines[2].StartsWith("phase=", StringComparison.Ordinal) ||
@@ -325,7 +391,7 @@ internal sealed class ShareRecoveryImportState
         }
 
         return new ImportMarker(phase, fileHash, recordCount, archiveFilename,
-            terminalSequence, terminalDigest, terminalAnchorRequired);
+            terminalSequence, terminalDigest, terminalAnchorRequired, ledger,requireManifest,origins);
     }
 
     public static void EnsureTerminalStateMatches(ImportMarker marker,
@@ -360,7 +426,29 @@ internal sealed class ShareRecoveryImportState
         AnchorRetired,
     }
 
+    private static bool IsSocketLedger(string ledger) =>
+        ledger.StartsWith("beam:unix:", StringComparison.Ordinal) || ledger.StartsWith("shares:unix:", StringComparison.Ordinal);
+
+    private static bool IsLiveSocketLedger(string ledger) =>
+        ledger.StartsWith("beam:unix-live:", StringComparison.Ordinal) || ledger.StartsWith("shares:unix-live:", StringComparison.Ordinal);
+
+    private static bool IsLiveTcpLedger(string ledger) =>
+        ledger.StartsWith("beam:tcp-live:", StringComparison.Ordinal) || ledger.StartsWith("shares:tcp-live:", StringComparison.Ordinal);
+
+    private static bool ValidLedger(string ledger)
+    {
+        var digest=ledger.StartsWith("beam:",StringComparison.Ordinal) ? ledger[5..] :
+            ledger.StartsWith("shares:",StringComparison.Ordinal) ? ledger[7..] : ledger;
+        if(IsSocketLedger(ledger))
+            digest=digest[5..];
+        else if(IsLiveSocketLedger(ledger))
+            digest=digest["unix-live:".Length..];
+        else if(IsLiveTcpLedger(ledger))
+            digest=digest["tcp-live:".Length..];
+        return digest.Length==64 && digest.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+    }
+
     internal sealed record ImportMarker(ImportPhase Phase, string FileHash,
         int RecordCount, string ArchiveFilename, long? TerminalSequence = null,
-        string TerminalDigest = null, bool TerminalAnchorRequired = false);
+        string TerminalDigest = null, bool TerminalAnchorRequired = false, string Ledger = null, bool RequireManifest=false,string Origins=null);
 }

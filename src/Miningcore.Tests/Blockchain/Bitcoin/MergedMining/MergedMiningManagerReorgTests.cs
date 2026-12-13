@@ -91,10 +91,12 @@ public partial class MergedMiningManagerReorgTests
     }
 
     [Theory]
-    [InlineData(PayoutScheme.PPLNSBF)]
-    [InlineData(PayoutScheme.PPBS)]
+    [InlineData(PayoutScheme.PPLNSBF,false)]
+    [InlineData(PayoutScheme.PPLNSBF,true)]
+    [InlineData(PayoutScheme.PPBS,false)]
+    [InlineData(PayoutScheme.PPBS,true)]
     public void Configure_RejectsUnreviewedMergedMiningPayoutSchemes(
-        PayoutScheme scheme)
+        PayoutScheme scheme,bool onAuxiliary)
     {
         var builder = new ContainerBuilder();
         builder.RegisterInstance(new JsonSerializerSettings());
@@ -102,8 +104,8 @@ public partial class MergedMiningManagerReorgTests
         var manager = new TestManager(container, Substitute.For<IMasterClock>(),
             new MessageBus(), Substitute.For<IExtraNonceProvider>(),
             Substitute.For<IBlockCandidateRecorder>());
-        var (parent, _, cluster) = CreateConfig();
-        parent.PaymentProcessing.PayoutScheme = scheme;
+        var (parent, auxiliary, cluster) = CreateConfig();
+        (onAuxiliary ? auxiliary : parent).PaymentProcessing.PayoutScheme = scheme;
 
         var error = Assert.Throws<PoolStartupException>(() =>
             manager.Configure(parent, cluster));
@@ -442,7 +444,7 @@ public partial class MergedMiningManagerReorgTests
     }
 
     [Fact]
-    public async Task CandidatePersistence_SurvivesPpsEvidenceConstructionFailure()
+    public async Task PpsCandidate_RefusesSubmissionWhenEvidenceConstructionFails()
     {
         var builder = new ContainerBuilder();
         builder.RegisterInstance(new JsonSerializerSettings());
@@ -474,18 +476,6 @@ public partial class MergedMiningManagerReorgTests
             Share = candidate,
             ParentBlockHex = "parent-block",
         };
-        manager.SubmitCandidatePathsHandler = async _ =>
-        {
-            await recorder.PersistBlockCandidateAsync(new Share
-            {
-                PoolId = parent.Id,
-                BlockHash = candidate.BlockHash,
-                BlockType = "merged-parent",
-                BlockOnly = true,
-                IsBlockCandidate = true,
-            });
-            return new[] { true };
-        };
         var worker = new StratumConnection(new NullLogger(LogManager.LogFactory),
             new RecyclableMemoryStreamManager(), clock, "pps-evidence-failure",
             false);
@@ -511,9 +501,8 @@ public partial class MergedMiningManagerReorgTests
         Assert.Contains("exceeds the supported decimal accounting range",
             error.Message);
 
-        await recorder.Received(1).PersistBlockCandidateAsync(
-            Arg.Is<Share>(x => x.BlockOnly && x.IsBlockCandidate &&
-                x.BlockHash == candidate.BlockHash));
+        Assert.Equal(0,manager.ParentSubmissionCalls);
+        await recorder.DidNotReceive().PersistBlockCandidateAsync(Arg.Any<Share>());
     }
 
     [Fact]
@@ -567,10 +556,13 @@ public partial class MergedMiningManagerReorgTests
                 "JSON-RPC batch response IDs were malformed"),
         };
         var (parent, _, cluster) = CreateConfig();
+        parent.PaymentProcessing.PayoutScheme=PayoutScheme.PROP;
         manager.Configure(parent, cluster);
+        var winning=Guid.NewGuid();
         var candidate = new Share
         {
             PoolId = parent.Id,
+            AccountingId=winning.ToString("N"),
             Miner = "ltc-miner",
             Worker = "rig01",
             BlockHeight = 456,
@@ -589,6 +581,7 @@ public partial class MergedMiningManagerReorgTests
         await recorder.Received(1).PersistBlockCandidateAsync(Arg.Is<Share>(x =>
             x.BlockOnly && x.IsBlockCandidate &&
             x.BlockType == "merged-parent-uncertain" &&
+            x.WinningAccountingId == winning && x.AccountingId == null &&
             x.BlockHash == candidate.BlockHash &&
             x.TransactionConfirmationData.StartsWith("parent-uncertain:")));
     }
@@ -1801,6 +1794,7 @@ public partial class MergedMiningManagerReorgTests
         public Func<MergedMiningShareResult> ProcessMergedShareHandler { get; set; }
         public Func<CancellationToken, Task<bool[]>> SubmitCandidatePathsHandler { get; set; }
         public Exception ParentSubmissionException { get; set; }
+        public int ParentSubmissionCalls { get; private set; }
         // The lifecycle fixture toggles this from the test thread while the Rx
         // scheduler reads it; a field is required because properties cannot be volatile.
         public volatile bool ParentUnavailable;
@@ -1868,6 +1862,7 @@ public partial class MergedMiningManagerReorgTests
         protected override Task<SubmitResult> SubmitParentBlockWithReconciliationAsync(
             Share share, string blockHex, CancellationToken ct)
         {
+            ParentSubmissionCalls++;
             if(ParentSubmissionException != null)
                 return Task.FromException<SubmitResult>(ParentSubmissionException);
 
@@ -1970,6 +1965,204 @@ public partial class MergedMiningManagerReorgTests
         }
     }
 
+    // Let the PostgreSQL settlement test insert the next height's work while
+    // submitauxblock is outstanding, then return the actual recorded candidate.
+    internal static async Task<Share> RecordDelayedAuxiliaryAsync(DateTime proofTime,
+        bool uncertain, Func<Task> duringSubmit, Func<Share[],Share,Task> reserve = null,
+        string header=null, PayoutScheme? dualPps=null, Action<AdminNotification> observe=null,JToken lookupHeader=null,
+        IBlockCandidateRecorder offlineSolo=null)
+    {
+        var hash = new string('a',64);
+        header ??= new string('b',160);
+        var lookup = new JObject { ["hash"]=hash, ["confirmations"]=1,
+            ["auxpow"]=new JObject { ["parentblock"]=lookupHeader ?? header } };
+        await using var rpc = new SequenceJsonRpcServer(new JObject { ["result"]=true },
+            uncertain ? SequenceJsonRpcServer.RpcError(-5,"unavailable") : new JObject { ["result"]=lookup });
+        var clock=Substitute.For<IMasterClock>();
+        clock.Now.Returns(proofTime);
+        rpc.BeforeReply = async method => {
+            if(method=="submitauxblock")
+            {
+                await duringSubmit();
+                clock.Now.Returns(proofTime.AddMinutes(2));
+            }
+        };
+        var builder=new ContainerBuilder();
+        builder.RegisterInstance(new JsonSerializerSettings());
+        using var container=builder.Build();
+        var recorder=Substitute.For<IBlockCandidateRecorder>();
+        Share captured=null;
+        if(reserve != null)
+            recorder.ReserveMergedCandidatesAsync(Arg.Any<Share[]>(),Arg.Any<Share>(),Arg.Any<CancellationToken>())
+                .Returns(c=>reserve(c.Arg<Share[]>(),c.Arg<Share>()));
+        recorder.PersistBlockCandidateAsync(Arg.Any<Share>()).Returns(c=>{
+            captured=c.Arg<Share>(); return offlineSolo?.PersistBlockCandidateAsync(captured) ?? Task.CompletedTask;
+        });
+        if(offlineSolo!=null)
+            recorder.VerifyMergedIntakeAsync(Arg.Any<string>(),Arg.Any<string>(),false,true,Arg.Any<CancellationToken>())
+                .Returns(c=>offlineSolo.VerifyMergedIntakeAsync(c.ArgAt<string>(0),c.ArgAt<string>(1),false,true,c.Arg<CancellationToken>()));
+        var bus=new MessageBus();
+        using var alerts=bus.Listen<AdminNotification>().Subscribe(n=>observe?.Invoke(n));
+        var manager=new TestManager(container,clock,bus,Substitute.For<IExtraNonceProvider>(),recorder);
+        var (parent,aux,cluster)=CreateConfig(rpc.Port);
+        aux.PaymentProcessing.PayoutScheme=offlineSolo==null ? PayoutScheme.PROP : PayoutScheme.SOLO;
+        if(dualPps.HasValue)
+        {
+            parent.PaymentProcessing.PayoutScheme=dualPps.Value;
+            aux.PaymentProcessing.PayoutScheme=dualPps==PayoutScheme.PPS?PayoutScheme.PROP:PayoutScheme.PPS;
+        }
+        manager.Configure(parent,cluster);
+        var template=new AuxBlockTemplate { Height=100,Hash=hash,CoinbaseValue=5_000_000_000L };
+        if(offlineSolo!=null) Assert.True(await manager.MergedIntakeReadyAsync(default));
+        var job=TestJob.Create(new BlockTemplate {CoinbaseValue=5_000_000_000L},template,"proof-time");
+        manager.ProcessMergedShareHandler=()=>new MergedMiningShareResult {
+            Share=new Share { Difficulty=1,ShareDifficulty=1,ActualDifficulty=1,NetworkDifficulty=1,
+                IsBlockCandidate=dualPps.HasValue, BlockHeight=100,BlockHash=new string('d',64) },
+            AuxiliaryDifficulty=1, AuxiliaryBlockTemplate=template,AuxPowHex="00",ParentHeaderHex=header };
+        var worker=new StratumConnection(new NullLogger(LogManager.LogFactory),new RecyclableMemoryStreamManager(),clock,"proof-time",false);
+        var context=new MergedMiningBitcoinWorkerContext {Miner="parent-miner",AuxiliaryMiner="alice",Worker="rig"};
+        context.AddJob(job,4);
+        worker.SetContext(context);
+        Share share;
+        try { share=await manager.SubmitShareAsync(worker,new object[]{"parent-miner.rig",job.JobId,"00","00000000","00000000"},default); }
+        catch when(dualPps.HasValue) { Assert.Equal(0,manager.ParentSubmissionCalls); throw; }
+        if(offlineSolo!=null)
+        {
+            Assert.Null(share.PairedShare);
+            Assert.Equal("auxpow",captured.BlockType);
+            await recorder.Received(1).VerifyMergedIntakeAsync(parent.Id,aux.Id,false,true,Arg.Any<CancellationToken>());
+            return captured;
+        }
+        Assert.Equal(proofTime,share.PairedShare.Created);
+        Assert.Equal(uncertain || lookupHeader!=null?"auxpow-claim":"auxpow",captured.BlockType);
+        Assert.Equal(share.PairedShare.Created,captured.Created);
+        Assert.Equal(Guid.ParseExact(share.PairedShare.AccountingId,"N"),captured.WinningAccountingId);
+        Assert.Null(captured.AccountingId);
+        return captured;
+    }
+
+    [Fact]
+    public async Task PooledReservationUnavailable_DoesNotSubmitToAuxiliaryDaemon()
+    {
+        var submitted=false;
+        await Assert.ThrowsAsync<IOException>(()=>RecordDelayedAuxiliaryAsync(DateTime.UtcNow,false,
+            ()=>{submitted=true;return Task.CompletedTask;},(_,_)=>throw new IOException("writer unavailable")));
+        Assert.False(submitted);
+    }
+
+    [Theory]
+    [InlineData(158,'a')]
+    [InlineData(160,'g')]
+    public async Task MalformedParentProofAfterSuccessfulSubmit_RetainsExactClaim(int length,char digit)
+    {
+        var claim=await RecordDelayedAuxiliaryAsync(DateTime.UtcNow,false,()=>Task.CompletedTask,
+            lookupHeader:new string(digit,length));
+        Assert.True(AuxPowBlockConfirmation.TryGetClaim(claim.TransactionConfirmationData,out _,out var header,out _));
+        Assert.Equal(new string('b',160),header);
+    }
+
+    [Fact]
+    public void NullParentHeaderIsMissingButOtherNonStringProofsAreInvalid()
+    {
+        Assert.Null(JsonConvert.DeserializeObject<AuxPow>("{\"parentblock\":null}").ParentBlock);
+        foreach(var value in new[]{"true","123","{}","[]"})
+            Assert.Throws<JsonSerializationException>(()=>JsonConvert.DeserializeObject<AuxPow>("{\"parentblock\":"+value+"}"));
+    }
+
+    [Fact]
+    public async Task NumericParentProofAfterSuccessfulSubmit_RetainsExactClaim()
+    {
+        var claim=await RecordDelayedAuxiliaryAsync(DateTime.UtcNow,false,()=>Task.CompletedTask,
+            lookupHeader:JToken.Parse(new string('7',160)));
+        Assert.True(AuxPowBlockConfirmation.TryGetClaim(claim.TransactionConfirmationData,out _,out var header,out _));
+        Assert.Equal(new string('b',160),header);
+    }
+
+    [Fact]
+    public async Task ChangedLedgerStopsCachedJobsAndRefusesSharesUntilVerified()
+    {
+        var builder=new ContainerBuilder();
+        builder.RegisterInstance(new JsonSerializerSettings());
+        builder.RegisterInstance(Substitute.For<Miningcore.Persistence.Repositories.IBlockRepository>());
+        builder.RegisterInstance(Substitute.For<Miningcore.Persistence.Repositories.IShareRepository>());
+        using var container=builder.Build();
+        var recorder=Substitute.For<IBlockCandidateRecorder>();
+        var trusted=true;
+        recorder.VerifyMergedIntakeAsync(Arg.Any<string>(),Arg.Any<string>(),true,false,Arg.Any<CancellationToken>()).Returns(_=>
+            trusted ? Task.CompletedTask : Task.FromException(new IOException("ledger changed")));
+        var bus=new MessageBus();
+        var notices=new List<AdminNotification>();
+        using var subscription=bus.Listen<AdminNotification>().Subscribe(notices.Add);
+        var timer=new ManualTimeProvider();
+        var clock=new StandardClock();
+        var manager=new TestManager(container,clock,bus,Substitute.For<IExtraNonceProvider>(),recorder){LedgerClock=timer};
+        var (parent,aux,cluster)=CreateConfig();
+        aux.PaymentProcessing.PayoutScheme=PayoutScheme.PPS;
+        manager.Configure(parent,cluster);
+        manager.Seed(CreateParentTemplate(),CreateAuxiliaryTemplate());
+        var pool=new PublicationPool(container,clock,bus,manager);
+        pool.Configure(parent,cluster);
+        var worker=new StratumConnection(new NullLogger(LogManager.LogFactory),new RecyclableMemoryStreamManager(),clock,"paused",false);
+        var context=new MergedMiningBitcoinWorkerContext {Miner="parent-miner",AuxiliaryMiner="alice"};
+        context.Init(1,null,clock);
+        context.IsAuthorized=context.IsSubscribed=true;
+        context.AddJob(manager.Current,4); worker.SetContext(context);
+        Assert.True(await manager.MergedIntakeReadyAsync(default));
+        trusted=false; timer.AdvanceMonotonic(TimeSpan.FromSeconds(6));
+        Assert.Equal((false,false),await manager.ForceUpdate(default));
+        for(var i=0;i<2;i++)
+        {
+            var ex=await Assert.ThrowsAsync<MergedIntakePausedException>(()=>pool.Submit(worker,new JsonRpcRequest {Id=1,
+                Method="mining.submit",Params=JArray.FromObject(new[]{"parent-miner",manager.Current.JobId,"00","00000000","00000000"})}));
+            Assert.Equal(StratumError.JobNotFound,ex.Code);
+            timer.AdvanceMonotonic(TimeSpan.FromSeconds(6));
+        }
+        Assert.Single(notices.Where(n=>n.Subject=="Merged mining intake paused"));
+        Assert.Equal(0,manager.ParentSubmissionCalls);
+        Assert.Equal(0,context.Stats.InvalidShares);
+        pool.Bans.DidNotReceiveWithAnyArgs().Ban(default,default);
+        trusted=true;
+        Assert.True(await manager.MergedIntakeReadyAsync(default));
+        Assert.True(await manager.MergedIntakeReadyAsync(default));
+        var resumed=Assert.Single(notices.Where(n=>n.Subject=="Merged mining intake resumed"));
+        Assert.Equal(parent.Id,resumed.PoolId);
+        Assert.Equal(AdminNotificationImportance.Routine,resumed.Importance);
+    }
+
+    internal static async Task AssertSoloReadyWithoutLeaseAsync(IBlockCandidateRecorder recorder)
+    {
+        var builder=new ContainerBuilder(); builder.RegisterInstance(new JsonSerializerSettings());
+        using var container=builder.Build();
+        var manager=new TestManager(container,new StandardClock(),new MessageBus(),Substitute.For<IExtraNonceProvider>(),recorder);
+        var (parent,_,cluster)=CreateConfig();
+        manager.Configure(parent,cluster);
+        Assert.True(await manager.MergedIntakeReadyAsync(default));
+    }
+
+    internal static async Task AssertSoloCommissionRefusedAsync(IBlockCandidateRecorder recorder,string parentId,string auxId)
+    {
+        var builder=new ContainerBuilder();
+        builder.RegisterInstance(new JsonSerializerSettings());
+        builder.RegisterInstance(Substitute.For<Miningcore.Persistence.Repositories.IBlockRepository>());
+        builder.RegisterInstance(Substitute.For<Miningcore.Persistence.Repositories.IShareRepository>());
+        using var services=builder.Build();
+        var clock=new StandardClock();
+        var manager=new TestManager(services,clock,new MessageBus(),Substitute.For<IExtraNonceProvider>(),recorder);
+        var (parent,aux,cluster)=CreateConfig();
+        parent.Id=parentId; aux.Id=auxId;
+        parent.Extra["mergedMining"]=new {enabled=true,auxPoolId=auxId};
+        manager.Configure(parent,cluster);
+        manager.Seed(CreateParentTemplate(),CreateAuxiliaryTemplate());
+        var worker=new StratumConnection(new NullLogger(LogManager.LogFactory),new RecyclableMemoryStreamManager(),clock,"old-solo",false);
+        var context=new MergedMiningBitcoinWorkerContext{Miner="finder",AuxiliaryMiner="aux-finder"};
+        context.Init(1,null,clock); context.IsAuthorized=context.IsSubscribed=true;
+        context.AddJob(manager.Current,4); worker.SetContext(context);
+        await Assert.ThrowsAsync<MergedIntakePausedException>(async()=>await manager.SubmitShareAsync(worker,
+            new object[]{"finder",manager.Current.JobId,"00","00000000","00000000"},default));
+        Assert.False(await manager.MergedIntakeReadyAsync(default));
+        Assert.Equal(0,manager.ParentSubmissionCalls);
+    }
+
     private sealed class SequenceJsonRpcServer : IAsyncDisposable
     {
         public SequenceJsonRpcServer(params JObject[] responses)
@@ -1987,6 +2180,7 @@ public partial class MergedMiningManagerReorgTests
         private readonly Task serverTask;
 
         public int Port { get; }
+        internal Func<string,Task> BeforeReply { get; set; }
 
         public static JObject Success(AuxBlockTemplate template) => new()
         {
@@ -2025,7 +2219,7 @@ public partial class MergedMiningManagerReorgTests
             }
         }
 
-        private static async Task RespondAsync(TcpClient client, JObject response,
+        private async Task RespondAsync(TcpClient client, JObject response,
             CancellationToken ct)
         {
             var stream = client.GetStream();
@@ -2062,6 +2256,8 @@ public partial class MergedMiningManagerReorgTests
             var requestJson = Encoding.UTF8.GetString(completeRequest,
                 headerEnd + 4, contentLength);
             var request = JObject.Parse(requestJson);
+            if(BeforeReply != null)
+                await BeforeReply((string) request["method"]);
             response["jsonrpc"] = "2.0";
             response["id"] = request["id"]?.DeepClone();
             var body = Encoding.UTF8.GetBytes(response.ToString(Formatting.None));

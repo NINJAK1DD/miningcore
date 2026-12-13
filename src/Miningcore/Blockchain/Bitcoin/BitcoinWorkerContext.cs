@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Miningcore.Mining;
 using Miningcore.Configuration;
 using Miningcore.Time;
+using Miningcore.VarDiff;
 using NBitcoin;
 
 namespace Miningcore.Blockchain.Bitcoin;
@@ -22,8 +23,33 @@ public class BitcoinWorkerContext : WorkerContextBase
     private bool jobsClosed;
     private int duplicateSubscribeWarning;
     internal double? AnnouncedDifficulty { get; set; }
+    // Owned by the assignment gate, including authorization with a deferred clean job.
+    internal bool MergedDifficultyAwaitingWork { get; set; }
     internal double? CandidateCreditWarning { get; set; }
     internal double? NegotiatedMinimumDifficulty { get; private set; }
+    // Handshake-only input, not a negotiated floor. A later explicit difficulty
+    // negotiation supersedes it and subscription consumes it exactly once.
+    internal double? PreSubscriptionPasswordDifficulty { get; set; }
+    // Assignment-gate owned. Save the effective port/device policy once, before
+    // the first eager password override, not the result of a same-identity retry.
+    private (double Difficulty, VarDiffContext VarDiff)? beforePassword;
+    internal void RememberPasswordBaseline() => beforePassword ??= (Difficulty, VarDiff);
+
+    internal void FinishPasswordNegotiation()
+    {
+        beforePassword = null;
+        PreSubscriptionPasswordDifficulty = null;
+    }
+
+    internal void RestorePasswordBaseline()
+    {
+        if(beforePassword is { } baseline)
+        {
+            VarDiff = baseline.VarDiff;
+            SetDifficulty(baseline.Difficulty);
+        }
+        FinishPasswordNegotiation();
+    }
     private double shareMultiplier = 1;
     private Func<double, double> difficultyValidator;
     internal override double MinimumDifficulty => NegotiatedMinimumDifficulty ?? 0;
@@ -65,6 +91,7 @@ public class BitcoinWorkerContext : WorkerContextBase
     internal void SetMinimumDifficulty(double value)
     {
         value = ValidateRequestedDifficulty(value);
+        RestorePasswordBaseline();
         NegotiatedMinimumDifficulty = value;
         if(VarDiff != null && value <= Difficulty)
             SetDifficulty(Difficulty); // Keep dynamic retargeting; discard stale pending work.
@@ -85,6 +112,7 @@ public class BitcoinWorkerContext : WorkerContextBase
         TimeProvider timeProvider = null, int difficultyGraceSeconds = 30)
     {
         NegotiatedMinimumDifficulty = null;
+        FinishPasswordNegotiation();
         AnnouncedDifficulty = null;
         CandidateCreditWarning = null;
         base.Init(difficulty, varDiffConfig, clock, timeProvider, difficultyGraceSeconds);
@@ -106,6 +134,7 @@ public class BitcoinWorkerContext : WorkerContextBase
         {
             jobsClosed = true;
             validJobs.Clear();
+            LastAssignedJob = null;
         }
     }
 
@@ -159,6 +188,7 @@ public class BitcoinWorkerContext : WorkerContextBase
         {
             directPayoutGeneration = checked(directPayoutGeneration + 1);
             validJobs.Clear();
+            LastAssignedJob = null;
             directPayoutAuthorization = new(address, destination,
                 directPayoutGeneration);
             return directPayoutAuthorization;
@@ -191,6 +221,36 @@ public class BitcoinWorkerContext : WorkerContextBase
     /// </summary>
     public Queue<BitcoinJob> validJobs { get; private set; } = new();
 
+    // Protected by the registry lock. A reissue can reuse an existing queue entry,
+    // so the last insertion is not necessarily the last assignment.
+    internal BitcoinJob LastAssignedJob { get; private set; }
+
+    // The assignment gate serializes producers, but submissions may read jobs
+    // while the two VarDiff messages are in flight. Keep one prior slot until
+    // the replacement is published, or terminal cleanup closes the registry.
+    private bool publishingMergedRetarget;
+    internal void BeginMergedRetarget() { lock(this) publishingMergedRetarget=true; }
+    internal void EndMergedRetarget(int limit)
+    {
+        lock(this)
+        {
+            publishingMergedRetarget=false;
+            while(validJobs.Count>limit) validJobs.Dequeue();
+        }
+    }
+
+    /// <summary>Registers non-direct work and returns its wire clean flag relative to the last job issued to this miner.</summary>
+    public bool AddJobAndGetCleanFlag(BitcoinJob job, int maxActiveJobs, bool forceClean)
+    {
+        ArgumentNullException.ThrowIfNull(job);
+        lock(this)
+        {
+            var clean = forceClean || job.RequiresCleanJobsAfter(LastAssignedJob);
+            AddJob(job, maxActiveJobs);
+            return clean;
+        }
+    }
+
     /// <summary>Adds work to an open worker registry.</summary>
     /// <exception cref="BitcoinJobRegistryClosedException">
     /// The registry is permanently closed; stop assigning work to this worker.
@@ -212,9 +272,13 @@ public class BitcoinWorkerContext : WorkerContextBase
     /// The registry is permanently closed. This takes precedence over an
     /// authorization mismatch and must not trigger a rebuild.
     /// </exception>
-    internal bool TryAddDirectJob(BitcoinJob job, int maxActiveJobs)
+    internal bool TryAddDirectJob(BitcoinJob job, int maxActiveJobs) =>
+        TryAddDirectJob(job, maxActiveJobs, out _);
+
+    internal bool TryAddDirectJob(BitcoinJob job, int maxActiveJobs, out bool clean)
     {
         ArgumentNullException.ThrowIfNull(job);
+        clean = false;
 
         lock(this)
         {
@@ -228,6 +292,7 @@ public class BitcoinWorkerContext : WorkerContextBase
                directPayoutAuthorization.Generation)
                 return false;
 
+            clean = job.RequiresCleanJobsAfter(LastAssignedJob);
             AddJobCore(job, maxActiveJobs);
             return true;
         }
@@ -241,8 +306,9 @@ public class BitcoinWorkerContext : WorkerContextBase
         if(!validJobs.Contains(job))
             validJobs.Enqueue(job);
 
-        while(validJobs.Count > maxActiveJobs)
+        while(validJobs.Count > (long)maxActiveJobs + (publishingMergedRetarget ? 1 : 0))
             validJobs.Dequeue();
+        LastAssignedJob = job;
     }
 
     public BitcoinJob GetJob(string jobId)
@@ -269,6 +335,9 @@ public class BitcoinWorkerContext : WorkerContextBase
     public void ClearJobs()
     {
         lock(this)
+        {
             validJobs.Clear();
+            LastAssignedJob = null;
+        }
     }
 }

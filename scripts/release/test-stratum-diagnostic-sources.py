@@ -36,6 +36,8 @@ APPROVED = {
         r'''logger.Info(() => $"Stratum ports {string.Join(", ", cleanupListeners.Select(x => $"{x.Endpoint.IPEndPoint.Address}:{x.Endpoint.IPEndPoint.Port}").ToArray())} online");''',
         r'''logger.Info(() => $"[{connection.ConnectionId}] Accepting connection from {remoteEndpoint.Address.CensorOrReturn(clusterConfig.Logging?.GPDRCompliant == true)}:{remoteEndpoint.Port} ...");''',
         r'''logger.Debug("Connection refused because local pool admission is closed");''',
+        # Fixed rollback warning only. Do not log a subscriber exception or its data.
+        r'''Guard(() => logger.Warn("Failed to publish the Stratum connection count during registration rollback"));''',
         r'''logger.Fatal(
             "Timed out after {0} while draining {1} Stratum connection task(s). " +
             "Mining admission is closed and shutdown will continue so Share Recorder retains its recovery window.",

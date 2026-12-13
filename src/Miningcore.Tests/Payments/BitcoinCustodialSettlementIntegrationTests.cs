@@ -68,6 +68,7 @@ public class BitcoinCustodialSettlementIntegrationTests(IsolatedPostgresServer s
         var block = new Block
         {
             PoolId = coin, Type = type, Hash = "block-hash", BlockHeight = 100,
+            MergedSoloEntitlement = type is "merged-parent" or "auxpow",
             TransactionConfirmationData = "coinbase", Status = BlockStatus.Pending,
             Reward = 25m, Miner = "finder", Created = DateTime.UtcNow.AddHours(-1),
             Effort = 1, MinerEffort = 1, NetworkDifficulty = 1,

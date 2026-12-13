@@ -27,6 +27,7 @@ public class MergedMiningConfig
     /// but auxiliary block candidates are not submitted because they cannot be credited.
     /// </summary>
     public bool RequireAuxAddress { get; set; } = true;
+    public int RouteRevision { get; set; } = 1;
 
     /// <summary>
     /// Timeout in milliseconds for recurring auxiliary template refreshes after startup.

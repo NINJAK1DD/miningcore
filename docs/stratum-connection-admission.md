@@ -7,6 +7,37 @@ work. Already admitted connections keep their jobs and submission/accounting pat
 This complements the [BLAKE2b difficulty budget](bitcoin-blake2b.md); it does not
 replace that per-connection negotiation limit.
 
+An admitted socket counts toward the connection limit while its worker context is
+being initialized. The connection count is not an authorized-worker count: job
+broadcasts and idle VarDiff passes skip starting and unauthorized workers. Pool
+shutdown can still close those sockets. Unexpected setup or broadcast errors
+remain errors; they are not classified as idle-worker evictions.
+
+For Bitcoin, including direct-SOLO, merged mining and Bitcoin BLAKE2b, authorization
+alone does not enable background assignments: the miner must also subscribe so it
+receives its extranonce before a job notification. The first usable job uses the
+same automatic difficulty limits as a subsequent broadcast. Miningcore derives
+the Bitcoin job and its chain ceiling from the same template, including the
+auxiliary target for merged mining. This does not override an explicit miner
+difficulty or an incompatible configured floor. A rejected repeat
+address validation, including an unavailable auxiliary-address validator, closes
+eligibility for background work without assigning shares to the rejected identity.
+An already-owned assignment can finish before the rejection reply. If teardown
+has already claimed the connection, the pool does not need to send that reply.
+These checks do not change the handling of an already accepted proof.
+
+Handshake, Nexa, ProgPoW, Satoshicash, Equihash and Ergo also wait for both
+authorization and subscription before broadcasting to a worker. An authorize-first
+miner can still time out while waiting to subscribe. On Equihash and Ergo it gets
+the authorization reply first, then its subscription reply with the extranonce,
+then its first work.
+
+On Kaspa, Ethereum V2, Equihash, Warthog and Xelis, the first job's automatic
+difficulty is bounded against the selected template, not the chain difficulty
+at socket connection. Explicit static assignments and configured minimums still
+apply. An Ethereum V1 miner whose login was rejected must successfully log in
+again before polling for work.
+
 ## Policy and operator controls
 
 `pools[].connectionAdmission` is optional. Omitting it, or individual properties,

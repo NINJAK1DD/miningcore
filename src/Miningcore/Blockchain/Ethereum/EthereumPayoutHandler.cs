@@ -117,7 +117,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
                 block.ConfirmationProgress = Math.Min(1.0d, (double) (latestBlockHeight - block.BlockHeight) / EthereumConstants.MinConfimations);
                 result.Add(block);
 
-                messageBus.NotifyBlockConfirmationProgress(poolConfig.Id, block, coin);
+                block.NotifyBlockConfirmationProgressOnUpdate = true;
 
                 uint totalDuplicateBlockBefore = 0;
                 
@@ -134,7 +134,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
                         // The last block is always a regular block and all the previous ones are all uncle blocks
                         // We must handle that case carefully here, otherwise the PayoutManager will crash and no further blocks will be unlocked and no payment will be sent anymore.
                         
-                        uint totalDuplicateBlock = await cf.Run(con => blockRepo.GetPoolDuplicateBlockCountByPoolHeightNoTypeAndStatusAsync(con, poolConfig.Id, Convert.ToInt64(block.BlockHeight), new[]
+                        uint totalDuplicateBlock = await cf.ReadBlockLedgerAsync(ct, con => blockRepo.GetPoolDuplicateBlockCountByPoolHeightNoTypeAndStatusAsync(con, poolConfig.Id, Convert.ToInt64(block.BlockHeight), new[]
                         {
                             block.Status
                         }));
@@ -142,7 +142,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
                         
                         if(totalDuplicateBlock > 1)
                         {
-                            totalDuplicateBlockAfter = await cf.Run(con => blockRepo.GetPoolDuplicateBlockAfterCountByPoolHeightNoTypeAndStatusAsync(con, poolConfig.Id, Convert.ToInt64(block.BlockHeight), new[]
+                            totalDuplicateBlockAfter = await cf.ReadBlockLedgerAsync(ct, con => blockRepo.GetPoolDuplicateBlockAfterCountByPoolHeightNoTypeAndStatusAsync(con, poolConfig.Id, Convert.ToInt64(block.BlockHeight), new[]
                             {
                                 block.Status
                             }, block.Created));
@@ -152,7 +152,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
                         {
                             logger.Info(() => $"[{LogCategory}] Got {totalDuplicateBlock} `{block.Status}` blocks with the same blockHeight: {block.BlockHeight}");
                             
-                            totalDuplicateBlockBefore = await cf.Run(con => blockRepo.GetPoolDuplicateBlockBeforeCountByPoolHeightNoTypeAndStatusAsync(con, poolConfig.Id, Convert.ToInt64(block.BlockHeight), new[]
+                            totalDuplicateBlockBefore = await cf.ReadBlockLedgerAsync(ct, con => blockRepo.GetPoolDuplicateBlockBeforeCountByPoolHeightNoTypeAndStatusAsync(con, poolConfig.Id, Convert.ToInt64(block.BlockHeight), new[]
                             {
                                 BlockStatus.Confirmed,
                                 BlockStatus.Orphaned,
@@ -180,7 +180,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
                             
                             logger.Info(() => $"[{LogCategory}] Unlocked uncle at height {block.BlockHeight} worth {FormatAmount(block.Reward)}");
                             
-                            messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                            block.NotifyBlockUnlockedOnUpdate = true;
                         }
                         else {
                             var blockHashResponse = await rpcClient.ExecuteAsync<DaemonResponses.Block>(logger, coin.RpcMethodPrefix + EC.GetBlockByNumber, ct,
@@ -214,7 +214,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
 
                                 logger.Info(() => $"[{LogCategory}] Unlocked block {block.BlockHeight} worth {FormatAmount(block.Reward)}");
 
-                                messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                                block.NotifyBlockUnlockedOnUpdate = true;
                             }
                         }
                     }
@@ -258,7 +258,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
 
                         if(uncle != null)
                         {
-                            totalDuplicateBlockBefore = await cf.Run(con => blockRepo.GetPoolDuplicateBlockBeforeCountByPoolHeightNoTypeAndStatusAsync(con, poolConfig.Id, Convert.ToInt64(uncle.Height.Value), new[]
+                            totalDuplicateBlockBefore = await cf.ReadBlockLedgerAsync(ct, con => blockRepo.GetPoolDuplicateBlockBeforeCountByPoolHeightNoTypeAndStatusAsync(con, poolConfig.Id, Convert.ToInt64(uncle.Height.Value), new[]
                             {
                                 BlockStatus.Confirmed,
                                 BlockStatus.Orphaned,
@@ -278,7 +278,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
                                 // This is not always the case, so we need to check the DB for any other 
                                 // uncles from that block and continue searching if there any others.
                                 // Otherwise the payouter will crash and no further blocks will be unlocked.
-                                var uncleBlock = await cf.Run(con => blockRepo.GetBlockByPoolHeightAndTypeAsync(con, poolConfig.Id, Convert.ToInt64(uncle.Height.Value), EthereumConstants.BlockTypeUncle));
+                                var uncleBlock = await cf.ReadBlockLedgerAsync(ct, con => blockRepo.GetBlockByPoolHeightAndTypeAsync(con, poolConfig.Id, Convert.ToInt64(uncle.Height.Value), EthereumConstants.BlockTypeUncle));
                                 if(uncleBlock != null)
                                 {
                                     logger.Info(() => $"[{LogCategory}] Found another uncle from block {uncle.Height.Value} in the DB. Continuing search for uncle.");
@@ -306,7 +306,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
 
                                 logger.Info(() => $"[{LogCategory}] Unlocked uncle for block {blockInfo2.Height.Value} at height {uncle.Height.Value} worth {FormatAmount(block.Reward)}");
 
-                                messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                                block.NotifyBlockUnlockedOnUpdate = true;
                             }
 
                             else
@@ -324,7 +324,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
                     block.Status = BlockStatus.Orphaned;
                     block.Reward = 0;
 
-                    messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                    block.NotifyBlockUnlockedOnUpdate = true;
                 }
             }
         }
@@ -336,10 +336,7 @@ public class EthereumPayoutHandler : PayoutHandlerBase,
     {
         var blockRewardRemaining = await base.UpdateBlockRewardBalancesAsync(con, tx, pool, block, ct);
 
-        // Deduct static reserve for tx fees
-        blockRewardRemaining -= EthereumConstants.StaticTransactionFeeReserve;
-
-        return blockRewardRemaining;
+        return DeductTransactionFeeReserve(blockRewardRemaining, EthereumConstants.StaticTransactionFeeReserve);
     }
 
     public async Task PayoutAsync(IMiningPool pool, Balance[] balances, CancellationToken ct)

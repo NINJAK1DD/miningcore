@@ -137,7 +137,7 @@ public class AlephiumPayoutHandler : PayoutHandlerBase,
 
                         logger.Info(() => $"[{LogCategory}] Block {block.BlockHeight} [{block.Hash}] classified as orphaned because it's not the chain and not even a 'ghost' uncle");
 
-                        messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                        block.NotifyBlockUnlockedOnUpdate = true;
                         
                         continue;
                     }
@@ -215,7 +215,7 @@ public class AlephiumPayoutHandler : PayoutHandlerBase,
 
                         result.Add(block);
 
-                        messageBus.NotifyBlockConfirmationProgress(poolConfig.Id, block, coin);
+                        block.NotifyBlockConfirmationProgressOnUpdate = true;
 
                         // matured and spendable?
                         if(block.ConfirmationProgress >= 1)
@@ -229,7 +229,7 @@ public class AlephiumPayoutHandler : PayoutHandlerBase,
                             block.Reward = AlephiumUtils.ConvertNumberFromApi(blockReward.AttoAlphAmount) / AlephiumConstants.SmallestUnit;
 
                             logger.Info(() => $"[{LogCategory}] Unlocked block {block.BlockHeight} [{block.Hash}] worth {FormatAmount(block.Reward)}");
-                            messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                            block.NotifyBlockUnlockedOnUpdate = true;
                         }
 
                         continue;
@@ -244,7 +244,7 @@ public class AlephiumPayoutHandler : PayoutHandlerBase,
 
                 logger.Info(() => $"[{LogCategory}] Block {block.BlockHeight} [{block.Hash}] classified as orphaned because it's not the chain");
 
-                messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                block.NotifyBlockUnlockedOnUpdate = true;
             }
         }
 

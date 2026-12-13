@@ -362,7 +362,7 @@ public class RpcConsumerDiagnosticTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var endpoint = new DaemonEndpointConfig { Host = "127.0.0.1", Port = ((IPEndPoint) listener.LocalEndpoint).Port };
-        var consumer = new BeamConsumer(container, logs.Logger);
+        using var consumer = new BeamConsumer(container, logs.Logger) { StartupTimeout = TimeSpan.FromSeconds(1) };
         var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var subscription = consumer.SubscribeBeam(deadline.Token, endpoint, new { password = Malicious })
             .Subscribe(value => received.TrySetResult(value), error => received.TrySetException(error));
@@ -371,9 +371,13 @@ public class RpcConsumerDiagnosticTests
         using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
         var request = await reader.ReadLineAsync(deadline.Token);
         Assert.Equal(Malicious, JObject.Parse(request!)["password"].Value<string>());
-        var job = new JObject { ["id"] = "job", ["secret"] = Malicious }.ToString(Formatting.None);
+        await stream.WriteAsync(Encoding.UTF8.GetBytes("{\"method\":\"result\",\"id\":\"login\",\"code\":0}\n"), deadline.Token);
+        var job = new JObject { ["id"] = "job", ["method"] = "job", ["secret"] = Malicious }.ToString(Formatting.None);
         await stream.WriteAsync(Encoding.UTF8.GetBytes(job + "\n"), deadline.Token);
         Assert.Equal(job, await received.Task.WaitAsync(deadline.Token));
+        // A raw extension does not set the built-in manager's current job. After receiving
+        // its frame it must keep this same connection, including beyond the first-job deadline.
+        await Task.Delay(consumer.StartupTimeout + TimeSpan.FromMilliseconds(100), deadline.Token);
         await stream.WriteAsync(Encoding.UTF8.GetBytes("{\"" + Secret + "\": not-json}\n"), deadline.Token);
         while(!logs.Messages.Any(x => x.Contains("\"failure\":\"json\"")))
             await Task.Delay(10, deadline.Token);

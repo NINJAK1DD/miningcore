@@ -107,6 +107,7 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Update="Fixtures/WalletControlV1.sql" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Fixtures/refused-relay-4b9730dd.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- Generate an independent source inventory so new fixtures are automatically checked

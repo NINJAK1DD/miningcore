@@ -75,9 +75,13 @@ public sealed class ShareRecoveryFailureHandler : IShareRecoveryFailureHandler
         if(journalError != null)
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Fatal, "ShareRecoveryFailureHandler.StopClusterAsync", failure: journalError);
 
-        logger.Fatal(
-            "Stopping cluster because neither PostgreSQL nor the recovery journal stored {0} share(s). Pools: {1}. Recovery file: {2}",
-            shares.Count, poolSummary, absoluteRecoveryFilename);
+        // A relay inbox may have flushed even though its remote hold failed.
+        // Never advise replay or imply that a durable receipt is absent.
+        var cause = shares.Any(s => s.RefusedRelayReceipt)
+            ? $"relay protection is incomplete for {shares.Count} receipt(s). Pause remote payouts immediately; inspect all endpoint inboxes, fatal evidence and ledger holds"
+            : $"neither PostgreSQL nor the recovery journal durably stored {shares.Count} share(s)";
+        logger.Fatal("Stopping cluster because {0}. Pools: {1}. Recovery file: {2}",
+            cause, poolSummary, absoluteRecoveryFilename);
 
         try
         {
@@ -97,8 +101,7 @@ public sealed class ShareRecoveryFailureHandler : IShareRecoveryFailureHandler
             "Fatal share-recovery fallback failure",
             $"Fatal state: {fatalState.FatalStateFilename}. " +
             $"Miningcore is stopping with exit status " +
-            $"{ProcessExitCodes.UnreconciledShareDurabilityLoss} because neither PostgreSQL " +
-            $"nor the recovery journal durably stored {shares.Count} share(s). " +
+            $"{ProcessExitCodes.UnreconciledShareDurabilityLoss} because {cause}. " +
             $"Recovery file: {absoluteRecoveryFilename}. Pool(s): {poolSummary}. " +
             "Preserve both files, investigate database and " +
             $"storage health. {ShareRecoveryFatalState.OperatorAcknowledgementInstruction}");

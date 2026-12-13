@@ -15,6 +15,8 @@ internal static class MergedMiningPayoutPolicy
             return null;
 
         EnsurePaymentProcessing(parent, "parent");
+        if(merged.RouteRevision<1)
+            throw new TrustedPoolStartupException($"Merged-mining parent pool '{parent.Id}': mergedMining.routeRevision must be positive",parent.Id);
         if(string.IsNullOrWhiteSpace(merged.AuxPoolId))
             throw new TrustedPoolStartupException($"Merged-mining parent pool '{parent.Id}': mergedMining.auxPoolId is required", parent.Id);
 

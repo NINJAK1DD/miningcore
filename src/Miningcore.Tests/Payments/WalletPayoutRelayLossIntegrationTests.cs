@@ -31,7 +31,7 @@ public partial class WalletPayoutControlIntegrationTests
             using var relay = new ShareRelay(new ClusterConfig
             {
                 ClusterName = config.ClusterName, Pools = config.Pools,
-                ShareRelay = new() { PublishUrl = url },
+                ShareRelay = new() { PublishUrl = url, SharedEncryptionKey = RelayTestKey },
             }, sender);
             await relay.StartAsync(CancellationToken.None);
             Share NewShare(string worker) => new()
@@ -51,7 +51,7 @@ public partial class WalletPayoutControlIntegrationTests
             // queue rejection, exception, replay or durable receiver row exists.
             for(var i = 0; i < 32; i++) sender.SendMessage(NewShare("disconnected"));
             await Until(() => Task.FromResult(relay.NativeSendCount == 32), 10);
-            config.ShareRelays = new[] { new ShareRelayEndpointConfig { Url = url } };
+            config.ShareRelays = new[] { new ShareRelayEndpointConfig { Url = url, SharedEncryptionKey = RelayTestKey } };
             await using var recording = new AccountingLab(db, config);
             recording.Recorder.PersistenceQueueCapacity = 65_536;
             using var blocked = new ManualResetEventSlim();

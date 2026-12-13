@@ -33,6 +33,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         var (config, manager, clock, bus) = Fixture("1e00ffff");
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus);
         await Subscribe(wire);
+        await wire.AuthorizeAsync();
         using var logs = new NLog.LogFactory();
         var target = new NLog.Targets.MemoryTarget { Layout = "${message}${exception:format=tostring}" };
         var logging = new NLog.Config.LoggingConfiguration();
@@ -130,6 +131,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         var (config, manager, clock, bus) = Fixture("1e00ffff");
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus);
         await Subscribe(wire);
+        await wire.AuthorizeAsync();
         var context = wire.Connection.ContextAs<BitcoinWorkerContext>();
         var jobs = context.validJobs.ToArray();
         using var cancel = new CancellationTokenSource();

@@ -179,6 +179,23 @@ public class Program : ProcessStatusBackgroundService
             AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException;
             var app = ParseCommandLine(args);
 
+            if(inspectMergedLedgerOption.HasValue())
+            {
+                if(!configFileOption.HasValue() || args.Length!=3)
+                    throw new PoolStartupException("Use --inspect-merged-ledger on its own with -c <configfile>.");
+                var inspected=ReadConfig(configFileOption.Value(),ConfigurationReadOptions.Quiet);
+                var settings=PostgresConnectionPolicy.Build(inspected.Persistence?.Postgres);
+                Console.WriteLine(await WalletLedger.InspectMergedApprovalAsync(new PgConnectionFactory(settings.ToString()),default));
+                return;
+            }
+
+            if(reconcileLostBeamRepliesOption.HasValue() && !shareRecoveryOption.HasValue())
+                throw new PoolStartupException("--reconcile-lost-beam-replies requires -rs and an offline, reconciled recovery source.");
+            if(rebindRecoveryLedgerOption.HasValue() && (!shareRecoveryOption.HasValue() ||
+                reconcileLostBeamRepliesOption.HasValue() || acknowledgeShareRecoveryStateOption.HasValue() ||
+                verifyShareRecoveryStateOption.HasValue()))
+                throw new PoolStartupException("--rebind-recovery-ledger requires -rs and cannot be combined with other recovery actions.");
+
             if(recoverPayoutOwnershipOption.HasValue() &&
                (shareRecoveryOption.HasValue() || verifyShareRecoveryStateOption.HasValue() ||
                 acknowledgeShareRecoveryStateOption.HasValue() || versionOption.HasValue() ||
@@ -523,14 +540,13 @@ public class Program : ProcessStatusBackgroundService
         services.AddHostedService<NotificationService>();
         services.AddHostedService<BtStreamReceiver>();
 
-        ConfigureShareProcessingHostedServices(services, clusterConfig);
+        ConfigureAccountingHostedServices(services, clusterConfig);
 
         // API
         if(clusterConfig.Api == null || clusterConfig.Api.Enabled)
             services.AddHostedService<MetricsPublisher>();
 
         // Payment processing
-        ConfigurePaymentProcessingHostedService(services, clusterConfig);
         services.AddHostedService<PayoutPauseMonitor>();
         if(IsPaymentProcessorPaused(clusterConfig))
             logger.Warn("Payment processing is paused: wallet payouts, block reconciliation and payout retention are suspended; mining-side accounting remains enabled");
@@ -546,12 +562,16 @@ public class Program : ProcessStatusBackgroundService
 
     private static IHost host;
     private readonly IComponentContext container;
+    private static Dictionary<string, CoinTemplate> liveTemplates;
     private readonly IHostApplicationLifetime hal;
     private readonly Func<CancellationToken, Task> executeOverride;
     private static ILogger logger;
     private static CommandOption versionOption;
     private static CommandOption configFileOption;
     private static CommandOption shareRecoveryOption;
+    private static CommandOption reconcileLostBeamRepliesOption;
+    private static CommandOption rebindRecoveryLedgerOption;
+    private static CommandOption inspectMergedLedgerOption;
     private static CommandOption verifyShareRecoveryStateOption;
     private static CommandOption acknowledgeShareRecoveryStateOption;
     private static CommandOption recoverPayoutOwnershipOption;
@@ -614,10 +634,9 @@ public class Program : ProcessStatusBackgroundService
                 () => RecoverSharesWithBestEffortTemplatesAsync(
                     () =>
                     {
-                        // Recovery can commit block-only records and emits their block-found
-                        // notification after the transaction succeeds. Coin metadata improves
-                        // those notifications, but it must never prevent the journal import.
-                        var recoveryCoinTemplates = LoadCoinTemplates();
+                        // Template failures alone must not block share-only recovery.
+                        // First-pass validation requires evidence for new custodial blocks.
+                        var recoveryCoinTemplates = LoadCoinTemplates(container);
                         AssignRecoveryPoolTemplates(clusterConfig,
                             recoveryCoinTemplates);
                     },
@@ -632,7 +651,7 @@ public class Program : ProcessStatusBackgroundService
         if(clusterConfig.InstanceId.HasValue)
             logger.Info($"This is cluster node {clusterConfig.InstanceId.Value}{(!string.IsNullOrEmpty(clusterConfig.ClusterName) ? $" [{clusterConfig.ClusterName}]" : string.Empty)}");
 
-        var coinTemplates = LoadCoinTemplates();
+        var coinTemplates = liveTemplates ?? LoadCoinTemplates(container);
         logger.Info($"{coinTemplates.Keys.Count} coins loaded from '{string.Join(", ", clusterConfig.CoinTemplates)}'");
 
         var enabledPools = clusterConfig.Pools
@@ -658,6 +677,41 @@ public class Program : ProcessStatusBackgroundService
                 requireAssignedTemplates: true);
             ValidateBitcoinDirectSoloDeployment(clusterConfig,
                 requireAssignedTemplates: true);
+            // A mixed relay's local destinations depend on the resolved coin
+            // families. Still validate before reserving any listener.
+            if(clusterConfig.ShareRelay?.PersistBeamCandidates == true)
+                await EnsureSharePartitionsAsync(false, clusterConfig, container.Resolve<IConnectionFactory>(),
+                    container.Resolve<IShareRepository>(), ct);
+            if(enabledPools.Any(p => p.Template is BeamCoinTemplate))
+            {
+                if(clusterConfig.Persistence?.Postgres == null ||
+                   clusterConfig.ShareRelay is { PersistBeamCandidates: false })
+                    throw new PoolStartupException("Beam submission requires PostgreSQL on the payout database; on a relay sender set shareRelay.persistBeamCandidates=true");
+                var cf = container.Resolve<IConnectionFactory>();
+                if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
+                    to_regclass('beam_receipt_gate') IS NOT NULL AND to_regclass('beam_journal_receipts') IS NOT NULL
+                    AND to_regclass('beam_receipt_windows') IS NOT NULL
+                    AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_receipt_windows')
+                        AND attname='allocatedmarker' AND atttypid='text'::regtype AND NOT attisdropped)
+                    AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_receipt_windows')
+                        AND attname='soloallocation' AND atttypid='boolean'::regtype AND NOT attisdropped
+                        AND NOT atthasdef AND NOT attnotnull)
+                    AND to_regclass('beam_proof_claims') IS NOT NULL
+                    AND (SELECT count(*) FROM pg_attribute WHERE attrelid=to_regclass('beam_proof_claims')
+                        AND attname IN ('blockid','withheldweight','ordinaryposted') AND NOT attisdropped)=3
+                    AND to_regclass('miningcore_beam_control.decisions') IS NOT NULL
+                    AND to_regclass('miningcore_beam_control.holds') IS NOT NULL
+                    AND to_regclass('miningcore_beam_control.ledgers') IS NOT NULL
+                    AND to_regprocedure('" + BlockRepository.BeamValidator + @"') IS NOT NULL
+                    AND EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass('beam_journal_receipts') AND attname='outcomepending' AND NOT attisdropped)
+                    AND EXISTS(SELECT FROM pg_attribute WHERE attrelid='shares'::regclass AND attname='beamproof' AND NOT attisdropped)")))
+                    throw new PoolStartupException("Apply add_beam_receipts.sql to the Beam pool database before startup");
+                await EnsureBeamControlPrivilegesAsync(cf);
+                var blocks = container.Resolve<IBlockRepository>();
+                foreach(var beam in enabledPools.Where(p => p.Template is BeamCoinTemplate))
+                    if(await cf.Run(c => blocks.HasAmbiguousLegacyBeamWeightAsync(c,beam.Id)))
+                        throw new PoolStartupException("Legacy Beam candidate overlaps untagged share credit. Keep all Beam writers stopped and follow the Beam receipt storage reconciliation procedure in docs/database.md",beam.Id);
+            }
             // Freeze all proxy trust before any pool can accept or automatically ban.
             _ = StratumClusterProxyPolicy.For(clusterConfig);
             var listenerCoordinator = new StratumListenerReservationCoordinator(
@@ -772,6 +826,14 @@ public class Program : ProcessStatusBackgroundService
             sp.GetRequiredService<ShareRecorder>());
     }
 
+    internal static void ConfigureAccountingHostedServices(IServiceCollection services, ClusterConfig config)
+    {
+        // The host stops in reverse order: close relay intake and flush the recorder
+        // before releasing the lease used to verify their accounting connections.
+        ConfigurePaymentProcessingHostedService(services, config);
+        ConfigureShareProcessingHostedServices(services, config);
+    }
+
     internal static void ConfigureShareProcessingHostedServices(
         IServiceCollection services, ClusterConfig config)
     {
@@ -787,7 +849,7 @@ public class Program : ProcessStatusBackgroundService
         {
             // PPS acceptance must not depend on best-effort PUB/SUB delivery. The
             // sender commits the same immutable receipts used by the receiver.
-            if(RequiresLocalPpsRecorder(config))
+            if(RequiresLocalPpsRecorder(config) || config.ShareRelay.PersistBeamCandidates)
                 ConfigureShareRecorderHostedService(services);
             services.AddHostedService(sp => sp.GetRequiredService<ShareRelay>());
             services.TryAddSingleton<IShareRelayQueueMetricsProvider>(sp => sp.GetRequiredService<ShareRelay>());
@@ -1270,7 +1332,7 @@ public class Program : ProcessStatusBackgroundService
     private Task RecoverSharesAsync(string recoveryFilename)
     {
         var shareRecorder = container.Resolve<ShareRecorder>();
-        return shareRecorder.RecoverSharesAsync(recoveryFilename);
+        return shareRecorder.RecoverSharesAsync(recoveryFilename,reconcileLostBeamRepliesOption.HasValue(),rebindRecoveryLedgerOption.Value());
     }
 
     private static void LogRuntimeInfo()
@@ -1595,6 +1657,9 @@ public class Program : ProcessStatusBackgroundService
         // Handled early in Main; registered here for help text and parse acceptance.
         app.Option("-dc|--dumpconfig", "Dump a safe, lossy diagnostic projection of -c <configfile>; omits credential values, paths and extension data (not a configuration export)", CommandOptionType.NoValue);
         shareRecoveryOption = app.Option("-rs", "Import lost shares using existing recovery file", CommandOptionType.SingleValue);
+        inspectMergedLedgerOption = app.Option("--inspect-merged-ledger", "Print the verified destination fingerprint for a pooled merged sender; no services or payouts start.", CommandOptionType.NoValue);
+        rebindRecoveryLedgerOption = app.Option("--rebind-recovery-ledger <inspect-or-token>", "Offline only: inspect or attest the reconciled recovery destination. Does not replay shares.", CommandOptionType.SingleValue);
+        reconcileLostBeamRepliesOption = app.Option("--reconcile-lost-beam-replies", "With -rs only: release matching Beam outcome holds after offline reconciliation of all origin journals", CommandOptionType.NoValue);
         verifyShareRecoveryStateOption = app.Option("--verify-share-recovery-state",
             "Read-only verification of fatal share-recovery incidents and exact-share sidecars",
             CommandOptionType.NoValue);
@@ -1666,8 +1731,13 @@ public class Program : ProcessStatusBackgroundService
                     // startup mode and invalid in another.
                     ValidateBitcoinDirectSoloSyntax(document);
                     ValidateBitcoinBip54CoinbaseSyntax(document);
+                    JObject[] recoveryTerms=null;
                     if(skipApiListenerSettings)
                     {
+                        // Keep only the inputs needed to verify a custodial block.
+                        // Never populate the live service settings in recovery mode.
+                        recoveryTerms=(document.GetValue("pools",StringComparison.OrdinalIgnoreCase) as JArray)?
+                            .OfType<JObject>().Select(RewardRecovery.RecoveryTerms).ToArray();
                         // Recovery configuration policy:
                         // - cluster: stream-rebuilt from the explicit recovery allowlist;
                         // - logging: rebuilt from console settings consumed by recovery;
@@ -1685,11 +1755,14 @@ public class Program : ProcessStatusBackgroundService
                     using(var documentReader = document.CreateReader())
                     using(var validatingReader = new JSchemaValidatingReader(documentReader)
                     {
-                        Schema = LoadSchema(quiet)
+                        Schema = LoadSchema(quiet,skipApiListenerSettings)
                     })
                     {
-                        return serializer.Deserialize<ClusterConfig>(
-                            validatingReader);
+                        var result=serializer.Deserialize<ClusterConfig>(validatingReader);
+                        if(recoveryTerms!=null && result?.Pools?.Length==recoveryTerms.Length)
+                            for(var i=0;i<recoveryTerms.Length;i++)
+                                result.Pools[i].RecoveryRewardTerms=recoveryTerms[i];
+                        return result;
                     }
                 }
             }
@@ -1904,6 +1977,26 @@ public class Program : ProcessStatusBackgroundService
 
             if(!RecoveryConfigurationProperties.Contains(propertyName))
             {
+                if(propertyName.Equals("paymentProcessing", StringComparison.OrdinalIgnoreCase) &&
+                    reader.TokenType == JsonToken.StartObject)
+                {
+                    // Import needs the deduplication horizon, never live payment settings.
+                    while(ReadNextContentToken(reader) && reader.TokenType != JsonToken.EndObject)
+                    {
+                        if(reader.TokenType != JsonToken.PropertyName)
+                            throw new JsonSerializationException("Invalid recovery payment configuration");
+                        var horizon = string.Equals((string)reader.Value, "shareAccountingRetentionDays",
+                            StringComparison.OrdinalIgnoreCase);
+                        if(!ReadNextContentToken(reader))
+                            throw new JsonSerializationException("Incomplete recovery payment configuration");
+                        if(!horizon) { reader.Skip(); continue; }
+                        if(document["paymentProcessing"] != null)
+                            throw new JsonSerializationException("Duplicate shareAccountingRetentionDays in recovery configuration");
+                        document["paymentProcessing"] = new JObject {
+                            ["shareAccountingRetentionDays"] = JToken.Load(reader, strictSettings) };
+                    }
+                    continue;
+                }
                 reader.Skip();
                 continue;
             }
@@ -2052,7 +2145,7 @@ public class Program : ProcessStatusBackgroundService
     private sealed class ConfigurationSchemaException(Exception innerException)
         : Exception("Unable to load the bundled configuration schema.", innerException);
 
-    private static JSchema LoadSchema(bool quiet)
+    private static JSchema LoadSchema(bool quiet,bool recovery)
     {
         var basePath = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
         var path = Path.Combine(basePath, "config.schema.json");
@@ -2060,7 +2153,18 @@ public class Program : ProcessStatusBackgroundService
         try
         {
             using var reader = new JsonTextReader(new StreamReader(File.OpenRead(path)));
-            return JSchema.Load(reader);
+            if(!recovery) return JSchema.Load(reader);
+            // Offline import has already projected each pool to its identity and empty
+            // service collections. Validate those fields using the installed schema,
+            // without requiring live coin-specific services (e.g. Pearl's proof worker).
+            var schema=JObject.Load(reader);
+            var fields=new[]{"id","coin","ports","daemons"};
+            var properties=(JObject)schema["definitions"]["PoolConfig"]["properties"];
+            schema["definitions"]["PoolConfig"]=new JObject {
+                ["type"]="object",["required"]=new JArray(fields),["additionalProperties"]=false,
+                ["properties"]=new JObject(fields.Select(name=>new JProperty(name,properties[name].DeepClone()))) };
+            using var projected=schema.CreateReader();
+            return JSchema.Load(projected);
         }
         catch(Exception ex) when(quiet && ex is IOException or UnauthorizedAccessException or JsonException or JSchemaException)
         {
@@ -2287,9 +2391,10 @@ public class Program : ProcessStatusBackgroundService
 
         await ConfigurePostgresCompatibilityOptions(services);
 
-        await EnsureSharePartitionsAsync(isShareRecoveryMode, clusterConfig,
-            services.GetService<IConnectionFactory>(),
-            services.GetService<IShareRepository>(), CancellationToken.None);
+        if(isShareRecoveryMode || clusterConfig.ShareRelay?.PersistBeamCandidates != true)
+            await EnsureSharePartitionsAsync(isShareRecoveryMode, clusterConfig,
+                services.GetService<IConnectionFactory>(),
+                services.GetService<IShareRepository>(), CancellationToken.None);
 
         await EnsureShareRecoverySchemaAsync(isShareRecoveryMode, clusterConfig,
             services.GetService<IConnectionFactory>(),
@@ -2300,6 +2405,20 @@ public class Program : ProcessStatusBackgroundService
         // journal performs its evidence-driven block-index check immediately before import.
         if(isShareRecoveryMode)
             return;
+
+        // Hosted writers can start before ExecuteAsync. Pin the same templates
+        // here and at listener startup; never reload a different policy in between.
+        liveTemplates = LoadCoinTemplates(services.GetRequiredService<IComponentContext>());
+        AssignPoolTemplates(clusterConfig.Pools.Where(x=>x.Enabled),liveTemplates);
+        ValidateMergedMiningDeployment(clusterConfig, requireAssignedTemplates: true);
+        OrdinaryRewardPolicy.Install(clusterConfig);
+        ShareRelaySecurity.Validate(clusterConfig);
+        foreach(var pool in clusterConfig.Pools.Where(x=>x.Enabled))
+        {
+            if(pool.OrdinaryRewardPolicy!=null && clusterConfig.Persistence?.Postgres!=null)
+                await services.GetRequiredService<IConnectionFactory>().Run(con=>
+                    OrdinaryRewardPolicy.VerifyAsync(con,pool.Id,pool.OrdinaryRewardPolicy,CancellationToken.None,pool.MergedRewardPolicies));
+        }
 
         if(RequiresSynchronousBlockCandidatePersistence(clusterConfig))
         {
@@ -2407,8 +2526,24 @@ public class Program : ProcessStatusBackgroundService
         ClusterConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
-        return recoveryMode || config.ShareRelay == null ||
+        return recoveryMode || config.ShareRelay == null || config.ShareRelay.PersistBeamCandidates ||
             RequiresSynchronousBlockCandidatePersistence(config);
+    }
+
+    internal static async Task EnsureBeamControlPrivilegesAsync(IConnectionFactory cf)
+    {
+        if(!await cf.Run(c => c.ExecuteScalarAsync<bool>(@"SELECT
+            current_setting('extra_float_digits')::int>0 AND row_security_active('miningcore_beam_control.holds') AND " + BlockRepository.BeamHoldReadVisibility + @"
+            AND has_function_privilege(current_user,'" + BlockRepository.BeamValidator + @"','EXECUTE')
+            AND has_table_privilege(current_user,'miningcore_beam_control.decisions','SELECT')
+            AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.decisions','INSERT,UPDATE,REFERENCES')
+            AND NOT has_table_privilege(current_user,'miningcore_beam_control.decisions','DELETE,TRUNCATE,TRIGGER')
+            AND has_table_privilege(current_user,'miningcore_beam_control.holds','SELECT')
+            AND has_table_privilege(current_user,'miningcore_beam_control.holds','INSERT')
+            AND NOT has_any_column_privilege(current_user,'miningcore_beam_control.holds','UPDATE,REFERENCES')
+            AND NOT has_table_privilege(current_user,'miningcore_beam_control.holds','DELETE,TRUNCATE,TRIGGER')
+            AND NOT has_schema_privilege(current_user,'miningcore_beam_control','CREATE')")))
+            throw new PoolStartupException("Unsafe or missing Beam control privileges: verify extra_float_digits > 0, unfiltered ledger reads, validator EXECUTE, read-only decisions and append-only holds (docs/database.md)");
     }
 
     internal static async Task EnsureSharePartitionsAsync(bool recoveryMode,
@@ -2417,8 +2552,9 @@ public class Program : ProcessStatusBackgroundService
     {
         // Statistical relay senders may have PostgreSQL solely for payouts. PPS
         // senders also record their financial envelopes before acknowledging them.
-        var writesSharesLocally = recoveryMode || config?.ShareRelay == null ||
-            RequiresLocalPpsRecorder(config);
+        var mergedLocal = ShareRelay.GetPooledMergedTopics(config);
+        var writesSharesLocally = recoveryMode || config?.ShareRelay == null || config.ShareRelay.PersistBeamCandidates ||
+            RequiresLocalPpsRecorder(config) || mergedLocal.Count != 0;
 
         if(config?.Persistence?.Postgres == null || !writesSharesLocally)
             return;
@@ -2431,6 +2567,16 @@ public class Program : ProcessStatusBackgroundService
             .Where(x => recoveryMode || x.Enabled)
             .Select(x => x.Id)
             .ToArray() ?? Array.Empty<string>();
+        if(!recoveryMode && config.ShareRelay != null)
+        {
+            var enabled = config.Pools.Where(x => x.Enabled).ToArray();
+            var local = enabled.Where(x => ShareAccounting.UsesPps(x) ||
+                    config.ShareRelay.PersistBeamCandidates && x.Template is BeamCoinTemplate)
+                .Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
+            local.UnionWith(mergedLocal);
+            poolIds = poolIds.Where(local.Contains).ToArray();
+            if(poolIds.Length == 0) return;
+        }
 
         var missing = await cf.Run(con =>
             shareRepo.GetMissingSharePartitionsAsync(con, poolIds, ct)) ??
@@ -2469,9 +2615,15 @@ public class Program : ProcessStatusBackgroundService
 
         if(!await shareRepo.HasRecoveryImportSchemaAsync(con, ct))
             throw new PoolStartupException(
-                "Share recovery schema is missing or malformed. Apply " +
+                "Share recovery schema is missing or malformed, or the offline import role cannot lock the manifest row. Verify share_recovery_imports is a plain table without inheritance and has SELECT, INSERT and UPDATE(created) for the import role. Apply " +
                 "src/Miningcore/Persistence/Postgres/Scripts/add_payout_manager_ownership.sql " +
                 "before rerunning -rs; the recovery journal has not been imported.");
+        using var tx=con.BeginTransaction();
+        try { await shareRepo.LockRetirementRoutesAsync(con,tx); }
+        catch(Npgsql.PostgresException ex) when(ex.SqlState=="42501")
+        {
+            throw new PoolStartupException("Offline import role cannot lock the shares tree in SHARE UPDATE EXCLUSIVE mode. Verify the offline role and table privileges in docs/database.md; no journal records imported.");
+        }
     }
 
     private static async Task ConfigurePostgresCompatibilityOptions(IServiceProvider services)
@@ -2538,28 +2690,7 @@ public class Program : ProcessStatusBackgroundService
                pool.PaymentProcessing.PayoutScheme == PayoutScheme.PPS) == true)
             return true;
 
-        if(config?.ShareRelay != null)
-            return false;
-
-        return config.Pools?.Any(pool => pool.Enabled &&
-            (MergedMiningUsesPooledAccounting(config, pool) ||
-             pool.PaymentProcessing?.Enabled == true &&
-             pool.PaymentProcessing.PayoutScheme == PayoutScheme.PPS)) == true;
-    }
-
-    private static bool MergedMiningUsesPooledAccounting(ClusterConfig config,
-        PoolConfig parent)
-    {
-        var merged = MergedMiningConfigLoader.GetNormalizedConfig(parent);
-        if(merged?.Enabled != true)
-            return false;
-
-        var auxiliary = config.Pools?.FirstOrDefault(pool =>
-            string.Equals(pool.Id, merged.AuxPoolId,
-                StringComparison.OrdinalIgnoreCase));
-
-        return parent.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO ||
-            auxiliary?.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO;
+        return ShareRelay.GetPooledMergedTopics(config).Count != 0;
     }
 
     internal static void ValidatePpsDeployment(ClusterConfig config,
@@ -2833,6 +2964,7 @@ public class Program : ProcessStatusBackgroundService
         if(!RequiresMergedMiningPersistence(config))
             return;
 
+        ShareRelay.ValidateMergedRouteIdentity(config);
         if(config.Persistence?.Postgres == null)
             throw new PoolStartupException(
                 "Litecoin-Dogecoin merged mining requires PostgreSQL on every submitting node so accepted and uncertain block candidates are persisted synchronously. Database-free share-relay senders remain supported for non-merged pools.");
@@ -2857,6 +2989,25 @@ public class Program : ProcessStatusBackgroundService
         if(!schemaReady)
             throw new PoolStartupException(
                 "Synchronous merged-mining and direct-PPS block persistence requires the block idempotency migration. Apply add_auxpow_block_idempotency.sql before enabling Litecoin-Dogecoin merged mining or direct Bitcoin-family PPS.");
+        var mergedSides = ShareRelay.ActiveMergedPairs(config).SelectMany(x=>new[]{x.Parent,x.Aux}).ToArray();
+        if(mergedSides.Length!=0 && !await cf.Run(c=>blockRepo.HasMergedSoloEntitlementColumnAsync(c,ct)))
+            throw new PoolStartupException("Merged mining requires original finder entitlement evidence. Apply add_merged_solo_entitlement.sql before restarting writers.");
+        var pureSolo = ShareRelay.ActiveMergedPairs(config).Where(x=>!ShareRelay.UsesPooledAccounting(x.Parent,x.Aux))
+            .SelectMany(x=>new[]{x.Parent.Id,x.Aux.Id}).Distinct().ToArray();
+        if(pureSolo.Length != 0 && await cf.Run(c=>blockRepo.HasUnentitledSoloRoundsAsync(c,pureSolo,ct)))
+            throw new PoolStartupException("Unresolved merged SOLO rewards lack original finder entitlement. Drain or reconcile them on the previous release before cutover; see docs/merged-mining-litecoin-dogecoin.md. Do not mark rows paid or backfill from current configuration.");
+        if(cf is PgConnectionFactory pg && (!pg.RequiresWalletBinding || config.ShareRelay!=null || config.ShareRelays?.Length>0) &&
+            mergedSides.Any(p=>p.PaymentProcessing?.PayoutScheme!=PayoutScheme.SOLO))
+            await pg.MergedPreflight().RunTx((c,t)=>WalletLedger.PinMergedApprovalAsync(c,t,
+                config.Persistence?.Postgres?.MergedMiningLedger,ShareRelay.RequiredScope(config),ct),ct:ct);
+        var sharedPools=mergedSides.Where(MergedMiningBitcoinJobManager.RequiresWinningShare).Select(p=>p.Id).Distinct().ToArray();
+        if(sharedPools.Length != 0)
+        {
+            if(!await cf.Run(con=>blockRepo.HasWinningShareColumnAsync(con,ct)))
+                throw new PoolStartupException("Pooled merged mining requires the winning share reference. Apply add_merged_winning_share.sql before restarting writers.");
+            if(await cf.Run(con=>blockRepo.HasUnboundMergedRoundsAsync(con,sharedPools,ct)))
+                throw new PoolStartupException("Unbound pending or quarantined merged rewards prevent startup. Follow the pooled round cutover in docs/merged-mining-litecoin-dogecoin.md; do not fabricate winner IDs or mark rows paid.");
+        }
     }
 
     internal static async Task EnsureShareAccountingSchemaAsync(ClusterConfig config,
@@ -2937,7 +3088,8 @@ public class Program : ProcessStatusBackgroundService
                 "Check the service account's trust configuration.");
 
         // register connection factory
-        builder.RegisterInstance(new PgConnectionFactory(connectionString.ToString()))
+        builder.RegisterInstance(new PgConnectionFactory(connectionString.ToString(), pinRecoverySocket: isShareRecoveryMode,
+                localPayout: !isShareRecoveryMode && ShouldRunPaymentProcessor(clusterConfig)))
             .AsImplementedInterfaces();
 
         // register repositories
@@ -2961,7 +3113,7 @@ public class Program : ProcessStatusBackgroundService
             .SingleInstance();
     }
 
-    private Dictionary<string, CoinTemplate> LoadCoinTemplates()
+    private static Dictionary<string, CoinTemplate> LoadCoinTemplates(IComponentContext container)
     {
         var basePath = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
         var defaultTemplates = Path.Combine(basePath, "coins.json");

@@ -61,6 +61,7 @@ public class DaemonRestConsumerTests
             {
                 new DaemonEndpointConfig { Host = "127.0.0.1", Port = 1 },
                 Endpoint(app, BeamConstants.ExplorerDaemonCategory),
+                Endpoint(app, BeamConstants.WalletDaemonCategory),
             },
         }, new ClusterConfig());
 
@@ -93,6 +94,7 @@ public class DaemonRestConsumerTests
             {
                 new DaemonEndpointConfig { Host = "127.0.0.1", Port = 1 },
                 Endpoint(app, BeamConstants.ExplorerDaemonCategory),
+                Endpoint(app, BeamConstants.WalletDaemonCategory),
             },
         }, new ClusterConfig());
 

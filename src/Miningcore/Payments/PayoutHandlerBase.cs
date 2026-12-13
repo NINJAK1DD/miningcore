@@ -9,6 +9,7 @@ using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Notifications.Messages;
 using Miningcore.Persistence;
+using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Time;
@@ -40,7 +41,7 @@ public abstract class PayoutHandlerBase
         Contract.RequiresNonNull(clock);
         Contract.RequiresNonNull(messageBus);
 
-        this.cf = cf;
+        this.cf = PgConnectionFactory.ForPayout(cf);
         this.mapper = mapper;
         this.clock = clock;
         this.shareRepo = shareRepo;
@@ -55,6 +56,7 @@ public abstract class PayoutHandlerBase
     protected readonly IBalanceRepository balanceRepo;
     protected readonly IBlockRepository blockRepo;
     protected readonly IConnectionFactory cf;
+    internal IConnectionFactory FinancialFactory => cf;
     protected readonly IMapper mapper;
     protected readonly IPaymentRepository paymentRepo;
     protected readonly IShareRepository shareRepo;
@@ -113,11 +115,16 @@ public abstract class PayoutHandlerBase
     protected void BuildFaultHandlingPolicy()
     {
         var retry = Policy
-            .Handle<DbException>()
+            .Handle<DbException>(ex => ex is not PostgresConnectionException
+                {Category: PostgresConnectFailure.PayoutEndpointMismatch or PostgresConnectFailure.PinnedSocketLink or PostgresConnectFailure.PinnedSocketPathTooLong})
             .Or<TimeoutException>()
             .WaitAndRetryAsync(RetryCount, retryAttempt => TimeSpan.FromSeconds(Math.Pow(2, retryAttempt)), OnRetry);
 
-        faultPolicy = retry;
+        // Retry only debit persistence, never the wallet send. A fresh transaction
+        // must independently bind the original physical ledger and payment batch.
+        faultPolicy = retry.WrapAsync(Policy.Handle<Persistence.Postgres.Repositories.LedgerNamespaceChangedException>(
+            ex => !ex.Data.Contains(ConnectionFactoryExtensions.RollbackExceptionDataKey) &&
+                  !ex.Data.Contains(ConnectionFactoryExtensions.CleanupExceptionDataKey)).RetryAsync(1));
     }
 
     protected virtual void OnRetry(Exception ex, TimeSpan timeSpan, int retry, object context)
@@ -128,11 +135,16 @@ public abstract class PayoutHandlerBase
     public virtual async Task<decimal> UpdateBlockRewardBalancesAsync(IDbConnection con, IDbTransaction tx, IMiningPool pool, Block block, CancellationToken ct)
     {
         var blockRewardRemaining = block.Reward;
+        var recipients = RewardRecipients;
+        if(!RewardRecipient.WithinRewardBudget(recipients))
+            throw new InvalidDataException("Reward-recipient percentages must be non-negative and total at most 100%");
 
         // Distribute funds to configured reward recipients
-        foreach(var recipient in RewardRecipients.Where(x => x.Percentage > 0))
+        foreach(var recipient in recipients.Where(x => x.Percentage > 0))
         {
-            var amount = block.Reward * (recipient.Percentage / 100.0m);
+            // Reserve exactly the whole ledger units that will be booked.
+            var amount = PaymentSchemes.WindowAllocation.Fee(block.Reward, recipient.Percentage);
+            if(amount == 0) continue;
             var address = recipient.Address;
 
             blockRewardRemaining -= amount;
@@ -146,6 +158,29 @@ public abstract class PayoutHandlerBase
         }
 
         return blockRewardRemaining;
+    }
+
+    // Recipient percentages apply to gross reward. Only the unallocated reward
+    // funds the reserve; a fee shortfall is not a debit against miner balances.
+    protected static decimal DeductTransactionFeeReserve(decimal remaining, decimal reserve) =>
+        remaining - Math.Min(Math.Max(remaining, 0m), reserve);
+
+    private async Task BindPaymentLedgerAsync(IDbConnection con, IDbTransaction tx, IEnumerable<Balance> balances)
+    {
+        if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
+        {
+            if(poolConfig.Template is BeamCoinTemplate)
+                await Persistence.Postgres.Repositories.BlockRepository.CheckVisibleBeamStorageAsync(con,tx,true);
+            await financial.PinWalletLedgerAsync(con,tx,CancellationToken.None,
+                poolConfig.Template is BeamCoinTemplate ? Persistence.Postgres.Repositories.WalletLedger.Scope.BeamWallet :
+                this is Blockchain.Pearl.PearlPayoutHandler ? Persistence.Postgres.Repositories.WalletLedger.Scope.Pearl : Persistence.Postgres.Repositories.WalletLedger.Scope.Wallet);
+        }
+        if(poolConfig.Template is not BeamCoinTemplate)
+            return;
+        var ledgers=balances.Select(x=>x.BeamLedger).Distinct(StringComparer.Ordinal).ToArray();
+        if(ledgers.Length!=1 || ledgers[0]==null)
+            throw new InvalidDataException("Beam payment lacks a single admitted balance ledger");
+        await balanceRepo.BindBeamDebitAsync(con,tx,ledgers[0]);
     }
 
     protected async Task PersistPaymentsAsync(Balance[] balances, string transactionConfirmation)
@@ -163,6 +198,7 @@ public abstract class PayoutHandlerBase
             {
                 await cf.RunTx(async (con, tx) =>
                 {
+                    await BindPaymentLedgerAsync(con,tx,balances);
                     if(!await paymentRepo.TryBeginPaymentBatchAsync(con, tx, poolConfig.Id,
                            transactionConfirmation, clock.Now))
                     {
@@ -223,6 +259,7 @@ public abstract class PayoutHandlerBase
             {
                 await cf.RunTx(async (con, tx) =>
                 {
+                    await BindPaymentLedgerAsync(con,tx,balances.Keys);
                     foreach(var group in balances.GroupBy(x => x.Value))
                     {
                         var transactionConfirmation = group.Key;

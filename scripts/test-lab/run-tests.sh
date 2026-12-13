@@ -11,6 +11,7 @@ export MININGCORE_TEST_BITCOIND=/opt/miningcore-test-lab/bin/bitcoind
 export MININGCORE_TEST_LITECOIND=/opt/miningcore-test-lab/bin/litecoind
 export MININGCORE_TEST_DOGECOIND=/opt/miningcore-test-lab/bin/dogecoind
 if [[ -z ${MININGCORE_TEST_POSTGRES:-} ]]; then
+  export MININGCORE_TEST_ROUTE_DRILL=1
   exec bash "$repo/scripts/test-lab/with-postgres.sh" bash "$0" "$@"
 fi
 pg_bins=(/usr/lib/postgresql/*/bin/initdb)
@@ -26,5 +27,11 @@ mkdir -p build/test-lab
 : > build/test-lab/build.log
 bash scripts/release/run-warning-audited-dotnet.sh build/test-lab/build.log \
   build src --no-restore --no-incremental
+python3 scripts/test-lab/test-recovery-socket-copy.py src/Miningcore/bin/Debug/net10.0/Miningcore.dll
+if [[ ${MININGCORE_TEST_ROUTE_DRILL:-0} == 1 ]]; then
+  python3 scripts/test-lab/test-merged-route-restore.py | tee build/test-lab/merged-route-restore.log
+  MININGCORE_TEST_RESTORED_DATABASE=$(tail -1 build/test-lab/merged-route-restore.log)
+  export MININGCORE_TEST_RESTORED_DATABASE
+fi
 dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build --no-restore \
   --logger 'trx;LogFileName=ubuntu-test-lab.trx' --results-directory build/test-lab "$@"

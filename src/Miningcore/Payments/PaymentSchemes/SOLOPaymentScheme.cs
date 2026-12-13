@@ -46,23 +46,23 @@ public class SOLOPaymentScheme : IPayoutScheme
 
             if(amount > 0)
             {
-                logger.Info(() => $"Crediting {address} with {payoutHandler.FormatAmount(amount)} for block {block.BlockHeight}");
+                logger.Info(() => $"Crediting finder (identity withheld) with {payoutHandler.FormatAmount(amount)} for block {block.BlockHeight}");
 
                 await balanceRepo.AddAmountAsync(con, tx, poolConfig.Id, address, amount, $"Reward for block {block.BlockHeight}");
             }
         }
 
         // delete discarded shares
-        if(shareCutOffDate.HasValue)
+        if(shareCutOffDate.HasValue && !block.DeferSoloCleanup)
         {
-            var cutOffCount = await shareRepo.CountSharesByMinerAsync(con, tx, poolConfig.Id, block.Miner, ct);
-
-            if(cutOffCount > 0)
+            if(poolConfig.Template is Miningcore.Configuration.BeamCoinTemplate)
             {
-                logger.Info(() => $"Deleting {cutOffCount} discarded shares for {block.Miner}");
-
-                await shareRepo.DeleteSharesByMinerAsync(con, tx, poolConfig.Id, block.Miner, ct);
+                // A later uncontested win does not resolve an earlier claim by this miner.
+                await shareRepo.DeleteSettledBeamSoloSharesAsync(con, tx, poolConfig.Id, block.Miner, checked((long)block.BlockHeight), block.Created, ct);
+                return;
             }
+            var window=block.CleanupWindow ?? SoloCleanupWindow.Capture(poolConfig.Id,block);
+            await shareRepo.DeleteSettledSoloSharesAsync(con,tx,window.PoolId,window.Miner,window.Height,window.Created,ct);
         }
     }
 
