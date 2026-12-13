@@ -38,6 +38,17 @@ at socket connection. Explicit static assignments and configured minimums still
 apply. An Ethereum V1 miner whose login was rejected must successfully log in
 again before polling for work.
 
+Alephium, CryptoNote, Conceal and Zano also bind each automatic assignment to
+the template used to prepare the job, including polled work and retargets.
+CryptoNote and Conceal return initial work in the login response. Zano V1
+acknowledges login without issuing a job; the miner can poll for work.
+Zano V2 sends difficulty before the initial job and before work that changes
+difficulty. A new broadcast cannot interleave with that worker's response batch.
+For these four families, a share reaching VarDiff after deauthorization or
+transport shutdown no longer contributes a retarget sample. This does not undo
+accepted share credit. When polled work is temporarily unavailable the server
+returns an error and preserves the pending change for the next job.
+
 ## Policy and operator controls
 
 `pools[].connectionAdmission` is optional. Omitting it, or individual properties,

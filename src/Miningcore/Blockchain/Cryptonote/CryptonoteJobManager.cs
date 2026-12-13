@@ -90,7 +90,7 @@ public class CryptonoteJobManager : JobManagerBase<CryptonoteJob>
 
                 // init job
                 job = new CryptonoteJob(blockTemplate, instanceId, NextJobId(), coin, poolConfig, clusterConfig, newHash, randomXRealm);
-                currentJob = job;
+                Volatile.Write(ref currentJob, job);
 
                 // update stats
                 BlockchainStats.LastNetworkBlockTime = clock.Now;
@@ -306,22 +306,7 @@ public class CryptonoteJobManager : JobManagerBase<CryptonoteJob>
         return true;
     }
 
-    public void PrepareWorkerJob(CryptonoteWorkerJob workerJob, out string blob, out string target)
-    {
-        blob = null;
-        target = null;
-
-        var job = currentJob;
-
-        if(job != null)
-            job.PrepareWorkerJob(workerJob, out blob, out target);
-    }
-
-    public override CryptonoteJob GetJobForStratum()
-    {
-        var job = currentJob;
-        return job;
-    }
+    public override CryptonoteJob GetJobForStratum() => Volatile.Read(ref currentJob);
 
     #region API-Surface
 
@@ -427,7 +412,7 @@ public class CryptonoteJobManager : JobManagerBase<CryptonoteJob>
         var context = worker.ContextAs<CryptonoteWorkerContext>();
 
         var job = workerJob.DifficultyTemplate as CryptonoteJob;
-        if(job == null || !ReferenceEquals(job, currentJob) || workerJob.Height != job.BlockTemplate.Height)
+        if(job == null || !ReferenceEquals(job, Volatile.Read(ref currentJob)) || workerJob.Height != job.BlockTemplate.Height)
             throw new StratumException(StratumError.MinusOne, "block expired");
 
         if(workerJob.Submissions.ContainsKey(request.Nonce))

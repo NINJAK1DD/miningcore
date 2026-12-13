@@ -197,6 +197,11 @@ public class ConcealPool : PoolBase
 
             issuingWork = true;
             var job = CreateWorkerJob(connection);
+            if(job == null)
+            {
+                await connection.RespondErrorAsync(StratumError.MinusOne, "work temporarily unavailable", request.Id);
+                return;
+            }
 
             // Nicehash's stupid validator insists on "error" property present
             // in successful responses which is a violation of the JSON-RPC spec
@@ -222,16 +227,22 @@ public class ConcealPool : PoolBase
 
     private ConcealJobParams CreateWorkerJob(StratumConnection connection)
     {
+        var source = manager.GetJobForStratum();
+        if(source == null)
+            return null;
+        connection.Context.ApplyPendingDifficultyForJob(source);
+        return PrepareWorkerJob(connection, source);
+    }
+
+    private ConcealJobParams PrepareWorkerJob(StratumConnection connection, ConcealJob source)
+    {
         var context = connection.ContextAs<ConcealWorkerContext>();
-        context.ApplyPendingDifficulty();
-        WarnAboveCandidateTarget(connection);
         var job = new ConcealWorkerJob(NextJobId(), context.Difficulty);
 
-        manager.PrepareWorkerJob(job, out var blob, out var target);
+        source.PrepareWorkerJob(job, out var blob, out var target);
 
-        // should never happen
         if(string.IsNullOrEmpty(blob) || string.IsNullOrEmpty(target))
-            return null;
+            throw new InvalidOperationException("Failed to prepare Conceal work");
 
         var result = new ConcealJobParams
         {
@@ -357,7 +368,8 @@ public class ConcealPool : PoolBase
         {
             // send job
             var job = CreateWorkerJob(connection);
-            await connection.NotifyAsync(ConcealStratumMethods.JobNotify, job);
+            if(job != null)
+                await connection.NotifyAsync(ConcealStratumMethods.JobNotify, job);
         }));
     }
 
@@ -501,16 +513,11 @@ public class ConcealPool : PoolBase
 
     public override double ShareMultiplier => 1;
 
-    protected override async Task OnVarDiffUpdateAsync(StratumConnection connection, double newDiff, CancellationToken ct)
+    private protected override async Task RetargetWorkerAsync(StratumConnection connection, bool idle, CancellationToken ct)
     {
-        await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
-
-        if(connection.Context.ApplyPendingDifficulty())
-        {
-            // re-send job
-            var job = CreateWorkerJob(connection);
-            await connection.NotifyAsync(ConcealStratumMethods.JobNotify, job);
-        }
+        var source = manager.GetJobForStratum();
+        if(TryRetargetForJob(connection, source, idle, ct))
+            await connection.NotifyAsync(ConcealStratumMethods.JobNotify, PrepareWorkerJob(connection, source));
     }
 
     #endregion // Overrides

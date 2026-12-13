@@ -154,12 +154,6 @@ now withhold miner identities, as do PPLNS discarded-share logs. Use restricted
 access to `blocks.miner` for the finder and `balance_changes.address` for
 credited recipients; do not copy private addresses into support logs.
 
-**Stable qualification gate:** do not sign off Alephium, CryptoNote, Conceal
-or Zano until [#319](https://github.com/NINJAK1DD/miningcore/issues/319)
-verifies that the automatic difficulty ceiling, advertised target, worker job
-and retained assignment use one template across concurrent template changes.
-Credit caps cannot recover proofs a miner never submitted.
-
 Equal recorded timestamps do not prove which round earned a share. A confirmed
 classification meeting an unresolved equal-time candidate is quarantined, not
 paid. The financial alert identifies both database row IDs. Stop the payout
@@ -536,6 +530,35 @@ use `GetStaticDiffFromPassparts(password?.Split(PasswordControlVarsSeparator))`
 instead. The regex is now private; override the parser if the protocol needs a different grammar.
 
 ## Unreleased (after v0.4.0-rc.3): Miner targets and first work
+
+**Custom pool developers:** the public `PrepareWorkerJob` helpers on
+`CryptonoteJobManager`, `ConcealJobManager` and `ZanoJobManager` have been
+removed. Under the worker assignment gate, call `manager.GetJobForStratum()`
+once. If there is no template, defer the assignment without consuming pending
+difficulty. Otherwise use that same source for the ceiling and call
+`source.PrepareWorkerJob(workerJob, out blob, out target)` (CryptoNote and
+Conceal) or `source.PrepareWorkerJob(context.Difficulty)` (Zano).
+Alephium uses `source.ForWorker(...)`. All four pools now retarget through
+`RetargetWorkerAsync`, bypassing overrides of `MaximumVarDiff` and
+`OnVarDiffUpdateAsync` on this path. The replacement hook is `private protected`:
+port custom retarget logic into a derived pool in the Miningcore assembly;
+an external subclass cannot override it.
+
+**Zano production gate:** keep pooled Zano offline until the separate
+[proof ownership and credit qualification](https://github.com/NINJAK1DD/miningcore/issues/334)
+is complete. Template binding alone does not establish duplicate protection.
+
+**Alephium, CryptoNote, Conceal and Zano** ([#319](https://github.com/NINJAK1DD/miningcore/issues/319)):
+each worker assignment now uses one template for its automatic difficulty
+ceiling, advertised target and retained work. Previously a concurrent template
+change could pair a new job with an older, harder target. Credit caps cannot
+recover proofs a miner never submitted; no production loss was established.
+No configuration or database change is required. Review explicit difficulty
+and minimum settings against [candidate limits](non-bitcoin-candidate-credit.md):
+an incompatible floor still warns rather than being silently lowered.
+Polling without a template returns a temporary work-unavailable error; retry
+without reconnecting. Zano pooled production qualification still requires
+verification of duplicate detection and same-header retarget credit.
 
 On Bitcoin-family, Handshake, Nexa, ProgPoW, Satoshicash, Equihash and Ergo ports using NiceHash autodifficulty,
 check the first usable job in either handshake order: an accepted password

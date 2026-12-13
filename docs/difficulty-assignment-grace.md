@@ -236,7 +236,7 @@ dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build --no-restore
 python3 scripts/release/test-native-family-evidence.py --self-test build/test-lab/difficulty-grace.trx
 ```
 
-The TRX guard requires all 90 native/daemon/credit cases exactly once and passed,
+The TRX guard requires all required native, assignment and daemon/credit cases exactly once and passed,
 including the fixed-increase proofs, three canonical grace proofs and six BLAKE2b
 settlement cases and ten concrete Kaspa-family credit vectors. It rejects
 missing, duplicate, skipped or failed results.

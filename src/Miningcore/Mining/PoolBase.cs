@@ -190,25 +190,39 @@ public abstract class PoolBase : StratumServer,
         ct.ThrowIfCancellationRequested();
         if(idle && !CanPublishBackgroundAssignment(connection))
             return;
-        var context = connection.Context;
+        if(connection.Context.VarDiff != null)
+            await RetargetWorkerAsync(connection, idle, ct);
+    }
 
-        if(context.VarDiff != null)
-        {
-            logger.Debug(() => $"[{connection.ConnectionId}] Updating VarDiff{(idle ? " [IDLE]" : "")}");
+    private protected virtual Task RetargetWorkerAsync(StratumConnection connection, bool idle, CancellationToken ct)
+    {
+        var next = CalculateVarDiff(connection, idle, MaximumVarDiff, ct);
+        return next.HasValue ? OnVarDiffUpdateAsync(connection, next.Value, ct) : Task.CompletedTask;
+    }
 
-            var poolEndpoint = poolConfig.Ports[connection.LocalEndpoint.Port];
+    // Called under the assignment gate. The caller retains this exact source for
+    // encoding the worker job; even the rate calculation must not resample the manager.
+    private protected bool TryRetargetForJob(StratumConnection connection, object source, bool idle, CancellationToken ct)
+    {
+        if(source == null || !CanPublishBackgroundAssignment(connection))
+            return false;
+        var next = CalculateVarDiff(connection, idle, CandidateShareCredit.Limit(source), ct);
+        if(!next.HasValue)
+            return false;
+        connection.Context.EnqueueNewDifficulty(next.Value);
+        return connection.Context.ApplyPendingDifficultyForJob(source);
+    }
 
-            var newDiff = !idle ?
-                VarDiffManager.Update(context, poolEndpoint.VarDiff, clock, MaximumVarDiff, ct) :
-                VarDiffManager.IdleUpdate(context, poolEndpoint.VarDiff, clock, MaximumVarDiff, ct);
-
-            if(newDiff != null)
-            {
-                logger.Info(() => $"[{connection.ConnectionId}] VarDiff update to {Math.Round(newDiff.Value, 3)}{(idle ? " [IDLE]" : "")}");
-
-                await OnVarDiffUpdateAsync(connection, newDiff.Value, ct);
-            }
-        }
+    private double? CalculateVarDiff(StratumConnection connection, bool idle, double maximum, CancellationToken ct)
+    {
+        logger.Debug(() => $"[{connection.ConnectionId}] Updating VarDiff{(idle ? " [IDLE]" : "")}");
+        var options = poolConfig.Ports[connection.LocalEndpoint.Port].VarDiff;
+        var next = idle
+            ? VarDiffManager.IdleUpdate(connection.Context, options, clock, maximum, ct)
+            : VarDiffManager.Update(connection.Context, options, clock, maximum, ct);
+        if(next.HasValue)
+            logger.Info(() => $"[{connection.ConnectionId}] VarDiff update to {Math.Round(next.Value, 3)}{(idle ? " [IDLE]" : "")}");
+        return next;
     }
 
     private async Task RunIdleSweepsAsync(int interval, Func<CancellationToken, Task> sweep, CancellationToken ct)
@@ -232,6 +246,8 @@ public abstract class PoolBase : StratumServer,
         });
     }
 
+    // Only the default RetargetWorkerAsync calls this hook. Pools pinning a template
+    // through TryRetargetForJob publish from their RetargetWorkerAsync override instead.
     protected virtual Task OnVarDiffUpdateAsync(StratumConnection connection, double newDiff, CancellationToken _)
     {
         connection.Context.EnqueueNewDifficulty(newDiff);

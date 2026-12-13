@@ -228,6 +228,13 @@ managed/native build, audits warnings and runs the complete .NET suite with real
 coin-daemon and PostgreSQL fixtures enabled. PostgreSQL TLS fixtures cannot run as
 root. Results are in `build/test-lab/build.log` and `build/test-lab/ubuntu-test-lab.trx`.
 Pass ordinary `dotnet test` options after the script path when focused checks are needed.
+
+For a full native run, check the TRX with
+`python3 scripts/release/test-native-family-evidence.py build/test-lab/ubuntu-test-lab.trx`.
+This requires all six template-binding cases (#319): Alephium, CryptoNote, Conceal,
+both Zano V1 login methods and Zano V2. They exercise TCP responses with controlled
+template changes, not live upstream networks. A filtered run is not full evidence.
+
 The runner also invokes `test-recovery-socket-copy.py`: two private
 PostgreSQL instances at the same port exercise interrupted journal recovery with a
 physical database copy, an alias redirected with a live connector, a pooled reopen and a

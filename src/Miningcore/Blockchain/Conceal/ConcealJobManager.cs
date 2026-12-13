@@ -90,7 +90,7 @@ public class ConcealJobManager : JobManagerBase<ConcealJob>
 
                 // init job
                 job = new ConcealJob(blockTemplate, instanceId, NextJobId(), coin, poolConfig, clusterConfig, newHash);
-                currentJob = job;
+                Volatile.Write(ref currentJob, job);
 
                 // update stats
                 BlockchainStats.LastNetworkBlockTime = clock.Now;
@@ -191,22 +191,7 @@ public class ConcealJobManager : JobManagerBase<ConcealJob>
         return true;
     }
 
-    public void PrepareWorkerJob(ConcealWorkerJob workerJob, out string blob, out string target)
-    {
-        blob = null;
-        target = null;
-
-        var job = currentJob;
-
-        if(job != null)
-            job.PrepareWorkerJob(workerJob, out blob, out target);
-    }
-
-    public override ConcealJob GetJobForStratum()
-    {
-        var job = currentJob;
-        return job;
-    }
+    public override ConcealJob GetJobForStratum() => Volatile.Read(ref currentJob);
 
     #region API-Surface
 
@@ -308,7 +293,7 @@ public class ConcealJobManager : JobManagerBase<ConcealJob>
         var context = worker.ContextAs<ConcealWorkerContext>();
 
         var job = workerJob.DifficultyTemplate as ConcealJob;
-        if(job == null || !ReferenceEquals(job, currentJob) || workerJob.Height != job.BlockTemplate.Height)
+        if(job == null || !ReferenceEquals(job, Volatile.Read(ref currentJob)) || workerJob.Height != job.BlockTemplate.Height)
             throw new StratumException(StratumError.MinusOne, "block expired");
 
         if(workerJob.Submissions.ContainsKey(request.Nonce))

@@ -87,7 +87,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
 
                 // init job
                 job = new ZanoJob(blockTemplate, instanceId, coin, poolConfig, clusterConfig, newHash, progpowHasher);
-                currentJob = job;
+                Volatile.Write(ref currentJob, job);
 
                 // update stats
                 BlockchainStats.LastNetworkBlockTime = clock.Now;
@@ -193,17 +193,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         return true;
     }
 
-    public ZanoWorkerJob PrepareWorkerJob(double difficulty)
-    {
-        var job = currentJob;
-        return job.PrepareWorkerJob(difficulty);
-    }
-
-    public override ZanoJob GetJobForStratum()
-    {
-        var job = currentJob;
-        return job;
-    }
+    public override ZanoJob GetJobForStratum() => Volatile.Read(ref currentJob);
 
     #region API-Surface
 
@@ -299,7 +289,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         var context = worker.ContextAs<ZanoWorkerContext>();
 
         var job = workerJob.DifficultyTemplate as ZanoJob;
-        if(job == null || !ReferenceEquals(job, currentJob) || workerJob.Height != job.Height)
+        if(job == null || !ReferenceEquals(job, Volatile.Read(ref currentJob)) || workerJob.Height != job.Height)
             throw new StratumException(StratumError.MinusOne, "block expired");
 
         if(workerJob.Submissions.ContainsKey(request.Nonce))
