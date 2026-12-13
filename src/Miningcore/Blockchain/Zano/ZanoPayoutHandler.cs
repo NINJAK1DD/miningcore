@@ -208,67 +208,38 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
     {
         var coin = poolConfig.Template.As<ZanoCoinTemplate>();
 
-        // ensure there's enough balance
-        if(!await EnsureBalance(balances.Sum(x => x.Amount), coin, ct))
-            return false;
+        if(balances.Length == 0)
+            return true;
 
-        TransferRequest request;
-        var maxTransactionFees = (extraConfig?.MaxFee ?? ZanoConstants.MinimumTransactionFee) / coin.SmallestUnit;
-
-        // build request
-        request = new TransferRequest
+        var fee = extraConfig.MaxFee.Value;
+        var count = (ulong) balances.Length;
+        var request = new TransferRequest
         {
-            Destinations = balances
-                .Where(x => x.Amount > 0)
-                .Select(x =>
-                {
-                    ExtractAddressAndPaymentId(x.Address, out var address, out _);
-
-                    return new TransferDestination
-                    {
-                        Address = address,
-                        Amount = (ulong) Math.Floor(x.Amount * coin.SmallestUnit)
-                    };
-                }).ToArray(),
-
-            Fee = (extraConfig?.MaxFee ?? ZanoConstants.MinimumTransactionFee),
+            Destinations = new TransferDestination[balances.Length],
+            Fee = fee,
             RevealSender = revealPoolAddress,
             HideReceiver = hideMinerAddress
         };
-
-        if(extraConfig?.KeepTransactionFees == true)
+        for(var i = 0; i < balances.Length; i++)
         {
-            var page = balances
-                .Where(x => x.Amount > 0)
-                .ToArray();
+            var balance = balances[i];
+            if(!ZanoAddress.TryDestination(coin, networkType, balance.Address, out var address, out var paymentId) ||
+                count != 1 && (paymentId != null || ZanoAddress.Classify(coin, networkType, address) != ZanoAddressKind.Standard))
+                throw new InvalidDataException("Invalid Zano wallet destination or batch");
 
-            logger.Debug(() => $"[{LogCategory}] Pool does not pay the transaction fee, so each address will have its payout deducted with [{FormatAmount(maxTransactionFees / page.Length)}]");
-
-            request = new TransferRequest
-            {
-                Destinations = balances
-                    .Where(x => x.Amount > 0)
-                    .Select(x =>
-                    {
-                        ExtractAddressAndPaymentId(x.Address, out var address, out _);
-
-                        return new TransferDestination
-                        {
-                            Address = address,
-                            Amount = (ulong) Math.Floor((x.Amount > (maxTransactionFees / page.Length) ? x.Amount - (maxTransactionFees / page.Length) : x.Amount) * coin.SmallestUnit)
-                        };
-                    }).ToArray(),
-
-                Fee = (extraConfig?.MaxFee ?? ZanoConstants.MinimumTransactionFee),
-                RevealSender = revealPoolAddress,
-                HideReceiver = hideMinerAddress
-            };
+            // Allocate an indivisible fee once, in deterministic batch order.
+            // Never floor an individual payout or debit a zero-value transfer.
+            var atomic = balance.Amount * coin.SmallestUnit;
+            var deduction = extraConfig.KeepTransactionFees ? fee / count + ((ulong)i < fee % count ? 1UL : 0UL) : 0UL;
+            if(atomic <= deduction || atomic > ulong.MaxValue || decimal.Truncate(atomic) != atomic)
+                throw new InvalidDataException("Zano payout is not representable after fees; retain the balance");
+            request.Destinations[i] = new TransferDestination { Address = address, Amount = (ulong)atomic - deduction };
+            request.PaymentId = paymentId;
         }
 
-        if(request.Destinations.Length == 0)
-            return true;
-
-        logger.Info(() => $"[{LogCategory}] Paying {FormatAmount(balances.Sum(x => x.Amount))} to {balances.Length} addresses:\n{string.Join("\n", balances.OrderByDescending(x => x.Amount).Select(x => $"{FormatAmount(x.Amount)} to {x.Address}"))}");
+        var required = balances.Sum(x => x.Amount) + (extraConfig.KeepTransactionFees ? 0 : fee / coin.SmallestUnit);
+        if(!await EnsureBalance(required, coin, ct))
+            return false;
 
         // send command
         TrackPayoutSubmission(ct, balances);
@@ -294,111 +265,6 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         return await HandleTransferResponseAsync(transferResponse, balances);
     }
 
-    private void ExtractAddressAndPaymentId(string input, out string address, out string paymentId)
-    {
-        paymentId = null;
-        var index = input.IndexOf(PayoutConstants.PayoutInfoSeperator);
-
-        if(index != -1)
-        {
-            address = input[..index];
-
-            if(index + 1 < input.Length)
-            {
-                paymentId = input[(index + 1)..];
-
-                // ignore invalid payment ids
-                if(paymentId.Length != ZanoConstants.PaymentIdHexLength)
-                    paymentId = null;
-            }
-        }
-
-        else
-            address = input;
-    }
-
-    private async Task<bool> PayoutToPaymentId(Balance balance, CancellationToken ct)
-    {
-        var coin = poolConfig.Template.As<ZanoCoinTemplate>();
-
-        ExtractAddressAndPaymentId(balance.Address, out var address, out var paymentId);
-        var isIntegratedAddress = string.IsNullOrEmpty(paymentId);
-
-        // ensure there's enough balance
-        if(!await EnsureBalance(balance.Amount, coin, ct))
-            return false;
-
-        TransferRequest request;
-        var maxTransactionFees = (extraConfig?.MaxFee ?? ZanoConstants.MinimumTransactionFee) / coin.SmallestUnit;
-
-        // build request
-        request = new TransferRequest
-        {
-            Destinations = new[]
-            {
-                new TransferDestination
-                {
-                    Address = address,
-                    Amount = (ulong) Math.Floor(balance.Amount * coin.SmallestUnit)
-                }
-            },
-
-            PaymentId = paymentId,
-            RevealSender = revealPoolAddress,
-            HideReceiver = hideMinerAddress
-        };
-
-        if(extraConfig?.KeepTransactionFees == true)
-        {
-            logger.Debug(() => $"[{LogCategory}] Pool does not pay the transaction fee, so that address will have its payout deducted with [{FormatAmount(maxTransactionFees)}]");
-
-            // build request
-            request = new TransferRequest
-            {
-                Destinations = new[]
-                {
-                    new TransferDestination
-                    {
-                        Address = address,
-                        Amount = (ulong) Math.Floor((balance.Amount > maxTransactionFees ? balance.Amount - maxTransactionFees : balance.Amount) * coin.SmallestUnit)
-                    }
-                },
-
-                Fee = (extraConfig?.MaxFee ?? ZanoConstants.MinimumTransactionFee),
-                PaymentId = paymentId,
-                RevealSender = revealPoolAddress,
-                HideReceiver = hideMinerAddress
-            };
-        }
-
-        if(!isIntegratedAddress)
-            request.PaymentId = paymentId;
-
-        if(!isIntegratedAddress)
-            logger.Info(() => $"[{LogCategory}] Paying {FormatAmount(balance.Amount)} to address {balance.Address} with paymentId {paymentId}");
-        else
-            logger.Info(() => $"[{LogCategory}] Paying {FormatAmount(balance.Amount)} to integrated address {balance.Address}");
-
-        // send command
-        TrackPayoutSubmission(ct, balance);
-        var result = await rpcClientWallet.ExecuteAsync<TransferResponse>(logger, ZanoWalletCommands.Transfer, ct, request);
-
-        if(walletSupportsTransferSplit)
-        {
-            // gracefully handle error -4 (transaction would be too large. try /transfer_split)
-            if(result.Error?.Code == -4)
-            {
-                logger.Info(() => $"[{LogCategory}] Retrying transfer using {ZanoWalletCommands.TransferSplit}");
-
-                TrackPayoutSubmissionNotStarted(balance);
-                TrackPayoutSubmission(ct, balance);
-                result = await rpcClientWallet.ExecuteAsync<TransferResponse>(logger, ZanoWalletCommands.TransferSplit, ct, request);
-            }
-        }
-
-        return await HandleTransferResponseAsync(result, balance);
-    }
-
     #region IPayoutHandler
 
     public async Task ConfigureAsync(ClusterConfig cc, PoolConfig pc, CancellationToken ct)
@@ -407,7 +273,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         poolConfig = pc;
         clusterConfig = cc;
-        extraConfig = pc.PaymentProcessing.Extra.SafeExtensionDataAs<ZanoPoolPaymentProcessingConfigExtra>();
+        extraConfig = ZanoDeployment.WalletTerms(pc);
 
         logger = LogUtil.GetPoolScopedLogger(typeof(ZanoPayoutHandler), pc);
 
@@ -444,8 +310,23 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         // detect network
         await UpdateNetworkTypeAsync(ct);
 
-        revealPoolAddress = extraConfig?.RevealPoolAddress ?? true;
+        revealPoolAddress = pc.PaymentProcessing.Extra == null || extraConfig.RevealPoolAddress;
         hideMinerAddress = extraConfig?.HideMinerAddress ?? false;
+    }
+
+    // Reject fractional atoms even when decimal multiplication of a large
+    // reward would otherwise round away the remainder.
+    internal static bool TryReward(ulong atoms, ZanoCoinTemplate coin, out decimal amount)
+    {
+        amount = 0;
+        var multiplier = coin.BlockrewardMultiplier;
+        var scale = System.Numerics.BigInteger.Pow(10, multiplier.Scale);
+        var numerator = new System.Numerics.BigInteger(multiplier * (decimal)scale);
+        var result = System.Numerics.BigInteger.DivRem(atoms * numerator, scale, out var remainder);
+        if(!remainder.IsZero || result <= 0 || result > ulong.MaxValue)
+            return false;
+        amount = (decimal)result / coin.SmallestUnit;
+        return true;
     }
 
     // A daemon reply to submitblock is not settlement evidence. Only a
@@ -478,9 +359,10 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         if(depth >= ZanoConstants.PayoutMinBlockConfirmations)
         {
             var coin = ZanoDeployment.RequireTerms(pool);
-            block.Reward = matches ? reward / coin.SmallestUnit * coin.BlockrewardMultiplier : 0;
-            if(matches && block.Reward <= 0)
+            decimal amount = 0;
+            if(matches && !TryReward(reward, coin, out amount))
                 return false;
+            block.Reward = amount;
             block.Status = matches ? BlockStatus.Confirmed : BlockStatus.Orphaned;
             block.NotifyBlockUnlockedOnUpdate = true;
         }
@@ -562,9 +444,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         balances = balances
             .Where(x =>
             {
-                ExtractAddressAndPaymentId(x.Address, out var address, out _);
-
-                if(ZanoAddress.Classify(coin, networkType, address) != ZanoAddressKind.Invalid)
+                if(ZanoAddress.TryDestination(coin, networkType, x.Address, out _, out _))
                     return true;
 
                 logger.Warn(() => $"[{LogCategory}] Excluding payment to invalid Zano address (identity withheld)");
@@ -581,21 +461,14 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         // simple balances first
         var simpleBalances = balances
-            .Where(x =>
-            {
-                ExtractAddressAndPaymentId(x.Address, out var address, out var paymentId);
-
-                return paymentId == null && ZanoAddress.Classify(coin, networkType, address) == ZanoAddressKind.Standard;
-            })
+            .Where(x => ZanoAddress.Classify(coin, networkType, x.Address) == ZanoAddressKind.Standard)
             .OrderByDescending(x => x.Amount)
+            .ThenBy(x => x.Address, StringComparer.Ordinal)
             .ToArray();
 
         if(simpleBalances.Length > 0)
-#if false
-                await PayoutBatch(simpleBalances);
-#else
         {
-            var maxBatchSize = extraConfig?.MaximumDestinationPerTransfer ?? 256;
+            var maxBatchSize = extraConfig.MaximumDestinationPerTransfer.Value;
             var pageSize = maxBatchSize;
             var pageCount = (int) Math.Ceiling((double) simpleBalances.Length / pageSize);
 
@@ -612,9 +485,8 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
                     break;
             }
         }
-#endif
         // balances with paymentIds
-        var minimumPaymentToPaymentId = extraConfig?.MinimumPaymentToPaymentId ?? poolConfig.PaymentProcessing.MinimumPayment;
+        var minimumPaymentToPaymentId = Math.Max(extraConfig.MinimumPaymentToPaymentId, poolConfig.PaymentProcessing.MinimumPayment);
 
         var paymentIdBalances = balances.Except(simpleBalances)
             .Where(x => x.Amount >= minimumPaymentToPaymentId)
@@ -622,7 +494,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         foreach(var balance in paymentIdBalances)
         {
-            if(!await PayoutToPaymentId(balance, ct))
+            if(!await PayoutBatch([balance], ct))
                 break;
         }
 

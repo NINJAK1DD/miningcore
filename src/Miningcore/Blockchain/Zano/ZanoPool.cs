@@ -123,25 +123,10 @@ public class ZanoPool : PoolBase
         var miner = workerParts?.FirstOrDefault()?.Trim() ?? string.Empty;
         var worker = workerParts?.Length > 1 ? workerParts[1].Trim() : "0";
 
-        var addressToValidate = miner;
-
-        // extract paymentid
-        var index = miner.IndexOf('#');
-        if(index != -1)
-        {
-            var paymentId = miner[(index + 1)..].Trim();
-
-            // validate
-            if(!string.IsNullOrEmpty(paymentId) && paymentId.Length != ZanoConstants.PaymentIdHexLength)
-                throw new StratumException(StratumError.MinusOne, "invalid payment id");
-
-            // re-append to address
-            addressToValidate = miner[..index].Trim();
-            miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
-        }
-
-        // validate login
-        var result = manager.ValidateAddress(addressToValidate);
+        // The worker suffix has already been separated. Never discard an
+        // invalid explicit ID or add a second ID to an integrated address.
+        miner = miner.Replace('#', PayoutConstants.PayoutInfoSeperator);
+        var result = manager.ValidateDestination(miner);
 
         if(result)
         {
@@ -360,25 +345,10 @@ public class ZanoPool : PoolBase
         var miner = split[0].Trim();
         var worker = split.Length > 1 ? split[1].Trim() : null;
 
-        var addressToValidate = miner;
-
-        // extract paymentid
-        var index = miner.IndexOf('#');
-        if(index != -1)
-        {
-            var paymentId = miner[(index + 1)..].Trim();
-
-            // validate
-            if(!string.IsNullOrEmpty(paymentId) && paymentId.Length != ZanoConstants.PaymentIdHexLength)
-                throw new StratumException(StratumError.MinusOne, "invalid payment id");
-
-            // re-append to address
-            addressToValidate = miner[..index].Trim();
-            miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
-        }
-
-        // validate login
-        var result = manager.ValidateAddress(addressToValidate);
+        // The worker suffix has already been separated. Never discard an
+        // invalid explicit ID or add a second ID to an integrated address.
+        miner = miner.Replace('#', PayoutConstants.PayoutInfoSeperator);
+        var result = manager.ValidateDestination(miner);
 
         if(result)
         {
@@ -487,25 +457,10 @@ public class ZanoPool : PoolBase
             loginRequestsDifficulty: staticDiff.HasValue || WorkerContextBase.IsNicehashAgent(agent)))
             return;
 
-        var addressToValidate = miner;
-
-        // extract paymentid
-        var index = miner.IndexOf('#');
-        if(index != -1)
-        {
-            var paymentId = miner[(index + 1)..].Trim();
-
-            // validate
-            if(!string.IsNullOrEmpty(paymentId) && paymentId.Length != ZanoConstants.PaymentIdHexLength)
-                throw new StratumException(StratumError.MinusOne, "invalid payment id");
-
-            // re-append to address
-            addressToValidate = miner[..index].Trim();
-            miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
-        }
-
-        // validate login
-        var result = manager.ValidateAddress(addressToValidate);
+        // The worker suffix has already been separated. Never discard an
+        // invalid explicit ID or add a second ID to an integrated address.
+        miner = miner.Replace('#', PayoutConstants.PayoutInfoSeperator);
+        var result = manager.ValidateDestination(miner);
 
         if(result)
         {

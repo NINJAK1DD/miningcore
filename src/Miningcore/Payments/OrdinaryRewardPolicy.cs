@@ -65,9 +65,15 @@ internal static class OrdinaryRewardPolicy
             // Wrap only Zano: changing even one byte of the Bitcoin-family
             // encoding would strand previously commissioned reward policies.
             var coin = ZanoDeployment.RequireTerms(pool);
+            var wallet = ZanoDeployment.WalletTerms(pool);
             terms = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
-                Terms = terms, Chain = "zano-v1", coin.Subfamily, coin.AddressPrefix,
+                Terms = terms, Chain = "zano-v2", coin.Subfamily, coin.AddressPrefix,
                 coin.AddressPrefixTestnet, pool.Address,
+                coin.AddressPrefixIntegrated, coin.AddressPrefixIntegratedTestnet,
+                coin.AddressV2PrefixIntegrated, coin.AddressV2PrefixIntegratedTestnet,
+                coin.AuditableAddressPrefix, coin.AuditableAddressPrefixTestnet,
+                coin.AuditableAddressIntegratedPrefix, coin.AuditableAddressIntegratedPrefixTestnet,
+                wallet.KeepTransactionFees, wallet.MaxFee, wallet.MaximumDestinationPerTransfer,
                 Unit = Number(coin.SmallestUnit), Multiplier = Number(coin.BlockrewardMultiplier)
             });
         }

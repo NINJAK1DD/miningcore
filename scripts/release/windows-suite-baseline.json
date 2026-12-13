@@ -1457,6 +1457,11 @@
     },
     {
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "ZanoSolo_RealWalletRequestMatchesBoundDebit",
+      "case": "ZanoSolo_RealWalletRequestMatchesBoundDebit"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "CustodialPolicy_RetryCannotStrandEarlierWinner",
       "case": "CustodialPolicy_RetryCannotStrandEarlierWinner"
     },

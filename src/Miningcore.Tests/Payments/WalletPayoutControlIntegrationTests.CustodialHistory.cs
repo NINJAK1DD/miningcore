@@ -5,6 +5,9 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Autofac;
+using Microsoft.AspNetCore.Http;
+using Miningcore.Tests.Rpc;
+using Newtonsoft.Json.Linq;
 using Dapper;
 using Miningcore.Blockchain.Zano;
 using Miningcore.Configuration;
@@ -24,8 +27,8 @@ namespace Miningcore.Tests.Payments;
 
 public partial class WalletPayoutControlIntegrationTests
 {
-    // Replace only the irreversible wallet RPC. Use the Zano handler's real
-    // reward accounting and the leased payment/ledger debit implementation.
+    // Isolate restart and reward accounting from transfer construction.
+    // The loopback test below exercises the unmodified payout handler.
     private sealed class RehearsalZanoHandler : ZanoPayoutHandler, IPayoutHandler
     {
         public int Sends { get; private set; }
@@ -132,6 +135,13 @@ public partial class WalletPayoutControlIntegrationTests
                 Assert.Equal(0m, competing.Reward);
                 header["block_header"]["hash"] = share.BlockHash;
                 header["block_header"]["nonce"] = 1;
+                foreach(var atoms in new[] { 1UL, 3UL })
+                {
+                    header["block_header"]["reward"] = atoms;
+                    Assert.False(ZanoPayoutHandler.ClassifyCandidate(cfg, row, header));
+                    Assert.Equal(BlockStatus.Pending, row.Status);
+                }
+                header["block_header"]["reward"] = 40000000000000UL;
                 Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, row, header));
                 Assert.Equal(BlockStatus.Confirmed, row.Status);
                 Assert.Equal(20m, row.Reward);
@@ -151,10 +161,26 @@ public partial class WalletPayoutControlIntegrationTests
                 {
                     var coin = (ZanoCoinTemplate)cfg.Template;
                     coin.SmallestUnit *= 10;
-                    OrdinaryRewardPolicy.Install(cluster);
-                    await Assert.ThrowsAsync<PoolStartupException>(() => ZanoDeployment.VerifyHistoryAsync(db.Admin, cfg, default));
+                    Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Install(cluster));
                     coin.SmallestUnit /= 10;
+                    foreach(var (name, value) in new (string, object)[] { ("keepTransactionFees", true),
+                        ("maxFee", 123456789UL), ("maximumDestinationPerTransfer", 3) })
+                    {
+                        cfg.PaymentProcessing.Extra = new System.Collections.Generic.Dictionary<string, object> { [name] = value };
+                        OrdinaryRewardPolicy.Install(cluster);
+                        await Assert.ThrowsAsync<PoolStartupException>(() => ZanoDeployment.VerifyHistoryAsync(db.Admin, cfg, default));
+                    }
+                    cfg.PaymentProcessing.Extra = null;
+                    foreach(var prefix in typeof(ZanoCoinTemplate).GetProperties().Where(p => p.Name.Contains("Prefix")))
+                    {
+                        var prior = (ulong)prefix.GetValue(coin);
+                        prefix.SetValue(coin, prior + 1);
+                        OrdinaryRewardPolicy.Install(cluster);
+                        await Assert.ThrowsAsync<PoolStartupException>(() => ZanoDeployment.VerifyHistoryAsync(db.Admin, cfg, default));
+                        prefix.SetValue(coin, prior);
+                    }
                     OrdinaryRewardPolicy.Install(cluster);
+                    Assert.Equal(policy, cfg.OrdinaryRewardPolicy);
                 }
                 await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
                 Assert.Equal(legacy ? 0 : 1, handler.Sends);
@@ -168,6 +194,94 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Equal(1, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id", new { id }));
         }
         Assert.Equal(1, handler.Sends);
+    }
+
+    [PostgresIntegrationFact]
+    public async Task ZanoSolo_RealWalletRequestMatchesBoundDebit()
+    {
+        // Test-only base58 vectors: two Ed25519 basepoints, with and without
+        // an eight-byte payment ID. Never use these destinations for real funds.
+        const string standard = "ZxCUF69qnXfJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QZTJpRac5J8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzm1szXwYhs1";
+        const string integrated = "iZ1xNPFPrayJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QZTJpRac5J8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QDw1Ts1QH1UVvX31Kv";
+        var coin = (ZanoCoinTemplate)ModuleInitializer.CoinTemplates["zano"];
+        var explicitId = new string('a', 64);
+        foreach(var invalid in new[]
+        {
+            "ZxCUF69qnXfJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QZTJpRac5J8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzm4t4otAC2Py", // flagged
+            "aZxb1EVcyvmJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QgQ5e4qzuJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QgEHLSuSd", // auditable
+            "iZ1xNPFPrayJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QZTJpRac5J8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QDw1Ts1QH36NRpN9Srm", // nine-byte ID
+            "iZ49rFjDmjsJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QZTJpRac5J8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8PoXfP3kYt1TztXu1Ad", // V2
+            "aiZX5oQA1kHJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QgQ5e4qzuJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QgEEywkiF31xU2QEPxT", // auditable integrated
+            standard[..^1] + "2", standard + ".", standard + "." + new string('g', 64),
+            standard + "." + explicitId + ".extra", integrated + "." + explicitId
+        })
+            Assert.False(ZanoAddress.TryDestination(coin, ZanoNetworkType.Main, invalid, out _, out _));
+
+        var transfers = new System.Collections.Concurrent.ConcurrentQueue<JObject>();
+        var nextTx = 0;
+        await using var server = await RpcDiagnosticTests.Server.Start(async context =>
+        {
+            using var reader = new System.IO.StreamReader(context.Request.Body);
+            var request = JObject.Parse(await reader.ReadToEndAsync());
+            var method = (string)request["method"];
+            if(method == "transfer") transfers.Enqueue((JObject)request["params"]);
+            await context.Response.WriteAsJsonAsync(new
+            {
+                id = (string)request["id"],
+                result = method switch
+                {
+                    "getinfo" => (object)new { nettype = "mainnet", incoming_connections_count = 4 },
+                    "getbalance" => new { balance = 10_000_000_000_000UL, unlocked_balance = 10_000_000_000_000UL },
+                    "transfer" => new { tx_hash = Interlocked.Increment(ref nextTx).ToString("x64") },
+                    "store" => new { status = "OK" },
+                    _ => null
+                },
+                error = method == "transfer_split" ? new { code = -32601, message = "unsupported" } : null
+            });
+        });
+        await using var db = await Database.Create();
+        await db.SetPaused(false);
+        var mapper = AutoMapperFactory.CreateMapper();
+        var blocks = new BlockRepository(mapper);
+        var shares = new ShareRepository(mapper);
+        var balances = new BalanceRepository(mapper);
+        var cluster = CapacityConfig();
+        cluster.PaymentProcessing.Paused = false;
+        var cfg = cluster.Pools.Single();
+        cfg.Template = coin;
+        cfg.Coin = "zano";
+        cfg.PaymentProcessing.PayoutScheme = PayoutScheme.SOLO;
+        cfg.PaymentProcessing.MinimumPayment = 1;
+        var wallet = server.Endpoint();
+        wallet.Category = "wallet";
+        cfg.Daemons = [server.Endpoint(), wallet];
+        var pool = Substitute.For<IMiningPool>();
+        pool.Config.Returns(cfg);
+        await using var lease = new PostgresPayoutManagerLease(db.Factory);
+        Assert.True(await lease.TryAcquireAsync(default));
+        var manager = new PayoutManager(container, db.Factory, blocks, shares, balances, cluster, new MessageBus(), lease, new ProcessStatus());
+        foreach(var (id, address, deduct) in new[] { ("standard", standard, false), ("integrated", integrated, true),
+            ("explicit", standard + "." + explicitId, true) })
+        {
+            cfg.Id = id;
+            cfg.PaymentProcessing.Extra = new System.Collections.Generic.Dictionary<string, object> { ["keepTransactionFees"] = deduct };
+            OrdinaryRewardPolicy.Install(cluster);
+            await db.Admin.ExecuteAsync("INSERT INTO balances(poolid,address,amount,created,updated) VALUES(@id,@address,1,now(),now())", new { id, address });
+            var handler = new ZanoPayoutHandler(container, db.Factory, mapper, shares, blocks, balances,
+                new PaymentRepository(mapper), new Miningcore.Time.StandardClock(), new MessageBus());
+            await handler.ConfigureAsync(cluster, cfg, default);
+            await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
+            await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
+            Assert.True(transfers.TryDequeue(out var transfer));
+            Assert.Empty(transfers);
+            var dest = Assert.Single((JArray)transfer["destinations"]);
+            Assert.Equal(address.Split('.')[0], (string)dest["address"]);
+            Assert.Equal(deduct ? 990000000000UL : 1000000000000UL, (ulong)dest["amount"]);
+            Assert.Equal(10000000000UL, (ulong)transfer["fee"]);
+            Assert.Equal(id == "explicit" ? explicitId : null, (string)transfer["payment_id"]);
+            Assert.Equal(1, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM payments WHERE poolid=@id AND address=@address AND amount=1", new { id, address }));
+            Assert.Equal(0m, await db.Admin.QuerySingleAsync<decimal>("SELECT amount FROM balances WHERE poolid=@id", new { id }));
+        }
     }
 
     [WalletControlFact]

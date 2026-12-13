@@ -18,10 +18,22 @@ internal static class ZanoDeployment
     {
         if(pool.Template is not ZanoCoinTemplate coin)
             throw Refuse(pool, "Zano requires a resolved Zano coin template.");
-        if(coin.SmallestUnit is < 1 or > ulong.MaxValue || decimal.Truncate(coin.SmallestUnit) != coin.SmallestUnit ||
-           coin.BlockrewardMultiplier is <= 0 or > 1)
-            throw Refuse(pool, "smallestUnit must be a positive whole number within UInt64; blockrewardMultiplier must be in (0,1].");
+        if(coin.SmallestUnit != 1_000_000_000_000m || coin.BlockrewardMultiplier is <= 0 or > 1)
+            throw Refuse(pool, "Zano requires smallestUnit=1000000000000 and blockrewardMultiplier in (0,1].");
         return coin;
+    }
+
+    // Both the immutable policy and the wallet use exactly these effective values.
+    internal static ZanoPoolPaymentProcessingConfigExtra WalletTerms(PoolConfig pool)
+    {
+        if(!pool.PaymentProcessing.Extra.TryExtensionDataAs<ZanoPoolPaymentProcessingConfigExtra>(out var options, out _))
+            throw Refuse(pool, "Invalid wallet fee or transfer configuration.");
+        options ??= new();
+        options.MaxFee ??= ZanoConstants.MinimumTransactionFee;
+        options.MaximumDestinationPerTransfer ??= 256;
+        if(options.MaximumDestinationPerTransfer <= 0)
+            throw Refuse(pool, "maximumDestinationPerTransfer must be positive.");
+        return options;
     }
 
     internal static void Validate(ClusterConfig cluster)
@@ -32,6 +44,7 @@ internal static class ZanoDeployment
             if(pool.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO)
                 throw Refuse(pool, "Only SOLO is temporarily supported, even with local payments disabled. " +
                     "Disable this pool; never convert a pooled ledger to SOLO.");
+            WalletTerms(pool);
             if(pool.EnableInternalStratum != true || cluster.ShareRelay != null || cluster.ShareRelays?.Length > 0 ||
                 pool.Extra.SafeExtensionDataAs<ZanoPoolConfigExtra>()?.BtStream != null ||
                 cluster.Persistence?.Postgres == null)

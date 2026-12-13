@@ -63,7 +63,18 @@ public partial class ProgramPoolTemplateTests
             Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
         }
         coin.BlockrewardMultiplier = 1;
-        foreach(var value in new[] { -1m, 0m, 1.1m, decimal.MaxValue })
+        pool.PaymentProcessing.Extra = new Dictionary<string, object> { ["keepTransactionFees"] = false,
+            ["maxFee"] = 10000000000UL, ["maximumDestinationPerTransfer"] = 256 };
+        Assert.Equal(policy, OrdinaryRewardPolicy.Capture(pool));
+        pool.PaymentProcessing.Extra["maximumDestinationPerTransfer"] = 0;
+        Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        pool.PaymentProcessing.Extra = null;
+        Assert.True(ZanoPayoutHandler.TryReward(1, coin, out var atom));
+        Assert.Equal(0.000000000001m, atom);
+        coin.BlockrewardMultiplier = 0.9999999999999999999999999999m;
+        Assert.False(ZanoPayoutHandler.TryReward(ulong.MaxValue, coin, out _));
+        coin.BlockrewardMultiplier = 1;
+        foreach(var value in new[] { -1m, 0m, 1.1m, 999999999999m, 10000000000000m, decimal.MaxValue })
         {
             coin.SmallestUnit = value;
             Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));

@@ -78,7 +78,6 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
     private readonly IMasterClock clock;
     private ZanoNetworkType networkType;
     private ZanoPoolConfigExtra extraPoolConfig;
-    private ulong poolAddressBase58Prefix;
     private DaemonEndpointConfig[] walletDaemonEndpoints;
     private ZanoCoinTemplate coin;
 
@@ -328,6 +327,9 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
     public bool ValidateAddress(string address) =>
         ZanoAddress.Classify(poolConfig.Template.As<ZanoCoinTemplate>(), networkType, address) != ZanoAddressKind.Invalid;
 
+    internal bool ValidateDestination(string destination) =>
+        ZanoAddress.TryDestination(coin, networkType, destination, out _, out _);
+
     public BlockchainStats BlockchainStats { get; } = new();
 
     public async ValueTask<Share> SubmitShareAsync(StratumConnection worker,
@@ -557,22 +559,11 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             networkType = info.IsTestnet ? ZanoNetworkType.Test : ZanoNetworkType.Main;
 
         // address validation
-        poolAddressBase58Prefix = CryptonoteBindings.DecodeAddress(poolConfig.Address);
-        if(poolAddressBase58Prefix == 0)
-            throw new TrustedPoolStartupException("Unable to decode pool-address", poolConfig.Id);
-
-        switch(networkType)
-        {
-            case ZanoNetworkType.Main:
-                if(poolAddressBase58Prefix != coin.AddressPrefix && poolAddressBase58Prefix != coin.AuditableAddressPrefix)
-                    throw new TrustedPoolStartupException($"Invalid pool address prefix. Expected {coin.AddressPrefix} or {coin.AuditableAddressPrefix}, got {poolAddressBase58Prefix}", poolConfig.Id);
-                break;
-
-            case ZanoNetworkType.Test:
-                if(poolAddressBase58Prefix != coin.AddressPrefixTestnet && poolAddressBase58Prefix != coin.AuditableAddressPrefixTestnet)
-                    throw new TrustedPoolStartupException($"Invalid pool address prefix. Expected {coin.AddressPrefixTestnet} or {coin.AuditableAddressPrefixTestnet}, got {poolAddressBase58Prefix}", poolConfig.Id);
-                break;
-        }
+        if(ZanoAddress.Classify(coin, networkType, poolConfig.Address) != ZanoAddressKind.Standard)
+            throw new TrustedPoolStartupException("Zano requires a classic standard pool address (#334)", poolConfig.Id);
+        foreach(var recipient in poolConfig.RewardRecipients ?? [])
+            if(recipient.Percentage > 0 && !ValidateDestination(recipient.Address))
+                throw new TrustedPoolStartupException("Unsupported Zano reward destination; see docs/zano-solo.md (#334)", poolConfig.Id);
 
         // update stats
         BlockchainStats.RewardType = "POW";
