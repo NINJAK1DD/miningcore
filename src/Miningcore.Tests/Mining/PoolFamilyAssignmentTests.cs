@@ -1087,6 +1087,18 @@ public partial class PoolFamilyAssignmentTests : TestBase
         }
     }
 
+    private sealed class ObservedZanoManager(IComponentContext ctx, IMasterClock clock, IMessageBus bus)
+        : ZanoJobManager(ctx, clock, bus)
+    {
+        internal Action AfterRead;
+        public override ZanoJob GetJobForStratum()
+        {
+            var selected = base.GetJobForStratum();
+            AfterRead?.Invoke();
+            return selected;
+        }
+    }
+
     private sealed class Fixture : IAsyncDisposable
     {
         private ILifetimeScope scope;
@@ -1116,6 +1128,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
         internal readonly NLog.Targets.MemoryTarget Warnings = new() { Layout = "${level}|${message}" };
         internal readonly NLog.Targets.MemoryTarget AssignmentDiagnostics = new() { Layout = "${level}|${message}" };
         internal readonly List<JObject> Messages = new();
+        internal readonly IMessageBus ShareBus = Substitute.For<IMessageBus>();
         internal PoolBase Pool { get; private set; }
         internal StratumConnection Connection { get; private set; }
 
@@ -1151,6 +1164,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
             extraNonce.Next().Returns("00000001");
             extraNonce.ByteSize.Returns(4);
             var managerType = typeof(PoolBase).Assembly.GetType($"Miningcore.Blockchain.{family}.{family}JobManager", true);
+            if(family == "Zano") managerType = typeof(ObservedZanoManager);
             var constructor = managerType.GetConstructors().Single();
             manager = constructor.Invoke(constructor.GetParameters().Select(p =>
                 p.ParameterType == typeof(IComponentContext) ? (object) scope :
@@ -1160,7 +1174,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
             var poolType = typeof(PoolBase).Assembly.GetType($"Miningcore.Blockchain.{family}.{family}Pool", true);
             Pool = (PoolBase) Activator.CreateInstance(poolType, scope, test.jsonSerializerSettings,
                 Substitute.For<IConnectionFactory>(), Substitute.For<IStatsRepository>(), test.container.Resolve<IMapper>(),
-                clock, Substitute.For<IMessageBus>(), streams, new NicehashService(factory, cache));
+                clock, ShareBus, streams, new NicehashService(factory, cache));
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             var endpoint = (IPEndPoint) listener.LocalEndpoint;
@@ -1316,6 +1330,15 @@ public partial class PoolFamilyAssignmentTests : TestBase
         }
 
         internal Task Idle() => (Task) Invoke(Pool, "UpdateVarDiffAsync", Connection, true, stop.Token);
+        internal void SwapAfterZanoRead(double ceiling)
+        {
+            var observed = (ObservedZanoManager) manager;
+            observed.AfterRead = () =>
+            {
+                observed.AfterRead = null;
+                SetCandidateCeiling(ceiling);
+            };
+        }
         internal object SetCandidateCeiling(double ceiling)
         {
             job = ReadyJob(family, Pool.Config, cluster);
@@ -1324,6 +1347,11 @@ public partial class PoolFamilyAssignmentTests : TestBase
             return job;
         }
 
+        internal void InstallTemplate(object template)
+        {
+            job = template;
+            SetField(manager, "currentJob", template);
+        }
         internal void RemoveTemplateForFault()
         {
             // No current Beam job is a normal upstream outage. Break the template of
@@ -1485,7 +1513,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
         internal void AssertOneSuccess(int id)
         {
             var response = Assert.Single(Messages.Where(m => m["id"]?.Type == JTokenType.Integer && m["id"].Value<int>() == id));
-            Assert.True(response["error"] == null || response["error"].Type == JTokenType.Null);
+            Assert.True(response["error"] == null || response["error"].Type == JTokenType.Null, response["error"]?.ToString());
             Assert.NotNull(response["result"]);
             Assert.NotEqual(false, response["result"].Type == JTokenType.Boolean ? response["result"].Value<bool>() : true);
         }

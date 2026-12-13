@@ -197,6 +197,11 @@ public class CryptonotePool : PoolBase
 
             issuingWork = true;
             var job = CreateWorkerJob(connection);
+            if(job == null)
+            {
+                await connection.RespondErrorAsync(StratumError.MinusOne, "work temporarily unavailable", request.Id);
+                return;
+            }
 
             // Nicehash's stupid validator insists on "error" property present
             // in successful responses which is a violation of the JSON-RPC spec

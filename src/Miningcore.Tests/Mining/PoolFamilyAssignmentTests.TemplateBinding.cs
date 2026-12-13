@@ -70,6 +70,9 @@ public partial class PoolFamilyAssignmentTests
         // maximum was selected but before the new difficulty is calculated.
         worker.AfterApplyPendingDifficulty = original;
         selected = f.SetCandidateCeiling(6);
+        // Also cover the window *before* CalculateVarDiff receives its maximum.
+        // Re-reading the manager there would produce 4 instead of 6.
+        if(family == "Zano") f.SwapAfterZanoRead(4);
         f.Time.Block = true;
         var share = Task.Run(() => (Task) Invoke(f.Pool, "UpdateVarDiffAsync", f.Connection, false, CancellationToken.None));
         try
@@ -139,6 +142,21 @@ public partial class PoolFamilyAssignmentTests
         Assert.Equal(count + 1, f.Messages.Count); // only the flush fence
         Assert.Equal(5, worker.Difficulty);
         Assert.True(worker.HasPendingDifficulty);
+        if(shortTarget || v1)
+        {
+            Task Poll(int id) => f.DispatchRequest(new JsonRpcRequest(
+                method == "eth_submitLogin" ? "eth_getWork" : "getjob",
+                shortTarget ? new JObject { ["id"] = f.Connection.ConnectionId } : Array.Empty<object>(), id));
+            await Poll(31);
+            f.AssertError(31, Miningcore.Stratum.StratumError.MinusOne, "work temporarily unavailable");
+            Assert.True(worker.IsAuthorized && worker.HasPendingDifficulty);
+            Assert.Equal(5, worker.Difficulty);
+            var recovered = f.SetCandidateCeiling(12);
+            await Poll(32);
+            f.AssertOneSuccess(32);
+            AssertIssued(f, recovered, 9);
+            Assert.False(worker.HasPendingDifficulty);
+        }
         Assert.Equal(1, worker.AssignmentGate.CurrentCount);
         Assert.Empty(f.Errors.Logs);
     }

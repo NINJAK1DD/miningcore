@@ -590,6 +590,11 @@ public class ZanoPool : PoolBase
 
             issuingWork = true;
             var job = CreateWorkerJob(connection, out var changedDifficulty);
+            if(job == null)
+            {
+                await connection.RespondErrorAsync(StratumError.MinusOne, "work temporarily unavailable", request.Id);
+                return;
+            }
             if(changedDifficulty && context.ProtocolVersion == 2)
                 await connection.NotifyAsync(ZanoStratumMethods.SetDifficulty, new object[] { context.Difficulty });
 

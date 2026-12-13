@@ -52,16 +52,20 @@ public class TemplateLoginReadinessTests
             Assert.Null(f.Read<JsonRpcResponse<object[]>>().Error);
         }
         var snapshots = 0;
-        worker.AfterApplyPendingDifficulty = () =>
+        f.OnSnapshot = () =>
         {
-            // Inside CreateWorkerJob, with a template selected but before native preparation.
-            Assert.NotNull(worker.SelectedCandidateLimit);
             Assert.True(worker.IsAuthorized);
             Assert.Equal(0, worker.AssignmentGate.CurrentCount);
             Assert.False(f.Connection.TryReceiveQueuedMessage(out _));
             snapshots++;
         };
+        worker.AfterApplyPendingDifficulty = () =>
+        {
+            Assert.Equal(1, snapshots);
+            Assert.NotNull(worker.SelectedCandidateLimit);
+        };
         await f.Login(method, Address + ".first").WaitAsync(Timeout);
+        f.OnSnapshot = null;
         Assert.Equal(1, snapshots);
         var reply = f.Read<JsonRpcResponse<object>>();
         Assert.Equal(1, Assert.IsType<int>(reply.Id));
@@ -220,6 +224,8 @@ public class TemplateLoginReadinessTests
         private readonly PoolBase pool;
         internal readonly StratumConnection Connection;
 
+        internal Action OnSnapshot;
+
         internal Fixture(string family, bool seedJob = false)
         {
             var builder = new ContainerBuilder();
@@ -234,11 +240,11 @@ public class TemplateLoginReadinessTests
                 Substitute.For<IStatsRepository>(), Substitute.For<IMapper>(), clock, bus, streams, new NicehashService(clients, cache) };
             (Type, object, CoinTemplate, WorkerContextBase, object) familySetup = family switch
             {
-                "Conceal" => (typeof(ConcealPool), new ConcealJobManager(container, clock, clients, bus),
+                "Conceal" => (typeof(ConcealPool), Substitute.ForPartsOf<ConcealJobManager>(container, clock, clients, bus),
                     new ConcealCoinTemplate { AddressPrefix = 18, Hash = CryptonightHashType.CryptonightCCX }, new ConcealWorkerContext(), ConcealNetworkType.Main),
-                "Cryptonote" => (typeof(CryptonotePool), new CryptonoteJobManager(container, clock, bus),
+                "Cryptonote" => (typeof(CryptonotePool), Substitute.ForPartsOf<CryptonoteJobManager>(container, clock, bus),
                     new CryptonoteCoinTemplate { AddressPrefix = 18, AddressPrefixIntegrated = 18, SubAddressPrefix = 18 }, new CryptonoteWorkerContext(), CryptonoteNetworkType.Main),
-                "Zano" => (typeof(ZanoPool), new ZanoJobManager(container, clock, bus),
+                "Zano" => (typeof(ZanoPool), Substitute.ForPartsOf<ZanoJobManager>(container, clock, bus),
                     new ZanoCoinTemplate { AddressPrefix = 18, AddressPrefixIntegrated = 18, AuditableAddressPrefix = 18,
                         AuditableAddressIntegratedPrefix = 18, AddressV2PrefixIntegrated = 18 },
                     new ZanoWorkerContext(), ZanoNetworkType.Main),
@@ -250,7 +256,14 @@ public class TemplateLoginReadinessTests
             var cluster = new ClusterConfig { Banning = new ClusterBanningConfig { BanOnLoginFailure = false } };
             pool.Configure(config, cluster);
             type.GetField("manager", Instance).SetValue(pool, manager);
-            var managerType = manager.GetType();
+            // Observe the actual virtual snapshot boundary, not the later difficulty hook.
+            switch(manager)
+            {
+                case ConcealJobManager ccx: ccx.When(x => x.GetJobForStratum()).Do(_ => OnSnapshot?.Invoke()); break;
+                case CryptonoteJobManager cn: cn.When(x => x.GetJobForStratum()).Do(_ => OnSnapshot?.Invoke()); break;
+                case ZanoJobManager zano: zano.When(x => x.GetJobForStratum()).Do(_ => OnSnapshot?.Invoke()); break;
+            }
+            var managerType = manager.GetType().BaseType;
             managerType.GetField("poolConfig", Instance).SetValue(manager, config);
             managerType.GetField("coin", Instance).SetValue(manager, coin);
             managerType.GetField("networkType", Instance).SetValue(manager, network);

@@ -246,6 +246,8 @@ public abstract class PoolBase : StratumServer,
         });
     }
 
+    // Only the default RetargetWorkerAsync calls this hook. Pools pinning a template
+    // through TryRetargetForJob publish from their RetargetWorkerAsync override instead.
     protected virtual Task OnVarDiffUpdateAsync(StratumConnection connection, double newDiff, CancellationToken _)
     {
         connection.Context.EnqueueNewDifficulty(newDiff);

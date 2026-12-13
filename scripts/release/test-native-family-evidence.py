@@ -21,6 +21,7 @@ ZANO_PUBLICATION = "ZanoTemplateUpdateBetweenApplyAndSnapshotCannotSilentlyRetar
 LOGIN_SNAPSHOT = "FirstJob_ReadyBeforeTemplateSnapshot_FailureRevokesReadiness"
 ZANO_LOGIN_ONLY = "ZanoV1_LoginAcknowledgesWithoutTakingTemplateSnapshot"
 TEMPLATE_BINDING = "NativeAssignmentPinsTemplateThroughRetarget"
+WIRE_SUBMIT = "NativeWireSubmissionCreditsOnlyOnce"
 KASPA_VALIDATORS = ("KaspaJob", "AstrixJob", "KarlsencoinJob", "SpectreJob", "WagLaylaJob", "PyrinJob")
 ERGO_FACTS = (
     "FullWidthProofAndStrictCandidateBoundaryUseExactDifficulty",
@@ -28,8 +29,8 @@ ERGO_FACTS = (
     "CandidateCreditUsesExactCachedTargetEvenAfterTemplateMutationAndRetarget",
     "ErgoExactNetworkDifficultyPersistsReplaysAndScoresPartialPplnsWindows",
 )
-LIVE_FACTS = ERGO_FACTS + (
-    "AlephiumAssignmentPinsTemplateThroughRetarget",
+ASSIGNMENT_FACTS = ("AlephiumAssignmentPinsTemplateThroughRetarget", "AlephiumWireSubmissionCreditsOnlyOnce")
+REQUIRED_FACTS = ERGO_FACTS + ASSIGNMENT_FACTS + (
     "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
     "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart",
     "SettlementAudit_DetectsSpecialAndInvalidLegacyRowsWithoutChangingData",
@@ -63,7 +64,8 @@ EXPECTED |= {(FRACTIONAL, family, (nicehash, hint)) for family in ("Conceal", "C
 EXPECTED |= {(FRACTIONAL_PROOF, family, hint) for family in ("Conceal", "Cryptonote")
              for hint in ("1.5", "1.99", "2.5")}
 EXPECTED |= {(FIXED_PROOF, family, nicehash) for family in ("Conceal", "Cryptonote") for nicehash in ("False", "True")}
-EXPECTED |= {(method, None, None) for method in LIVE_FACTS}
+EXPECTED |= {(WIRE_SUBMIT, family, None) for family in ("Conceal", "Cryptonote")}
+EXPECTED |= {(method, None, None) for method in REQUIRED_FACTS}
 EXPECTED |= {(KASPA_CREDIT, validator, proof) for validator in KASPA_VALIDATORS for proof in ("2.0", "2000.0")}
 EXPECTED |= {(KASPA_PRECISION, validator, None) for validator in KASPA_VALIDATORS}
 EXPECTED |= {(ZANO_PUBLICATION, None, case) for case in (("1", "False"), ("1", "True"), ("2", "False"))}
@@ -77,7 +79,7 @@ def validate(root):
     for result in root.iter(f"{{{NAMESPACE}}}UnitTestResult"):
         name = result.get("testName", "")
         method = name.split("(", 1)[0]
-        if method not in (CONTENTION, CANCELLATION, REQUEST, PROOF, HINT, WAIT, FRACTIONAL, FRACTIONAL_PROOF, FIXED_PROOF, KASPA_CREDIT, KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, TEMPLATE_BINDING, *LIVE_FACTS):
+        if method not in (CONTENTION, CANCELLATION, REQUEST, PROOF, HINT, WAIT, FRACTIONAL, FRACTIONAL_PROOF, FIXED_PROOF, KASPA_CREDIT, KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, TEMPLATE_BINDING, WIRE_SUBMIT, *REQUIRED_FACTS):
             continue
         family = re.search(r'\bfamily:\s*"([^"\r\n]+)"', name)
         ordering = re.search(r"\binvalid:\s*([0-9.]+)\b", name) if method in (REQUEST, PROOF) else \
@@ -126,7 +128,10 @@ def validate(root):
 def fixture():
     root = ET.Element(f"{{{NAMESPACE}}}TestRun")
     for method, family, ordering in sorted(EXPECTED, key=str):
-        if method in LIVE_FACTS:
+        if method == WIRE_SUBMIT:
+            ET.SubElement(root, f"{{{NAMESPACE}}}UnitTestResult", testName=f'{method}(family: "{family}")', outcome="Passed")
+            continue
+        if method in REQUIRED_FACTS:
             ET.SubElement(root, f"{{{NAMESPACE}}}UnitTestResult", testName=method, outcome="Passed")
             continue
         if method in (KASPA_CREDIT, KASPA_PRECISION):
@@ -186,7 +191,7 @@ def self_test():
     invalid.append(root)
     invalid.append(ET.Element("TestRun"))
     for marker in ("PyrinJob", KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY,
-                   TEMPLATE_BINDING, "AlephiumAssignmentPinsTemplateThroughRetarget", *ERGO_FACTS):
+                   TEMPLATE_BINDING, WIRE_SUBMIT, *ASSIGNMENT_FACTS, *ERGO_FACTS):
         for outcome in (None, "NotExecuted", "Failed"):
             root = fixture()
             result = next(item for item in root if marker in item.get("testName"))
@@ -216,7 +221,7 @@ def main():
             validate(ET.parse(args.trx).getroot())
         except (OSError, ET.ParseError, ValueError) as error:
             parser.exit(1, f"{error}\n")
-        print(f"All {len(EXPECTED)} required native and live daemon/credit cases executed and passed")
+        print(f"All {len(EXPECTED)} required native, assignment and daemon/credit cases executed and passed")
     elif not args.self_test:
         parser.error("provide a TRX file or --self-test")
 
