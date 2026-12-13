@@ -60,6 +60,10 @@ public partial class PoolFamilyAssignmentTests
             var source = new ZanoJob(template, new byte[4], (ZanoCoinTemplate) f.Pool.Config.Template,
                 f.Pool.Config, new ClusterConfig(), template.PreviousBlockhash, cache);
             f.ZanoManager.VerifyWorkDomain(source);
+            f.ZanoManager.VerifyUnchangedTemplate(template, source);
+            var refreshed = JObject.FromObject(template).ToObject<GetBlockTemplateResponse>();
+            refreshed.Blob += "00";
+            Assert.Throws<InvalidDataException>(() => f.ZanoManager.VerifyUnchangedTemplate(refreshed, source));
             void Reject(Action<GetBlockTemplateResponse> corrupt)
             {
                 var invalid = JObject.FromObject(template).ToObject<GetBlockTemplateResponse>();
@@ -413,6 +417,116 @@ public partial class PoolFamilyAssignmentTests
     }
 
     [Fact]
+    public async Task ZanoWithdrawnWorkCannotBanMiner()
+    {
+        foreach(var v1 in new[] { true, false })
+        {
+            await using var f = await Fixture.Create(this, "Zano");
+            f.UseWire();
+            var worker = f.Connection.ContextAs<ZanoWorkerContext>();
+            worker.ProtocolVersion = v1 ? 1 : 2;
+            worker.Miner = "finder";
+            f.Pool.Config.Banning = new PoolShareBasedBanningConfig
+                { Enabled = true, CheckThreshold = 2, InvalidPercent = 50, Time = 60 };
+            using var cache = new ZanoProofCache();
+            async Task Issue()
+            {
+                f.InstallTemplate(new ZanoProofJob(cache));
+                await f.Broadcast();
+                await f.Flush();
+            }
+            await Issue();
+            var header = worker.validJobs.Last().Id;
+            var mix = new string('0', 64);
+            const string nonce = "00000000000000ab";
+            Task Send(int id) => f.DispatchRequest(new JsonRpcRequest(v1 ? "eth_submitWork" : "mining.submit",
+                v1 ? new[] { nonce, header, mix } : new[] { "finder", header, nonce, header, mix }, id));
+            f.InstallTemplate(null);
+            for(var id = 1; id <= 5; id++)
+            {
+                await Send(id);
+                f.AssertError(id, StratumError.JobNotFound, "block expired");
+            }
+            Assert.Equal(0, worker.Stats.InvalidShares);
+            Assert.False(f.Connection.IsDisconnectRequested);
+            f.AssertNoBan();
+            f.ShareBus.DidNotReceive().SendMessage(Arg.Any<Share>());
+            await Issue();
+            await Send(6);
+            f.AssertOneSuccess(6);
+            f.ShareBus.Received(1).SendMessage(Arg.Any<Share>());
+        }
+    }
+
+    private static RpcResponse<GetBlockTemplateResponse> RefreshTemplate(uint height) => new(new GetBlockTemplateResponse
+    {
+        Height = height, PreviousBlockhash = new string('a', 64), Status = "OK",
+        SeedHash = new string('0', 64), Difficulty = 1000, Blob = "00"
+    });
+
+    [Fact]
+    public async Task ZanoWithdrawalRecoversWithoutExternalNotification()
+    {
+        foreach(var interval in new[] { new PoolConfig().BlockRefreshInterval, 0, -1, 25 }.Distinct())
+        {
+            await using var f = await Fixture.Create(this, "Zano");
+            var manager = (ObservedZanoManager) f.ZanoManager;
+            f.Pool.Config.Daemons = [];
+            f.Pool.Config.BlockRefreshInterval = interval;
+            f.InstallTemplate(null);
+            var failNext = 0;
+            manager.ReadTemplate = _ => Task.FromResult(Interlocked.Exchange(ref failNext, 0) == 1 ?
+                new RpcResponse<GetBlockTemplateResponse>(null, new JsonRpcError(-9, "unavailable", null)) :
+                RefreshTemplate(101));
+            using var stop = new CancellationTokenSource(Timeout);
+            manager.StartRefresh(stop.Token);
+            var initial = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var sub = manager.Blocks.Subscribe(_ =>
+            {
+                if(!initial.TrySetResult()) recovered.TrySetResult();
+            });
+            await initial.Task.WaitAsync(stop.Token);
+            Assert.NotNull(manager.GetJobForStratum());
+            // A failed refresh after startup leaves no work to trigger another block-found event.
+            Interlocked.Exchange(ref failNext, 1);
+            manager.TriggerRefresh();
+            await recovered.Task.WaitAsync(stop.Token);
+            Assert.Equal(101u, manager.GetJobForStratum().BlockTemplate.Height);
+        }
+    }
+
+    [Fact]
+    public async Task ZanoRepeatedSlowPollsRemainBounded()
+    {
+        await using var f = await Fixture.Create(this, "Zano");
+        var manager = (ObservedZanoManager) f.ZanoManager;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        manager.ReadTemplate = async ct =>
+        {
+            var n = Interlocked.Increment(ref calls);
+            started.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            return RefreshTemplate((uint)(100 + n));
+        };
+        using var triggers = new System.Reactive.Subjects.Subject<(string Via, string Data)>();
+        using var sub = manager.RefreshLatest(triggers, default)
+            .Subscribe(_ => { }, ex => completed.TrySetException(ex), () => completed.TrySetResult());
+        triggers.OnNext(("poll", null));
+        await started.Task.WaitAsync(Timeout);
+        for(var i = 0; i < 1000; i++) triggers.OnNext(("poll", null));
+        triggers.OnCompleted();
+        Assert.Equal(1, Volatile.Read(ref calls));
+        release.TrySetResult();
+        await completed.Task.WaitAsync(Timeout);
+        Assert.Equal(2, calls);
+        Assert.Equal(102u, manager.GetJobForStratum().BlockTemplate.Height);
+    }
+
+    [Fact]
     public async Task ZanoTcpRetargetActivatesOnlyAfterQueueAdmission()
     {
         await using var f = await Fixture.Create(this, "Zano");
@@ -587,7 +701,12 @@ public partial class PoolFamilyAssignmentTests
                 .Returns(Task.FromException<Miningcore.Persistence.Model.Block>(failure));
             async Task<Share> Send() => await f.ZanoManager.SubmitShareAsync(f.Connection,
                 new ZanoSubmitShareRequest { Nonce = "0000000000000001" }, worker.validJobs.Single(), default);
+            var count = ZanoJobManager.ReservationFailures(f.Pool.Config.Id);
+            if(failure is IOException)
+                f.ShareBus.When(x => x.SendMessage(Arg.Any<Miningcore.Notifications.Messages.AdminNotification>()))
+                    .Do(_ => throw new InvalidOperationException("notification unavailable"));
             Assert.Same(failure, await Record.ExceptionAsync(Send));
+            Assert.Equal(count + 1, ZanoJobManager.ReservationFailures(f.Pool.Config.Id));
             f.ShareBus.Received(1).SendMessage(Arg.Any<Miningcore.Notifications.Messages.AdminNotification>());
             Assert.Equal("duplicate share", (await Assert.ThrowsAsync<StratumException>(Send)).Message);
             Assert.Equal(0, f.DaemonCalls);

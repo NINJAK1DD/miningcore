@@ -29,6 +29,7 @@ using Miningcore.Blockchain.Progpow;
 using Miningcore.Blockchain.Warthog;
 using Miningcore.Blockchain.Xelis;
 using Miningcore.Blockchain.Zano;
+using ZanoTemplate = Miningcore.Blockchain.Zano.DaemonResponses.GetBlockTemplateResponse;
 using Miningcore.Configuration;
 using Miningcore.Crypto.Hashing.Progpow;
 using Miningcore.JsonRpc;
@@ -1096,6 +1097,21 @@ public partial class PoolFamilyAssignmentTests : TestBase
                 height, prev_hash = new string(parent, 64), status = "OK", seed = new string('0', 64),
                 difficulty = 1000, blocktemplate_blob = invalid ? "ff" : "00"
             }}));
+
+        internal Func<CancellationToken, Task<RpcResponse<ZanoTemplate>>> ReadTemplate;
+        internal override Task<RpcResponse<ZanoTemplate>> GetBlockTemplateAsync(CancellationToken ct) =>
+            ReadTemplate?.Invoke(ct) ?? base.GetBlockTemplateAsync(ct);
+
+        internal void StartRefresh(CancellationToken ct) => SetupJobUpdates(ct);
+        internal void TriggerRefresh() => OnBlockFound();
+
+        internal override void VerifyUnchangedTemplate(ZanoTemplate template, ZanoJob current)
+        {
+            if(template.Blob == "ff")
+                throw new System.IO.InvalidDataException("withdrawn");
+            if(template.Blob != "00")
+                base.VerifyUnchangedTemplate(template, current);
+        }
 
         internal override Task<ZanoJob> BuildVerifiedJobAsync(
             Miningcore.Blockchain.Zano.DaemonResponses.GetBlockTemplateResponse template,

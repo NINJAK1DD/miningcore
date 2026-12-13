@@ -3,6 +3,7 @@ using System.Reactive;
 using System.Reactive.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Channels;
 using Autofac;
 using Miningcore.Blockchain.Bitcoin;
 using Miningcore.Blockchain.Zano.Configuration;
@@ -53,6 +54,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
     internal static readonly TimeSpan CandidateStageTimeout = TimeSpan.FromSeconds(10);
     private static readonly Prometheus.Counter reservationFailures = Prometheus.Metrics.CreateCounter(
         "miningcore_zano_candidate_reservation_failures_total", "Unconfirmed Zano finder reservations", "pool");
+    internal static double ReservationFailures(string poolId) => reservationFailures.WithLabels(poolId).Value;
     private static readonly Prometheus.Gauge issuedAt = Prometheus.Metrics.CreateGauge(
         "miningcore_zano_template_issued_seconds", "Current Zano work Unix timestamp, zero when withdrawn", "pool");
     private static readonly Prometheus.Gauge accepted = Prometheus.Metrics.CreateGauge(
@@ -102,7 +104,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             if(isNew)
             {
                 // Withdraw stale work before waiting on a cache or native checks.
-                // UpdateJob calls are serialized by Concat in SetupJobUpdates.
+                // The refresh channel has a single reader.
                 Volatile.Write(ref currentJob, null);
                 job = await BuildVerifiedJobAsync(blockTemplate, newHash, ct);
                 // A -> B -> A (or withdrawal followed by recovery) must not
@@ -131,7 +133,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                 // A stale or inconsistent RPC parent must not conceal a
                 // transition. Verify even unchanged polls, retaining the
                 // original nonce owner rather than issuing another job.
-                await BuildVerifiedJobAsync(blockTemplate, newHash, ct);
+                VerifyUnchangedTemplate(blockTemplate, job);
                 if(via != null)
                     logger.Debug(() => $"Template update {blockTemplate.Height} [{via}]");
                 else
@@ -155,12 +157,30 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                 workWithdrawn = true;
                 ObserveTemplate(true);
                 RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Fatal, "ZanoJobManager.UpdateJob", failure: ex);
-                messageBus.SendMessage(new AdminNotification("Zano work withdrawn",
-                    $"Pool {poolConfig.Id}: work paused. Check daemon parent, template and extra_text commitment (#334)."));
+                try
+                {
+                    messageBus.SendMessage(new AdminNotification("Zano work withdrawn",
+                        $"Pool {poolConfig.Id}: work paused. Check daemon parent, template and extra_text commitment (#334)."));
+                }
+                catch(Exception notification)
+                {
+                    // A broken alert sink must not terminate the recovery poll.
+                    RpcConsumerDiagnostics.Write(logger, LogLevel.Error, "ZanoJobManager.WithdrawalAlert", failure: notification);
+                }
             }
         }
 
         return false;
+    }
+
+    internal virtual void VerifyUnchangedTemplate(GetBlockTemplateResponse template, ZanoJob current)
+    {
+        // This blob will never be issued. Verify its native tip and seed, but
+        // reserve the two mining-header commitment hashes for new assignments.
+        if(!string.Equals(template.SeedHash, current.BlockTemplate.SeedHash, StringComparison.OrdinalIgnoreCase) ||
+            !ZanonoteBindings.VerifyTemplate(Convert.FromHexString(template.Blob),
+                Convert.FromHexString(current.PrevHash), template.Height))
+            throw new InvalidDataException("Inconsistent Zano refresh template");
     }
 
     internal virtual async Task<ZanoJob> BuildVerifiedJobAsync(GetBlockTemplateResponse template, string parent, CancellationToken ct)
@@ -173,7 +193,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
 
     internal void VerifyWorkDomain(ZanoJob job) => job.ValidateWorkDomain(Encoding.ASCII.GetBytes(workDomain));
 
-    internal async Task<RpcResponse<GetBlockTemplateResponse>> GetBlockTemplateAsync(CancellationToken ct)
+    internal virtual async Task<RpcResponse<GetBlockTemplateResponse>> GetBlockTemplateAsync(CancellationToken ct)
     {
         var request = new GetBlockTemplateRequest
         {
@@ -649,7 +669,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                 .ToDictionary(x => x, x =>
                 {
                     var extra = x.Extra.SafeExtensionDataAs<ZanoDaemonEndpointConfigExtra>();
-                    var topic = !string.IsNullOrEmpty(extra.ZmqBlockNotifyTopic.Trim()) ? extra.ZmqBlockNotifyTopic.Trim() : BitcoinConstants.ZmqPublisherTopicBlockHash;
+                    var topic = !string.IsNullOrEmpty(extra.ZmqBlockNotifyTopic?.Trim()) ? extra.ZmqBlockNotifyTopic.Trim() : BitcoinConstants.ZmqPublisherTopicBlockHash;
 
                     return (Socket: extra.ZmqBlockNotifySocket, Topic: topic);
                 });
@@ -690,7 +710,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             if(poolConfig.BlockRefreshInterval > 0)
             {
                 // periodically update block-template
-                var pollingInterval = poolConfig.BlockRefreshInterval > 0 ? poolConfig.BlockRefreshInterval : 1000;
+                var pollingInterval = poolConfig.BlockRefreshInterval;
 
                 triggers.Add(Observable.Timer(TimeSpan.FromMilliseconds(pollingInterval))
                     .TakeUntil(pollTimerRestart)
@@ -700,10 +720,11 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
 
             else
             {
-                // get initial blocktemplate
-                triggers.Add(Observable.Interval(TimeSpan.FromMilliseconds(1000))
-                    .Select(_ => (JobRefreshBy.Initial, (string) null))
-                    .TakeWhile(_ => !hasInitialBlockTemplate));
+                // Notification-only deployments still need a recovery path
+                // after withdrawal, even if the daemon emits no new event.
+                triggers.Add(Observable.Interval(TimeSpan.FromSeconds(1))
+                    .Where(_ => Volatile.Read(ref currentJob) == null)
+                    .Select(_ => (JobRefreshBy.Initial, (string) null)));
             }
         }
 
@@ -717,18 +738,35 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             // get initial blocktemplate
             triggers.Add(Observable.Interval(TimeSpan.FromMilliseconds(1000))
                 .Select(_ => (JobRefreshBy.Initial, (string) null))
-                .TakeWhile(_ => !hasInitialBlockTemplate));
+                .Where(_ => Volatile.Read(ref currentJob) == null));
         }
 
-        Blocks = triggers.Merge()
-            .Select(x => Observable.FromAsync(() => UpdateJob(ct, x.Via, x.Data)))
-            .Concat()
-            .Where(isNew => isNew)
-            .Do(_ => hasInitialBlockTemplate = true)
-            .Select(_ => Unit.Default)
-            .Publish()
-            .RefCount();
+        Blocks = RefreshLatest(triggers.Merge(), ct).Publish().RefCount();
     }
+
+    internal IObservable<Unit> RefreshLatest(IObservable<(string Via, string Data)> triggers, CancellationToken ct) =>
+        Observable.Create<Unit>(async (observer, disposed) =>
+        {
+            // Each direct refresh asks for the latest tip. A slow daemon needs
+            // at most one pending re-read, not a backlog of historical ticks.
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, disposed);
+            var pending = Channel.CreateBounded<(string Via, string Data)>(new BoundedChannelOptions(1)
+            {
+                SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest
+            });
+            using var subscription = triggers.Subscribe(x => pending.Writer.TryWrite(x),
+                ex => pending.Writer.TryComplete(ex), () => pending.Writer.TryComplete());
+            try
+            {
+                await foreach(var trigger in pending.Reader.ReadAllAsync(stop.Token))
+                {
+                    stop.Token.ThrowIfCancellationRequested();
+                    if(await UpdateJob(stop.Token, trigger.Via, trigger.Data))
+                        observer.OnNext(Unit.Default);
+                }
+            }
+            catch(OperationCanceledException) when(stop.IsCancellationRequested) { }
+        });
 
     #endregion // Overrides
 }
