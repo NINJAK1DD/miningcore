@@ -165,7 +165,12 @@ WHERE poolid=:'pool_id' AND status='quarantined'
    restore or duplicate, only a duplicate linking the same surviving candidate
    on the same terms is permitted. A restored winner may have progressed
    from pending to confirmed, but must retain its approved receipt time
-   (including microseconds) and exact network difficulty. Preserve the chain. Changed conclusions,
+   (including microseconds) and exact network difficulty. A pending candidate
+   can still await maturity. Every confirmed candidate must have a finite,
+   positive reward and exactly 100% confirmation progress. If either check
+   fails, keep payouts paused and reconcile the original classification,
+   balances and payments. Do not edit the values just to clear the hold.
+   Preserve the chain. Changed conclusions,
    missing candidates, other observations (even genuine orphans) or conflicting
    holds require historical reconciliation. Never clear a prior audit row.
 

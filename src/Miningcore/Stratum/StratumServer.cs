@@ -922,6 +922,8 @@ public abstract class StratumServer
         {
             StratumConnectionCompletionReason.StartupTimeout => "Connection startup deadline expired",
             StratumConnectionCompletionReason.PeerEof => "Received EOF",
+            StratumConnectionCompletionReason.BufferedDrainCompleted =>
+                "Beam prefix change: buffered replies flushed; reconnect required",
             StratumConnectionCompletionReason.HostShutdown =>
                 "Connection completed during host shutdown",
             StratumConnectionCompletionReason.MiningFailStop =>

@@ -88,6 +88,7 @@ DECLARE
     input pg_temp.relay_review_input%ROWTYPE;
     review jsonb;
     hold public.blocks%ROWTYPE;
+    survivor public.blocks%ROWTYPE;
     candidate bigint;
     terms text;
     proof text;
@@ -204,7 +205,7 @@ BEGIN
         VALUES(hold.poolid, hold.blockheight, hold.networkdifficulty, 'pending', 'block',
             proof, hold.miner, hold.hash, received, terms) RETURNING id INTO candidate;
     ELSIF review->>'decision' = 'duplicate' THEN
-        SELECT id INTO STRICT candidate FROM public.blocks b
+        SELECT b.* INTO STRICT survivor FROM public.blocks b
         WHERE id=(review->>'candidate_id')::bigint AND poolid=hold.poolid AND id<>hold.id
             AND blockheight=hold.blockheight AND lower(hash)=lower(hold.hash) AND miner=hold.miner
             AND hold.hash ~ '^[0-9a-fA-F]{64}$' AND length(btrim(hold.miner))>0
@@ -214,6 +215,15 @@ BEGIN
             AND ordinaryrewardpolicy ~ '^ordinary-v2:SOLO:[0-9A-F]{64}$'
             AND transactionconfirmationdata=review->>'coinbase_txid'
             AND transactionconfirmationdata ~ '^[0-9a-fA-F]{64}$';
+        -- Pending work still awaits classification. Never use a damaged
+        -- confirmed row as evidence to release a wallet hold (NaN sorts
+        -- above infinity in PostgreSQL).
+        IF survivor.status='confirmed' AND NOT coalesce(
+            survivor.reward > 0 AND survivor.reward < 'Infinity'::numeric
+            AND survivor.confirmationprogress = 1, false) THEN
+            RAISE EXCEPTION 'Confirmed candidate requires a finite positive reward and complete confirmation progress; historical reconciliation required';
+        END IF;
+        candidate := survivor.id;
     END IF;
 
     UPDATE public.blocks SET type='relay-reward-hold', status='orphaned',

@@ -355,6 +355,7 @@ public partial class WalletPayoutControlIntegrationTests
         var manager = new PayoutManager(services,db.Factory,blocks,shares,balances,config,lab.Bus,
             Substitute.For<IPayoutManagerLease>(),new ProcessStatus());
         winner.Status = BlockStatus.Confirmed;
+        winner.ConfirmationProgress = 1;
         winner.Reward = 10;
         await manager.RunBlockUpdateTransactionAsync(pool,winner,(c,t) => manager.ApplyConfirmedBlockAsync(
             c,t,mining,winner,handler,new SOLOPaymentScheme(shares,balances),default));
@@ -373,6 +374,12 @@ public partial class WalletPayoutControlIntegrationTests
             [restoreId] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(restore)))
         };
         var approved = repeat.ToJsonString();
+        await db.Admin.ExecuteAsync("UPDATE blocks SET confirmationprogress=0.5 WHERE id=@candidate",new {candidate});
+        await Assert.ThrowsAsync<Npgsql.PostgresException>(() => Resolve(approved));
+        Assert.True(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,id,default));
+        Assert.Equal(10m,await balances.GetBalanceAsync(db.Admin,id,"finder"));
+        Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes"));
+        await db.Admin.ExecuteAsync("UPDATE blocks SET confirmationprogress=1 WHERE id=@candidate",new {candidate});
         await db.Admin.ExecuteAsync("UPDATE blocks SET created=created+interval '1 microsecond' WHERE id=@candidate",new {candidate});
         await Assert.ThrowsAsync<Npgsql.PostgresException>(() => Resolve(approved));
         Assert.True(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,id,default));

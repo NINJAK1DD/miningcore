@@ -946,6 +946,95 @@ public class BeamLoginReadinessTests
     }
 
     [Theory]
+    [InlineData("flush", true)]
+    [InlineData("deadline", true)]
+    [InlineData("deadline", false)]
+    [InlineData("fail-stop", true)]
+    [InlineData("fail-stop", false)]
+    public async Task PrefixChangeWithFinalHandlerPendingHonorsFullQueueAndCancellation(string outcome, bool drainReplies)
+    {
+        using var failStop = new CancellationTokenSource();
+        using var f = new Fixture(failStop: failStop.Token);
+        var connection = f.Connection;
+        var timer = new Miningcore.Tests.Stratum.StratumDiagnosticTests.DrainClock();
+        connection.PeerDrainTimeProvider = timer;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var client = new TcpClient();
+        using var limit = new CancellationTokenSource(Timeout);
+        await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, limit.Token);
+        using var socket = await listener.AcceptSocketAsync(limit.Token);
+        using var reader = new StreamReader(client.GetStream());
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWriter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var full = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHandler = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        connection.OutputStreamOverride = wire => new HeldReply(wire, writing, releaseWriter.Task);
+        Exception failure = null;
+        var dispatch = connection.DispatchAsync(socket, limit.Token,
+            new StratumEndpoint((IPEndPoint)listener.LocalEndpoint, new PoolEndpoint()), (IPEndPoint)socket.RemoteEndPoint, null,
+            async (c, _, ct) =>
+            {
+                c.DisconnectAfterBufferedFrames();
+                await c.RespondNativeAsync(new { id = 16 });
+                full.SetResult();
+                // The barrier can only be posted after this handler returns.
+                await releaseHandler.Task.WaitAsync(ct);
+            }, _ => { }, (_, ex) => failure = ex);
+        try
+        {
+            await connection.RespondNativeAsync(new { id = 0 });
+            await writing.Task.WaitAsync(limit.Token);
+            for(var i=1; i<=15; i++)
+                await connection.RespondNativeAsync(new { id = i });
+            await client.GetStream().WriteAsync("{\"id\":16,\"method\":\"solution\"}\n"u8.ToArray(), limit.Token);
+            await full.Task.WaitAsync(limit.Token);
+            await Assert.ThrowsAsync<IOException>(() => connection.RespondNativeAsync(new { id = 17 }));
+            if(drainReplies)
+            {
+                releaseWriter.SetResult();
+                for(var i=0; i<=16; i++)
+                {
+                    var line = await reader.ReadLineAsync(limit.Token);
+                    Assert.NotNull(line);
+                    Assert.Equal(i, (int)JObject.Parse(line)["id"]);
+                }
+                Assert.False(dispatch.IsCompleted);
+            }
+            if(outcome == "flush")
+            {
+                releaseHandler.SetResult();
+                Assert.Null(await reader.ReadLineAsync(limit.Token));
+            }
+            else if(outcome == "deadline")
+                await timer.Expire();
+            else
+                failStop.Cancel();
+
+            await dispatch.WaitAsync(limit.Token);
+            Assert.False(limit.IsCancellationRequested);
+            if(outcome == "deadline")
+            {
+                Assert.True(connection.IsDisconnectRequested);
+                Assert.NotEqual(StratumConnectionCompletionReason.BufferedDrainCompleted, connection.CompletionReason);
+            }
+            else
+            {
+                Assert.Null(failure);
+                Assert.Equal(outcome == "flush" ? StratumConnectionCompletionReason.BufferedDrainCompleted :
+                    StratumConnectionCompletionReason.MiningFailStop, connection.CompletionReason);
+            }
+        }
+        finally
+        {
+            releaseWriter.TrySetResult();
+            releaseHandler.TrySetResult();
+            limit.Cancel();
+            await dispatch.WaitAsync(Timeout);
+        }
+    }
+
+    [Theory]
     [InlineData(true, 0)]
     [InlineData(true, 1)]
     [InlineData(true, 14)]
@@ -989,6 +1078,7 @@ public class BeamLoginReadinessTests
             }
             await dispatch.WaitAsync(limit.Token);
             Assert.Equal(!release, f.Connection.IsDisconnectRequested);
+            Assert.Equal(release, f.Connection.CompletionReason == StratumConnectionCompletionReason.BufferedDrainCompleted);
         }
         finally { gate.TrySetResult(); limit.Cancel(); await dispatch.WaitAsync(Timeout); }
     }
@@ -1382,7 +1472,8 @@ public class BeamLoginReadinessTests
 
         internal void MoveWallClock(TimeSpan delta) => clock.CurrentTime += delta;
         internal Fixture(VarDiffConfig varDiff = null, ILogger log = null, double difficulty = 1, string suffix = Prefix,
-            TimeProvider time = null, int historyCapacity = 65536, int maxActiveJobs = 4, IConnectionFactory database = null)
+            TimeProvider time = null, int historyCapacity = 65536, int maxActiveJobs = 4, IConnectionFactory database = null,
+            CancellationToken failStop = default)
         {
             var builder = new ContainerBuilder();
             builder.RegisterInstance(new JsonSerializerSettings());
@@ -1403,7 +1494,7 @@ public class BeamLoginReadinessTests
             var streams = new RecyclableMemoryStreamManager();
             Pool = new LoginPool(container, clock, bus, streams, new NicehashService(clients, cache), Manager,database);
             // Only the TCP test starts a transport sender.
-            Connection = new StratumConnection(log ?? LogManager.GetCurrentClassLogger(), streams, clock, "first-login", false) { IsAlive = true };
+            Connection = new StratumConnection(log ?? LogManager.GetCurrentClassLogger(), streams, clock, "first-login", false, failStop) { IsAlive = true };
             const int port = 1234;
             config.EnableInternalStratum = true;
             config.Extra = new Dictionary<string, object> { ["maxActiveJobs"] = maxActiveJobs };

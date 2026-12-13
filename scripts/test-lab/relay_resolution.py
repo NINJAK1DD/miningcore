@@ -157,16 +157,26 @@ def verify_relay_resolution(root, runtime, run, sql, check, container, scratch):
             resolve(restore, session="MDY", rehearse=True)
             prior = resolve(restore, session="DMY")
             candidate = int(sql(db, f"SELECT id FROM blocks WHERE status='pending' AND created='{stamp}'::timestamptz"))
-            for attempt in range(2):
+            for attempt in range(6 if stress else 2):
                 duplicate = dict(marker(102), decision="duplicate", candidate_id=candidate, policy=policy,
                                  coinbase_txid=proof, prior_resolutions=prior)
-                if stress:
+                if attempt == 1:
+                    # The prior restore has matured. Neither the quarantine nor any
+                    # historical approval or financial row may change on refusal.
+                    for reward, progress in (("NULL", "1"), ("0", "1"), ("-1", "1"), ("'NaN'", "1"),
+                                             ("10", "0"), ("10", "0.999999"), ("10", "1.01"), ("10", "'NaN'")):
+                        sql(db, f"UPDATE blocks SET reward={reward}, confirmationprogress={progress} WHERE id={candidate}")
+                        resolve(duplicate, reject=True)
+                    sql(db, f"UPDATE blocks SET reward=10, confirmationprogress=1 WHERE id={candidate}")
+                if stress and attempt < 2:
                     for delta in ("1 day", "-1 day", "1 microsecond"):
                         sql(db, f"UPDATE blocks SET created='{stamp}'::timestamptz+interval '{delta}' WHERE id={candidate}")
                         resolve(duplicate, reject=True)
                     sql(db, f"UPDATE blocks SET created='{stamp}', networkdifficulty=2 WHERE id={candidate}")
                     resolve(duplicate, reject=True)
                     sql(db, f"UPDATE blocks SET networkdifficulty=1 WHERE id={candidate}")
+                if attempt > 1:
+                    resolve(dict(duplicate, prior_resolutions=dict(list(prior.items())[1:])), reject=True)
                 prior.update(resolve(duplicate, session="DMY" if attempt else "MDY"))
                 if attempt == 0:
                     sql(db, f"UPDATE blocks SET status='confirmed', confirmationprogress=1, reward=10 WHERE id={candidate}")

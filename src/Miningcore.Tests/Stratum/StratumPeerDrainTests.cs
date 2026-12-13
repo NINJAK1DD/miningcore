@@ -24,7 +24,7 @@ public partial class StratumDiagnosticTests
 {
     // Exercise either side of the grace boundary on demand, using a real timer
     // whose disposal joins a running callback exactly as it would in production.
-    private sealed class DrainClock : TimeProvider
+    internal sealed class DrainClock : TimeProvider
     {
         private readonly TaskCompletionSource<ITimer> armed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource fired = new(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -736,6 +736,14 @@ record wallet admission retries, transaction and reward-policy query latency,
 SOLO cleanup plans and retained rows, and relay staging fsync latency. Use an
 offline copy with representative block history for resolver timing; never
 run the resolver concurrently with writers or against production as a test.
+Before stable promotion, repeat on the merge SHA. Capture peak process RSS
+and GC pauses alongside end-to-end settlement time with concurrent intake.
+Compare short and long approval chains, including an incomplete-history
+refusal. In the isolated staging drill, exercise slow durable storage and
+stop with both recorder and database backlogs. Record shutdown duration,
+verify the restart fence for interrupted staging, then reconcile every
+receipt and balance change before resuming. Keep this evidence separate
+from the allocator-only results.
 
 For PROP page deletion performance, run `python3 scripts/test-lab/benchmark-prop-pages.py`
 on a disposable Docker host with the four PostgreSQL images from the operator matrix

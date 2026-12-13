@@ -34,6 +34,7 @@ internal enum StratumConnectionCompletionReason
     MiningFailStop,
     IndependentCancellation,
     StartupTimeout,
+    BufferedDrainCompleted,
 }
 
 // An explicit transport-owned cancellation, distinct from an independent
@@ -125,7 +126,8 @@ public class StratumConnection
     private long completeFrameEnd, processedFrameEnd, drainThrough = -1;
     private ITimer bufferedDrainTimer;
     private static readonly object bufferedFlushMarker = new();
-    private int flushQueued, bufferedFlushOutcome; // 1=flushed, 2=deadline
+    private bool flushQueued; // guarded by bufferedDrainGate, like application admission
+    private int bufferedFlushOutcome; // 1=flushed, 2=deadline
     private readonly object bufferedDrainGate = new();
     internal bool IsBufferedDisconnectPending => Volatile.Read(ref drainThrough) >= 0;
     internal bool TrackBufferedDisconnect { get; set; }
@@ -157,10 +159,9 @@ public class StratumConnection
     {
         lock(bufferedDrainGate)
         {
-            if(flushQueued != 0) return;
+            if(flushQueued) return;
             // Close admission and append the barrier under the same gate as Post.
-            // The writer may now drain even a full queue, never more than 16 replies.
-            Volatile.Write(ref flushQueued, 1);
+            flushQueued = true;
             sendQueue.Post(bufferedFlushMarker);
         }
     }
@@ -213,7 +214,7 @@ public class StratumConnection
         RemoteEndpoint = new IPEndPoint(TransportEndpoint.Address, TransportEndpoint.Port);
         this.socket = socket;
         // Keep hard process termination and server-initiated shutdown restart-safe by default.
-        // Only a clean peer EOF explicitly disarms linger(0) before stream disposal.
+        // Only clean peer EOF or a completed buffered reconnect can disarm linger(0).
         StratumSocketCleanup.ConfigureAbortiveClose(socket);
         // Host cancellation can race clean-EOF classification. Its synchronous callback and
         // the post-classification recheck below guarantee that cancellation cannot leave a
@@ -240,11 +241,12 @@ public class StratumConnection
                 (finalStartupState == 0 && (ct.IsCancellationRequested || failStopToken.IsCancellationRequested));
         }
 
-        StratumConnectionCompletionReason CancellationCompletion() =>
+        StratumConnectionCompletionReason CancellationCompletion(
+            StratumConnectionCompletionReason fallback = StratumConnectionCompletionReason.IndependentCancellation) =>
             failStopToken.IsCancellationRequested ? StratumConnectionCompletionReason.MiningFailStop :
             ct.IsCancellationRequested ? StratumConnectionCompletionReason.HostShutdown :
             Volatile.Read(ref startupState) == 2 ? StratumConnectionCompletionReason.StartupTimeout :
-            StratumConnectionCompletionReason.IndependentCancellation;
+            fallback;
 
         try
         {
@@ -357,10 +359,8 @@ public class StratumConnection
                 };
 
                 var completedTask = await Task.WhenAny(tasks);
-                // Graceful close is permitted only when the network receive loop positively
-                // observed peer EOF while both server-owned cancellation sources remained
-                // healthy. An independent OCE from request handling or the send timeout is a
-                // server-side failure and must retain the default abortive close.
+                // Distinguish a real peer EOF from local cancellation. A server-initiated
+                // buffered reconnect needs separate proof from the writer below.
                 var peerEof = ReferenceEquals(completedTask, receiveTask) &&
                     receiveTask.IsCompletedSuccessfully && deadline != null &&
                     Volatile.Read(ref startupState) != 2 &&
@@ -410,10 +410,10 @@ public class StratumConnection
                 // Preserve the suppressed startup failure category at Debug.
                 if(error == null || StartupCancellationWins())
                 {
-                    // A peer-driven clean EOF may close gracefully. Host shutdown and the
-                    // independent financial fail-stop gate remain abortive so accepted sockets
-                    // cannot delay exclusive listener reacquisition.
-                    if((peerEof || Volatile.Read(ref bufferedFlushOutcome) == 1) && !IsDisconnectRequested && Volatile.Read(ref peerDrainExpired) == 0 &&
+                    // The marker wins its timer before Shutdown(Send); require the writer
+                    // to have returned successfully too. Neither shutdown token may lose.
+                    var flushed = sendTask.IsCompletedSuccessfully && Volatile.Read(ref bufferedFlushOutcome) == 1;
+                    if((peerEof || flushed) && !IsDisconnectRequested && Volatile.Read(ref peerDrainExpired) == 0 &&
                         Volatile.Read(ref startupState) != 2 &&
                         !ct.IsCancellationRequested &&
                         !failStopToken.IsCancellationRequested)
@@ -429,9 +429,11 @@ public class StratumConnection
                         }
                     }
 
-                    CompletionReason = peerEof && !ct.IsCancellationRequested &&
-                        !failStopToken.IsCancellationRequested && Volatile.Read(ref startupState) != 2
-                        ? StratumConnectionCompletionReason.PeerEof : CancellationCompletion();
+                    CompletionReason = CancellationCompletion(
+                        peerEof ? StratumConnectionCompletionReason.PeerEof :
+                        flushed && !IsDisconnectRequested && Volatile.Read(ref peerDrainExpired) == 0
+                            ? StratumConnectionCompletionReason.BufferedDrainCompleted
+                            : StratumConnectionCompletionReason.IndependentCancellation);
                     if(error != null)
                         StratumDiagnostics.Write(logger, LogLevel.Debug, StratumDiagnostics.Event.CancelledFailure,
                             ConnectionId, error, completion: CompletionReason);
@@ -599,7 +601,7 @@ public class StratumConnection
 
         lock(bufferedDrainGate)
         {
-            if(flushQueued != 0 || IsTransportStopping)
+            if(flushQueued || IsTransportStopping)
                 throw new StratumConnectionClosedException();
             if(sendQueue.Count >= SendQueueCapacity)
                 throw new IOException("Sendqueue stalled");
@@ -853,10 +855,9 @@ public class StratumConnection
 
         while(!sendCt.IsCancellationRequested)
         {
-            var depth = sendQueue.Count;
-            if(depth >= SendQueueCapacity && Volatile.Read(ref flushQueued) == 0)
-                throw new IOException($"Send-queue overflow at {depth} of {SendQueueCapacity} items");
-
+            // SendAsync serializes admission and rejects a 17th application
+            // message. A full queue is valid even while the last inbound
+            // handler is still running and hasn't posted the barrier yet.
             var msg = await sendQueue.ReceiveAsync(sendCt);
             sendCt.ThrowIfCancellationRequested();
             if(ReferenceEquals(msg, bufferedFlushMarker))

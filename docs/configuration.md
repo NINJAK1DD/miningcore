@@ -383,9 +383,15 @@ provide deterministic ownership across the supported operating systems.
 
 Accepted sockets start with abortive-close protection. OOM termination, forced container stop,
 process failure and independent cancellation therefore normally release the endpoint promptly.
-Only a genuine peer-initiated EOF disarms that protection and closes gracefully. Bytes already
-written to the network may drain with FIN, but Miningcore does not drain its application send queue
-during shutdown.
+A clean peer-initiated EOF permits graceful close. Bytes already written to the network
+may drain with FIN. Host shutdown remains abortive and does not drain the application queue.
+
+Beam also permits graceful close when a node reconnect changes the nonce prefix.
+Complete frames already received and their replies share one five-second deadline.
+Up to 16 application messages may wait behind the active write. A successful flush
+logs `Beam prefix change: buffered replies flushed; reconnect required` at Debug
+(`BufferedDrainCompleted`). Miners must log in again. Deadline expiry, host shutdown
+and financial fail-stop can cut the drain short; none counts as a successful flush.
 
 Fail-stop, banned-client, pre-dispatch, malformed-request, TLS-handshake, handler-failure and send-
 timeout paths remain abortive. These are implementation guarantees; operators should diagnose the

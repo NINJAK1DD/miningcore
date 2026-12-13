@@ -257,7 +257,10 @@ prefix is refused, not truncated. If the node assigns a different prefix on
 reconnect, affected miners must log in again to receive their new range. Complete
 solution frames already received can finish before disconnect. Their replies
 are flushed before orderly close; processing and flushing share a single
-five-second deadline. Later frames cannot extend this grace. A timeout
+five-second deadline. The writer can drain all 16 queued responses even if the
+last handler is still running. A successful prefix-change flush reports
+`BufferedDrainCompleted` instead of independent cancellation. Later frames
+cannot extend this grace. A timeout
 retires the issuing connection and its work immediately; the first reconnect
 after a successful session is immediate, with backoff for repeated failures.
 During an outage, miners cannot obtain fresh work until the replacement node
@@ -3732,13 +3735,11 @@ listener configurations require no migration.
 
 Reserved sockets remain bound but do not call
 `Listen` until their pool finishes initialization; activation must succeed before the pool announces
-`Online`. Reserved listeners are exclusive rather than `SO_REUSEADDR`-enabled, and all server-
-initiated accepted-socket closes—including ordinary host shutdown, malformed requests, TLS handshake
-failures, request-handler faults and independent send-timeout cancellation—use abortive cleanup.
-Accepted sockets are protected against
-unclean process termination by default, while only genuine peer-initiated EOF switches to graceful
-close. This permits bytes already written to the network to drain but does not drain Miningcore's
-application send queue during shutdown.
+`Online`. Reserved listeners are exclusive rather than `SO_REUSEADDR`-enabled.
+Accepted sockets default to abortive cleanup, including host shutdown, financial fail-stop,
+malformed requests, TLS handshake failures, request-handler faults and send timeouts.
+Clean peer EOF and a successful Beam prefix-change flush permit graceful close.
+Miningcore does not drain its application send queue during host shutdown.
 
 Startup retries `AddressAlreadyInUse` with one cluster-wide
 bounded retry-delay budget totalling up to 90 seconds when residual `TIME_WAIT` survives an unclean
