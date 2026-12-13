@@ -195,7 +195,10 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Equal(cancel ? ZanoAddressKind.Integrated : ZanoAddressKind.Standard,
                 ZanoAddress.Classify((ZanoCoinTemplate)config.Template, ZanoNetworkType.Test, recipient));
         var expectedPayments = coin == "zano" && !cancel ? 31 : 1;
-        await db.Factory.RunTx((connection, tx) => balances.AddAmountAsync(connection, tx, config.Id, recipient, .01m, "isolated wallet fixture"));
+        // This 30-block testnet predates HF4: it decomposes change by digit.
+        // 30 * .1 + .09 + .01 fee leaves exactly .9 change from four coinbases.
+        var firstAmount = expectedPayments > 1 ? .09m : .01m;
+        await db.Factory.RunTx((connection, tx) => balances.AddAmountAsync(connection, tx, config.Id, recipient, firstAmount, "isolated wallet fixture"));
         // Exercise the real testnet wallet at the output limit with more
         // than one mined input, leaving room for its change output.
         for(var i = 1; i < expectedPayments; i++)

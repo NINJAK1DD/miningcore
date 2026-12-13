@@ -656,13 +656,30 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             instanceId[0] = clusterConfig.InstanceId.Value;
     }
 
-    internal static string NotificationKey(ZeroMQ.ZMessage message)
+    private static string NotificationKey(ZeroMQ.ZMessage message)
     {
         // A multipart publisher repeats the topic in frame zero. Ignore an
         // optional sequence frame; the payload, not the topic, identifies work.
         using(message)
-            return message.Count == 0 ? null : message[message.Count > 1 ? 1 : 0].Read().ToHexString();
+        {
+            if(message.Count == 0)
+                return null;
+            var payload = message[message.Count > 1 ? 1 : 0];
+            payload.Position = 0;
+            return payload.Read().ToHexString();
+        }
     }
+
+    internal IObservable<(string Via, string Data)> BlockNotifications(IObservable<ZeroMQ.ZMessage> source) =>
+        source.Select(NotificationKey)
+            .Where(key => !string.IsNullOrEmpty(key))
+            .DistinctUntilChanged()
+            .Select(_ => (JobRefreshBy.PubSub, (string) null))
+            .Catch<(string, string), Exception>(ex =>
+            {
+                RpcConsumerDiagnostics.Write(logger, LogLevel.Warn, "ZanoJobManager.BlockNotification", failure: ex);
+                return Observable.Empty<(string, string)>();
+            });
 
     protected virtual void SetupJobUpdates(CancellationToken ct)
     {
@@ -694,17 +711,8 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                     logger.Info(() => $"Subscribing to ZMQ daemon endpoint {endpointIndex?.ToString() ?? "unknown"}");
                 }
 
-                var blockNotify = rpc.ZmqSubscribe(logger, ct, zmq, poolConfig.Daemons)
-                    .Select(NotificationKey)
-                    .Where(key => !string.IsNullOrEmpty(key))
-                    .DistinctUntilChanged()
-                    .Select(_ => (JobRefreshBy.PubSub, (string) null))
-                    .Catch<(string, string), Exception>(ex =>
-                    {
-                        RpcConsumerDiagnostics.Write(logger, LogLevel.Warn, "ZanoJobManager.BlockNotification", failure: ex);
-                        return Observable.Empty<(string, string)>();
-                    });
-                triggers.Add(blockNotify);
+                triggers.Add(BlockNotifications(Observable.Defer(() =>
+                    rpc.ZmqSubscribe(logger, ct, zmq, poolConfig.Daemons))));
             }
 
             // Notifications are hints only. Keep an independent poll even

@@ -207,12 +207,20 @@ public partial class PoolFamilyAssignmentTests
     public async Task ZanoWireRejectsMalformedAndCreditsOnceAcrossReissues(string method)
     {
         await using var f = await Fixture.Create(this, "Zano");
-        static string Key(byte tip, byte sequence) => ZanoJobManager.NotificationKey(new ZeroMQ.ZMessage
+        static ZeroMQ.ZMessage Notification(byte tip, byte sequence) => new()
         {
             new ZeroMQ.ZFrame("hashblock"), new ZeroMQ.ZFrame(new byte[] { tip }), new ZeroMQ.ZFrame(new byte[] { sequence })
-        });
-        Assert.NotEqual(Key(1, 1), Key(2, 1));
-        Assert.Equal(Key(2, 1), Key(2, 2));
+        };
+        using var source = new System.Reactive.Subjects.Subject<ZeroMQ.ZMessage>();
+        var hints = 0;
+        var completed = false;
+        using var notifications = f.ZanoManager.BlockNotifications(source).Subscribe(_ => hints++, () => completed = true);
+        source.OnNext(Notification(1, 1));
+        source.OnNext(Notification(2, 2));
+        source.OnNext(Notification(2, 3));
+        source.OnError(new IOException("publisher unavailable"));
+        Assert.Equal(2, hints);
+        Assert.True(completed); // complete only this source, not the merged polling stream
         var poolAddress = Payments.WalletPayoutControlIntegrationTests.TestZanoAddress(99);
         foreach(var invalid in new[] { poolAddress + "#" + new string('a', 64),
             Payments.WalletPayoutControlIntegrationTests.TestZanoAddress(99, 1),
