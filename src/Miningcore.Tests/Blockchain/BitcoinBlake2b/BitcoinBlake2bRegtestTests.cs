@@ -291,7 +291,11 @@ public class BitcoinBlake2bRegtestTests : TestBase
                             LastShareTimestamp = -System.TimeSpan.TicksPerSecond, LastRetargetTimestamp = -10 * System.TimeSpan.TicksPerSecond };
                         // The proof is real and accounting completes first; remove
                         // current work only when the subsequent VarDiff publishes.
-                        wire.BeforeCreateJob = () => manager.ClearCurrentJob();
+                        wire.BeforeVarDiffPublication = () =>
+                        {
+                            manager.ClearCurrentJob();
+                            return Task.CompletedTask;
+                        };
                         var valid = context.Stats.ValidShares;
                         var invalid = context.Stats.InvalidShares;
                         var responses = worker.ResponseSequence;

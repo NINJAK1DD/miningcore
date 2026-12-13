@@ -2,6 +2,8 @@ namespace Miningcore.Persistence.Model;
 
 public record Balance
 {
+    // Internal snapshot witness, never a wallet RPC field.
+    internal string BeamLedger { get; init; }
     public string PoolId { get; init; }
     public string Address { get; init; }
 

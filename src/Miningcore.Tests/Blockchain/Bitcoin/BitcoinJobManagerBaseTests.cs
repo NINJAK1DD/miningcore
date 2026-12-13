@@ -830,9 +830,29 @@ public class BitcoinJobManagerBaseTests
     }
 
     [Fact]
-    public async Task DirectReplay_MalformedRowIsQuarantinedWithoutStoppingValidPeer()
+    public void DirectReplay_VerifiesWitnessBytesWithoutChangingCandidateIdentity()
     {
-        var submission = BitcoinDirectSubmissionTestData.Create();
+        var fixture=BitcoinDirectSubmissionTestData.Create(multitransaction:true);
+        var block=NBitcoin.Block.Parse(fixture.BlockHex,Network.RegTest);
+        var spending=block.Transactions[1];
+        spending.Inputs[0].WitScript=new WitScript(new[]{new byte[]{7}});
+        var witnessRoot=NBitcoin.Crypto.Hashes.DoubleSHA256([..new byte[32],..spending.GetWitHash().ToBytes()]);
+        var commitment=NBitcoin.Crypto.Hashes.DoubleSHA256([..witnessRoot.ToBytes(),..new byte[32]]);
+        var coinbase=block.Transactions[0];
+        coinbase.Outputs.Add(Money.Zero,new Script((byte[])[0x6a,0x24,0xaa,0x21,0xa9,0xed,..commitment.ToBytes()]));
+        block.UpdateMerkleRoot();
+        void Check()=>BitcoinDirectSubmission.ValidatePayload(Convert.ToHexStringLower(block.ToBytes()),block.GetHash().ToString(),coinbase.GetHash().ToString());
+        Check();
+        spending.Inputs[0].WitScript=new WitScript(new[]{new byte[]{8}});
+        Assert.Throws<InvalidDataException>(Check);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DirectReplay_MalformedRowIsQuarantinedWithoutStoppingValidPeer(bool duplicateTransaction)
+    {
+        var submission = BitcoinDirectSubmissionTestData.Create(multitransaction:true);
         Miningcore.Persistence.Model.Block Create(long id, string hash) =>
             new()
             {
@@ -855,13 +875,23 @@ public class BitcoinJobManagerBaseTests
                 DirectSubmissionDefinitiveMisses = 0,
                 Created = DateTime.UtcNow,
             };
-        var malformed = Create(41, new string('f', 64));
+        var malformed = Create(41, submission.BlockHash);
+        // Change the second transaction's lock time, not the header or coinbase.
+        malformed.DirectSubmissionBlock = submission.BlockHex[..^8]+"01000000";
+        if(duplicateTransaction)
+        {
+            var block=NBitcoin.Block.Parse(submission.BlockHex,Network.RegTest);
+            block.Transactions.Add(block.Transactions[^1]);
+            block.UpdateMerkleRoot();
+            malformed.Hash=block.GetHash().ToString();
+            malformed.DirectSubmissionBlock=Convert.ToHexStringLower(block.ToBytes());
+        }
         var valid = Create(42, submission.BlockHash);
         var recorder = Substitute.For<IBlockCandidateRecorder>();
         recorder.GetDirectBlockSubmissionsForReplayAsync(
                 malformed.PoolId, 0, 32, Arg.Any<CancellationToken>())
             .Returns(new[] { malformed, valid });
-        recorder.QuarantineDirectBlockSubmissionAsync(malformed.Id,
+        recorder.QuarantineDirectBlockSubmissionAsync(malformed.PoolId, malformed.Id,
                 Arg.Any<CancellationToken>())
             .Returns(_ =>
             {
@@ -890,7 +920,7 @@ public class BitcoinJobManagerBaseTests
             malformed.DirectSubmissionState);
         Assert.Equal(1, manager.SubmissionCount);
         await recorder.Received(1).QuarantineDirectBlockSubmissionAsync(
-            malformed.Id, Arg.Any<CancellationToken>());
+            malformed.PoolId, malformed.Id, Arg.Any<CancellationToken>());
         await recorder.Received(1).RecordDirectBlockSubmissionAttemptAsync(
             Arg.Is<Share>(share => share.BlockHash == valid.Hash),
             BitcoinDirectSubmissionOutcome.ObservedActive,

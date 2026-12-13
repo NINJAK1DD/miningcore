@@ -132,11 +132,15 @@ public class ApiListenerConfigurationTests
                 "shareRecoveryFile",
                 "shareRecoveryStateDirectory",
             };
+            var horizon = (expected.GetValue("paymentProcessing", StringComparison.OrdinalIgnoreCase) as JObject)?
+                .GetValue("shareAccountingRetentionDays", StringComparison.OrdinalIgnoreCase)?.DeepClone();
             foreach(var property in expected.Properties()
                         .Where(property =>
                             !recoveryProperties.Contains(property.Name))
                         .ToArray())
                 property.Remove();
+            if(horizon != null)
+                expected["paymentProcessing"] = new JObject { ["shareAccountingRetentionDays"] = horizon };
 
             JObject actual;
             using(var actualReader = new JsonTextReader(

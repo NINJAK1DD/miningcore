@@ -8,6 +8,8 @@ public class Block
     public double NetworkDifficulty { get; set; }
     public BlockStatus Status { get; set; }
     public string Type { get; set; }
+    public Guid? WinningAccountingId { get; set; }
+    internal bool IsMergedReward => Type is "merged-parent" or "merged-parent-uncertain" or "auxpow" or "auxpow-claim";
     public double ConfirmationProgress { get; set; }
     public double? Effort { get; set; }
     public double? MinerEffort { get; set; }
@@ -18,6 +20,8 @@ public class Block
     public string Hash { get; set; }
     public DateTime Created { get; set; }
     public string SettlementMode { get; set; }
+    public bool MergedSoloEntitlement { get; set; }
+    public string OrdinaryRewardPolicy { get; set; }
     public long? GrossRewardSatoshis { get; set; }
     public long? DirectMinerRewardSatoshis { get; set; }
     public string DirectMinerScriptPubKey { get; set; }
@@ -61,14 +65,42 @@ public class Block
     // Internal, runtime-only input identity. Never projected from API/database
     // data; retain it across legitimate pending-marker normalization by the handler.
     internal CustodialBlockIdentity CustodialClassificationIdentity { get; set; }
+    internal ulong? BeamObservedTip { get; set; }
+    internal string BeamWinningProof { get; set; }
+    internal double? BeamReceiptWeight { get; set; }
+    internal SoloCleanupWindow? CleanupWindow { get; set; }
+    internal bool DeferSoloCleanup { get; set; }
+}
+
+public readonly record struct SoloCleanupWindow(string PoolId,long Id,string Miner,long Height,DateTime Created)
+{
+    internal static SoloCleanupWindow Capture(string poolId,Block classified) =>
+        new(poolId,classified.Id,classified.Miner,checked((long)classified.BlockHeight),classified.Created);
 }
 
 internal sealed record CustodialBlockIdentity(long Id, string PoolId, ulong Height,
     string Hash, string Coinbase, string Type, string Miner, DateTime Created,
-    string Source, double NetworkDifficulty, string SettlementMode)
+    string Source, double NetworkDifficulty, string SettlementMode, Guid? WinningAccountingId, string OrdinaryRewardPolicy)
 {
+    // Report field names, never miner identities or proof contents.
+    public string FirstChangedField(CustodialBlockIdentity other) =>
+        Id != other.Id ? nameof(Id) :
+        PoolId != other.PoolId ? nameof(PoolId) :
+        Height != other.Height ? nameof(Height) :
+        Hash != other.Hash ? nameof(Hash) :
+        Coinbase != other.Coinbase ? nameof(Coinbase) :
+        Type != other.Type ? nameof(Type) :
+        Miner != other.Miner ? nameof(Miner) :
+        Created != other.Created ? nameof(Created) :
+        Source != other.Source ? nameof(Source) :
+        NetworkDifficulty != other.NetworkDifficulty ? nameof(NetworkDifficulty) :
+        SettlementMode != other.SettlementMode ? nameof(SettlementMode) :
+        OrdinaryRewardPolicy != other.OrdinaryRewardPolicy ? nameof(OrdinaryRewardPolicy) :
+        WinningAccountingId != other.WinningAccountingId ? nameof(WinningAccountingId) :
+        "identity";
+
     public static CustodialBlockIdentity Capture(Block block) => new(block.Id,
         block.PoolId, block.BlockHeight, block.Hash, block.TransactionConfirmationData,
         block.Type, block.Miner, block.Created, block.Source, block.NetworkDifficulty,
-        block.SettlementMode);
+        block.SettlementMode,block.IsMergedReward ? block.WinningAccountingId : null,block.OrdinaryRewardPolicy);
 }

@@ -37,7 +37,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         var entered = Signal();
         var release = Signal();
         var builds = 0;
-        manager.BeforeGetJob = () =>
+        wire.BeforeCreateJob = () =>
         {
             Interlocked.Increment(ref builds);
             entered.TrySetResult();
@@ -107,7 +107,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         Exception failure = independentCancellation
             ? new OperationCanceledException("independent construction cancellation")
             : new IOException("independent construction failure");
-        manager.BeforeGetJob = () => throw failure;
+        wire.BeforeCreateJob = () => throw failure;
         // Exercise failure after a committed pending difficulty as well as
         // with existing work. Neither assignment may survive the disconnect.
         context.EnqueueNewDifficulty(2e-9);
@@ -129,7 +129,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         wire.ClosePublicationFailure(new IOException("later publication failure"));
         bus.Received(1).SendMessage(Arg.Is<TelemetryEvent>(e => e.Info == "publication-failure"), Arg.Any<string>());
         Assert.Single(target.Logs.Where(x => x.Contains("AssignmentPublicationFailure")));
-        manager.BeforeGetJob = null;
+        wire.BeforeCreateJob = null;
         await using var replacement = new BitcoinBlake2bWireSession(container, clock, config, manager, bus, wire);
         await Subscribe(replacement);
         Assert.Single(replacement.Connection.ContextAs<BitcoinWorkerContext>().validJobs);

@@ -848,10 +848,12 @@ git() {
             for replacement in ('', preflight.replace(' &&', ''), 'true &&'):
                 with self.subTest(document=name, replacement=replacement):
                     self.mutation(name, preflight, replacement)
-            self.mutation(name, 'psql -X -v ON_ERROR_STOP=1', 'psql')
             documents = self.original.copy()
             blocks = guard.console_blocks(documents[name], '"$MININGCORE_CANDIDATE_DIR/migrations/add_pps_arithmetic_version.sql"')
             self.assertEqual(1, len(blocks))
+            # Other operator procedures legitimately use the same psql flags.
+            # Mutate the standalone PPS recipe, not the first psql on the page.
+            self.mutation(name, blocks[0], blocks[0].replace('psql -X -v ON_ERROR_STOP=1', 'psql', 1))
             # Both filenames remaining somewhere in the page must not satisfy
             # the guard when the preflight no longer gates the migration.
             reordered = '\n'.join(reversed(blocks[0].splitlines()))

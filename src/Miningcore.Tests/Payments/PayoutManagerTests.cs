@@ -345,6 +345,7 @@ public class PayoutManagerTests
     public async Task ConfirmedBlock_GuardedTransitionPrecedesRewardCredits()
     {
         var fixture = CreateFixture();
+        fixture.Block.Reward = 12.5m;
         var handler = Substitute.For<IPayoutHandler>();
         var scheme = Substitute.For<IPayoutScheme>();
         fixture.BlockRepository.UpdateBlockAsync(fixture.Connection,
@@ -1228,6 +1229,7 @@ public class PayoutManagerTests
             Id = block.Id,
             PoolId = block.PoolId,
             BlockHeight = block.BlockHeight,
+            Miner = block.Miner,
             Status = persistedStatus,
         };
         if(persistedDirect)

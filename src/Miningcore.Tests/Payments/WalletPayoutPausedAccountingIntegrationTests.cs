@@ -252,6 +252,8 @@ public partial class WalletPayoutControlIntegrationTests
         // Recreate the recorder/coordinator, import the authenticated journal,
         // and replay the same evidence. Credits and balances must stay exactly once.
         await using var recovered = new AccountingLab(db, config, reuseDirectory: true);
+        // The assigned Bitcoin template rules out a legacy parent-only Litecoin receipt.
+        Assert.Null(config.Persistence?.Postgres?.MergedMiningLedger);
         var archive = await recovered.Recorder.RecoverSharesAsync(config.ShareRecoveryFile);
         Assert.True(File.Exists(archive));
         Assert.Equal(21, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM pps_share_credits"));
@@ -318,7 +320,8 @@ public partial class WalletPayoutControlIntegrationTests
         private readonly bool ownsDirectory;
         private bool started;
         public int Acknowledgements;
-        public AccountingLab(Database db, ClusterConfig config, bool reuseDirectory = false)
+        public AccountingLab(Database db, ClusterConfig config, bool reuseDirectory = false,
+            Miningcore.Persistence.IConnectionFactory recorderFactory = null)
         {
             ownsDirectory = !reuseDirectory;
             directory = reuseDirectory ? Path.GetDirectoryName(config.ShareRecoveryFile) :
@@ -332,7 +335,7 @@ public partial class WalletPayoutControlIntegrationTests
             var failure = new ShareRecoveryFailureHandler(Coordinator,
                 new Lazy<ICriticalNotificationSender>(() => Substitute.For<ICriticalNotificationSender>()), Fatal);
             var mapper = AutoMapperFactory.CreateMapper();
-            Recorder = new ShareRecorder(db.Factory, mapper, new JsonSerializerSettings(),
+            Recorder = new ShareRecorder(recorderFactory ?? db.Factory, mapper, new JsonSerializerSettings(),
                 new ShareRepository(mapper), new BlockRepository(mapper), config, Bus, failure, Coordinator)
             { PersistenceQueueCapacity = 512, EmergencyJournalQueueCapacity = 128 };
             var builder = new ContainerBuilder();
@@ -349,7 +352,7 @@ public partial class WalletPayoutControlIntegrationTests
             using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(40));
             try { await Recorder.StopAsync(stop.Token); }
             catch(IOException) when(Coordinator.IsFailStopRequested) { }
-            started = false;
+            finally { started = false; }
         }
         public async ValueTask DisposeAsync()
         {

@@ -22,6 +22,13 @@ public class EquihashWorkerContext : WorkerContextBase
     /// </summary>
     public string ExtraNonce1 { get; set; }
 
+    // Assignment-gate owned. Preserve the negotiated static-difficulty message
+    // when authorization precedes the subscription that supplies the extranonce.
+    internal bool AnnounceStaticDifficulty { get; set; }
+
+    // The per-assignment job actually queued, not just its template. Owned by the assignment gate.
+    internal EquihashJob LastPublishedJob { get; set; }
+
     /// <summary>
     /// Current N job(s) assigned to this worker
     /// </summary>

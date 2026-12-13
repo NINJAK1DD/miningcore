@@ -233,6 +233,11 @@ public class PoolConfigValidator : AbstractValidator<PoolConfig>
             .MaximumLength(200)
             .WithMessage("Pool: id must not exceed the 200-character wallet-control limit");
 
+        RuleFor(j => j.RewardRecipients)
+            .Must(RewardRecipient.WithinRewardBudget)
+            .When(j => !recoveryMode && j.Enabled && j.PaymentProcessing?.Enabled == true)
+            .WithMessage("Pool: reward-recipient percentages must be non-negative and total at most 100%");
+
         RuleFor(j => j.Coin)
             .NotNull()
             .When(_ => !recoveryMode)
@@ -321,6 +326,12 @@ public class PoolConfigValidator : AbstractValidator<PoolConfig>
         // Live pool, payout and administrative paths treat this object as a
         // required per-pool contract. Keep recovery deliberately narrower: it
         // neither starts those services nor consumes payout configuration.
+        RuleFor(j => j.PaymentProcessing).Custom((payment, context) =>
+        {
+            if(payment?.PayoutScheme is not (PayoutScheme.PPLNS or PayoutScheme.PPLNSBF)) return;
+            try { PplnsSettings.Resolve(payment); }
+            catch(InvalidDataException ex) { context.AddFailure(ex.Message); }
+        }).When(_ => !recoveryMode);
         RuleFor(j => j.PaymentProcessing)
             .NotNull()
             .When(_ => !recoveryMode)
@@ -378,6 +389,11 @@ public class ClusterConfigValidator : AbstractValidator<ClusterConfig>
         RuleFor(j => j.Logging)
             .SetValidator(new ClusterLoggingConfigValidator())
             .When(j => j.Logging != null);
+
+        RuleForEach(j=>j.ShareRelays).ChildRules(endpoint=>{
+            endpoint.RuleFor(x=>x.RecoveryMaxOrigins).InclusiveBetween(1,256);
+            endpoint.RuleFor(x=>x.RecoveryMaxMiB).InclusiveBetween(1,4096);
+        }).When(j=>!recoveryMode && j.ShareRelays!=null);
 
         RuleFor(j => j.PaymentProcessing)
             .NotNull()

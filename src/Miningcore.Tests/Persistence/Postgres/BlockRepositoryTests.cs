@@ -252,7 +252,9 @@ public class BlockRepositoryTests
                 break;
         }
 
-        Assert.Contains("type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain')",
+        Assert.Contains("type NOT IN ('auxpow-claim', 'parent-uncertain', 'merged-parent-uncertain', 'beam-submission-uncertain', 'relay-reward-hold')",
+            connection.CommandText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("(type IS NULL AND status='quarantined' AND starts_with(transactionconfirmationdata,'merged-conflict:relay-terms:')) IS NOT TRUE",
             connection.CommandText, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -600,7 +602,7 @@ public class BlockRepositoryTests
 
         protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel)
         {
-            throw new NotSupportedException();
+            return new RecordingTransaction(this,isolationLevel);
         }
 
         protected override DbCommand CreateDbCommand()
@@ -616,6 +618,15 @@ public class BlockRepositoryTests
                 .ToDictionary(x => x.ParameterName.TrimStart('@'), x => x.Value,
                     StringComparer.OrdinalIgnoreCase);
         }
+    }
+
+    // These tests inspect generated SQL; rollback durability is exercised with PostgreSQL.
+    private sealed class RecordingTransaction(DbConnection connection, IsolationLevel level) : DbTransaction
+    {
+        protected override DbConnection DbConnection => connection;
+        public override IsolationLevel IsolationLevel => level;
+        public override void Commit() { }
+        public override void Rollback() { }
     }
 
     private sealed class RecordingDbCommand : DbCommand

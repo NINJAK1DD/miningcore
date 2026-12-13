@@ -6,17 +6,19 @@ namespace Miningcore.Blockchain.Beam.DaemonResponses;
 
 public class BeamBlockTemplate
 {
-    [JsonProperty("id")]
+    [JsonProperty("id", Required = Required.Always)]
     public string JobId { get; set; }
     
-    [JsonProperty("height")]
+    [JsonProperty("height", Required = Required.Always)]
     public ulong Height { get; set; }
     
+    [JsonIgnore]
     public double Difficulty { get; set; }
     
-    [JsonProperty("difficulty")]
+    [JsonProperty("difficulty", Required = Required.Always)]
     public long PackedDifficulty { get; set; }
     
+    [JsonProperty("input", Required = Required.Always)]
     public string Input { get; set; }
     
     // Beamhash version

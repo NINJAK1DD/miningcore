@@ -7,6 +7,8 @@ namespace Miningcore.Blockchain.Xelis;
 
 public class XelisWorkerContext : WorkerContextBase
 {
+    internal XelisJob LastAssignedJob { get; set; }
+
     /// <summary>
     /// Usually a wallet address
     /// </summary>

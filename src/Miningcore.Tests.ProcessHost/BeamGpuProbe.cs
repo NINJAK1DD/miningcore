@@ -94,14 +94,19 @@ internal static class BeamGpuProbe
                     code = result.stratumError;
                     if(code == BeamConstants.BeamRpcShareAccepted)
                     {
-                        if(result.Share.Difficulty != context.Difficulty || result.Share.IsBlockCandidate)
+                        if(result.Share.IsBlockCandidate || (submitted == job && result.Share.Difficulty != context.Difficulty))
                             throw new InvalidDataException("Unexpected credit or candidate in ordinary GPU proof");
                         var duplicate = submitted.ProcessShare(worker, nonce, solution);
                         if(duplicate.stratumError != BeamConstants.BeamRpcDuplicateShare)
                             throw new InvalidDataException("GPU proof was credited twice");
                         duplicateChecks++;
-                        stages[stage]++;
-                        proofs.Add(new { stage, id, nonce, solution, credit = result.Share.Difficulty });
+                        // A buffered proof can legitimately refer to the preceding
+                        // assignment. It must not qualify the new commissioning stage.
+                        if(submitted == job)
+                        {
+                            stages[stage]++;
+                            proofs.Add(new { stage, id, nonce, solution, credit = result.Share.Difficulty });
+                        }
                         Console.WriteLine($"ACCEPT stage={stage} id={id} credit={result.Share.Difficulty}");
                     }
                     else rejected++;
@@ -120,7 +125,7 @@ internal static class BeamGpuProbe
                 if(!context.ApplyPendingDifficulty())
                     throw new InvalidDataException("VarDiff assignment did not apply");
                 if(stage == 2) source = MakeJob("12346", new string('1', 64));
-                job = source.ForWorker(context);
+                job = source.ForWorker(context, nextId: () => "12347");
                 context.AddJob(job, 4);
                 await Publish();
             }

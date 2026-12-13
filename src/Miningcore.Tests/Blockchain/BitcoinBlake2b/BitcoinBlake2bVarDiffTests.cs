@@ -70,10 +70,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         await Subscribe(owner);
         await Subscribe(peer);
         foreach(var wire in new[] { owner, peer })
-        {
-            await wire.SendRequestAsync("mining.authorize", "test.worker", "x");
-            Assert.True((await wire.ReadAsync())["result"].Value<bool>());
-        }
+            await wire.AuthorizeAsync();
         using var logs = new NLog.LogFactory();
         var target = new NLog.Targets.MemoryTarget { Layout = "${level}|${message}" };
         var logging = new NLog.Config.LoggingConfiguration();
@@ -194,6 +191,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         var (config, manager, clock, bus) = Fixture("1e00ffff");
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus);
         await Subscribe(wire);
+        await wire.AuthorizeAsync();
         var context = wire.Connection.ContextAs<BitcoinWorkerContext>();
         var options = new VarDiffConfig { MinDiff = 1e-9, TargetTime = 10, RetargetTime = 1, VariancePercent = 1 };
         config.Ports[wire.Connection.LocalEndpoint.Port].VarDiff = options;
@@ -241,6 +239,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         var (config, manager, clock, bus) = Fixture("1e00ffff");
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus);
         await Subscribe(wire);
+        await wire.AuthorizeAsync();
         var context = wire.Connection.ContextAs<BitcoinWorkerContext>();
         var options = new VarDiffConfig { MinDiff = 1e-9, TargetTime = 10, RetargetTime = 1, VariancePercent = 1 };
         config.Ports[wire.Connection.LocalEndpoint.Port].VarDiff = options;
@@ -288,6 +287,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         var (config, manager, clock, bus) = Fixture("1e00ffff");
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus);
         await Subscribe(wire);
+        await wire.AuthorizeAsync();
         var context = wire.Connection.ContextAs<BitcoinWorkerContext>();
         var jobs = context.validJobs.ToArray();
         var options = new VarDiffConfig { MinDiff = 1e-9, TargetTime = 10, RetargetTime = 1, VariancePercent = 1 };
@@ -315,6 +315,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
             varDiff: options, varDiffTimeProvider: time);
         await Subscribe(wire);
+        await wire.AuthorizeAsync();
         var context = wire.Connection.ContextAs<BitcoinWorkerContext>();
         var jobs = context.validJobs.ToArray();
         var now = clock.Now;
@@ -355,6 +356,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
             budgetTimeProvider: new ManualTimeProvider());
         await Subscribe(wire);
+        await wire.AuthorizeAsync();
         var context = wire.Connection.ContextAs<BitcoinWorkerContext>();
         var originalJobs = context.validJobs.ToArray();
         var options = new VarDiffConfig { MinDiff = 1e-9, MaxDiff = explicitMaximum ? 3e-9 : null,

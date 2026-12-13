@@ -226,7 +226,7 @@ public class BitcoinDuplicateSubscriptionTests : TestBase
         var (config, manager, clock, bus) = Fixture();
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus, canonical: true);
         await Subscribe(wire);
-        Assert.True((await wire.RequestAsync("mining.authorize", "test.worker", ""))["result"].Value<bool>());
+        await wire.AuthorizeAsync();
         var context = wire.Connection.ContextAs<BitcoinWorkerContext>();
         var job = Assert.Single(context.validJobs);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

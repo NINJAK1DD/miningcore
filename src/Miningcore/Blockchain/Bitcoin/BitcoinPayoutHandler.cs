@@ -213,29 +213,66 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             foreach(var block in page)
             {
                 block.CustodialClassificationIdentity = CustodialBlockIdentity.Capture(block);
-                string blockHash;
+                string blockHash=null;
                 string claimedParentBlock = null;
                 var definitiveMisses = 0;
                 var claimMissKind = AuxPowBlockConfirmation.ClaimMissKind.Absence;
+                var marker = block.TransactionConfirmationData;
+                var reserved = AuxPowBlockConfirmation.IsReservation(marker);
+                if(reserved)
+                {
+                    deferredWalletBlocks.Add(block);
+                    marker = marker[AuxPowBlockConfirmation.ReservationPrefix.Length..];
+                }
+                const string replacedBy=":replaced-by:";
+                var suffix=marker?.IndexOf(replacedBy,StringComparison.Ordinal) ?? -1;
+                if(block.IsMergedReward && suffix>=0)
+                {
+                    // An intermediate release could persist a terminal marker as
+                    // pending. It is never a wallet txid or proof on its own.
+                    deferredWalletBlocks.Add(block);
+                    var original=marker[..suffix];
+                    var replacement=marker[(suffix+replacedBy.Length)..];
+                    ResetCustodialNotificationFlags(block);
+                    var valid=block.WinningAccountingId.HasValue && Stratum.ProofHex.IsExact(replacement,64) &&
+                        (block.Type=="merged-parent-uncertain" && AuxPowBlockConfirmation.TryGetParentUncertain(original,out blockHash,out _) ||
+                         block.Type=="auxpow-claim" && AuxPowBlockConfirmation.TryGetClaim(original,out blockHash,out claimedParentBlock,out _) &&
+                            Stratum.ProofHex.IsExact(claimedParentBlock,160) ||
+                         block.Type=="auxpow" && AuxPowBlockConfirmation.TryGetPendingBlockHash(original,out blockHash));
+                    var originalBlock=valid && string.Equals(blockHash,block.Hash,StringComparison.OrdinalIgnoreCase)
+                        ? await GetCustodialBlockAsync(blockHash,ct) : null;
+                    if((originalBlock?.Error?.Code==-5 || IsExpectedBlock(originalBlock,blockHash) &&
+                        originalBlock.Response.Height==block.BlockHeight && originalBlock.Response.Confirmations<0) &&
+                        string.Equals(await MatureReplacementAsync(block,blockHash,ct),replacement,StringComparison.OrdinalIgnoreCase))
+                    {
+                        block.Status=BlockStatus.Orphaned;
+                        block.Reward=0;
+                    }
+                    else DeferCustodialEvidence(block,"merged-replacement-unverified");
+                    result.Add(block);
+                    continue;
+                }
                 var isAcceptedMarker = AuxPowBlockConfirmation.TryGetPendingBlockHash(
-                    block.TransactionConfirmationData, out blockHash, out definitiveMisses);
+                    marker, out blockHash, out definitiveMisses);
                 var isAuxPowClaim = !isAcceptedMarker && AuxPowBlockConfirmation.TryGetClaim(
-                    block.TransactionConfirmationData, out blockHash, out claimedParentBlock,
+                    marker, out blockHash, out claimedParentBlock,
                     out definitiveMisses, out claimMissKind);
                 var isParentUncertain = !isAcceptedMarker && !isAuxPowClaim &&
                     AuxPowBlockConfirmation.TryGetParentUncertain(
-                        block.TransactionConfirmationData, out blockHash, out definitiveMisses);
+                        marker, out blockHash, out definitiveMisses);
 
                 if(!isAcceptedMarker && !isAuxPowClaim && !isParentUncertain)
                     continue;
 
+                // This entire pass belongs to marker reconciliation. Mutating a
+                // marker into terminal evidence cannot turn it into a wallet txid.
+                deferredWalletBlocks.Add(block);
                 var response = await GetCustodialBlockAsync(blockHash, ct);
                 if(response == null)
                 {
                     ResetCustodialNotificationFlags(block);
                     DeferCustodialEvidence(block, "chain-activity-unverified");
                     result.Add(block);
-                    deferredWalletBlocks.Add(block);
                     continue;
                 }
                 var blockIsKnown = IsExpectedBlock(response, blockHash);
@@ -254,9 +291,39 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     continue;
                 }
 
+                if((reserved || block.WinningAccountingId.HasValue) &&
+                    (!blockIsActive || (isAuxPowClaim && !Stratum.ProofHex.IsExact(response.Response?.AuxPow?.ParentBlock,160))))
+                {
+                    ResetCustodialNotificationFlags(block);
+                    // A sender may have died before issuing its RPC. A lookup miss
+                    // alone proves nothing; require a different, mature active block
+                    // at precisely the reserved height before advancing the round.
+                    if(response.Error?.Code == -5 && await MatureReplacementAsync(block,blockHash,ct) is {} replacement)
+                    {
+                        block.Status = BlockStatus.Orphaned;
+                        block.Reward = 0;
+                        block.TransactionConfirmationData += ":replaced-by:" + replacement;
+                        result.Add(block);
+                        continue;
+                    }
+                    DeferCustodialEvidence(block, "merged-submission-outcome-unverified");
+                    result.Add(block);
+                    continue;
+                }
+
                 if(isAuxPowClaim && blockIsActive)
                 {
                     var acceptedParentBlock = response.Response?.AuxPow?.ParentBlock;
+                    // A partial response is not a competing proof. Nor can repeated
+                    // missing evidence release a pooled winning-share reservation.
+                    if(!Stratum.ProofHex.IsExact(claimedParentBlock,160) ||
+                        (!Stratum.ProofHex.IsExact(acceptedParentBlock,160) &&
+                         (block.WinningAccountingId.HasValue || !string.IsNullOrEmpty(acceptedParentBlock))))
+                    {
+                        DeferCustodialEvidence(block,"active-block-parent-proof-missing");
+                        result.Add(block);
+                        continue;
+                    }
                     if(string.IsNullOrEmpty(acceptedParentBlock))
                     {
                         var nextMiss = claimMissKind == AuxPowBlockConfirmation.ClaimMissKind.MissingProof
@@ -385,7 +452,6 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 }
 
                 block.TransactionConfirmationData = coinbaseTransaction;
-                deferredWalletBlocks.Add(block);
                 result.Add(block);
                 logger.Info(() => $"[{LogCategory}] Reconciled accepted auxiliary block {block.BlockHeight} [{blockHash}] to coinbase transaction {coinbaseTransaction}");
             }
@@ -624,6 +690,23 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             return;
         }
 
+        if(block.Type=="auxpow" && block.WinningAccountingId is {Version:8} expected)
+        {
+            var header=response.Response.AuxPow?.ParentBlock;
+            if(!Stratum.ProofHex.IsExact(header,160))
+            {
+                DeferCustodialEvidence(block,"active-block-parent-proof-missing");
+                return;
+            }
+            if(AuxPowBlockConfirmation.WinningProofId(header)!=expected)
+            {
+                block.Status=BlockStatus.Quarantined;
+                block.TransactionConfirmationData=AuxPowBlockConfirmation.Conflict("accepted",
+                    block.TransactionConfirmationData,"different-active-parent:"+header);
+                ResetCustodialNotificationFlags(block);
+                return;
+            }
+        }
         ClearUnavailableActiveBlockGrace(block);
         block.Status = BlockStatus.Confirmed;
         block.ConfirmationProgress = 1;
@@ -1160,8 +1243,28 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
     protected virtual Task<Block> GetFinalizedAuxPowBlockAsync(string poolId, string blockHash,
         CancellationToken ct)
     {
-        return cf.Run(con => blockRepo.GetBlockByPoolHashAndTypeAsync(con, poolId, blockHash,
+        return cf.ReadBlockLedgerAsync(ct, con => blockRepo.GetBlockByPoolHashAndTypeAsync(con, poolId, blockHash,
             "auxpow"));
+    }
+
+    protected virtual Task<RpcResponse<string>> GetCanonicalHashAsync(ulong height, CancellationToken ct) =>
+        rpcClient.ExecuteAsync<string>(logger, "getblockhash", ct, new object[] {height});
+
+    private async Task<string> MatureReplacementAsync(Block reservation, string proof, CancellationToken ct)
+    {
+        if(!Stratum.ProofHex.IsExact(proof,64) || !string.Equals(proof,reservation.Hash,StringComparison.OrdinalIgnoreCase) ||
+            minConfirmations <= 0) return null;
+        try
+        {
+            var canonical = await GetCanonicalHashAsync(reservation.BlockHeight,ct);
+            RethrowUnexpectedRpcFailure(canonical?.Error,ct);
+            if(canonical?.Error != null || !Stratum.ProofHex.IsExact(canonical?.Response,64) ||
+                string.Equals(proof,canonical.Response,StringComparison.OrdinalIgnoreCase)) return null;
+            var competing = await GetCustodialBlockAsync(canonical.Response,ct);
+            return IsActiveBlock(competing,canonical.Response) && competing.Response.Height == reservation.BlockHeight &&
+                competing.Response.Confirmations >= minConfirmations ? canonical.Response : null;
+        }
+        catch(Exception ex) when(IsRecoverableCustodialRpcFailure(ex,ct)) { return null; }
     }
 
     private async Task<BlockActivity> GetBlockActivityAsync(string blockHash, CancellationToken ct)
@@ -1288,7 +1391,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
 
     private static bool IsExpectedBlock(RpcResponse<DaemonBlock> response, string blockHash)
     {
-        return response?.Error == null && string.Equals(response.Response?.Hash, blockHash,
+        return response?.Response != null && response.Error == null && string.Equals(response.Response.Hash, blockHash,
             StringComparison.OrdinalIgnoreCase);
     }
 

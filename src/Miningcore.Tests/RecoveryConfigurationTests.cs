@@ -21,6 +21,19 @@ namespace Miningcore.Tests;
 
 public class RecoveryConfigurationTests
 {
+    [Fact]
+    public void OfflinePearlRecoveryPreservesCoinWithoutRequiringLiveProofWorker()
+    {
+        var doc=CreateRecoveryDocument();
+        doc["pools"][0]["coin"]="pearl";
+        var file=WriteTemporaryConfig(doc);
+        try
+        {
+            Assert.Equal("pearl",Assert.Single(Program.ReadAndValidateConfig(file,true).Pools).Coin);
+            Assert.Throws<PoolStartupException>(()=>Program.ReadConfig(file,false));
+        }
+        finally { File.Delete(file); }
+    }
     private const string MissingPoolPaymentProcessingMessage =
         "Pool 'recovery-pool': paymentProcessing configuration missing; " +
         "retain the required pool accounting configuration and use cluster paymentProcessing.paused=true for a recovery pause";
@@ -92,6 +105,27 @@ public class RecoveryConfigurationTests
         {
             File.Delete(configFile);
         }
+    }
+
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(60, true)]
+    public void RecoveryUsesLiveHorizonWithoutEnablingPayments(int days, bool eligible)
+    {
+        var doc = CreateRecoveryDocument();
+        doc["paymentProcessing"] = new JObject { ["enabled"] = true, ["shareAccountingRetentionDays"] = days };
+        var file = WriteTemporaryConfig(doc);
+        try
+        {
+            var cfg = Program.ReadAndValidateConfig(file,true);
+            Assert.False(cfg.PaymentProcessing.Enabled);
+            Assert.Equal(days,cfg.PaymentProcessing.ShareAccountingRetentionDays);
+            var now = DateTime.UtcNow;
+            var share = new Miningcore.Blockchain.Share { AccountingId=Guid.NewGuid().ToString("N"), Created=now.AddDays(-35) };
+            var ex=Record.Exception(()=>Miningcore.Mining.ShareAccounting.ValidateReplayHorizon(share,now,cfg.PaymentProcessing.ShareAccountingRetentionDays));
+            if(eligible) Assert.Null(ex); else Assert.IsType<InvalidDataException>(ex);
+        }
+        finally { File.Delete(file); }
     }
 
     [Fact]

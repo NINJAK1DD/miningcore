@@ -107,19 +107,20 @@ public class StatsRepository : IStatsRepository
                 COALESCE((SELECT SUM(amount) FROM payments WHERE poolid = @poolId AND address = @miner), 0) AS totalpaid,
                 COALESCE((SELECT SUM(amount) FROM payments WHERE poolid = @poolId AND address = @miner AND created >= date_trunc('day', now())), 0) AS todaypaid,
                 COALESCE((SELECT MAX(actualdifficulty) FROM shares WHERE poolid = @poolId AND miner = @miner), 0) AS bestshare,
-                0 AS bestsessionshare";
+                0 AS bestsessionshare, latest.*
+            FROM (VALUES (1)) AS anchor(dummy)
+            LEFT JOIN LATERAL (
+                SELECT id, poolid, coin, address, amount, transactionconfirmationdata, created
+                FROM payments WHERE poolid = @poolId AND address = @miner
+                ORDER BY created DESC, id DESC LIMIT 1
+            ) latest ON true";
 
-        var result = await con.QuerySingleOrDefaultAsync<MinerStats>(
-            new CommandDefinition(query, new { poolId, miner }, tx, cancellationToken: ct));
+        var result = (await con.QueryAsync<MinerStats, Payment, MinerStats>(
+            new CommandDefinition(query, new { poolId, miner }, tx, cancellationToken: ct),
+            (stats, payment) => { stats.LastPayment = payment; return stats; }, splitOn: "id")).Single();
 
         if(result != null)
         {
-            query = @"SELECT * FROM payments WHERE poolid = @poolId AND address = @miner
-                ORDER BY created DESC LIMIT 1";
-
-            result.LastPayment = await con.QuerySingleOrDefaultAsync<Payment>(
-                new CommandDefinition(query, new { poolId, miner }, tx, cancellationToken: ct));
-
             query = @"SELECT created FROM minerstats WHERE poolid = @poolId AND miner = @miner
                 ORDER BY created DESC LIMIT 1";
 
@@ -422,14 +423,14 @@ public class StatsRepository : IStatsRepository
 
     public Task<uint> GetMinerTotalConfirmedBlocksAsync(IDbConnection con, string poolId, string miner, CancellationToken ct)
     {
-        const string query = @"SELECT COUNT(*) FROM blocks WHERE poolid = @poolId AND miner = @miner AND status = 'confirmed'";
+        const string query = @"SELECT COUNT(*) FROM blocks WHERE poolid = @poolId AND miner = @miner AND status = 'confirmed' AND "+BlockRepository.PublicBlockTypesFilter;
 
         return con.ExecuteScalarAsync<uint>(new CommandDefinition(query, new { poolId, miner }, cancellationToken: ct));
     }
 
     public Task<uint> GetMinerTotalPendingBlocksAsync(IDbConnection con, string poolId, string miner, CancellationToken ct)
     {
-        const string query = @"SELECT COUNT(*) FROM blocks WHERE poolid = @poolId AND miner = @miner AND status = 'pending'";
+        const string query = @"SELECT COUNT(*) FROM blocks WHERE poolid = @poolId AND miner = @miner AND status = 'pending' AND "+BlockRepository.PublicBlockTypesFilter;
 
         return con.ExecuteScalarAsync<uint>(new CommandDefinition(query, new { poolId, miner }, cancellationToken: ct));
     }

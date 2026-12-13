@@ -22,6 +22,9 @@ public class ProgpowWorkerContext : WorkerContextBase
     /// </summary>
     public string ExtraNonce1 { get; set; }
 
+    // The source, not the worker's difficulty-bound copy. Assignment-gate owned.
+    internal ProgpowJob LastAssignedTemplate { get; set; }
+
     /// <summary>
     /// Current N job(s) assigned to this worker
     /// </summary>

@@ -128,7 +128,6 @@ public class ErgoPayoutHandler : PayoutHandlerBase,
         if(blocks.Length == 0)
             return blocks;
 
-        var coin = poolConfig.Template.As<ErgoCoinTemplate>();
         var pageSize = 100;
         var pageCount = (int) Math.Ceiling(blocks.Length / (double) pageSize);
         var result = new List<Block>();
@@ -241,11 +240,11 @@ public class ErgoPayoutHandler : PayoutHandlerBase,
                         {
                             logger.Info(() => $"[{LogCategory}] Unlocked block {block.BlockHeight} worth {FormatAmount(block.Reward)}");
 
-                            messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                            block.NotifyBlockUnlockedOnUpdate = true;
                         }
 
                         else
-                            messageBus.NotifyBlockConfirmationProgress(poolConfig.Id, block, coin);
+                            block.NotifyBlockConfirmationProgressOnUpdate = true;
                     }
 
                     else
@@ -271,7 +270,7 @@ public class ErgoPayoutHandler : PayoutHandlerBase,
 
                         logger.Info(() => $"[{LogCategory}] Block {block.BlockHeight} classified as orphaned due to {orphanReason}");
 
-                        messageBus.NotifyBlockUnlocked(poolConfig.Id, block, coin);
+                        block.NotifyBlockUnlockedOnUpdate = true;
                     }
                 }
             }

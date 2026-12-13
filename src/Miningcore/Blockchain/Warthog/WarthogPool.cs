@@ -53,7 +53,14 @@ public class WarthogPool : PoolBase
             throw new StratumException(StratumError.MinusOne, "missing request id");
 
         var context = connection.ContextAs<WarthogWorkerContext>();
-        
+        ct.ThrowIfCancellationRequested();
+        if(!CanCompleteWorkerRequest(connection))
+            return;
+        // Requests are serial per socket. Retained jobs still validate against
+        // this subscription's extranonce; a repeat must not renegotiate it.
+        if(context.IsSubscribed)
+            throw new StratumException(StratumError.Other, "Already subscribed");
+
         var requestParams = request.ParamsAs<string[]>();
 
         if(requestParams?.Length < 1)
@@ -77,7 +84,7 @@ public class WarthogPool : PoolBase
         // [Respect the goddamn standards Nicehack :(]
         var response = new JsonRpcResponse<object[]>(data, request.Id);
 
-        if(context.IsNicehash || context.UserAgent.Contains(WarthogConstants.JanusMiner))
+        if(context.IsNicehash || context.IsJanusMiner)
         {
             response.Extra = new Dictionary<string, object>();
             response.Extra["error"] = null;
@@ -86,6 +93,9 @@ public class WarthogPool : PoolBase
         await connection.RespondAsync(response);
 
         // setup worker context
+        ct.ThrowIfCancellationRequested();
+        if(!CanCompleteWorkerRequest(connection))
+            return;
         context.IsSubscribed = true;
 
         // Nicehash support
@@ -96,6 +106,8 @@ public class WarthogPool : PoolBase
         {
             assignmentGate.Activate();
             ct.ThrowIfCancellationRequested();
+            if(!CanCompleteWorkerRequest(connection))
+                return;
             if(nicehashDiff.HasValue)
             {
                 logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
@@ -126,7 +138,11 @@ public class WarthogPool : PoolBase
         var requestParams = request.ParamsAs<string[]>();
 
         if(requestParams?.Length < 1)
+        {
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
             throw new StratumException(StratumError.Other, "invalid params");
+        }
 
         var workerValue = requestParams?.Length > 0 ? requestParams[0] : null;
         var password = requestParams?.Length > 1 ? requestParams[1] : null;
@@ -138,29 +154,10 @@ public class WarthogPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that minerName is an address
-        context.IsAuthorized = await manager.ValidateAddressAsync(minerName, ct);
-        context.Miner = minerName;
-        context.Worker = workerName;
+        var validAddress = await manager.ValidateAddressAsync(minerName, ct);
 
-        if(context.IsAuthorized)
+        if(validAddress)
         {
-            // Nicehash's stupid validator insists on "error" property present
-            // in successful responses which is a violation of the JSON-RPC spec
-            // [Respect the goddamn standards Nicehack :(]
-            var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
-
-            if(context.IsNicehash || context.UserAgent.Contains(WarthogConstants.JanusMiner))
-            {
-                response.Extra = new Dictionary<string, object>();
-                response.Extra["error"] = null;
-            }
-
-            // respond
-            await connection.RespondAsync(response);
-
-            // log association
-            logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
 
@@ -169,6 +166,21 @@ public class WarthogPool : PoolBase
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
+                if(connection.IsDisconnectRequested)
+                    return;
+
+                context.AuthorizeIdentity(minerName, workerName);
+
+                var response = new JsonRpcResponse<object>(true, request.Id);
+
+                if(context.IsNicehash || context.IsJanusMiner)
+                {
+                    response.Extra = new Dictionary<string, object>();
+                    response.Extra["error"] = null;
+                }
+
+                await connection.RespondAsync(response);
+
                 // Static diff
                 if(staticDiff.HasValue &&
                    (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
@@ -180,11 +192,9 @@ public class WarthogPool : PoolBase
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
                 }
 
-                var minerJobParams = CreateWorkerJob(connection, context.IsAuthorized);
+                await PublishJobAsync(connection, announceInitialDifficulty: true);
 
-                // send intial update
-                await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-                await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
+                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
             catch(Exception ex)
             {
@@ -196,9 +206,11 @@ public class WarthogPool : PoolBase
 
         else
         {
-            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, context.IsAuthorized);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
+            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -209,12 +221,18 @@ public class WarthogPool : PoolBase
         }
     }
 
-    private object CreateWorkerJob(StratumConnection connection, bool cleanJob)
+    // Called with the assignment gate held. A later manager update cannot change
+    // the ceiling between this selection and registration of the worker job.
+    private async Task PublishJobAsync(StratumConnection connection, bool announceInitialDifficulty = false,
+        bool onlyIfDifficultyChanged = false)
     {
-        WarnAboveCandidateTarget(connection);
         var context = connection.ContextAs<WarthogWorkerContext>();
+        var source = manager.GetJobForStratum();
+        var changed = context.ApplyPendingDifficultyForJob(source);
+        if(onlyIfDifficultyChanged && !changed)
+            return;
         var maxActiveJobs = extraPoolConfig?.MaxActiveJobs ?? 4;
-        var job = (WarthogJob) manager.GetJobForStratum().ForWorker(context, () => manager.NextWorkerJobId());
+        var job = source.ForWorker(context, () => manager.NextWorkerJobId());
 
         // update context
         lock(context)
@@ -222,13 +240,21 @@ public class WarthogPool : PoolBase
             context.AddJob(job, maxActiveJobs);
         }
 
-        return job.GetJobParams(cleanJob);
+        // The manager installs work on a changed header parent, not on height or job ID.
+        var cleanJob = announceInitialDifficulty ||
+            context.LastAssignedPrevHash is { } previous && previous != source.PrevHash;
+        var jobParams = job.GetJobParams(cleanJob);
+        if(changed || announceInitialDifficulty)
+            await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+        await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, jobParams);
+        context.LastAssignedPrevHash = source.PrevHash;
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         var request = tsRequest.Value;
         var context = connection.ContextAs<WarthogWorkerContext>();
+        var responseSequence = connection.ResponseSequence;
 
         try
         {
@@ -263,7 +289,7 @@ public class WarthogPool : PoolBase
             // [Respect the goddamn standards Nicehack :(]
             var response = new JsonRpcResponse<object>(true, request.Id);
 
-            if(context.IsNicehash || context.UserAgent.Contains(WarthogConstants.JanusMiner))
+            if(context.IsNicehash || context.IsJanusMiner)
             {
                 response.Extra = new Dictionary<string, object>();
                 response.Extra["error"] = null;
@@ -287,7 +313,7 @@ public class WarthogPool : PoolBase
             await UpdateVarDiffAsync(connection, false, ct);
         }
 
-        catch(StratumException ex)
+        catch(StratumException ex) when(connection.ResponseSequence == responseSequence)
         {
             // telemetry
             PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, false);
@@ -299,19 +325,14 @@ public class WarthogPool : PoolBase
             // banning
             ConsiderBan(connection, context, poolConfig.Banning);
 
-            if(context.UserAgent.Contains(WarthogConstants.JanusMiner))
-            {
-                // Little hack to allow JanusMiner to mine on our stratum without interruptions even though we should still be able to ban it just in case
-                // [Respect the goddamn standards though :(]
-                var response = new JsonRpcResponse<object>(true, request.Id);
-                response.Extra = new Dictionary<string, object>();
-                response.Extra["error"] = null;
-                
-                // respond
-                await connection.RespondAsync(response);
-            }
-            else
+            if(!context.IsJanusMiner || connection.IsDisconnectRequested || connection.IsTransportStopping)
                 throw;
+
+            // JanusMiner expects a success-shaped rejection while the session is live.
+            await connection.RespondAsync(new JsonRpcResponse<object>(true, request.Id)
+            {
+                Extra = new Dictionary<string, object> { ["error"] = null },
+            });
         }
     }
 
@@ -319,18 +340,8 @@ public class WarthogPool : PoolBase
     {
         logger.Info(() => $"Broadcasting job {((object[]) jobParams)[0]}");
 
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
-        {
-            var context = connection.ContextAs<WarthogWorkerContext>();
-            // varDiff: if the client has a pending difficulty change, apply it now
-            if(context.ApplyPendingDifficulty())
-                await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-
-            var minerJobParams = CreateWorkerJob(connection, (bool) ((object[]) jobParams)[^1]);
-
-            // send job
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
-        }));
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) =>
+            PublishJobAsync(connection)));
     }
 
     public override double HashrateFromShares(double shares, double interval)
@@ -407,6 +418,7 @@ public class WarthogPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
 
         try
@@ -435,7 +447,7 @@ public class WarthogPool : PoolBase
 
         catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex);
         }
     }
 
@@ -443,14 +455,7 @@ public class WarthogPool : PoolBase
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
-        if(connection.Context.ApplyPendingDifficulty())
-        {
-            // A difficulty change preserves work from the current block.
-            var minerJobParams = CreateWorkerJob(connection, false);
-
-            await connection.NotifyAsync(BitcoinStratumMethods.SetDifficulty, new object[] { connection.Context.Difficulty });
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, minerJobParams);
-        }
+        await PublishJobAsync(connection, onlyIfDifficultyChanged: true);
     }
 
     #endregion // Overrides

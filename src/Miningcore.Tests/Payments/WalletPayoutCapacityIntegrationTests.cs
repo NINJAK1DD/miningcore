@@ -14,6 +14,9 @@ using Miningcore.Configuration;
 using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Notifications.Messages;
+using Miningcore.Payments;
+using Miningcore.Persistence.Postgres;
+using Npgsql;
 using Miningcore.Time;
 using NSubstitute;
 using Newtonsoft.Json;
@@ -51,7 +54,23 @@ public partial class WalletPayoutControlIntegrationTests
         var config = CapacityConfig();
         config.ClusterName = "capacity-sender";
         if(relayed) config.ShareRelay = new() { PublishUrl = RelayUrl(), SharedEncryptionKey = RelayTestKey };
-        await using var lab = new AccountingLab(db, config);
+        // Optional apples-to-apples measurement of the ownership query with
+        // Npgsql pooling enabled in both runs. The relay baseline is unchanged.
+        var mode=relayed ? null : Environment.GetEnvironmentVariable("MININGCORE_TEST_PPS_LOCAL_LEDGER");
+        if(mode is not (null or "pooled" or "witnessed"))
+            throw new ArgumentException("Expected pooled or witnessed for MININGCORE_TEST_PPS_LOCAL_LEDGER");
+        var measured=mode==null ? null : new PgConnectionFactory(
+            new NpgsqlConnectionStringBuilder(db.ConnectionString) {Pooling=true}.ConnectionString,
+            pinRecoverySocket:false,localPayout:mode=="witnessed");
+        await using var lease=mode=="witnessed" ? new PostgresPayoutManagerLease(measured) : null;
+        if(lease!=null)
+        {
+            config.PaymentProcessing.Paused=false;
+            await lease.ValidateWalletControlAsync(default);
+            Assert.True(await lease.TryAcquireAsync(default));
+        }
+        if(mode!=null) output.WriteLine($"Recorder checkout: {mode}");
+        await using var lab = new AccountingLab(db, config, recorderFactory:measured);
         lab.Recorder.PersistenceQueueCapacity = 65_536; // Production default.
         await lab.Start();
         await using var transport = relayed ? await RelayCapacityLab.Start(db, config, lab) : null;

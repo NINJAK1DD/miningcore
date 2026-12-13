@@ -9,5 +9,5 @@ public class GetBlockResponse
     public string Hash { get; set; }
     public ulong Height { get; set; }
     public ulong Subsidy { get; set; }
-    public ulong Timestamp { get; set; }
+    public decimal Timestamp { get; set => field = BeamUtils.ExplorerTimestamp(value); }
 }

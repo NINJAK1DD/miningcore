@@ -25,6 +25,7 @@ public partial class BitcoinPublicationFailureTests
         Assert.NotNull((await wire.ReadAsync())["result"]);
         Assert.Equal("mining.set_difficulty", (await wire.ReadAsync())["method"].Value<string>());
         Assert.Equal("mining.notify", (await wire.ReadAsync())["method"].Value<string>());
+        await wire.AuthorizeAsync("miner.worker");
         await wire.RetargetVarDiffAsync(false);
         time.AdvanceMonotonic(TimeSpan.FromSeconds(5));
         var calculated = Barrier();

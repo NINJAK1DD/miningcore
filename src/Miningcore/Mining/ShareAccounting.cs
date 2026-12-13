@@ -43,10 +43,15 @@ internal static class ShareAccounting
     }
 
     internal static Share[] ValidateAndFlatten(Share envelope,
-        IReadOnlyDictionary<string, PoolConfig> pools)
+        IReadOnlyDictionary<string, PoolConfig> pools,bool allowHistoricalAuxiliary=false)
     {
         ArgumentNullException.ThrowIfNull(envelope);
         ArgumentNullException.ThrowIfNull(pools);
+
+        if(envelope.PairedShare?.WinningAccountingId != null || (envelope.WinningAccountingId.HasValue &&
+            (!envelope.BlockOnly || !envelope.IsBlockCandidate || envelope.WinningAccountingId == Guid.Empty ||
+             envelope.BlockType is not ("auxpow" or "auxpow-claim" or "merged-parent" or "merged-parent-uncertain"))))
+            throw new InvalidDataException("A winning accounting reference is valid only on merged block candidates");
 
         if(envelope.BlockOnly)
         {
@@ -105,7 +110,7 @@ internal static class ShareAccounting
             throw new InvalidDataException(
                 "Paired share projections must target different pools");
 
-        ValidateProjection(auxiliary, pools);
+        ValidateProjection(auxiliary, pools, allowHistoricalAuxiliary);
         RequireSame(!string.Equals(envelope.Worker, auxiliary.Worker,
             StringComparison.Ordinal), "worker");
         RequireSame(!string.Equals(envelope.UserAgent, auxiliary.UserAgent,
@@ -232,12 +237,14 @@ internal static class ShareAccounting
     }
 
     private static void ValidateProjection(Share share,
-        IReadOnlyDictionary<string, PoolConfig> pools)
+        IReadOnlyDictionary<string, PoolConfig> pools,bool allowHistorical=false)
     {
         if(string.IsNullOrWhiteSpace(share.PoolId) ||
-           !pools.ContainsKey(share.PoolId))
+           (!allowHistorical && !pools.ContainsKey(share.PoolId)))
             throw new InvalidDataException(
                 $"Accounting share targets unknown pool '{share.PoolId}'");
+        if(share.BlockHeight < 0)
+            throw new InvalidDataException("Accounting block height must be non-negative");
         if(string.IsNullOrWhiteSpace(share.Miner) ||
            string.IsNullOrWhiteSpace(share.SessionId) ||
            string.IsNullOrWhiteSpace(share.IpAddress) ||
@@ -407,6 +414,8 @@ internal static class ShareAccounting
             retainedReward = reward * (1m - recipientPercent / 100m);
             var difficulty = (decimal) share.Difficulty;
             var networkDifficulty = (decimal) share.NetworkDifficulty;
+            if(networkDifficulty <= 0)
+                throw new InvalidDataException("Legacy PPS network difficulty must be positive at decimal precision");
             calculated = retainedReward * difficulty / networkDifficulty;
         }
         catch(OverflowException ex)
@@ -509,9 +518,36 @@ internal static class ShareAccounting
                 $"PPS liability for pool '{poolId}' exceeds the PostgreSQL NUMERIC(38,24) storage range");
     }
 
+    // Json.NET writes a scale-zero decimal as (for example) 50.0. The v0
+    // receipt format hashes decimal text, so the very same amount can acquire
+    // a different digest on recovery. Preserve historical hashes; only on a
+    // mismatch try the two representations of each whole credit (at most two
+    // credits, so at most three alternative hashes). Every other byte is bound.
+    internal static bool MatchesPayloadHash(ShareAccountingBatch batch,string committed)
+    {
+        if(batch.PayloadHash==committed) return true;
+        if(batch.PpsCredits.Length is <1 or >2 ||
+            batch.PayloadHash!=ComputePayloadHash(batch.AccountingId,batch.Shares,batch.PpsCredits))
+            return false;
+        var eligible=0;
+        var index=0;
+        foreach(var credit in batch.PpsCredits.OrderBy(x=>x.PoolId,StringComparer.Ordinal))
+        {
+            if(credit.CalculatedAmount.Scale<=1 && decimal.Truncate(credit.CalculatedAmount)==credit.CalculatedAmount)
+                eligible|=1<<index;
+            index++;
+        }
+        for(var mask=eligible;mask!=0;mask=(mask-1)&eligible)
+            if(ComputePayloadHash(batch.AccountingId,batch.Shares,batch.PpsCredits,mask)==committed) return true;
+        return false;
+    }
+
     internal static string ComputePayloadHash(Guid accountingId,
         IReadOnlyList<Persistence.Model.Share> shares,
-        IReadOnlyList<PpsShareCredit> credits)
+        IReadOnlyList<PpsShareCredit> credits) => ComputePayloadHash(accountingId,shares,credits,0);
+
+    private static string ComputePayloadHash(Guid accountingId,
+        IReadOnlyList<Persistence.Model.Share> shares, IReadOnlyList<PpsShareCredit> credits,int wholeAmountMask)
     {
         var builder = new StringBuilder();
         builder.Append(accountingId.ToString("N")).Append('\n');
@@ -531,14 +567,19 @@ internal static class ShareAccounting
                 .Append(share.Created.ToUniversalTime().Ticks).Append('\n');
         }
 
+        var index=0;
         foreach(var credit in credits.OrderBy(x => x.PoolId, StringComparer.Ordinal))
         {
             // Preserve historical version-0 receipt bytes exactly.
             if(credit.ArithmeticVersion != 0)
                 builder.Append("pps-arithmetic|").Append(credit.ArithmeticVersion).Append('\n');
+            var amount=credit.CalculatedAmount.ToString(CultureInfo.InvariantCulture);
+            if((wholeAmountMask & (1<<index))!=0)
+                amount=credit.CalculatedAmount.Scale==0 ? amount+".0" : amount[..^2];
+            index++;
             builder.Append("pps|").Append(credit.PoolId).Append('|')
                 .Append(credit.Address).Append('|')
-                .Append(credit.CalculatedAmount.ToString(CultureInfo.InvariantCulture)).Append('|')
+                .Append(amount).Append('|')
                 .Append(credit.Difficulty.ToString("R", CultureInfo.InvariantCulture)).Append('|')
                 .Append(credit.NetworkDifficulty.ToString("R", CultureInfo.InvariantCulture)).Append('|')
                 .Append(credit.RewardBasisSatoshis).Append('|')

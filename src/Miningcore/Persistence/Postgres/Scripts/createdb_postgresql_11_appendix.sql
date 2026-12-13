@@ -30,6 +30,7 @@ CREATE TABLE shares
 	sharedifficulty DOUBLE PRECISION NULL,
 	actualdifficulty DOUBLE PRECISION NULL,
 	sessionid TEXT NULL,
+	beamproof TEXT NULL,
 	accountingid UUID NULL,
 	accountingrole SMALLINT NULL,
 	rewardbasissatoshis BIGINT NULL,
@@ -54,6 +55,8 @@ END
 $$;
 
 CREATE INDEX IDX_SHARES_CREATED ON shares(created);
+CREATE INDEX idx_shares_pool_height_created ON shares(poolid, blockheight, created);
+CREATE INDEX idx_shares_beamproof ON shares(poolid, beamproof) WHERE beamproof IS NOT NULL;
 CREATE INDEX IDX_SHARES_MINER_DIFFICULTY ON shares(miner, difficulty);
 CREATE INDEX IDX_SHARES_MINER_SHAREDIFFICULTY ON shares(miner, sharedifficulty);
 CREATE INDEX IDX_SHARES_MINER_ACTUALDIFFICULTY ON shares(miner, actualdifficulty);

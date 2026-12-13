@@ -43,7 +43,7 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
     [Fact]
     public async Task PortEqualMinimum_RetainsVarDiffWithoutRepublishingClampedNoOp()
     {
-        var (config, manager, clock, bus) = Fixture();
+        var (config, manager, clock, bus) = Fixture("1d00ffff"); // Both requested retargets fit the real chain ceiling.
         await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus,
             varDiff: new VarDiffConfig { MinDiff = 1e-9, TargetTime = 10, RetargetTime = 1 });
         await Subscribe(wire);
@@ -108,6 +108,24 @@ public partial class BitcoinBlake2bDifficultyBudgetTests
         Assert.Equal(8e-9, wire.Connection.ContextAs<BitcoinWorkerContext>().NegotiatedMinimumDifficulty);
         Assert.Equal(8e-9, wire.Connection.Context.Difficulty);
         Assert.Equal(1, wire.JobsCreated);
+    }
+
+    [Theory]
+    [InlineData(true, 2)]
+    [InlineData(true, 8)]
+    [InlineData(false, 2)]
+    [InlineData(false, 8)]
+    public async Task NicehashAndPassword_FirstAuthorizedBlake2bJobBindsHigherHint(bool authorizeFirst, int provider)
+    {
+        var (config, manager, clock, bus) = Fixture("1c0ffff0");
+        await using var wire = new BitcoinBlake2bWireSession(container, clock, config, manager, bus, difficulty: 1,
+            varDiff: new VarDiffConfig { MinDiff = 1, TargetTime = 10, RetargetTime = 1 });
+        var issued = await wire.CheckNicehashPasswordHandshakeAsync(authorizeFirst, provider, "miner.worker");
+        var template = (BitcoinBlake2bJob) manager.GetJobForStratum();
+        Assert.Same(template.BlockTemplate, issued.BlockTemplate);
+        var expected = template.ForDifficulty(Math.Max(4, provider));
+        Assert.Equal(expected.JobId, issued.JobId);
+        Assert.True(JToken.DeepEquals(JArray.FromObject(expected.GetJobParams(false)), JArray.FromObject(issued.GetJobParams(false))));
     }
     [Theory]
     [InlineData(false)]

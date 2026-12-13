@@ -121,9 +121,6 @@ public class KaspaPool : PoolBase
         
         var requestParams = request.ParamsAs<string[]>();
 
-        // setup worker context
-        context.IsSubscribed = true;
-        
         var workerValue = requestParams?.Length > 0 ? requestParams[0] : null;
         var password = requestParams?.Length > 1 ? requestParams[1] : null;
         var passParts = password?.Split(PasswordControlVarsSeparator);
@@ -134,61 +131,69 @@ public class KaspaPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that minerName is an address
-        var (kaspaAddressUtility, errorKaspaAddressUtility) = KaspaUtils.ValidateAddress(minerName, manager.Network, coin);
-        if (errorKaspaAddressUtility != null)
-            logger.Warn(() => $"[{connection.ConnectionId}] Unauthorized worker: invalid-address");
-        else
+        var (_, addressError) = KaspaUtils.ValidateAddress(minerName, manager.Network, coin);
+        if(addressError == null)
         {
-            context.IsAuthorized = true;
-            logger.Info(() => $"[{connection.ConnectionId}] Worker address validated");
-        }
-
-        context.Miner = minerName;
-        context.Worker = workerName;
-
-        if(context.IsAuthorized)
-        {
-            // Nicehash's stupid validator insists on "error" property present
-            // in successful responses which is a violation of the JSON-RPC spec
-            // [Respect the goddamn standards Nicehack :(]
-            var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
-
-            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-            {
-                response.Extra = new Dictionary<string, object>();
-                response.Extra["error"] = null;
-            }
-
-            // respond
-            await connection.RespondAsync(response);
-            
-            // log association
-            logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-
             // extract control vars from password
             var staticDiff = GetStaticDiffFromPassparts(passParts);
 
-            // Nicehash support
-            var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+            var response = new JsonRpcResponse<object>(true, request.Id);
+            if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+                response.Extra = new Dictionary<string, object> { ["error"] = null };
 
-            if(nicehashDiff.HasValue)
+            var ackBeforeLookup = context.IsNicehash && clusterConfig.Nicehash?.EnableAutoDiff == true;
+            WorkerAssignmentLease assignmentGate;
+            try
             {
-                if(!staticDiff.HasValue || nicehashDiff > staticDiff)
+                if(ackBeforeLookup)
                 {
-                    logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
-
-                    staticDiff = nicehashDiff;
+                    // Drain prior work before acknowledging a re-login; the remote lookup must not hold the gate.
+                    if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                        return;
+                    ct.ThrowIfCancellationRequested();
+                    if(connection.IsDisconnectRequested)
+                        return;
+                    await connection.RespondAsync(response);
                 }
 
-                else
-                    logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using miner supplied difficulty of {staticDiff.Value}");
+                // Nicehash support
+                var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
+
+                if(nicehashDiff.HasValue)
+                {
+                    if(!staticDiff.HasValue || nicehashDiff > staticDiff)
+                    {
+                        logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
+
+                        staticDiff = nicehashDiff;
+                    }
+
+                    else
+                        logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using miner supplied difficulty of {staticDiff.Value}");
+                }
+
+                assignmentGate = await EnterAssignmentAsync(connection, ct);
+            }
+            catch(Exception ex) when(ackBeforeLookup || ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                // No new assignment owns the gate yet. End the failed login without sending another reply.
+                Guard(() => Disconnect(connection));
+                Guard(context.CloseDifficultyAssignments);
+                throw;
             }
 
-            var assignmentGate = await EnterAssignmentAsync(connection, ct);
             try
             {
                 assignmentGate.Activate();
                 ct.ThrowIfCancellationRequested();
+                if(connection.IsDisconnectRequested)
+                    return;
+
+                context.AuthorizeIdentity(minerName, workerName);
+
+                if(!ackBeforeLookup)
+                    await connection.RespondAsync(response);
+
                 // Static diff
                 if(staticDiff.HasValue &&
                    (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
@@ -196,23 +201,21 @@ public class KaspaPool : PoolBase
                 {
                     // There are several reports of IDIOTS mining with ridiculous amount of hashrate and maliciously using a very low staticDiff in order to attack mining pools.
                     // StaticDiff is now disabled by default for the KASPA family. Use it at your own risks.
-                    if(extraPoolConfig.EnableStaticDifficulty)
+                    var staticEnabled = extraPoolConfig?.EnableStaticDifficulty == true;
+                    if(staticEnabled)
                         context.VarDiff = null; // disable vardiff
 
-                    context.SetDifficulty(staticDiff.Value, extraPoolConfig.EnableStaticDifficulty ? DifficultyOrigin.Static : DifficultyOrigin.Automatic);
-                    context.ApplyPendingDifficulty();
+                    context.SetDifficulty(staticDiff.Value, staticEnabled ? DifficultyOrigin.Static : DifficultyOrigin.Automatic);
 
-                    if(extraPoolConfig.EnableStaticDifficulty)
+                    if(staticEnabled)
                         logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
                     else
                         logger.Warn(() => $"[{connection.ConnectionId}] Requesting static difficulty of {staticDiff.Value} (Request has been ignored and instead used as 'initial difficulty' for varDiff)");
                 }
 
-                var minerJobParams = CreateWorkerJob(connection);
+                await PublishJobAsync(connection, announceInitialDifficulty: true);
 
-                // send intial update
-                await connection.NotifyAsync(KaspaStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-                await SendJob(connection, context, minerJobParams);
+                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
             }
             catch(Exception ex)
             {
@@ -224,9 +227,12 @@ public class KaspaPool : PoolBase
 
         else
         {
-            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, context.IsAuthorized);
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
+            logger.Warn(() => $"[{connection.ConnectionId}] Unauthorized worker: invalid-address");
+            await connection.RespondErrorAsync(StratumError.UnauthorizedWorker, "Authorization failed", request.Id, false);
 
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
+            if(TryClaimLoginFailureDisconnect(connection, ct))
             {
                 // issue short-time ban if unauthorized to prevent DDos on daemon (validateaddress RPC)
                 if(BanClient(connection, loginFailureBanTimeout))
@@ -237,12 +243,17 @@ public class KaspaPool : PoolBase
         }
     }
 
-    private object[] CreateWorkerJob(StratumConnection connection)
+    private async Task PublishJobAsync(StratumConnection connection, bool announceInitialDifficulty = false,
+        bool onlyIfDifficultyChanged = false)
     {
-        WarnAboveCandidateTarget(connection);
         var context = connection.ContextAs<KaspaWorkerContext>();
+        var template = manager.GetJobForStratum();
+        var difficultyChanged = context.ApplyPendingDifficultyForJob(template);
+        if(onlyIfDifficultyChanged && !difficultyChanged)
+            return;
+
         var maxActiveJobs = extraPoolConfig?.MaxActiveJobs ?? 8;
-        var job = (KaspaJob) manager.GetJobForStratum().ForWorker(context, () => manager.NextWorkerJobId("D"));
+        var job = template.ForWorker(context, () => manager.NextWorkerJobId("D"));
 
         // update context
         lock(context)
@@ -250,7 +261,9 @@ public class KaspaPool : PoolBase
             context.AddJob(job, maxActiveJobs);
         }
 
-        return job.GetJobParams();
+        if(difficultyChanged || announceInitialDifficulty)
+            await connection.NotifyAsync(KaspaStratumMethods.SetDifficulty, new object[] { context.Difficulty });
+        await SendJob(connection, context, job.GetJobParams());
     }
 
     protected virtual async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
@@ -335,18 +348,7 @@ public class KaspaPool : PoolBase
     {
         logger.Info(() => $"Broadcasting job {jobParams[0]}");
 
-        await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
-        {
-            var context = connection.ContextAs<KaspaWorkerContext>();
-
-            // varDiff: if the client has a pending difficulty change, apply it now
-            if(context.ApplyPendingDifficulty())
-                await connection.NotifyAsync(KaspaStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-
-            var minerJobParams = CreateWorkerJob(connection);
-
-            await SendJob(connection, context, minerJobParams);
-        }));
+        await Guard(() => ForEachMinerAssignmentAsync((connection, _) => PublishJobAsync(connection)));
     }
 
     private async Task SendJob(StratumConnection connection, KaspaWorkerContext context, object[] jobParams)
@@ -447,6 +449,7 @@ public class KaspaPool : PoolBase
         if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
             return;
 
+        var responseSequence = connection.ResponseSequence;
         var request = tsRequest.Value;
 
         try
@@ -487,7 +490,7 @@ public class KaspaPool : PoolBase
 
         catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex);
         }
     }
 
@@ -505,17 +508,7 @@ public class KaspaPool : PoolBase
     protected override async Task OnVarDiffUpdateAsync(StratumConnection connection, double newDiff, CancellationToken ct)
     {
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
-
-        var context = connection.ContextAs<KaspaWorkerContext>();
-
-        if(context.ApplyPendingDifficulty())
-        {
-            var minerJobParams = CreateWorkerJob(connection);
-
-            // send varDiff update
-            await connection.NotifyAsync(KaspaStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-            await SendJob(connection, context, minerJobParams);
-        }
+        await PublishJobAsync(connection, onlyIfDifficultyChanged: true);
     }
 
     #endregion // Overrides

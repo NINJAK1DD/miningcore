@@ -95,6 +95,9 @@ public partial class BitcoinPublicationFailureTests : TestBase
         public override Task<bool> ValidateAddressAsync(string address, CancellationToken ct) => Task.FromResult(true);
         public override BitcoinJob GetJobForStratum()
         {
+            // Direct tests use the seeded parent and inject faults in coinbase construction.
+            if(DirectCoinbasePayoutEnabled)
+                return base.GetJobForStratum();
             BeforeGetJob?.Invoke();
             return new TestJob();
         }

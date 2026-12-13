@@ -41,10 +41,14 @@ public class EthereumPool : PoolBase
     private EthereumJobManager manager;
     private EthereumCoinTemplate coin;
     private EthereumPoolConfigExtra extraPoolConfig;
+    private string v1LoginMethod;
+
+    protected override bool IsDifficultyLogin(string method) =>
+        base.IsDifficultyLogin(method) || method != null && method == v1LoginMethod;
 
     #region // Protocol V2 handlers - https://github.com/nicehash/Specifications/blob/master/EthereumStratum_NiceHash_v1.0.0.txt
 
-    private async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest)
+    private async Task OnSubscribeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         var request = tsRequest.Value;
         var context = connection.ContextAs<EthereumWorkerContext>();
@@ -57,9 +61,22 @@ public class EthereumPool : PoolBase
         if(requestParams == null || requestParams.Length < 2 || requestParams.Any(string.IsNullOrEmpty))
             throw new StratumException(StratumError.MinusOne, "invalid request");
 
-        manager.PrepareWorker(connection);
+        // Requests are serial per socket. Reject a protocol switch without touching the
+        // established session; commit a valid subscription atomically with respect to broadcasts.
+        if(context.ProtocolVersion == 1)
+            throw new StratumException(StratumError.MinusOne, "protocol mismatch");
+        await RunAssignmentAsync(connection, () => CommitSubscriptionAsync(connection, context, request, requestParams[0]), ct);
+    }
 
-        context.UserAgent = requestParams.FirstOrDefault()?.Trim();
+    private async Task CommitSubscriptionAsync(StratumConnection connection, EthereumWorkerContext context, JsonRpcRequest request, string agent)
+    {
+        if(!CanCompleteWorkerRequest(connection))
+            return;
+        if(!context.IsSubscribed)
+        {
+            manager.PrepareWorker(connection);
+            context.UserAgent = agent.Trim();
+        }
 
         var data = new object[]
         {
@@ -86,50 +103,77 @@ public class EthereumPool : PoolBase
         await connection.RespondAsync(response);
 
         // setup worker context
+        context.ProtocolVersion = 2;
         context.IsSubscribed = true;
     }
 
-    private async Task OnAuthorizeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
+    private Task OnAuthorizeAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct) =>
+        AuthorizeWorkerAsync(connection, tsRequest, ct, isV1: false);
+
+    private async Task AuthorizeWorkerAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest,
+        CancellationToken ct, bool isV1)
     {
         var request = tsRequest.Value;
         var context = connection.ContextAs<EthereumWorkerContext>();
 
         if(request.Id == null)
-            throw new StratumException(StratumError.MinusOne, "missing request id");
+            throw new StratumException(isV1 ? StratumError.Other : StratumError.MinusOne, "missing request id");
 
         var requestParams = request.ParamsAs<string[]>();
+        if(isV1 && requestParams?.Length < 1)
+        {
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
+            throw new StratumException(StratumError.MinusOne, "invalid request");
+        }
+
         var workerValue = requestParams?.Length > 0 ? requestParams[0] : "0";
         var password = requestParams?.Length > 1 ? requestParams[1] : null;
         var passParts = password?.Split(PasswordControlVarsSeparator);
 
-        // extract worker/miner
         var workerParts = workerValue?.Split('.');
         var minerName = workerParts?.Length > 0 ? workerParts[0].Trim() : null;
         var workerName = workerParts?.Length > 1 ? workerParts[1].Trim() : "0";
 
-        context.IsAuthorized = manager.ValidateAddress(minerName);
-
-        // Nicehash's stupid validator insists on "error" property present
-        // in successful responses which is a violation of the JSON-RPC spec
-        // [We miss you Oliver <3 We miss you so much <3 Respect the goddamn standards Nicehash :(]
-        var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
-
+        var validAddress = manager.ValidateAddress(minerName);
+        var response = new JsonRpcResponse<object>(validAddress, request.Id);
         if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
+            response.Extra = new Dictionary<string, object> { ["error"] = null };
+
+        if(!validAddress)
         {
-            response.Extra = new Dictionary<string, object>();
-            response.Extra["error"] = null;
+            if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                return;
+            await connection.RespondAsync(response);
+
+            if(TryClaimLoginFailureDisconnect(connection, ct))
+            {
+                if(BanClient(connection, loginFailureBanTimeout))
+                    logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
+
+                Disconnect(connection);
+            }
+
+            return;
         }
 
-        // respond
-        await connection.RespondAsync(response);
+        // extract control vars from password
+        var staticDiff = GetStaticDiffFromPassparts(passParts);
 
-        if(context.IsAuthorized)
+        var ackBeforeLookup = context.IsNicehash && clusterConfig.Nicehash?.EnableAutoDiff == true;
+        WorkerAssignmentLease assignmentGate;
+        try
         {
-            context.Miner = minerName?.ToLower();
-            context.Worker = workerName;
-
-            // extract control vars from password
-            var staticDiff = GetStaticDiffFromPassparts(passParts);
+            if(ackBeforeLookup)
+            {
+                // Drain prior work before acknowledging a re-login; the remote lookup must not hold the gate.
+                if(!await SetWorkerUnauthorizedAsync(connection, ct))
+                    return;
+                ct.ThrowIfCancellationRequested();
+                if(connection.IsDisconnectRequested)
+                    return;
+                await connection.RespondAsync(response);
+            }
 
             // Nicehash support
             var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
@@ -147,54 +191,64 @@ public class EthereumPool : PoolBase
                     logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using miner supplied difficulty of {staticDiff.Value}");
             }
 
-            var assignmentGate = await EnterAssignmentAsync(connection, ct);
-            try
-            {
-                assignmentGate.Activate();
-                ct.ThrowIfCancellationRequested();
-                // Static diff
-                if(staticDiff.HasValue &&
-                   (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
-                       context.VarDiff == null && staticDiff.Value > context.Difficulty))
-                {
-                    context.VarDiff = null; // disable vardiff
-                    context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
-
-                    logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
-                }
-
-                var ethereumJob = CreateWorkerJob(connection);
-
-                await connection.NotifyAsync(EthereumStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-                await connection.NotifyAsync(EthereumStratumMethods.MiningNotify, ethereumJob.GetJobParamsForStratum());
-
-                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-            }
-            catch(Exception ex)
-            {
-                FailAssignmentPublication(connection, ex, ct);
-                throw;
-            }
-            finally { assignmentGate.Release(); }
+            assignmentGate = await EnterAssignmentAsync(connection, ct);
         }
-
-        else
+        catch(Exception ex) when(ackBeforeLookup || ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
-            {
-                if(BanClient(connection, loginFailureBanTimeout))
-                    logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
-
-                Disconnect(connection);
-            }
+            // No new assignment owns the gate yet. End the failed login without sending another reply.
+            Guard(() => Disconnect(connection));
+            Guard(context.CloseDifficultyAssignments);
+            throw;
         }
+
+        try
+        {
+            assignmentGate.Activate();
+            ct.ThrowIfCancellationRequested();
+            if(connection.IsDisconnectRequested)
+                return;
+
+            if(isV1)
+            {
+                manager.PrepareWorker(connection);
+                context.ProtocolVersion = 1;
+                context.IsSubscribed = true;
+            }
+
+            context.AuthorizeIdentity(minerName.ToLowerInvariant(), workerName);
+
+            if(!ackBeforeLookup)
+                await connection.RespondAsync(response);
+
+            // Static diff
+            if(staticDiff.HasValue &&
+               (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
+                   context.VarDiff == null && staticDiff.Value > context.Difficulty))
+            {
+                context.VarDiff = null; // disable vardiff
+                context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
+
+                logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
+            }
+
+            if(!isV1)
+                await SendJob(context, connection, announceInitialDifficulty: true);
+
+            logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
+        }
+        catch(Exception ex)
+        {
+            FailAssignmentPublication(connection, ex, ct);
+            throw;
+        }
+        finally { assignmentGate.Release(); }
     }
 
-    private EthereumJob CreateWorkerJob(StratumConnection connection)
+    private EthereumJob CreateWorkerJob(EthereumWorkerContext context, out bool difficultyChanged)
     {
-        WarnAboveCandidateTarget(connection);
-        var context = connection.ContextAs<EthereumWorkerContext>();
-        var job = (EthereumJob) manager.GetJobForStratum().ForWorker(context, () => manager.NextWorkerJobId("x8"));
+        var template = manager.GetJobForStratum();
+        difficultyChanged = context.ApplyPendingDifficultyForJob(template);
+        var job = template.ForWorker(context, () => manager.NextWorkerJobId("x8"));
 
         // update context
         lock(context)
@@ -293,13 +347,11 @@ public class EthereumPool : PoolBase
         }
     }
 
-    private async Task SendJob(EthereumWorkerContext context, StratumConnection connection)
+    private async Task SendJob(EthereumWorkerContext context, StratumConnection connection, bool announceInitialDifficulty = false)
     {
-        // varDiff: if the client has a pending difficulty change, apply it now
-        if(context.ApplyPendingDifficulty())
+        var ethereumJob = CreateWorkerJob(context, out var difficultyChanged);
+        if(difficultyChanged || announceInitialDifficulty)
             await connection.NotifyAsync(EthereumStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-
-        var ethereumJob = CreateWorkerJob(connection);
 
         // send job
         await connection.NotifyAsync(EthereumStratumMethods.MiningNotify, ethereumJob.GetJobParamsForStratum());
@@ -309,113 +361,12 @@ public class EthereumPool : PoolBase
 
     #region // Protocol V1 handlers - https://github.com/sammy007/open-ethereum-pool/blob/master/docs/STRATUM.md
 
-    private async Task OnSubmitLoginAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
-    {
-        var request = tsRequest.Value;
-        var context = connection.ContextAs<EthereumWorkerContext>();
-
-        if(request.Id == null)
-            throw new StratumException(StratumError.Other, "missing request id");
-
-        var requestParams = request.ParamsAs<string[]>();
-
-        if(requestParams?.Length < 1)
-            throw new StratumException(StratumError.MinusOne, "invalid request");
-
-        var workerValue = requestParams?.Length > 0 ? requestParams[0] : "0";
-        var password = requestParams?.Length > 1 ? requestParams[1] : null;
-        var passParts = password?.Split(PasswordControlVarsSeparator);
-
-        // extract worker/miner
-        var workerParts = workerValue?.Split('.');
-        var minerName = workerParts?.Length > 0 ? workerParts[0].Trim() : null;
-        var workerName = workerParts?.Length > 1 ? workerParts[1].Trim() : "0";
-
-        manager.PrepareWorker(connection);
-
-        context.IsAuthorized = manager.ValidateAddress(minerName);
-
-        // Nicehash's stupid validator insists on "error" property present
-        // in successful responses which is a violation of the JSON-RPC spec
-        // [We miss you Oliver <3 We miss you so much <3 Respect the goddamn standards Nicehash :(]
-        var response = new JsonRpcResponse<object>(context.IsAuthorized, request.Id);
-
-        if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
-        {
-            response.Extra = new Dictionary<string, object>();
-            response.Extra["error"] = null;
-        }
-
-        // respond
-        await connection.RespondAsync(response);
-
-        if(context.IsAuthorized)
-        {
-            context.Miner = minerName?.ToLower();
-            context.Worker = workerName;
-
-            // extract control vars from password
-            var staticDiff = GetStaticDiffFromPassparts(passParts);
-
-            // Nicehash support
-            var nicehashDiff = await GetNicehashStaticMinDiff(context, coin.Name, coin.GetAlgorithmName(), ct);
-
-            if(nicehashDiff.HasValue)
-            {
-                if(!staticDiff.HasValue || nicehashDiff > staticDiff)
-                {
-                    logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using API supplied difficulty of {nicehashDiff.Value}");
-
-                    staticDiff = nicehashDiff;
-                }
-
-                else
-                    logger.Info(() => $"[{connection.ConnectionId}] Nicehash detected. Using miner supplied difficulty of {staticDiff.Value}");
-            }
-
-            var assignmentGate = await EnterAssignmentAsync(connection, ct);
-            try
-            {
-                assignmentGate.Activate();
-                ct.ThrowIfCancellationRequested();
-                // Static diff
-                if(staticDiff.HasValue &&
-                   (context.VarDiff != null && staticDiff.Value >= context.VarDiff.Config.MinDiff ||
-                       context.VarDiff == null && staticDiff.Value > context.Difficulty))
-                {
-                    context.VarDiff = null; // disable vardiff
-                    context.SetDifficulty(staticDiff.Value, DifficultyOrigin.Static);
-
-                    logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
-                }
-
-                logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
-
-                // setup worker context
-                context.IsSubscribed = true;
-            }
-            catch(Exception ex)
-            {
-                FailAssignmentPublication(connection, ex, ct);
-                throw;
-            }
-            finally { assignmentGate.Release(); }
-        }
-
-        else
-        {
-            if(clusterConfig?.Banning?.BanOnLoginFailure is null or true)
-            {
-                if(BanClient(connection, loginFailureBanTimeout))
-                    logger.Info(() => $"[{connection.ConnectionId}] Banning unauthorized worker (identity withheld) for {loginFailureBanTimeout.TotalSeconds} sec");
-
-                Disconnect(connection);
-            }
-        }
-    }
+    private Task OnSubmitLoginAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct) =>
+        AuthorizeWorkerAsync(connection, tsRequest, ct, isV1: true);
 
     private async Task OnGetWorkAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
+        var issuingWork = false;
         var assignmentGate = await EnterAssignmentAsync(connection, ct);
         try
         {
@@ -424,9 +375,15 @@ public class EthereumPool : PoolBase
             var request = tsRequest.Value;
             var context = connection.ContextAs<EthereumWorkerContext>();
 
-            await SendWork(context, connection, request.Id);
+            if(connection.IsDisconnectRequested || connection.IsTransportStopping)
+                return;
+            if(!context.IsAuthorized)
+                throw new StratumException(StratumError.UnauthorizedWorker, "unauthorized worker");
+
+            issuingWork = true;
+            await connection.RespondAsync(CreateWorkResponse(context, request.Id));
         }
-        catch(Exception ex)
+        catch(Exception ex) when(issuingWork || ex is not StratumException)
         {
             FailAssignmentPublication(connection, ex, ct);
             throw;
@@ -434,11 +391,10 @@ public class EthereumPool : PoolBase
         finally { assignmentGate.Release(); }
     }
 
-    private async Task SendWork(EthereumWorkerContext context, StratumConnection connection, object requestId)
+    private JsonRpcResponse<object[]> CreateWorkResponse(EthereumWorkerContext context, object requestId)
     {
         // V1 carries its target in every work response, including polling.
-        context.ApplyPendingDifficulty();
-        var ethereumJob = CreateWorkerJob(connection);
+        var ethereumJob = CreateWorkerJob(context, out _);
         var parameters = ethereumJob.GetWorkParamsForStratum(context);
 
         // Nicehash's stupid validator insists on "error" property present
@@ -452,8 +408,7 @@ public class EthereumPool : PoolBase
             response.Extra["error"] = null;
         }
 
-        // respond
-        await connection.RespondAsync(response);
+        return response;
     }
 
     #endregion // Protocol V1 handlers
@@ -463,6 +418,7 @@ public class EthereumPool : PoolBase
     public override void Configure(PoolConfig pc, ClusterConfig cc)
     {
         coin = pc.Template.As<EthereumCoinTemplate>();
+        v1LoginMethod = coin.RpcMethodPrefix + EthereumStratumMethods.SubmitLogin;
         extraPoolConfig = pc.Extra.SafeExtensionDataAs<EthereumPoolConfigExtra>();
 
         base.Configure(pc, cc);
@@ -522,9 +478,7 @@ public class EthereumPool : PoolBase
 
     protected virtual async Task OnNewJobAsync()
     {
-        var currentJobParams = manager.GetJobParamsForStratum();
-
-        logger.Info(() => $"Broadcasting job {currentJobParams[0]}");
+        logger.Info(() => $"Broadcasting job {manager.CurrentJobId}");
 
         await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
         {
@@ -533,7 +487,7 @@ public class EthereumPool : PoolBase
             switch(context.ProtocolVersion)
             {
                 case 1:
-                    await SendWork(context, connection, 0);
+                    await connection.PushV1WorkAsync(CreateWorkResponse(context, 0));
                     break;
 
                 case 2:
@@ -552,11 +506,22 @@ public class EthereumPool : PoolBase
     protected override async Task OnRequestAsync(StratumConnection connection,
         Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
-        if(!await AdmitDifficultyRequestAsync(connection, tsRequest.Value))
+        var request = tsRequest.Value;
+        var prefix = coin?.RpcMethodPrefix ?? string.Empty;
+        if(extraPoolConfig?.EnableEthashStratumV1 != true && (request.Method == v1LoginMethod ||
+            request.Method?.StartsWith(prefix, StringComparison.Ordinal) == true &&
+            request.Method.AsSpan(prefix.Length) is EthereumStratumMethods.GetWork or EthereumStratumMethods.SubmitWork))
+        {
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Info, "EthereumPool.OnRequestAsync");
+            await connection.RespondErrorAsync(StratumError.Other, $"Unsupported request {request.Method}", request.Id);
+            return;
+        }
+        if(!await AdmitDifficultyRequestAsync(connection, request))
             return;
 
-        var request = tsRequest.Value;
+        var responseSequence = connection.ResponseSequence;
         var context = connection.ContextAs<EthereumWorkerContext>();
+        var loginAttempt = false;
 
         try
         {
@@ -564,13 +529,12 @@ public class EthereumPool : PoolBase
             {
                 // V2/Nicehash Stratum Methods
                 case EthereumStratumMethods.Subscribe:
-                    context.ProtocolVersion = 2;    // lock in protocol version
-
-                    await OnSubscribeAsync(connection, tsRequest);
+                    await OnSubscribeAsync(connection, tsRequest, ct);
                     break;
 
                 case EthereumStratumMethods.Authorize:
                     EnsureProtocolVersion(context, 2);
+                    loginAttempt = true;
 
                     await OnAuthorizeAsync(connection, tsRequest, ct);
                     break;
@@ -606,42 +570,23 @@ public class EthereumPool : PoolBase
                 // https://eips.ethereum.org/EIPS/eip-1571
                 // https://github.com/AndreaLanfranchi/EthereumStratum-2.0.0/issues/10#issuecomment-595053258
                 // Based on that critical fact, mining pool should be cautious of the risks of using a such deprecated and broken stratum protocol. Used it at your own risks.
-                case var _ when request.Method == coin.RpcMethodPrefix + EthereumStratumMethods.SubmitLogin:
-                    context.ProtocolVersion = 1;    // lock in protocol version
-
+                case var _ when request.Method == v1LoginMethod:
+                    if(context.ProtocolVersion == 2)
+                        throw new StratumException(StratumError.MinusOne, "protocol mismatch");
+                    loginAttempt = true;
                     await OnSubmitLoginAsync(connection, tsRequest, ct);
                     break;
 
                 case var _ when request.Method == coin.RpcMethodPrefix + EthereumStratumMethods.GetWork:
-                    if(!extraPoolConfig.EnableEthashStratumV1)
-                    {
-                        RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Info, "EthereumPool.OnRequestAsync");
-
-                        await connection.RespondErrorAsync(StratumError.Other, $"Unsupported request {request.Method}", request.Id);
-                    }
-                    else
-                    {
-                        EnsureProtocolVersion(context, 1);
-                        
-                        logger.Warn(() => $"Use of Ethash Stratum V1 method: {StratumDiagnostics.Method(request.Method)}");
-                        await OnGetWorkAsync(connection, tsRequest, ct);
-                    }
+                    EnsureProtocolVersion(context, 1);
+                    logger.Warn(() => $"Use of Ethash Stratum V1 method: {StratumDiagnostics.Method(request.Method)}");
+                    await OnGetWorkAsync(connection, tsRequest, ct);
                     break;
 
                 case var _ when request.Method == coin.RpcMethodPrefix + EthereumStratumMethods.SubmitWork:
-                    if(!extraPoolConfig.EnableEthashStratumV1)
-                    {
-                        RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Info, "EthereumPool.OnRequestAsync");
-
-                        await connection.RespondErrorAsync(StratumError.Other, $"Unsupported request {request.Method}", request.Id);
-                    }
-                    else
-                    {
-                        EnsureProtocolVersion(context, 1);
-                        
-                        logger.Warn(() => $"Use of Ethash Stratum V1 method: {StratumDiagnostics.Method(request.Method)}");
-                        await OnSubmitAsync(connection, tsRequest, ct, true);
-                    }
+                    EnsureProtocolVersion(context, 1);
+                    logger.Warn(() => $"Use of Ethash Stratum V1 method: {StratumDiagnostics.Method(request.Method)}");
+                    await OnSubmitAsync(connection, tsRequest, ct, true);
                     break;
 
                 case var _ when request.Method == coin.RpcMethodPrefix + EthereumStratumMethods.SubmitHashrate:
@@ -669,7 +614,8 @@ public class EthereumPool : PoolBase
 
         catch(StratumException ex)
         {
-            await connection.RespondErrorAsync(ex.Code, ex.Message, request.Id, false);
+            await HandleRequestDenialAsync(connection, responseSequence, request.Id, ex,
+                revokeAuthorization: loginAttempt, ct: ct);
         }
     }
 
@@ -695,9 +641,7 @@ public class EthereumPool : PoolBase
             switch(context.ProtocolVersion)
             {
                 case 1:
-                    context.ApplyPendingDifficulty();
-
-                    await SendWork(context, connection, 0);
+                    await connection.PushV1WorkAsync(CreateWorkResponse(context, 0));
                     break;
 
                 case 2:

@@ -45,4 +45,4 @@ internal sealed class IssuedDifficulty(double difficulty, TimeProvider timeProvi
 }
 
 // Created by the transport, never read from JSON or miner-supplied timestamps.
-internal readonly record struct ShareReceipt(TimeProvider Clock, long Timestamp);
+internal readonly record struct ShareReceipt(TimeProvider Clock, long Timestamp, object JobWindow = null);
