@@ -175,7 +175,7 @@ public class WalletPayoutSetupTests : TestBase
             var request = JObject.Parse(await reader.ReadToEndAsync());
             var method = request.Value<string>("method");
             calls.Enqueue(method);
-            JToken result = new JObject { ["chain"] = "main", ["network"] = "mainnet", ["nettype"] = "mainnet",
+            JToken result = new JObject { ["chain"] = "main", ["network"] = "mainnet", ["nettype"] = "mainnet", ["minimum_fee"] = 10000000000UL,
                 ["incoming_connections_count"] = peers, ["outgoing_connections_count"] = peers, ["peer_count"] = peers };
             JToken error = JValue.CreateNull();
             if(method == "is_online") result = new JValue(false);

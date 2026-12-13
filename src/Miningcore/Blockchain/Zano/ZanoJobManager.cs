@@ -322,7 +322,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         ZanoAddress.Classify(poolConfig.Template.As<ZanoCoinTemplate>(), networkType, address) != ZanoAddressKind.Invalid;
 
     internal bool ValidateDestination(string destination) =>
-        ZanoAddress.TryDestination(coin, networkType, destination, out _, out _);
+        ZanoAddress.Classify(coin, networkType, destination) != ZanoAddressKind.Invalid;
 
     public BlockchainStats BlockchainStats { get; } = new();
 
@@ -336,7 +336,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
 
         var job = workerJob.DifficultyTemplate as ZanoJob;
         if(job == null || !ReferenceEquals(job, Volatile.Read(ref currentJob)) || workerJob.Height != job.Height)
-            throw new StratumException(StratumError.MinusOne, "block expired");
+            throw new StratumException(StratumError.JobNotFound, "block expired");
 
         if(!ReferenceEquals(context.GetJob(workerJob.Id), workerJob))
             throw new StratumException(StratumError.JobNotFound, "invalid jobid");
@@ -382,10 +382,17 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                 RpcConsumerDiagnostics.Write(logger, LogLevel.Error, "ZanoJobManager.ReserveCandidate", failure: ex);
                 try
                 {
+                    reservationFailures.WithLabels(poolConfig.Id).Inc();
+                }
+                catch(Exception metric)
+                {
+                    RpcConsumerDiagnostics.Write(logger, LogLevel.Debug, "ZanoJobManager.ReservationMetric", failure: metric);
+                }
+                try
+                {
                     messageBus.SendMessage(new AdminNotification("Zano candidate not submitted",
                         $"Pool {poolConfig.Id}: reservation not confirmed at height {share.BlockHeight}. " +
                         "Check PostgreSQL and pending claims. Do not retry the proof."));
-                    reservationFailures.WithLabels(poolConfig.Id).Inc();
                 }
                 catch(Exception notification)
                 {
@@ -531,6 +538,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                 throw new TrustedPoolStartupException("Wallet daemon does not own the configured pool address", poolConfig.Id);
         }
 
+        ZanoDeployment.VerifyNetworkFee(poolConfig, infoResponse.Response, ZanoDeployment.WalletTerms(poolConfig).MaxFee.Value);
         var info = infoResponse.Response.ToObject<GetInfoResponse>();
 
         // chain detection
@@ -556,7 +564,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         if(ZanoAddress.Classify(coin, networkType, poolConfig.Address) != ZanoAddressKind.Standard)
             throw new TrustedPoolStartupException("Zano requires a classic standard pool address (#334)", poolConfig.Id);
         foreach(var recipient in poolConfig.RewardRecipients ?? [])
-            if(recipient.Percentage > 0 && !ValidateDestination(recipient.Address))
+            if(!ValidateDestination(recipient.Address))
                 throw new TrustedPoolStartupException("Unsupported Zano reward destination; see docs/zano-solo.md (#334)", poolConfig.Id);
 
         // update stats

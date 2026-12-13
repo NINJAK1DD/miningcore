@@ -31,12 +31,6 @@ public class TransferRequest
     public uint Mixin { get; set; }
 
     /// <summary>
-    /// (Optional) Random 32-byte/64-character hex string to identify a transaction
-    /// </summary>
-    [JsonProperty("payment_id", NullValueHandling = NullValueHandling.Ignore)]
-    public string PaymentId { get; set; }
-
-    /// <summary>
     /// Text comment that is displayed in UI
     /// </summary>
     [JsonProperty("comment", NullValueHandling = NullValueHandling.Ignore)]

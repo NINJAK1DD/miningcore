@@ -57,6 +57,20 @@ public partial class ProgramPoolTemplateTests
     }
 
     [Fact]
+    public void ZanoMixedFeeEligibilityPaysValidRecipients()
+    {
+        const decimal unit = 1000000000000m;
+        const ulong fee = 10000000000;
+        static Miningcore.Persistence.Model.Balance Row(decimal amount) => new() { Amount = amount };
+        var large = Row(1);
+        Assert.Same(large, Assert.Single(ZanoPayoutHandler.EligibleBalances([large, Row(.0045m), Row(.003m)], unit, fee)));
+        Assert.Empty(ZanoPayoutHandler.EligibleBalances([Row(.005m), Row(.005m)], unit, fee));
+        Assert.Empty(ZanoPayoutHandler.EligibleBalances([Row(.01m)], unit, fee));
+        Assert.Equal(2, ZanoPayoutHandler.EligibleBalances([large, Row(.006m)], unit, fee).Length);
+        Assert.Single(ZanoPayoutHandler.EligibleBalances([Row(.001m), Row(decimal.MaxValue), Row(.0000000000001m)], unit, 0));
+    }
+
+    [Fact]
     public void ZanoDeployment_BindsUnitsAndRejectsMissingAddressPrefixes()
     {
         var coin = new ZanoCoinTemplate { AddressPrefix = 197, AddressPrefixTestnet = 42, AddressPrefixIntegrated = 17,
@@ -67,7 +81,7 @@ public partial class ProgramPoolTemplateTests
         Assert.NotEqual(policy, OrdinaryRewardPolicy.Capture(pool));
         coin.BlockrewardMultiplier = 1.00m;
         Assert.Equal(policy, OrdinaryRewardPolicy.Capture(pool));
-        foreach(var value in new[] { -1m, 0m, 1.1m, decimal.MaxValue })
+        foreach(var value in new[] { -1m, 0m, 1.1m, .0000000000001m, decimal.MaxValue })
         {
             coin.BlockrewardMultiplier = value;
             Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
@@ -76,6 +90,16 @@ public partial class ProgramPoolTemplateTests
         pool.PaymentProcessing.Extra = new Dictionary<string, object> { ["keepTransactionFees"] = false,
             ["maxFee"] = 10000000000UL, ["maximumDestinationPerTransfer"] = 256 };
         Assert.Equal(policy, OrdinaryRewardPolicy.Capture(pool));
+        foreach(var fee in new[] { 0UL, 1UL, 9999999999UL })
+        {
+            pool.PaymentProcessing.Extra["maxFee"] = fee;
+            Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        }
+        pool.PaymentProcessing.Extra["maxFee"] = 10000000001UL;
+        Assert.NotEqual(policy, OrdinaryRewardPolicy.Capture(pool));
+        foreach(var raw in new[] { "{}", "{minimum_fee:0}", "{minimum_fee:'1'}", "{minimum_fee:10000000002}" })
+            Assert.Throws<PoolStartupException>(() => ZanoDeployment.VerifyNetworkFee(pool,
+                Newtonsoft.Json.Linq.JObject.Parse(raw), 10000000001UL));
         pool.PaymentProcessing.Extra["maximumDestinationPerTransfer"] = 0;
         Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
         pool.PaymentProcessing.Extra = null;
@@ -124,6 +148,13 @@ public partial class ProgramPoolTemplateTests
             Assert.Equal(scheme, pool.PaymentProcessing.PayoutScheme);
         }
         pool.PaymentProcessing.PayoutScheme = PayoutScheme.SOLO;
+        foreach(var separator in new[] { ".", "#" })
+        {
+            pool.RewardRecipients = [new() { Address = "standard" + separator + new string('a', 64), Percentage = 1 }];
+            pool.PaymentProcessing.Enabled = false;
+            Refused();
+        }
+        pool.RewardRecipients = [];
         pool.EnableInternalStratum = false;
         Refused();
         pool.EnableInternalStratum = true;

@@ -1,4 +1,5 @@
 using System.Data;
+using Newtonsoft.Json.Linq;
 using Dapper;
 using Miningcore.Blockchain.Zano.Configuration;
 using Miningcore.Configuration;
@@ -18,8 +19,9 @@ internal static class ZanoDeployment
     {
         if(pool.Template is not ZanoCoinTemplate coin)
             throw Refuse(pool, "Zano requires a resolved Zano coin template.");
-        if(coin.SmallestUnit != 1_000_000_000_000m || coin.BlockrewardMultiplier is <= 0 or > 1)
-            throw Refuse(pool, "Zano requires smallestUnit=1000000000000 and blockrewardMultiplier in (0,1].");
+        if(coin.SmallestUnit != 1_000_000_000_000m || coin.BlockrewardMultiplier is <= 0 or > 1 ||
+            decimal.Round(coin.BlockrewardMultiplier, 12) != coin.BlockrewardMultiplier)
+            throw Refuse(pool, "Zano requires smallestUnit=1000000000000 and blockrewardMultiplier in (0,1] with at most 12 decimal places.");
         return coin;
     }
 
@@ -30,10 +32,20 @@ internal static class ZanoDeployment
             throw Refuse(pool, "Invalid wallet fee or transfer configuration.");
         options ??= new();
         options.MaxFee ??= ZanoConstants.MinimumTransactionFee;
+        if(options.MaxFee < ZanoConstants.MinimumTransactionFee)
+            throw Refuse(pool, $"maxFee must be at least {ZanoConstants.MinimumTransactionFee} atomic units.");
         options.MaximumDestinationPerTransfer ??= 256;
         if(options.MaximumDestinationPerTransfer <= 0)
             throw Refuse(pool, "maximumDestinationPerTransfer must be positive.");
         return options;
+    }
+
+    internal static void VerifyNetworkFee(PoolConfig pool, JToken info, ulong fee)
+    {
+        if(info is not JObject data || data["minimum_fee"] is not { Type: JTokenType.Integer } minimum ||
+            !ulong.TryParse(minimum.ToString(), out var required) || required == 0 || required > fee)
+            throw Refuse(pool, "Cannot verify daemon minimum_fee within bound maxFee. Hold settlement; " +
+                "check the daemon and reconcile existing terms before changing pool IDs.");
     }
 
     internal static void Validate(ClusterConfig cluster)
@@ -45,6 +57,8 @@ internal static class ZanoDeployment
                 throw Refuse(pool, "Only SOLO is temporarily supported, even with local payments disabled. " +
                     "Disable this pool; never convert a pooled ledger to SOLO.");
             WalletTerms(pool);
+            if(pool.RewardRecipients?.Any(r => r.Address?.IndexOfAny(['#', '.']) >= 0) == true)
+                throw Refuse(pool, "Separate payment IDs are unsupported for reward destinations.");
             if(pool.EnableInternalStratum != true || cluster.ShareRelay != null || cluster.ShareRelays?.Length > 0 ||
                 pool.Extra.SafeExtensionDataAs<ZanoPoolConfigExtra>()?.BtStream != null ||
                 cluster.Persistence?.Postgres == null)

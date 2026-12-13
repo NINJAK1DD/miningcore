@@ -123,9 +123,7 @@ public class ZanoPool : PoolBase
         var miner = workerParts?.FirstOrDefault()?.Trim() ?? string.Empty;
         var worker = workerParts?.Length > 1 ? workerParts[1].Trim() : "0";
 
-        // The worker suffix has already been separated. Never discard an
-        // invalid explicit ID or add a second ID to an integrated address.
-        miner = miner.Replace('#', PayoutConstants.PayoutInfoSeperator);
+        // Never strip a separate payment ID or convert it into a worker name.
         var result = manager.ValidateDestination(miner);
 
         if(result)
@@ -345,9 +343,7 @@ public class ZanoPool : PoolBase
         var miner = split[0].Trim();
         var worker = split.Length > 1 ? split[1].Trim() : null;
 
-        // The worker suffix has already been separated. Never discard an
-        // invalid explicit ID or add a second ID to an integrated address.
-        miner = miner.Replace('#', PayoutConstants.PayoutInfoSeperator);
+        // Never strip a separate payment ID or convert it into a worker name.
         var result = manager.ValidateDestination(miner);
 
         if(result)
@@ -457,9 +453,7 @@ public class ZanoPool : PoolBase
             loginRequestsDifficulty: staticDiff.HasValue || WorkerContextBase.IsNicehashAgent(agent)))
             return;
 
-        // The worker suffix has already been separated. Never discard an
-        // invalid explicit ID or add a second ID to an integrated address.
-        miner = miner.Replace('#', PayoutConstants.PayoutInfoSeperator);
+        // Never strip a separate payment ID or convert it into a worker name.
         var result = manager.ValidateDestination(miner);
 
         if(result)

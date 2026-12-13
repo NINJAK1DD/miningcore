@@ -36,6 +36,7 @@ try:
     recipient_port=port()
     recipient_process=start('recipient',common+['--wallet-file',str(run/'recipient.wallet'),'--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(recipient_port),'--unsecure-no-auth'])
     recipient=wait(lambda:rpc(recipient_port,'getaddress'))['address']
+    integrated=rpc(recipient_port,'make_integrated_address',{'payment_id':'0102030405060708'})['integrated_address']
     recipient_process.terminate();recipient_process.wait(timeout=20)
     subprocess.run(common+['--generate-new-wallet',str(run/'pool.wallet'),'address'],stdout=(run/'wallet-create.log').open('w'),stderr=subprocess.STDOUT,timeout=30)
     assert (run/'pool.wallet').exists()
@@ -59,7 +60,7 @@ try:
         else:raise RuntimeError('Could not mine private block')
         print('Zano height',height,'difficulty',template['difficulty'],flush=True)
     assert recipient!=address
-    manifest={'zano':{'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient}}
+    manifest={'zano':{'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated}}
     (run/'manifest.json').write_text(json.dumps(manifest,indent=2));os.chmod(run/'manifest.json',0o600)
     print('MANIFEST',run/'manifest.json',flush=True)
     end=time.monotonic()+14400

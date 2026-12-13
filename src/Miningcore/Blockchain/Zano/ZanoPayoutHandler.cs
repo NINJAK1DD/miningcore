@@ -51,131 +51,55 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
     private RpcClient rpcClientWallet;
     private ZanoNetworkType? networkType;
     private ZanoPoolPaymentProcessingConfigExtra extraConfig;
-    private bool walletSupportsTransferSplit;
     private bool revealPoolAddress;
     private bool hideMinerAddress;
 
     protected override string LogCategory => "Zano Payout Handler";
 
-    private async Task<bool> HandleTransferResponseAsync(RpcResponse<TransferResponse> response, params Balance[] balances)
+    internal static string RequireTransferId(JToken result)
     {
-        var coin = poolConfig.Template.As<ZanoCoinTemplate>();
+        if(result is not JObject body || body["tx_hash"] is not { Type: JTokenType.String } hash ||
+            !Stratum.ProofHex.IsExact((string)hash, 64) || ((string)hash).All(c => c == '0') ||
+            body["tx_unsigned_hex"] is { Type: not JTokenType.Null } unsigned &&
+                (unsigned.Type != JTokenType.String || !string.IsNullOrEmpty((string)unsigned)))
+            throw new PayoutOutcomeUncertainException("Zano transfer lacks valid transaction evidence");
+        return (string)hash;
+    }
 
-        WalletSubmissionOutcome.ThrowIfUnknown(response.Error,
-            ZanoWalletCommands.Transfer);
-
-        if(response.Error == null)
+    internal async Task<bool> HandleTransferResponseAsync(RpcResponse<JToken> response, params Balance[] balances)
+    {
+        // Only the pinned wallet's pre-construction validation errors prove no
+        // broadcast. In particular -4 is generic, NOT permission to split/retry.
+        if(response?.Error is { Code: -2 or -5 or -6 } error && response.Response == null)
         {
-            var txHash = WalletSubmissionOutcome.RequireTransactionId(
-                response.Response?.TxHash, ZanoWalletCommands.Transfer);
-
-            logger.Info(() => $"[{LogCategory}] Payment transaction id: {txHash}");
-
-            await PersistPaymentsAsync(balances, txHash);
-            NotifyPayoutSuccess(poolConfig.Id, balances, new[] { txHash }, null);
-            return true;
-        }
-
-        else
-        {
-            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.HandleTransferResponseAsync", code: response.Error?.Code);
-
-            NotifyPayoutFailure(poolConfig.Id, balances, $"Daemon command '{ZanoWalletCommands.Transfer}' returned error: {response.Error.Message} code {response.Error.Code}", null, daemonCode: response.Error.Code);
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.HandleTransferResponseAsync", code: error.Code);
+            NotifyPayoutFailure(poolConfig.Id, balances, "Zano wallet rejected transfer arguments", null, daemonCode: error.Code);
             return false;
         }
+        if(response == null || response.Error != null)
+            throw new PayoutOutcomeUncertainException("Zano transfer outcome unknown; reconcile wallet history before retrying");
+
+        var txHash = RequireTransferId(response.Response);
+        await PersistPaymentsAsync(balances, txHash);
+        NotifyPayoutSuccess(poolConfig.Id, balances, [txHash], null);
+        return true;
     }
 
-    internal async Task<bool> HandleTransferSplitResponseAsync(RpcResponse<TransferSplitResponse> response, params Balance[] balances)
+    private async Task VerifyDaemonAsync(CancellationToken ct)
     {
-        if(response == null)
-            throw new PayoutOutcomeUncertainException(
-                $"{ZanoWalletCommands.TransferSplit} returned no response envelope");
-
-        WalletSubmissionOutcome.ThrowIfUnknown(response.Error,
-            ZanoWalletCommands.TransferSplit);
-
-        if(response.Error == null)
+        var reply = await rpcClient.ExecuteAsync<JToken>(logger, CNC.GetInfo, ct);
+        ZanoDeployment.VerifyNetworkFee(poolConfig, reply.Error == null ? reply.Response : null, extraConfig.MaxFee.Value);
+        var info = reply.Response.ToObject<GetInfoResponse>();
+        var network = info.NetType?.ToLowerInvariant() switch
         {
-            var txHashes = ParseTransferSplitSuccess(response.Response);
-
-            logger.Info(() => $"[{LogCategory}] Split-Payment transaction ids: {string.Join(", ", txHashes)}");
-
-            await PersistPaymentsAsync(balances, txHashes.First());
-            NotifyPayoutSuccess(poolConfig.Id, balances, txHashes, null);
-            return true;
-        }
-
-        else
-        {
-            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.HandleTransferSplitResponseAsync", code: response.Error?.Code);
-
-            NotifyPayoutFailure(poolConfig.Id, balances, $"Daemon command '{ZanoWalletCommands.TransferSplit}' returned error: {response.Error.Message} code {response.Error.Code}", null, daemonCode: response.Error.Code);
-            return false;
-        }
-    }
-
-    internal static string[] ParseTransferSplitSuccess(TransferSplitResponse payload)
-    {
-        try
-        {
-            if(payload == null)
-                throw new PayoutOutcomeUncertainException(
-                    $"{ZanoWalletCommands.TransferSplit} returned success without a response body");
-
-            var transactionIds = payload.TxHashList;
-
-            if(transactionIds == null || transactionIds.Length == 0)
-                throw new PayoutOutcomeUncertainException(
-                    $"{ZanoWalletCommands.TransferSplit} returned success without transaction identities");
-
-            foreach(var transactionId in transactionIds)
-                WalletSubmissionOutcome.RequireTransactionId(transactionId,
-                    ZanoWalletCommands.TransferSplit);
-
-            return transactionIds;
-        }
-
-        catch(PayoutOutcomeUncertainException)
-        {
-            throw;
-        }
-
-        catch(Exception ex)
-        {
-            throw new PayoutOutcomeUncertainException(
-                $"{ZanoWalletCommands.TransferSplit} returned an unusable successful response", ex);
-        }
-    }
-
-    private async Task UpdateNetworkTypeAsync(CancellationToken ct)
-    {
-        if(!networkType.HasValue)
-        {
-            var infoResponse = await rpcClient.ExecuteAsync(logger, CNC.GetInfo, ct, true);
-            var info = infoResponse.Response.ToObject<GetInfoResponse>();
-
-            if(info == null)
-                throw new PoolStartupException($"{LogCategory}] Unable to determine network type", poolConfig.Id);
-
-            // chain detection
-            if(!string.IsNullOrEmpty(info.NetType))
-            {
-                switch(info.NetType.ToLower())
-                {
-                    case "mainnet":
-                        networkType = ZanoNetworkType.Main;
-                        break;
-                    case "testnet":
-                        networkType = ZanoNetworkType.Test;
-                        break;
-                    default:
-                        throw new PoolStartupException($"Unsupported net type '{info.NetType}'", poolConfig.Id);
-                }
-            }
-
-            else
-                networkType = info.IsTestnet ? ZanoNetworkType.Test : ZanoNetworkType.Main;
-        }
+            "mainnet" => ZanoNetworkType.Main,
+            "testnet" => ZanoNetworkType.Test,
+            null or "" => info.IsTestnet ? ZanoNetworkType.Test : ZanoNetworkType.Main,
+            _ => throw new PoolStartupException("Unsupported Zano network type", poolConfig.Id)
+        };
+        if(networkType.HasValue && network != networkType)
+            throw new PoolStartupException("Zano network changed during settlement", poolConfig.Id);
+        networkType = network;
     }
 
     private async Task<bool> EnsureBalance(decimal requiredAmount, ZanoCoinTemplate coin, CancellationToken ct)
@@ -207,14 +131,34 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
     internal static ulong FeeShare(ulong fee, ulong count, ulong index) =>
         fee / count + (index < fee % count ? 1UL : 0UL);
 
+    internal static Balance[] EligibleBalances(Balance[] balances, decimal unit, ulong fee)
+    {
+        // Keep the original order for remainder atoms. Removing a destination
+        // increases the others' fee shares, so repeat until the set is stable.
+        var eligible = balances.Where(b => b.Amount > 0 && b.Amount <= ulong.MaxValue / unit &&
+            decimal.Truncate(b.Amount * unit) == b.Amount * unit).ToArray();
+        while(eligible.Length > 0 && fee != 0)
+        {
+            var count = (ulong)eligible.Length;
+            var next = eligible.Where((b, i) => b.Amount * unit > FeeShare(fee, count, (ulong)i)).ToArray();
+            if(next.Length == eligible.Length)
+                break;
+            eligible = next;
+        }
+        return eligible;
+    }
+
     private async Task<bool> PayoutBatch(Balance[] balances, CancellationToken ct)
     {
         var coin = poolConfig.Template.As<ZanoCoinTemplate>();
 
-        if(balances.Length == 0)
-            return true;
-
         var fee = extraConfig.MaxFee.Value;
+        var eligible = EligibleBalances(balances, coin.SmallestUnit, extraConfig.KeepTransactionFees ? fee : 0);
+        if(eligible.Length != balances.Length)
+            logger.Warn(() => $"[{LogCategory}] Retaining {balances.Length - eligible.Length} balances below fees or outside atomic precision");
+        if(eligible.Length == 0)
+            return true;
+        balances = eligible;
         var count = (ulong) balances.Length;
         var request = new TransferRequest
         {
@@ -226,8 +170,8 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         for(var i = 0; i < balances.Length; i++)
         {
             var balance = balances[i];
-            if(!ZanoAddress.TryDestination(coin, networkType, balance.Address, out var address, out var paymentId) ||
-                count != 1 && (paymentId != null || ZanoAddress.Classify(coin, networkType, address) != ZanoAddressKind.Standard))
+            var kind = ZanoAddress.Classify(coin, networkType, balance.Address);
+            if(kind == ZanoAddressKind.Invalid || count != 1 && kind != ZanoAddressKind.Standard)
                 throw new InvalidDataException("Invalid Zano wallet destination or batch");
 
             // Allocate an indivisible fee once, in deterministic batch order.
@@ -236,36 +180,26 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
             var deduction = extraConfig.KeepTransactionFees ? FeeShare(fee, count, (ulong)i) : 0UL;
             if(atomic <= deduction || atomic > ulong.MaxValue || decimal.Truncate(atomic) != atomic)
                 throw new InvalidDataException("Zano payout is not representable after fees; retain the balance");
-            request.Destinations[i] = new TransferDestination { Address = address, Amount = (ulong)atomic - deduction };
-            request.PaymentId = paymentId;
+            request.Destinations[i] = new TransferDestination { Address = balance.Address, Amount = (ulong)atomic - deduction };
         }
 
         var required = balances.Sum(x => x.Amount) + (extraConfig.KeepTransactionFees ? 0 : fee / coin.SmallestUnit);
         if(!await EnsureBalance(required, coin, ct))
             return false;
 
-        // send command
+        await VerifyDaemonAsync(ct);
         TrackPayoutSubmission(ct, balances);
-        var transferResponse = await rpcClientWallet.ExecuteAsync<TransferResponse>(logger, ZanoWalletCommands.Transfer, ct, request);
-
-        // gracefully handle error -4 (transaction would be too large. try /transfer_split)
-        if(transferResponse.Error?.Code == -4)
+        RpcResponse<JToken> response;
+        try
         {
-            TrackPayoutSubmissionNotStarted(balances);
-
-            if(walletSupportsTransferSplit)
-            {
-                RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.PayoutBatch", code: transferResponse.Error?.Code);
-                logger.Info(() => $"[{LogCategory}] Retrying transfer using {ZanoWalletCommands.TransferSplit}");
-
-                TrackPayoutSubmission(ct, balances);
-                var transferSplitResponse = await rpcClientWallet.ExecuteAsync<TransferSplitResponse>(logger, ZanoWalletCommands.TransferSplit, ct, request);
-
-                return await HandleTransferSplitResponseAsync(transferSplitResponse, balances);
-            }
+            response = await rpcClientWallet.ExecuteAsync<JToken>(logger, ZanoWalletCommands.Transfer, ct, request);
         }
-
-        return await HandleTransferResponseAsync(transferResponse, balances);
+        catch(Exception ex)
+        {
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.PayoutBatch", failure: ex);
+            throw new PayoutOutcomeUncertainException("Zano transfer interrupted; reconcile wallet history before retrying", ex);
+        }
+        return await HandleTransferResponseAsync(response, balances);
     }
 
     #region IPayoutHandler
@@ -311,7 +245,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         rpcClientWallet = new RpcClient(walletDaemonEndpoints.First(), jsonSerializerSettings, messageBus, pc.Id);
 
         // detect network
-        await UpdateNetworkTypeAsync(ct);
+        await VerifyDaemonAsync(ct);
 
         revealPoolAddress = pc.PaymentProcessing.Extra == null || extraConfig.RevealPoolAddress;
         hideMinerAddress = extraConfig?.HideMinerAddress ?? false;
@@ -379,6 +313,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
     {
         Contract.RequiresNonNull(poolConfig);
         Contract.RequiresNonNull(blocks);
+        await VerifyDaemonAsync(ct);
 
         var pageSize = 100;
         var pageCount = (int) Math.Ceiling(blocks.Length / (double) pageSize);
@@ -447,7 +382,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         balances = balances
             .Where(x =>
             {
-                if(ZanoAddress.TryDestination(coin, networkType, x.Address, out _, out _))
+                if(ZanoAddress.Classify(coin, networkType, x.Address) != ZanoAddressKind.Invalid)
                     return true;
 
                 logger.Warn(() => $"[{LogCategory}] Excluding payment to invalid Zano address (identity withheld)");
@@ -457,10 +392,6 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         if(balances.Length == 0)
             return;
-
-        var probe = await rpcClientWallet.ExecuteAsync<TransferResponse>(logger, ZanoWalletCommands.TransferSplit, ct);
-        WalletSubmissionOutcome.RequireRejectedProbe(probe.Error, ZanoWalletCommands.TransferSplit, hasNoTransferArguments: true);
-        walletSupportsTransferSplit = probe.Error.Code != ZanoConstants.RpcMethodNotFound;
 
         // simple balances first
         var simpleBalances = balances
@@ -487,7 +418,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
                     break;
             }
         }
-        // balances with paymentIds
+        // Integrated addresses each require a separate transfer.
         var minimumPaymentToPaymentId = Math.Max(extraConfig.MinimumPaymentToPaymentId, poolConfig.PaymentProcessing.MinimumPayment);
 
         var paymentIdBalances = balances.Except(simpleBalances)

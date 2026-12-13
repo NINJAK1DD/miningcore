@@ -201,6 +201,18 @@ public partial class PoolFamilyAssignmentTests
     public async Task ZanoWireRejectsMalformedAndCreditsOnceAcrossReissues(string method)
     {
         await using var f = await Fixture.Create(this, "Zano");
+        await using(var rejected = await Fixture.Create(this, "Zano"))
+        {
+            await rejected.PrepareFreshLogin(method);
+            var identity = "48nhyWcSey31ngSEhV8j8NPm6B8PistCQJBjjDjmTvRSTWYg6iocAw131vE2JPh3ps33vgQDKLrUx3fcErusYWcMJBxpm1d#" +
+                new string('a', 64) + ".worker";
+            object parameters = method == "login" ? JObject.FromObject(new { login = identity, pass = "x" }) :
+                new[] { identity, "x" };
+            await rejected.DispatchRequest(new JsonRpcRequest(method, parameters, 22), expectDisconnect: true);
+            Assert.False(rejected.Connection.Context.IsAuthorized);
+            Assert.Empty(rejected.Connection.ContextAs<ZanoWorkerContext>().validJobs);
+        }
+
         var v1 = method != "mining.authorize";
         var worker = f.Connection.ContextAs<ZanoWorkerContext>();
         await f.PrepareFreshLogin(method);

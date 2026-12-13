@@ -1,7 +1,5 @@
 using Miningcore.Configuration;
 using Miningcore.Native;
-using Miningcore.Payments;
-using Miningcore.Stratum;
 
 namespace Miningcore.Blockchain.Zano;
 
@@ -31,16 +29,5 @@ internal static class ZanoAddress
         if(standard != 0 && standard == (test ? coin.AddressPrefixTestnet : coin.AddressPrefix))
             return ZanoAddressKind.Standard;
         return ZanoAddressKind.Invalid;
-    }
-
-    internal static bool TryDestination(ZanoCoinTemplate coin, ZanoNetworkType? network, string input,
-        out string address, out string paymentId)
-    {
-        var index = input?.IndexOf(PayoutConstants.PayoutInfoSeperator) ?? -1;
-        address = index < 0 ? input : input[..index];
-        paymentId = index < 0 ? null : input[(index + 1)..];
-        var kind = Classify(coin, network, address);
-        return paymentId == null ? kind != ZanoAddressKind.Invalid :
-            kind == ZanoAddressKind.Standard && ProofHex.IsExact(paymentId, ZanoConstants.PaymentIdHexLength);
     }
 }

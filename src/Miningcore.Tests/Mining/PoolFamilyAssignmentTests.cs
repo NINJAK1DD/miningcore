@@ -1537,12 +1537,13 @@ public partial class PoolFamilyAssignmentTests : TestBase
             Assert.Equal(message, response["error"]["message"].Value<string>());
         }
 
-        internal async Task DispatchRequest(JsonRpcRequest request)
+        internal async Task DispatchRequest(JsonRpcRequest request, bool expectDisconnect = false)
         {
             requestHandled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             await client.GetStream().WriteAsync(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(request) + "\n"));
             await requestHandled.Task.WaitAsync(Timeout);
-            await Flush();
+            if(!expectDisconnect)
+                await Flush();
         }
 
         internal void AssertOneSuccess(int id)

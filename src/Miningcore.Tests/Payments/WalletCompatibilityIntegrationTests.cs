@@ -188,7 +188,12 @@ public partial class WalletPayoutControlIntegrationTests
         await handler.ConfigureAsync(cluster, config, CancellationToken.None);
         Assert.DoesNotContain(methods, method => method is "transfer_split" or "z_shieldcoinbase" or "sendcurrency" or "z_sendmany" or "set_online_mode");
         var pool = Substitute.For<IMiningPool>(); pool.Config.Returns(config);
-        var recipient = fixture.Value<string>("recipient");
+        // Exercise both supported formats against the pinned wallet, including
+        // response loss after a real transfer. Never normalize the destination.
+        var recipient = fixture.Value<string>(coin == "zano" && cancel ? "integrated" : "recipient");
+        if(coin == "zano")
+            Assert.Equal(cancel ? ZanoAddressKind.Integrated : ZanoAddressKind.Standard,
+                ZanoAddress.Classify((ZanoCoinTemplate)config.Template, ZanoNetworkType.Test, recipient));
         await db.Factory.RunTx((connection, tx) => balances.AddAmountAsync(connection, tx, config.Id, recipient, .01m, "isolated wallet fixture"));
         await using var lease = new PostgresPayoutManagerLease(db.Factory);
         Assert.True(await lease.TryAcquireAsync(CancellationToken.None));
