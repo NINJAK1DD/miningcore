@@ -34,6 +34,35 @@ namespace Miningcore.Tests;
 public partial class ProgramPoolTemplateTests
 {
     [Fact]
+    public void ZanoDeployment_BindsUnitsAndRejectsMissingAddressPrefixes()
+    {
+        var coin = new ZanoCoinTemplate { AddressPrefix = 197, AddressPrefixTestnet = 42, AddressPrefixIntegrated = 17,
+            SmallestUnit = 1000000000000m, BlockrewardMultiplier = 1 };
+        var pool = new PoolConfig { Id = "zano", Template = coin, PaymentProcessing = new() { PayoutScheme = PayoutScheme.SOLO } };
+        var policy = OrdinaryRewardPolicy.Capture(pool);
+        coin.BlockrewardMultiplier = 0.5m;
+        Assert.NotEqual(policy, OrdinaryRewardPolicy.Capture(pool));
+        coin.BlockrewardMultiplier = 1.00m;
+        Assert.Equal(policy, OrdinaryRewardPolicy.Capture(pool));
+        foreach(var value in new[] { -1m, 0m, 1.1m, decimal.MaxValue })
+        {
+            coin.BlockrewardMultiplier = value;
+            Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        }
+        coin.BlockrewardMultiplier = 1;
+        foreach(var value in new[] { -1m, 0m, 1.1m, decimal.MaxValue })
+        {
+            coin.SmallestUnit = value;
+            Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        }
+        Assert.Equal(ZanoAddressKind.Invalid, ZanoAddress.Classify(coin, ZanoNetworkType.Main, 0, 0));
+        Assert.Equal(ZanoAddressKind.Invalid, ZanoAddress.Classify(coin, ZanoNetworkType.Test, 197, 0));
+        Assert.Equal(ZanoAddressKind.Invalid, ZanoAddress.Classify(coin, null, 197, 17));
+        Assert.Equal(ZanoAddressKind.Standard, ZanoAddress.Classify(coin, ZanoNetworkType.Test, 42, 0));
+        Assert.Equal(ZanoAddressKind.Integrated, ZanoAddress.Classify(coin, ZanoNetworkType.Main, 0, 17));
+    }
+
+    [Fact]
     public void ZanoDeployment_UsesResolvedFamilyNotWalletSwitchesOrCoinName()
     {
         var pool = new PoolConfig { Id = "custom-z", Coin = "alias", Enabled = true, EnableInternalStratum = true };

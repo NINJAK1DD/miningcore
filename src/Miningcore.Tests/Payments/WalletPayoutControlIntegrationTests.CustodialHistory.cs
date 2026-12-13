@@ -24,6 +24,31 @@ namespace Miningcore.Tests.Payments;
 
 public partial class WalletPayoutControlIntegrationTests
 {
+    // Replace only the irreversible wallet RPC. Use the Zano handler's real
+    // reward accounting and the leased payment/ledger debit implementation.
+    private sealed class RehearsalZanoHandler : ZanoPayoutHandler, IPayoutHandler
+    {
+        public int Sends { get; private set; }
+
+        public RehearsalZanoHandler(IComponentContext ctx, Database db, AutoMapper.IMapper mapper,
+            ShareRepository shares, BlockRepository blocks, BalanceRepository balances, PoolConfig config)
+            : base(ctx, db.Factory, mapper, shares, blocks, balances, new PaymentRepository(mapper),
+                new Miningcore.Time.StandardClock(), new MessageBus())
+        {
+            poolConfig = config;
+            logger = NLog.LogManager.GetLogger("zano-rehearsal");
+        }
+
+        Task IPayoutHandler.PayoutAsync(IMiningPool pool, Balance[] selected, CancellationToken ct)
+        {
+            var winner = Assert.Single(selected);
+            Assert.Equal("finder", winner.Address);
+            Assert.Equal(20m, winner.Amount);
+            Sends++;
+            return TrackPayoutAsync(selected, () => PersistPaymentsAsync(selected, new string('b', 64)));
+        }
+    }
+
     [PostgresIntegrationFact]
     public async Task ZanoSolo_HoldsLegacyLiabilitiesAndPaysOnlyBoundFinderOnce()
     {
@@ -36,12 +61,13 @@ public partial class WalletPayoutControlIntegrationTests
         var balances = new BalanceRepository(mapper);
         var cluster = CapacityConfig();
         var cfg = cluster.Pools.Single();
-        cfg.Template = ModuleInitializer.CoinTemplates["zano"];
+        cfg.Template = new ZanoCoinTemplate { Symbol = "ZANO", SmallestUnit = 1000000000000m, BlockrewardMultiplier = 0.5m };
         cfg.PaymentProcessing.PayoutScheme = PayoutScheme.SOLO;
+        cfg.PaymentProcessing.MinimumPayment = 1;
+        cluster.PaymentProcessing.Paused = false;
         var pool = Substitute.For<IMiningPool>();
         pool.Config.Returns(cfg);
-        var handler = Substitute.For<IPayoutHandler>();
-        handler.UpdateBlockRewardBalancesAsync(default, default, default, default, default).ReturnsForAnyArgs(20m);
+        var handler = new RehearsalZanoHandler(services, db, mapper, shares, blocks, balances, cfg);
         foreach(var legacy in new[] { true, false })
         {
             var id = cfg.Id = legacy ? "old-zano" : "new-zano";
@@ -61,12 +87,49 @@ public partial class WalletPayoutControlIntegrationTests
                 VALUES(@id,'finder','',100,1,1,now()-interval '1 minute')", new { id });
             var share = new Miningcore.Blockchain.Share { PoolId = id, BlockHeight = 101, Created = DateTime.UtcNow,
                 IsBlockCandidate = true, Miner = "finder", BlockReward = 20, NetworkDifficulty = 1, TransactionConfirmationData = "proof" };
-            if(!legacy) OrdinaryRewardPolicy.StampCandidate(cfg, share);
-            var block = mapper.Map<Block>(share);
-            block.Status = BlockStatus.Pending;
-            Assert.True(await blocks.InsertAsync(db.Admin, null, block));
+            if(legacy)
+            {
+                var block = mapper.Map<Block>(share);
+                block.Status = BlockStatus.Pending;
+                Assert.True(await blocks.InsertAsync(db.Admin, null, block));
+            }
+            else
+            {
+                share.BlockReward = 0;
+                share.BlockHash = new string('a', 64);
+                share.TransactionConfirmationData = $"zano-v1:{new string('b', 64)}:0000000000000001:{share.BlockHash}";
+                OrdinaryRewardPolicy.StampCandidate(cfg, share);
+                using var recorder = new ShareRecorder(db.Factory, mapper, new Newtonsoft.Json.JsonSerializerSettings(),
+                    shares, blocks, cluster, new MessageBus());
+                await recorder.ReserveZanoCandidateAsync(share, default);
+                // Simulate process loss with no acknowledgement. Nothing else
+                // from the original in-memory share reaches the payout worker.
+            }
             var row = Assert.Single(await blocks.GetPendingBlocksForPoolAsync(db.Admin, id));
-            row.Status = BlockStatus.Confirmed;
+            if(legacy) row.Status = BlockStatus.Confirmed;
+            else
+            {
+                var header = Newtonsoft.Json.Linq.JObject.FromObject(new { status = "OK", block_header = new {
+                    height = 101, depth = 60, orphan_status = false, hash = share.BlockHash, nonce = 1, reward = 40000000000000UL } });
+                var coin = (ZanoCoinTemplate) cfg.Template;
+                coin.BlockrewardMultiplier = 1;
+                OrdinaryRewardPolicy.Install(cluster);
+                await Assert.ThrowsAsync<PoolStartupException>(() => ZanoDeployment.VerifyHistoryAsync(db.Admin, cfg, default));
+                Assert.False(ZanoPayoutHandler.ClassifyCandidate(cfg, row, header));
+                coin.BlockrewardMultiplier = 0.5m;
+                OrdinaryRewardPolicy.Install(cluster);
+                Assert.Equal(policy, cfg.OrdinaryRewardPolicy);
+                header["block_header"]["depth"] = 0;
+                Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, row, header));
+                Assert.Equal(BlockStatus.Pending, row.Status);
+                header["block_header"]["depth"] = 60;
+                header["block_header"]["nonce"] = 2;
+                Assert.False(ZanoPayoutHandler.ClassifyCandidate(cfg, row, header));
+                header["block_header"]["nonce"] = 1;
+                Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, row, header));
+                Assert.Equal(BlockStatus.Confirmed, row.Status);
+                Assert.Equal(20m, row.Reward);
+            }
             for(var restart = 0; restart < 2; restart++)
             {
                 if(legacy)
@@ -78,15 +141,27 @@ public partial class WalletPayoutControlIntegrationTests
                 var manager = new PayoutManager(services, db.Factory, blocks, shares, balances, cluster, new MessageBus(), lease, new ProcessStatus());
                 await manager.RunBlockUpdateTransactionAsync(cfg, row, (c, t) =>
                     manager.ApplyConfirmedBlockAsync(c, t, pool, row, handler, new SOLOPaymentScheme(shares, balances), default));
-                if(legacy) await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
+                if(!legacy && restart == 0)
+                {
+                    var coin = (ZanoCoinTemplate)cfg.Template;
+                    coin.SmallestUnit *= 10;
+                    OrdinaryRewardPolicy.Install(cluster);
+                    await Assert.ThrowsAsync<PoolStartupException>(() => ZanoDeployment.VerifyHistoryAsync(db.Admin, cfg, default));
+                    coin.SmallestUnit /= 10;
+                    OrdinaryRewardPolicy.Install(cluster);
+                }
+                await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
+                Assert.Equal(legacy ? 0 : 1, handler.Sends);
             }
-            Assert.Equal(legacy ? ("alice", 9m) : ("finder", 20m), await db.Admin.QuerySingleAsync<(string, decimal)>(
+            Assert.Equal(legacy ? 0 : 1, await db.Admin.ExecuteScalarAsync<int>(
+                "SELECT count(*) FROM payments WHERE poolid=@id AND address='finder' AND amount=20", new { id }));
+            Assert.Equal(legacy ? ("alice", 9m) : ("finder", 0m), await db.Admin.QuerySingleAsync<(string, decimal)>(
                 "SELECT address,amount FROM balances WHERE poolid=@id", new { id }));
             Assert.Equal(legacy ? "pending" : "confirmed", await db.Admin.QuerySingleAsync<string>(
                 "SELECT status FROM blocks WHERE poolid=@id", new { id }));
             Assert.Equal(1, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares WHERE poolid=@id", new { id }));
         }
-        await handler.DidNotReceiveWithAnyArgs().PayoutAsync(default, default, default);
+        Assert.Equal(1, handler.Sends);
     }
 
     [WalletControlFact]

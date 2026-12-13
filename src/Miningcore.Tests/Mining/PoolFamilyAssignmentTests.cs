@@ -1090,6 +1090,21 @@ public partial class PoolFamilyAssignmentTests : TestBase
     private sealed class ObservedZanoManager(IComponentContext ctx, IMasterClock clock, IMessageBus bus)
         : ZanoJobManager(ctx, clock, bus)
     {
+        internal Task<bool> Observe(uint height, char parent, bool invalid = false) =>
+            UpdateJob(default, json: JsonConvert.SerializeObject(new { result = new
+            {
+                height, prev_hash = new string(parent, 64), difficulty = 1000, blocktemplate_blob = invalid ? "ff" : "00"
+            }}));
+
+        internal override Task<ZanoJob> BuildVerifiedJobAsync(
+            Miningcore.Blockchain.Zano.DaemonResponses.GetBlockTemplateResponse template,
+            string parent, CancellationToken ct)
+        {
+            var job = new ZanoProofJob(new ZanoProofCache(), template.Height, parent);
+            if(template.Blob == "ff") VerifyWorkDomain(job); // real missing-commitment failure
+            return Task.FromResult<ZanoJob>(job);
+        }
+
         internal Action AfterRead;
         public override ZanoJob GetJobForStratum()
         {
@@ -1120,6 +1135,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
         private ILogger logger;
         private readonly IBanManager bans = Substitute.For<IBanManager>();
         internal int DaemonCalls => daemon.Calls;
+        internal bool LoseSubmissionReply { set => daemon.LoseSubmissionReply = value; }
         internal readonly IBlockCandidateRecorder Candidates = Substitute.For<IBlockCandidateRecorder>();
         internal ZanoJobManager ZanoManager => (ZanoJobManager) manager;
         private TaskCompletionSource flushed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1713,6 +1729,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
     private sealed class DaemonStub : IAsyncDisposable
     {
         internal int Calls;
+        internal volatile bool LoseSubmissionReply;
         internal string XelisAlgorithm = "xel/v1";
         private readonly TcpListener listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource stop = new();
@@ -1734,6 +1751,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
                     var data = new char[length];
                     await reader.ReadBlockAsync(data, stop.Token);
                     Interlocked.Increment(ref Calls);
+                    if(LoseSubmissionReply) continue;
                     var id = JObject.Parse(new string(data))["id"];
                     var response = Encoding.UTF8.GetBytes(new JObject { ["id"] = id, ["result"] = new JObject
                         { ["status"] = "OK", ["isvalid"] = true, ["is_valid"] = true, ["type"] = "regular", ["address"] = "fixture",
