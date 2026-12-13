@@ -11,6 +11,41 @@ namespace Miningcore.Tests.Payments;
 public class WindowAllocationLoadTests(ITestOutputHelper output)
 {
     [Fact]
+    public void RotatingMiners_ConservePartialWindowAcrossRetargets()
+    {
+        var addresses = Enumerable.Range(0, 5000).Select(i => $"miner-{i}").ToArray();
+        var sizes = Environment.GetEnvironmentVariable("MININGCORE_WINDOW_SCALE") == "1"
+            ? new[] { 100_000, 1_000_000, 10_000_000 } : new[] { 100_000 };
+        foreach(var count in sizes)
+        {
+            const decimal reward = 10m;
+            var allocation = new WindowAllocation(1);
+            var credits = new Dictionary<string,decimal>();
+            var started = GC.GetAllocatedBytesForCurrentThread();
+            var timer = Stopwatch.StartNew();
+            decimal expected = 0;
+            // Rotate 50 miners per 1,000-share retarget. Almost tied miners
+            // differ by one binary64 step; all network values are exact dyadics.
+            for(var round=0; round<count/1000; round++)
+            {
+                var network = 1_000_000_000m + round * 1.0009765625m;
+                var offset = round * 50 % addresses.Length;
+                expected += reward * (1000m + 500m / 4503599627370496m) / network;
+                for(var i=0; i<1000; i++)
+                    if(allocation.Add(addresses[offset + i%50], i%2 == 0 ? 1 : Math.BitIncrement(1d), (double)network))
+                        Assert.Fail("Window should still be partial");
+            }
+            allocation.Allocate(reward, 0m, addresses[0], credits);
+            var bytes = GC.GetAllocatedBytesForCurrentThread() - started;
+            output.WriteLine($"{count} shares, {count/1000} retargets: {timer.ElapsedMilliseconds} ms; {bytes} allocated bytes");
+            Assert.Equal(addresses.Length, credits.Count);
+            Assert.Equal(decimal.Round(expected, 12, MidpointRounding.ToZero), credits.Values.Sum());
+            for(var i=0; i<addresses.Length; i+=2)
+                Assert.InRange(credits[addresses[i+1]] - credits[addresses[i]], 0m, 0.000000000001m);
+        }
+    }
+
+    [Fact]
     public void PerBlockRetargets_DoNotRescaleTheWindowForEveryShare()
     {
         var addresses = Enumerable.Range(0,40).Select(i=>$"miner-{i}").ToArray();

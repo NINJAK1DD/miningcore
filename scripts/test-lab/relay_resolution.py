@@ -52,8 +52,9 @@ def verify_relay_resolution(root, runtime, run, sql, check, container, scratch):
                     'relay-reward-hold','{height:064x}','merged-conflict:relay-terms:'||repeat('a',64),'2026-03-01T00:00:00Z')""")
                 return inspect()
 
-            def inspect():
-                return json.loads(sql(db, """SET TIME ZONE 'UTC'; SET DateStyle='ISO, YMD';
+            def inspect(precision=3):
+                return json.loads(sql(db, f"""SET TIME ZONE 'UTC'; SET DateStyle='ISO, YMD';
+                    SET extra_float_digits={precision};
                     SELECT jsonb_build_object('database',current_database(),'system',system_identifier::text,
                         'database_oid',(SELECT oid::text FROM pg_database WHERE datname=current_database()),
                         'blocks_oid','public.blocks'::regclass::oid::text,'original',to_jsonb(b),
@@ -70,7 +71,7 @@ def verify_relay_resolution(root, runtime, run, sql, check, container, scratch):
                     zone = "Pacific/Auckland" if session == "MDY" else "America/Chicago"
                     verify = f"SELECT count(*) FROM public.blocks WHERE status='pending' AND created='{stamp}'::timestamptz"
                     result = psql(*(["-1"] if wrap else []), "-v", "approved_sha256=" + digest,
-                                  "-c", f"SET DateStyle='SQL, {session}'; SET TIME ZONE '{zone}'",
+                                  "-c", f"SET DateStyle='SQL, {session}'; SET TIME ZONE '{zone}'; SET extra_float_digits=0",
                                   *(["-c", "SAVEPOINT rehearsal"] if rehearse else []),
                                   "-c", r"\set review `cat " + path + "`", "-f", resolver,
                                   *(["-c", verify, "-c", "ROLLBACK TO rehearsal"] if rehearse else []))
@@ -106,10 +107,44 @@ def verify_relay_resolution(root, runtime, run, sql, check, container, scratch):
                     sql(db, f"UPDATE blocks SET {column}={value}")
                     resolve(dict(inspect(), decision="no-entitlement"), reject=True)
                     sql(db, f"UPDATE blocks SET {column}=NULL")
+            stress = layout in ("ordinary", "fresh")
+            if stress:
+                # The two binary64 values collide under 15-digit serialization.
+                sql(db, "UPDATE blocks SET networkdifficulty=123.45678901234561")
+                rounded = dict(inspect(0), decision="no-entitlement")
+                precise = dict(inspect(), decision="no-entitlement")
+                sql(db, "UPDATE blocks SET networkdifficulty=123.45678901234567")
+                check(inspect(0), {k:v for k,v in rounded.items() if k != "decision"})
+                resolve(rounded, reject=True)
+                resolve(precise, reject=True)
+                no = dict(inspect(), decision="no-entitlement")
             history = resolve(no)
             repeat = dict(marker(101), decision="no-entitlement")
             resolve(repeat, reject=True)
             repeat["prior_resolutions"] = history
+            if stress:
+                audit_id = no["original"]["id"]
+                sql(db, f"CREATE TABLE saved AS SELECT * FROM blocks WHERE id={audit_id}")
+                for change in (
+                    "jsonb_set(a,'{document}',to_jsonb((a->>'document') || ' '))",
+                    "jsonb_set(a,'{review,reason}',to_jsonb('changed'::text))",
+                    "a - 'document'",
+                    "a - 'review'",
+                    "jsonb_set(a,'{approved_sha256}',to_jsonb(repeat('0',64)))",
+                ):
+                    sql(db, f"""UPDATE blocks SET transactionconfirmationdata='relay-resolved:'||({change})::text
+                        FROM (SELECT substr(transactionconfirmationdata,16)::jsonb a FROM saved) s WHERE id={audit_id}""")
+                    resolve(repeat, reject=True)
+                sql(db, f"""UPDATE blocks SET transactionconfirmationdata=saved.transactionconfirmationdata,
+                    created=saved.created+interval '1 second' FROM saved WHERE blocks.id={audit_id}""")
+                resolve(repeat, reject=True)
+                sql(db, f"UPDATE blocks SET created=saved.created FROM saved WHERE blocks.id={audit_id}")
+                # Both rows agree with one another, but not with the original
+                # signed-off marker. The old pairwise checks alone would pass.
+                sql(db, "UPDATE blocks SET miner='changed-finder'")
+                resolve(dict(inspect(), decision="no-entitlement", prior_resolutions=history), reject=True)
+                sql(db, "UPDATE blocks SET miner='finder'")
+                resolve(dict(repeat, prior_resolutions={str(audit_id): "0"*64}), reject=True)
             resolve(dict(repeat, decision="restore-solo", policy=policy, coinbase_txid=proof, received_utc=stamp), reject=True)
             resolve(repeat)
 
@@ -122,11 +157,20 @@ def verify_relay_resolution(root, runtime, run, sql, check, container, scratch):
             resolve(restore, session="MDY", rehearse=True)
             prior = resolve(restore, session="DMY")
             candidate = int(sql(db, f"SELECT id FROM blocks WHERE status='pending' AND created='{stamp}'::timestamptz"))
-            for _ in range(2):
+            for attempt in range(2):
                 duplicate = dict(marker(102), decision="duplicate", candidate_id=candidate, policy=policy,
                                  coinbase_txid=proof, prior_resolutions=prior)
-                prior.update(resolve(duplicate))
-            check(sql(db, "SELECT count(*) FROM blocks WHERE status='pending'"), "1")
+                if stress:
+                    for delta in ("1 day", "-1 day", "1 microsecond"):
+                        sql(db, f"UPDATE blocks SET created='{stamp}'::timestamptz+interval '{delta}' WHERE id={candidate}")
+                        resolve(duplicate, reject=True)
+                    sql(db, f"UPDATE blocks SET created='{stamp}', networkdifficulty=2 WHERE id={candidate}")
+                    resolve(duplicate, reject=True)
+                    sql(db, f"UPDATE blocks SET networkdifficulty=1 WHERE id={candidate}")
+                prior.update(resolve(duplicate, session="DMY" if attempt else "MDY"))
+                if attempt == 0:
+                    sql(db, f"UPDATE blocks SET status='confirmed', confirmationprogress=1, reward=10 WHERE id={candidate}")
+            check(sql(db, "SELECT count(*) FROM blocks WHERE status IN ('pending','confirmed')"), "1")
             different = dict(marker(102), decision="duplicate", candidate_id=candidate, policy=policy,
                              coinbase_txid=proof, prior_resolutions=prior)
             sql(db, """INSERT INTO blocks(poolid,blockheight,networkdifficulty,miner,status,type,hash,

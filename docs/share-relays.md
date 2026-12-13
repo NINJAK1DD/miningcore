@@ -135,6 +135,7 @@ install dummy control tables or enable payouts just to clear a marker.
 ```sql
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
+SET extra_float_digits = 3;
 SELECT jsonb_build_object(
   'database', current_database(), 'system', (SELECT system_identifier::text FROM pg_control_system()),
   'database_oid', (SELECT oid::text FROM pg_database WHERE datname=current_database()),
@@ -151,10 +152,20 @@ WHERE poolid=:'pool_id' AND status='quarantined'
 ```
 
 4. Check every `prior_resolutions` entry (audit row ID to original approval
-   digest) against the archived evidence. A repeat no-entitlement decision
+   digest) against independently archived approvals, not just the database
+   export. Keep the export's numeric precision; do not round-trip the JSON
+   through a spreadsheet or editor that rounds numbers. The resolver repeats
+   the export settings, rehashes the original UTF-8 documents, and checks
+   their parsed reviews, ledger and marker identities and prior decisions.
+   Missing documents (including older preview records), changed evidence
+   or a broken chain require historical reconciliation. Do not generate a
+   replacement document or recompute an approval to bypass a mismatch.
+   A repeat no-entitlement decision
    must agree with the prior decision for that proof and finder. For a prior
    restore or duplicate, only a duplicate linking the same surviving candidate
-   on the same terms is permitted. Preserve the chain. Changed conclusions,
+   on the same terms is permitted. A restored winner may have progressed
+   from pending to confirmed, but must retain its approved receipt time
+   (including microseconds) and exact network difficulty. Preserve the chain. Changed conclusions,
    missing candidates, other observations (even genuine orphans) or conflicting
    holds require historical reconciliation. Never clear a prior audit row.
 

@@ -69,6 +69,7 @@ public class StratumConnection
         sendQueue = new BufferBlock<object>(new DataflowBlockOptions
         {
             EnsureOrdered = true,
+            BoundedCapacity = SendQueueCapacity + 1, // one private slot for the final flush marker
         });
 
         this.clock = clock;
@@ -154,8 +155,14 @@ public class StratumConnection
 
     private void FinishBufferedInput()
     {
-        if(Interlocked.Exchange(ref flushQueued, 1) == 0)
-            sendQueue.Post(bufferedFlushMarker); // FIFO: every admitted handler has already enqueued its reply.
+        lock(bufferedDrainGate)
+        {
+            if(flushQueued != 0) return;
+            // Close admission and append the barrier under the same gate as Post.
+            // The writer may now drain even a full queue, never more than 16 replies.
+            Volatile.Write(ref flushQueued, 1);
+            sendQueue.Post(bufferedFlushMarker);
+        }
     }
 
     internal bool IsDisconnectRequested => Volatile.Read(ref disconnectRequested) != 0;
@@ -590,16 +597,19 @@ public class StratumConnection
                 "Stratum response rejected by the mining fail-stop gate",
                 failStopToken);
 
-        if(sendQueue.Count >= SendQueueCapacity)
-            throw new IOException("Sendqueue stalled");
-
-        // This BufferBlock is unbounded: Post admits synchronously or declines
-        // a completed queue without allocating an async state machine per message.
-        if(!sendQueue.Post(payload))
+        lock(bufferedDrainGate)
         {
-            if(IsTransportStopping)
+            if(flushQueued != 0 || IsTransportStopping)
                 throw new StratumConnectionClosedException();
-            throw new IOException("Stratum send queue is closed");
+            if(sendQueue.Count >= SendQueueCapacity)
+                throw new IOException("Sendqueue stalled");
+
+            if(!sendQueue.Post(payload))
+            {
+                if(IsTransportStopping)
+                    throw new StratumConnectionClosedException();
+                throw new IOException("Stratum send queue is closed");
+            }
         }
         return Task.CompletedTask;
     }
@@ -843,8 +853,9 @@ public class StratumConnection
 
         while(!sendCt.IsCancellationRequested)
         {
-            if(sendQueue.Count >= SendQueueCapacity)
-                throw new IOException($"Send-queue overflow at {sendQueue.Count} of {SendQueueCapacity} items");
+            var depth = sendQueue.Count;
+            if(depth >= SendQueueCapacity && Volatile.Read(ref flushQueued) == 0)
+                throw new IOException($"Send-queue overflow at {depth} of {SendQueueCapacity} items");
 
             var msg = await sendQueue.ReceiveAsync(sendCt);
             sendCt.ThrowIfCancellationRequested();

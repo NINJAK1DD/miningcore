@@ -718,6 +718,25 @@ suite through `with-postgres.sh`. This includes uncertain wallet submissions, me
 restart/revalidation and duplicate-payment checks. Record remaining optional daemon/hardware
 skips individually; a passing PostgreSQL recovery test does not replace wallet reconciliation.
 
+For allocator qualification, after a fresh lab build run:
+
+```bash
+MININGCORE_WINDOW_SCALE=1 dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj \
+  --no-build --no-restore --filter FullyQualifiedName~WindowAllocationLoadTests \
+  --logger 'console;verbosity=detailed'
+```
+
+The rotating workload covers 100,000, one million and ten million shares,
+5,000 miners and up to 10,000 distinct fractional retargets. It checks earned
+units and near-equal remainders. Compare elapsed time and allocated bytes on
+the same isolated host. These are allocator measurements, not end-to-end
+payout throughput or peak resident memory. Separately exercise concurrent
+recording and settlement in the wallet-control suite. During scale rehearsal
+record wallet admission retries, transaction and reward-policy query latency,
+SOLO cleanup plans and retained rows, and relay staging fsync latency. Use an
+offline copy with representative block history for resolver timing; never
+run the resolver concurrently with writers or against production as a test.
+
 For PROP page deletion performance, run `python3 scripts/test-lab/benchmark-prop-pages.py`
 on a disposable Docker host with the four PostgreSQL images from the operator matrix
 already cached. This optional drill creates isolated containers, uses up to five million

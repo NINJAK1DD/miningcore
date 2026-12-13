@@ -5,34 +5,31 @@ SAVEPOINT relay_review;
 SET LOCAL search_path = pg_catalog, pg_temp;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL DateStyle = 'ISO, YMD';
+SET LOCAL extra_float_digits = 3;
 SET LOCAL lock_timeout = '5s';
 CREATE TEMP TABLE relay_review_input ON COMMIT DROP AS
     SELECT :'review'::text AS document, :'approved_sha256'::text AS digest;
 
-DO $resolve$
+-- Apply the same strict parser and ledger identity checks to new approvals
+-- and every archived document. No persistent functions or grants.
+CREATE FUNCTION pg_temp.parse_relay_review(document text, digest text)
+RETURNS jsonb LANGUAGE plpgsql AS $parse$
 DECLARE
-    input pg_temp.relay_review_input%ROWTYPE;
     review jsonb;
-    hold public.blocks%ROWTYPE;
-    candidate bigint;
-    terms text;
-    proof text;
-    received timestamptz;
     fields text[];
-    previous jsonb := '{}';
-    observation public.blocks%ROWTYPE;
-    audit jsonb;
 BEGIN
-    SELECT * INTO STRICT input FROM pg_temp.relay_review_input;
-    IF encode(sha256(convert_to(input.document,'UTF8')), 'hex') IS DISTINCT FROM input.digest THEN
+    IF document IS NULL OR digest IS NULL THEN
+        RAISE EXCEPTION 'Missing relay approval document or digest; reconcile historical evidence';
+    END IF;
+    IF encode(sha256(convert_to(document,'UTF8')), 'hex') IS DISTINCT FROM digest THEN
         RAISE EXCEPTION 'Relay review digest does not match approval';
     END IF;
     -- jsonb collapses repeated keys. Inspect the raw JSON first (including
     -- nested objects); json_each unescapes keys even on PostgreSQL 15.
-    IF input.document ~ '[\r\n]' OR json_typeof(input.document::json) <> 'object'
+    IF document ~ '[\r\n]' OR json_typeof(document::json) <> 'object'
         OR EXISTS (
             WITH RECURSIVE objects(doc) AS (
-                SELECT input.document::json
+                SELECT document::json
                 UNION ALL
                 SELECT value FROM objects CROSS JOIN LATERAL json_each(doc)
                 WHERE json_typeof(value)='object'
@@ -43,7 +40,7 @@ BEGIN
         ) THEN
         RAISE EXCEPTION 'Expected one JSON object without duplicate keys, arrays or line breaks';
     END IF;
-    review := input.document::jsonb;
+    review := document::jsonb;
     fields := ARRAY['database','system','database_oid','blocks_oid','approved_by','reason',
         'evidence_sha256','inventory','decision'];
     CASE review->>'decision'
@@ -53,7 +50,7 @@ BEGIN
                 '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{1,6})?Z$',false) THEN
                 RAISE EXCEPTION 'Expected original UTC receipt YYYY-MM-DDTHH:MM:SS[.ffffff]Z';
             END IF;
-            received := (review->>'received_utc')::timestamptz;
+            PERFORM (review->>'received_utc')::timestamptz;
         WHEN 'duplicate' THEN
             fields := fields || ARRAY['policy','coinbase_txid'];
             IF NOT coalesce(jsonb_typeof(review->'candidate_id')='number'
@@ -82,6 +79,27 @@ BEGIN
         RAISE EXCEPTION 'Missing approval, incomplete evidence inventory or wrong ledger';
     END IF;
 
+    RETURN review;
+END
+$parse$;
+
+DO $resolve$
+DECLARE
+    input pg_temp.relay_review_input%ROWTYPE;
+    review jsonb;
+    hold public.blocks%ROWTYPE;
+    candidate bigint;
+    terms text;
+    proof text;
+    received timestamptz;
+    archived jsonb;
+    original jsonb;
+    previous jsonb := '{}';
+    observation public.blocks%ROWTYPE;
+    audit jsonb;
+BEGIN
+    SELECT * INTO STRICT input FROM pg_temp.relay_review_input;
+    review := pg_temp.parse_relay_review(input.document, input.digest);
     IF NOT pg_try_advisory_xact_lock(19779,5259609) THEN
         RAISE EXCEPTION 'Stop the payout manager before resolving a relay hold';
     END IF;
@@ -123,21 +141,43 @@ BEGIN
     FOR observation IN SELECT * FROM public.blocks WHERE poolid=hold.poolid AND id<>hold.id
         AND (blockheight=hold.blockheight OR lower(hash)=lower(hold.hash)
             OR lower(transactionconfirmationdata)=lower(review->>'coinbase_txid'))
+        ORDER BY id
     LOOP
         IF observation.status='orphaned' AND observation.type='relay-reward-hold'
             AND starts_with(observation.transactionconfirmationdata,'relay-resolved:') THEN
             audit := substr(observation.transactionconfirmationdata,length('relay-resolved:')+1)::jsonb;
-            IF NOT coalesce(observation.blockheight=hold.blockheight AND lower(observation.hash)=lower(hold.hash)
+            archived := pg_temp.parse_relay_review(audit->>'document', audit->>'approved_sha256');
+            original := archived->'original';
+            -- Only these three fields change at resolution. Nullable merged
+            -- evidence columns may have been added since the original approval.
+            IF NOT coalesce(jsonb_typeof(audit->'document')='string'
+                AND archived=audit->'review'
+                AND review->'prior_resolutions'->(observation.id::text)=audit->'approved_sha256'
+                AND coalesce(archived->'prior_resolutions','{}'::jsonb)=previous
+                AND original->>'status'='quarantined'
+                AND (original->'type'='null'::jsonb OR original->>'type'='relay-reward-hold')
+                AND original->>'transactionconfirmationdata' ~ '^merged-conflict:relay-terms:[0-9a-f]{64}$'
+                AND jsonb_strip_nulls(original - ARRAY['status','type','transactionconfirmationdata']) =
+                    jsonb_strip_nulls(to_jsonb(observation) - ARRAY['status','type','transactionconfirmationdata'])
+                AND observation.blockheight=hold.blockheight AND lower(observation.hash)=lower(hold.hash)
                 AND observation.miner IS NOT DISTINCT FROM hold.miner
-                AND audit->>'approved_sha256' ~ '^[0-9a-f]{64}$'
-                AND (audit->'review'->'original'->>'id')::bigint=observation.id
-                AND ((review->>'decision'='no-entitlement' AND audit->'review'->>'decision'='no-entitlement'
+                AND ((review->>'decision'='no-entitlement' AND archived->>'decision'='no-entitlement'
                         AND audit->'candidate_id'='null'::jsonb)
-                    OR (review->>'decision'='duplicate' AND audit->'review'->>'decision' IN ('duplicate','restore-solo')
+                    OR (review->>'decision'='duplicate' AND archived->>'decision' IN ('duplicate','restore-solo')
                         AND audit->'candidate_id'=review->'candidate_id'
-                        AND audit->'review'->>'policy'=review->>'policy'
-                        AND audit->'review'->>'coinbase_txid'=review->>'coinbase_txid')),false) THEN
+                        AND (archived->>'decision'<>'duplicate' OR archived->'candidate_id'=audit->'candidate_id')
+                        AND archived->>'policy'=review->>'policy'
+                        AND archived->>'coinbase_txid'=review->>'coinbase_txid')),false) THEN
                 RAISE EXCEPTION 'Conflicting prior relay resolution; historical reconciliation required';
+            END IF;
+            -- Pending -> confirmed may change classification and reward,
+            -- never the restored receipt boundary or original work.
+            IF archived->>'decision'='restore-solo' AND NOT EXISTS (
+                SELECT FROM public.blocks b WHERE b.id=(review->>'candidate_id')::bigint
+                    AND b.created=(archived->>'received_utc')::timestamptz
+                    AND float8send(b.networkdifficulty)=float8send(observation.networkdifficulty)
+                    AND b.type='block') THEN
+                RAISE EXCEPTION 'Restored SOLO candidate no longer matches approved receipt time or work';
             END IF;
             previous := previous || jsonb_build_object(observation.id::text,audit->>'approved_sha256');
         ELSIF review->>'decision'<>'duplicate' OR observation.id::text<>review->>'candidate_id' THEN
@@ -149,6 +189,7 @@ BEGIN
     END IF;
 
     IF review->>'decision' = 'restore-solo' THEN
+        received := (review->>'received_utc')::timestamptz;
         terms := review->>'policy';
         proof := review->>'coinbase_txid';
         IF NOT coalesce(terms ~ '^ordinary-v2:SOLO:[0-9A-F]{64}$'
@@ -182,4 +223,5 @@ BEGIN
     WHERE id=hold.id;
 END
 $resolve$;
+DROP FUNCTION pg_temp.parse_relay_review(text,text);
 RELEASE SAVEPOINT relay_review;

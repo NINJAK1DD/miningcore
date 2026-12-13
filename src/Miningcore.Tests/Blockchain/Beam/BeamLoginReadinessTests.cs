@@ -946,9 +946,14 @@ public class BeamLoginReadinessTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task PrefixChangeWithNoPendingFramesFlushesQueuedReplyOrAbortsAtDeadline(bool release)
+    [InlineData(true, 0)]
+    [InlineData(true, 1)]
+    [InlineData(true, 14)]
+    [InlineData(true, 15)]
+    [InlineData(true, 16)]
+    [InlineData(false, 0)]
+    [InlineData(false, 16)]
+    public async Task PrefixChangeWithNoPendingFramesFlushesQueuedReplyOrAbortsAtDeadline(bool release, int depth)
     {
         using var f = new Fixture();
         using var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -967,13 +972,19 @@ public class BeamLoginReadinessTests
             (_, _, _) => Task.CompletedTask, _ => { }, (_, _) => { });
         try
         {
-            await f.Connection.NotifyAsync(new { id = "last" });
+            await f.Connection.RespondNativeAsync(new { id = 0 });
             await flushing.Task.WaitAsync(limit.Token);
+            for(var i=1; i<=depth; i++)
+                await f.Connection.RespondNativeAsync(new { id = i });
+            if(depth == 16)
+                await Assert.ThrowsAsync<IOException>(() => f.Connection.RespondNativeAsync(new { id = 17 }));
             f.Connection.DisconnectAfterBufferedFrames();
+            await Assert.ThrowsAsync<StratumConnectionClosedException>(() => f.Connection.NotifyAsync(new { id = "late" }));
             if(release)
             {
                 gate.SetResult();
-                Assert.Equal("last", (string)JObject.Parse(await reader.ReadLineAsync(limit.Token))["id"]);
+                for(var i=0; i<=depth; i++)
+                    Assert.Equal(i, (int)JObject.Parse(await reader.ReadLineAsync(limit.Token))["id"]);
                 Assert.Null(await reader.ReadLineAsync(limit.Token));
             }
             await dispatch.WaitAsync(limit.Token);

@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using System.Threading.Tasks.Dataflow;
 using Autofac;
@@ -287,7 +288,7 @@ public partial class WalletPayoutControlIntegrationTests
             using var msg = DisputeFrame(pool,height);
             await receiver.ProcessMessageAsync(url,msg);
         }
-        await db.Admin.ExecuteAsync("SET TIME ZONE 'UTC'");
+        await db.Admin.ExecuteAsync("SET TIME ZONE 'UTC'; SET DateStyle='ISO, YMD'; SET extra_float_digits=3");
         await db.SetPaused(true);
         var script = (await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory,"Fixtures","Ops","resolve-relay-reward-hold.sql")))
             .Replace(":'review'","@document").Replace(":'approved_sha256'","@digest");
@@ -361,6 +362,24 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(10m,await balances.GetBalanceAsync(db.Admin,id,"finder"));
         Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes"));
         Assert.False(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,id,default));
+        // The real settlement may change classification and reward, not the
+        // original receipt. A repeat delivery may link it but never pay it again.
+        await Dispute(101);
+        candidate = await db.Admin.ExecuteScalarAsync<long>("SELECT id FROM blocks WHERE status='confirmed'");
+        var repeat = JsonNode.Parse(await Review("duplicate"))!;
+        var restoreId = JsonNode.Parse(restore)!["original"]!["id"]!.ToString();
+        repeat["prior_resolutions"] = new JsonObject
+        {
+            [restoreId] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(restore)))
+        };
+        var approved = repeat.ToJsonString();
+        await db.Admin.ExecuteAsync("UPDATE blocks SET created=created+interval '1 microsecond' WHERE id=@candidate",new {candidate});
+        await Assert.ThrowsAsync<Npgsql.PostgresException>(() => Resolve(approved));
+        Assert.True(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,id,default));
+        await db.Admin.ExecuteAsync("UPDATE blocks SET created=created-interval '1 microsecond' WHERE id=@candidate",new {candidate});
+        await Resolve(approved);
+        Assert.False(await BlockRepository.HasMergedWalletHoldAsync(db.Admin,null,id,default));
+        Assert.Equal(1,await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM balance_changes"));
         await OrdinaryRewardPolicy.VerifyAsync(db.Admin,id,policy,default);
         await Dispute(103);
         var noAward = await Review("no-entitlement");
