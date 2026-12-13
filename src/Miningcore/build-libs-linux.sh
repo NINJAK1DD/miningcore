@@ -78,18 +78,29 @@ export CPU_FLAGS="-march=x86-64-v2 -mtune=generic -maes -mpclmul"
 export HAVE_FEATURE="-DHAVE_SSE2 -DHAVE_SSE3 -DHAVE_SSSE3 -DHAVE_PCLMUL"
 echo "Native CPU baseline: $CPU_FLAGS"
 
+# Limit parallel compilation to the measured libraries on hosted CI runners.
+# Zano's larger C++ translation units need more memory per worker.
+native_jobs=1
+zanonote_jobs=1
+if [[ "${MININGCORE_NATIVE_PARALLEL:-}" == 1 ]]; then
+  native_jobs=4
+  zanonote_jobs=2
+elif [[ "${MININGCORE_ZANONOTE_PARALLEL:-}" == 1 ]]; then
+  zanonote_jobs=2
+fi
+
 bash "$ScriptDir/../../scripts/release/verify-pinned-source-files.sh" \
   "$NativeDir" "$NativeDir/libodocrypt/upstream.sha256"
 build_native_library libmultihash libmultihash.so \
-  CPU_FLAGS="$CPU_FLAGS" HAVE_FEATURE="$HAVE_FEATURE"
+  CPU_FLAGS="$CPU_FLAGS" HAVE_FEATURE="$HAVE_FEATURE" "-j$native_jobs"
 build_native_library libodocrypt libodocrypt.so
 build_native_library libbeamhash libbeamhash.so
 build_native_library libetchash libetchash.so
 build_native_library libethhash libethhash.so
 build_native_library libethhashb3 libethhashb3.so -j
 build_native_library libubqhash libubqhash.so
-build_native_library libcryptonote libcryptonote.so
-build_native_library libcryptonight libcryptonight.so
+build_native_library libcryptonote libcryptonote.so "-j$native_jobs"
+build_native_library libcryptonight libcryptonight.so "-j$native_jobs"
 build_native_library libverushash libverushash.so
 build_native_library libfiropow libfiropow.so
 build_native_library libkawpow libkawpow.so
@@ -99,11 +110,6 @@ bash "$ScriptDir/../../scripts/release/verify-pinned-source-files.sh" \
 build_native_library libdero libdero.so
 build_native_library libcortexcuckoocycle libcortexcuckoocycle.so
 build_native_library libprogpowz libprogpowz.so
-# CI jobs with known memory headroom can opt in to two compiler workers.
-zanonote_jobs=1
-if [[ "${MININGCORE_ZANONOTE_PARALLEL:-}" == 1 ]]; then
-  zanonote_jobs=2
-fi
 build_native_library libzanonote libzanonote.so "-j$zanonote_jobs"
 build_native_library libmerakipow libmerakipow.so
 build_native_library libphihash libphihash.so

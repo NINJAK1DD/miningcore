@@ -29,6 +29,8 @@ concurrency:
 # Advance this published servicing SDK in all three workflows together.
 env:
   CI_DOTNET_SDK: '10.0.405'
+  PPS_CAPACITY_TEST: Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests.PpsCapacity_Sustains1000PerSecondAndRecovers10000ShareBurst
+  PPS_RELAY_CAPACITY_TEST: Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests.PpsRelayCapacity_Sustains1000PerSecondAndRecovers10000ShareBurst
   PAYOUT_SOAK_TEST: Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests.ExtendedPausedRelay_PersistsPpsAndMonitorsBoundedQueuesAndBacklog
 
 jobs:
@@ -348,7 +350,7 @@ jobs:
     - name: Build
       shell: bash
       env:
-        MININGCORE_ZANONOTE_PARALLEL: '1'
+        MININGCORE_NATIVE_PARALLEL: '1'
         DOTNET_CLI_UI_LANGUAGE: en
         LC_ALL: C
       run: |
@@ -487,7 +489,7 @@ jobs:
       run: |
         dotnet test --logger:"console;verbosity=detailed" --logger:"trx;LogFileName=linux-full.trx" \
           --results-directory "$GITHUB_WORKSPACE/build/ci-tests" --no-build --verbosity normal \
-          --filter "FullyQualifiedName!=$PAYOUT_SOAK_TEST" src
+          --filter "FullyQualifiedName!=$PAYOUT_SOAK_TEST&FullyQualifiedName!=$PPS_CAPACITY_TEST&FullyQualifiedName!=$PPS_RELAY_CAPACITY_TEST" src
         python3 scripts/release/test-native-family-evidence.py --self-test "$GITHUB_WORKSPACE/build/ci-tests/linux-full.trx"
 
     - name: Report captured floating-point diagnostics
@@ -537,17 +539,17 @@ jobs:
       with:
         dotnet-version: ${{ env.CI_DOTNET_SDK }}
 
-    - name: Run payout pause soak
+    - name: Run payout pause soak and PPS capacity tests
       id: payout_soak
       shell: bash
       env:
-        MININGCORE_ZANONOTE_PARALLEL: '1'
+        MININGCORE_NATIVE_PARALLEL: '1'
         LD_LIBRARY_PATH: ${{ github.workspace }}/src/Miningcore/bin/Debug/net10.0
         MININGCORE_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Username=miningcore;Password=miningcore-test;Database=miningcore_tests
       run: |
         results="$GITHUB_WORKSPACE/build/ci-tests"
         dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj \
-          --filter "FullyQualifiedName=$PAYOUT_SOAK_TEST" \
+          --filter "FullyQualifiedName=$PAYOUT_SOAK_TEST|FullyQualifiedName=$PPS_CAPACITY_TEST|FullyQualifiedName=$PPS_RELAY_CAPACITY_TEST" \
           --logger "console;verbosity=detailed" --logger "trx;LogFileName=payout-soak.trx" \
           --results-directory "$results"
 
@@ -557,11 +559,13 @@ jobs:
         import sys
         import xml.etree.ElementTree as ET
 
-        method = os.environ['PAYOUT_SOAK_TEST'].rsplit('.', 1)[-1]
+        names = ('PAYOUT_SOAK_TEST', 'PPS_CAPACITY_TEST', 'PPS_RELAY_CAPACITY_TEST')
+        expected = sorted((os.environ[key].rsplit('.', 1)[-1], 'Passed') for key in names)
         results = ET.parse(sys.argv[1]).findall('./{*}Results/{*}UnitTestResult')
-        if (len(results) != 1 or results[0].get('outcome') != 'Passed'
-                or results[0].get('testName', '').rsplit('.', 1)[-1] != method):
-            sys.exit(f'::error::Expected exactly one passing result for {method}')
+        actual = sorted((result.get('testName', '').rsplit('.', 1)[-1], result.get('outcome', ''))
+                        for result in results)
+        if actual != expected:
+            sys.exit(f'::error::Expected {expected}, got {actual}')
         PY
 
     - name: Preserve payout soak result
