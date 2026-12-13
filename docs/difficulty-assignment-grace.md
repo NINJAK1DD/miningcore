@@ -112,8 +112,8 @@ Publication means successful admission of the work notification or poll reply
 to the connection send queue, not preparation or delivery to the miner.
 After a new target is published, a newly received frame for the same header
 cannot claim the old target, even during grace: the wire carries no generation
-identifier. During grace a proof meeting only the immediately preceding
-target is rejected as stale (code 21), without invalid-share or ban credit.
+identifier. During grace a proof meeting only a retained previous target
+is rejected as stale (code 21), without invalid-share or ban credit.
 This includes proofs still in transit. Neither proof strength nor
 a miner timestamp picks the assignment. All workers on that template share
 one accepted-nonce set; polling cannot reset it. A new template has its own set.

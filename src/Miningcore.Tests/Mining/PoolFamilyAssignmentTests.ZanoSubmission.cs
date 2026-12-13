@@ -365,6 +365,7 @@ public partial class PoolFamilyAssignmentTests
         Assert.Null(manager.GetJobForStratum());
         Assert.False(await manager.Observe(101, 'd', true));
         Assert.Single(f.Errors.Logs);
+        worker.ProtocolVersion = 1; // eth_getWork is a V1 poll
         await f.ZanoGetJob();
         f.AssertError(30, StratumError.MinusOne, "work temporarily unavailable");
         var ex = await Assert.ThrowsAsync<StratumException>(async () => await manager.SubmitShareAsync(
@@ -416,6 +417,7 @@ public partial class PoolFamilyAssignmentTests
         await Send(42);
         f.AssertError(42, StratumError.JobNotFound, "stale difficulty assignment");
         Assert.Equal(0, worker.Stats.InvalidShares);
+        f.AssertNoBan();
         f.Time.Timestamp += TimeSpan.FromMinutes(1).Ticks;
         await Send(43);
         Assert.Equal(1, worker.Stats.InvalidShares);

@@ -80,12 +80,19 @@ public class ZanoWorkerContext : WorkerContextBase
 
     internal double ValidateHeaderDifficulty(ZanoJob template, uint extraNonce, double proof, bool candidate)
     {
-        var binding = Array.Find(Received, entry => ReferenceEquals(entry.Job.DifficultyTemplate, template) &&
+        var window = Received;
+        var binding = Array.Find(window, entry => ReferenceEquals(entry.Job.DifficultyTemplate, template) &&
             entry.Job.ExtraNonce == extraNonce);
-        if(binding?.Previous is { } previous && !candidate && proof / binding.Assignment.Difficulty < 0.99 &&
-            ReferenceEquals(previous.Session, binding.Assignment.Session) &&
-            previous.TryValidate(proof, false, out _, TransportShareReceipt))
-            throw new StratumException(StratumError.JobNotFound, "stale difficulty assignment");
+        // An accepted buffered share can itself trigger another retarget.
+        // Check the bounded prior epochs ONLY for ban attribution, never credit.
+        if(binding != null && !candidate && proof / binding.Assignment.Difficulty < 0.99)
+        {
+            foreach(var prior in window)
+                if(ReferenceEquals(prior.Job.DifficultyTemplate, template) && prior.Previous is { } previous &&
+                    ReferenceEquals(previous.Session, binding.Assignment.Session) &&
+                    previous.TryValidate(proof, false, out _, TransportShareReceipt))
+                    throw new StratumException(StratumError.JobNotFound, "stale difficulty assignment");
+        }
         if(binding != null)
             return ValidateReceivedDifficulty(binding.Assignment, proof, candidate, template);
         // Direct verifier callers do not have a transport or a published job.
