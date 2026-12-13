@@ -200,13 +200,8 @@ public partial class PoolFamilyAssignmentTests
         protected override void ComputeBlockId(byte[] block, byte[] hash) => block.CopyTo(hash, 0);
     }
 
-    [LinuxNativeTheory]
-    [InlineData("login")]
-    [InlineData("eth_submitLogin")]
-    [InlineData("mining.authorize")]
-    public async Task ZanoWireRejectsMalformedAndCreditsOnceAcrossReissues(string method)
+    private static void VerifyMultipartNotifications(ZanoJobManager manager)
     {
-        await using var f = await Fixture.Create(this, "Zano");
         static ZeroMQ.ZMessage Notification(byte tip, byte sequence) => new()
         {
             new ZeroMQ.ZFrame("hashblock"), new ZeroMQ.ZFrame(new byte[] { tip }), new ZeroMQ.ZFrame(new byte[] { sequence })
@@ -214,13 +209,23 @@ public partial class PoolFamilyAssignmentTests
         using var source = new System.Reactive.Subjects.Subject<ZeroMQ.ZMessage>();
         var hints = 0;
         var completed = false;
-        using var notifications = f.ZanoManager.BlockNotifications(source).Subscribe(_ => hints++, () => completed = true);
+        using var notifications = manager.BlockNotifications(source).Subscribe(_ => hints++, () => completed = true);
         source.OnNext(Notification(1, 1));
         source.OnNext(Notification(2, 2));
         source.OnNext(Notification(2, 3));
         source.OnError(new IOException("publisher unavailable"));
         Assert.Equal(2, hints);
         Assert.True(completed); // complete only this source, not the merged polling stream
+    }
+
+    [LinuxNativeTheory]
+    [InlineData("login")]
+    [InlineData("eth_submitLogin")]
+    [InlineData("mining.authorize")]
+    public async Task ZanoWireRejectsMalformedAndCreditsOnceAcrossReissues(string method)
+    {
+        await using var f = await Fixture.Create(this, "Zano");
+        VerifyMultipartNotifications(f.ZanoManager);
         var poolAddress = Payments.WalletPayoutControlIntegrationTests.TestZanoAddress(99);
         foreach(var invalid in new[] { poolAddress + "#" + new string('a', 64),
             Payments.WalletPayoutControlIntegrationTests.TestZanoAddress(99, 1),
