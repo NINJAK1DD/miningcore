@@ -531,11 +531,17 @@ instead. The regex is now private; override the parser if the protocol needs a d
 
 ## Unreleased (after v0.4.0-rc.3): Miner targets and first work
 
-**Custom pool developers:** the public `PrepareWorkerJob` helpers on
+**Custom pool developers:** the entire assignment procedure below requires
+code compiled into the Miningcore assembly. It is not a public extension API:
+`WorkerContextBase.ApplyPendingDifficultyForJob` and `AlephiumJob.ForWorker`
+are both `internal`.
+
+The public `PrepareWorkerJob` helpers on
 `CryptonoteJobManager`, `ConcealJobManager` and `ZanoJobManager` have been
 removed. Under the worker assignment gate, call `manager.GetJobForStratum()`
 once. If there is no template, defer the assignment without consuming pending
-difficulty. Otherwise use that same source for the ceiling and call
+difficulty. Otherwise call `context.ApplyPendingDifficultyForJob(source)` to
+apply the selected template's ceiling, then prepare work from that same source:
 `source.PrepareWorkerJob(workerJob, out blob, out target)` (CryptoNote and
 Conceal) or `source.PrepareWorkerJob(context.Difficulty)` (Zano).
 Alephium uses `source.ForWorker(...)`. All four pools now retarget through
