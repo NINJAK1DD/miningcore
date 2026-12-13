@@ -67,14 +67,19 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
 
     private byte[] miningHeader;
 
+    internal static void ValidateMetadata(GetBlockTemplateResponse template)
+    {
+        if(template?.Status != "OK" || template.Difficulty <= 0 || template.Height is 0 or > int.MaxValue ||
+            !ProofHex.IsExact(template.PreviousBlockhash, 64) || !ProofHex.IsExact(template.SeedHash, 64) ||
+            !ProofHex.IsHex(template.Blob) || template.Blob.Length % 2 != 0)
+            throw new InvalidDataException("Invalid Zano template metadata");
+    }
+
     internal void ValidateWorkDomain(ReadOnlySpan<byte> domain)
     {
-        if(BlockTemplate.Status != "OK" || BlockTemplate.Difficulty <= 0 ||
-            !ProofHex.IsExact(BlockTemplate.PreviousBlockhash, 64) ||
-            !string.Equals(PrevHash, BlockTemplate.PreviousBlockhash, StringComparison.OrdinalIgnoreCase) ||
-            !ProofHex.IsExact(BlockTemplate.SeedHash, 64) ||
+        ValidateMetadata(BlockTemplate);
+        if(!string.Equals(PrevHash, BlockTemplate.PreviousBlockhash, StringComparison.OrdinalIgnoreCase) ||
             !Convert.FromHexString(BlockTemplate.SeedHash).AsSpan().SequenceEqual(progpowHasher.SeedHash) ||
-            !ProofHex.IsHex(BlockTemplate.Blob) || BlockTemplate.Blob.Length % 2 != 0 ||
             !ZanonoteBindings.VerifyTemplate(blobTemplate, Convert.FromHexString(PrevHash), BlockTemplate.Height))
             throw new InvalidDataException("Inconsistent Zano template, parent, generation height or ProgPoWZ seed (#334)");
 

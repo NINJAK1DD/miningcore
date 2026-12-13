@@ -69,6 +69,7 @@ public partial class PoolFamilyAssignmentTests
                 Assert.Throws<InvalidDataException>(() => f.ZanoManager.VerifyWorkDomain(bad));
             }
             Reject(x => x.Status = "BUSY");
+            Reject(x => x.Difficulty = 0);
             Reject(x => x.PreviousBlockhash = new string('a', 64));
             Reject(x => x.Height++);
             Reject(x => x.SeedHash = null);

@@ -179,6 +179,10 @@ int main(int argc, char** argv)
     std::puts("Testing Zano malformed-block parsing through all managed exports");
     lib = open_library(directory, "libzanonote.so");
     const char malformed[] = {static_cast<char>(0xff)}; // truncated varint
+    auto verify_template = symbol<bool (*)(const char*, unsigned, const uint8_t*, uint32_t)>(lib, "verify_template_export");
+    const uint8_t parent[32] = {};
+    require(!verify_template(malformed, sizeof(malformed), parent, 1),
+        "Zano accepted malformed template metadata");
     uint8_t blob[256] = {};
     unsigned blob_size = sizeof(blob);
     auto convert = symbol<bool (*)(const char*, unsigned, uint8_t*, unsigned*)>(lib, "convert_blob_export");

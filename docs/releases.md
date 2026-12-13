@@ -550,6 +550,12 @@ Alephium uses `source.ForWorker(...)`. All four pools now retarget through
 port custom retarget logic into a derived pool in the Miningcore assembly;
 an external subclass cannot override it.
 
+Custom recorders must implement `IBlockCandidateRecorder.ReserveZanoCandidateAsync`
+and return only after a confirmed finder reservation. The public
+`ZanoWorkerJob.Submissions` field is gone; proof ownership belongs to the
+template, not the individual worker job. Rebuild and deploy the matching
+`libzanonote` with `verify_template_export` alongside the application.
+
 **Temporary Zano startup restriction ([#334](https://github.com/NINJAK1DD/miningcore/issues/334)):**
 enabled Zano requires explicit SOLO, local Stratum, PostgreSQL and direct
 daemon templates. No relay or external template stream. This applies even
@@ -562,6 +568,12 @@ fees before mining. The example pauses reconciliation as well as sends.
 Winning proofs are reserved in PostgreSQL before daemon submission; lost
 replies remain pending for mature canonical verification. Invalid replacement
 templates withdraw work, including during same-height reorganisations.
+Miner disconnects no longer cancel a validated find. The new fingerprint
+includes fee ownership, fee amount, batch size and all address prefixes;
+do not reuse a preview ID with incompatible recorded terms. Only native
+10¹² units, classic standard and eight-byte integrated addresses are
+supported. See [supported destinations](zano-solo.md#supported-destinations)
+before accepting work or enabling transfers.
 
 **Alephium, CryptoNote, Conceal and Zano** ([#319](https://github.com/NINJAK1DD/miningcore/issues/319)):
 each worker assignment now uses one template for its automatic difficulty

@@ -87,23 +87,17 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         {
             var response = string.IsNullOrEmpty(json) ? await GetBlockTemplateAsync(ct) : GetBlockTemplateFromJson(json);
 
-            // may happen if daemon is currently not connected to peers
+            // Unavailable/undecodable replies cannot vouch for the current tip.
             if(response.Error != null)
-            {
-                RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn, "ZanoJobManager.UpdateJob", code: response.Error?.Code);
-                return false;
-            }
+                throw new InvalidDataException("Unable to verify Zano daemon template");
 
             var blockTemplate = response.Response;
             var job = GetJobForStratum();
             var parent = blockTemplate?.PreviousBlockhash;
-            if(!ProofHex.IsExact(parent, 64) || blockTemplate.Height is 0 or > int.MaxValue ||
-                blockTemplate.Status != "OK" || blockTemplate.Difficulty <= 0 ||
-                !ProofHex.IsExact(blockTemplate.SeedHash, 64) ||
-                !ProofHex.IsHex(blockTemplate.Blob) || blockTemplate.Blob.Length % 2 != 0)
-                throw new InvalidDataException("Invalid Zano template metadata");
+            ZanoJob.ValidateMetadata(blockTemplate);
             var newHash = parent.ToLowerInvariant();
-            var isNew = job == null || job.BlockTemplate.Height != blockTemplate.Height || newHash != job.PrevHash;
+            var isNew = job == null || job.BlockTemplate.Height != blockTemplate.Height || newHash != job.PrevHash ||
+                job.BlockTemplate.Difficulty != blockTemplate.Difficulty;
 
             if(isNew)
             {
@@ -595,6 +589,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                     var template = blockTemplate.Response;
                     try
                     {
+                        ZanoJob.ValidateMetadata(template);
                         await BuildVerifiedJobAsync(template, template.PreviousBlockhash, ct);
                     }
                     catch(InvalidDataException ex)

@@ -41,10 +41,22 @@ later settlement. There is no override.
 
 Reward terms are fixed **for the life of a pool ID**, even after every block
 is confirmed or orphaned. A settled block can still back unpaid balances.
-The fingerprint covers the pool address, Zano subfamily and address prefixes,
-SOLO scheme, recipients (including zero-percent entries), `smallestUnit`
-(positive integral atomic units per coin) and `blockrewardMultiplier` (greater
-than zero and at most one). Finalise these before mining. They are checked
+The fingerprint covers the pool address, Zano subfamily, all standard,
+integrated and auditable prefixes on both networks (including reserved
+formats), SOLO scheme, recipients (including zero-percent entries),
+`smallestUnit` (exactly **1000000000000**), `blockrewardMultiplier` (greater
+than zero and at most one), and these effective payment settings:
+
+- `keepTransactionFees`: false by default (pool pays). When true the
+  transaction fee is deducted from the destinations in whole atoms. Spare
+  atoms are charged first in descending balance order, breaking ties by
+  ordinal address. The ledger debit includes the miner's fee.
+- `maxFee`: default 10000000000 atoms (0.01 ZANO).
+- `maximumDestinationPerTransfer`: default 256, must be positive.
+
+An unrepresentable or zero award stays pending. A balance too small to
+cover its fee cannot be sent; inspect the payout threshold and retain the
+balance. Finalise financial terms before mining. They are checked
 even with payments disabled. Verify the daemon network separately: address
 prefixes alone cannot distinguish every network. A different fingerprint,
 including one from a prior preview build, requires restoring the original
@@ -57,17 +69,43 @@ writers are outside its view. Do not mix versions. For rollback, stop new
 writers and reconcile post-cutover work before restoring the matching software
 and ledger together. Never run old writers on new liabilities.
 
+## Supported destinations
+
+Use a classic standard address (64-byte key payload) for the pool wallet.
+For miners and fee recipients, use a classic standard address or a classic
+integrated address with exactly eight embedded payment-ID bytes. For a
+separate payment ID, miners use `standard#64hexcharacters.worker`; the
+stored destination uses a dot instead of `#`. Do not add a separate ID to
+an integrated address. Empty, non-hex or extra IDs are invalid. Never
+strip or replace an ID to clear an unpaid balance.
+
+Flagged/new-format addresses, auditable addresses, V2 integrated addresses
+and other integrated ID sizes are **not qualified** under #334. Unsupported
+destinations cannot log in or receive transfers. Reconcile historical
+destinations under their original terms. A matching prefix alone is not
+proof that a wallet supports the payload.
+
 ## Work withdrawal and candidate reconciliation
 
-A different parent at the same height, a rollback, or an advance invalidates
-old work. If the replacement fails verification, the pool withdraws work and
+A different parent at the same height, a difficulty change, a rollback or
+an advance invalidates old work. On an unavailable or inconsistent daemon
+response, even at the same tip, the pool withdraws work and
 alerts once per outage. Polls return `work temporarily unavailable`. Check
-daemon synchronisation, the parent and support for committed `extra_text`.
+daemon synchronisation, successful status, hexadecimal blob, serialized
+parent and generation height, ProgPoWZ epoch seed and committed `extra_text`.
 Publishing resumes on a verified template. Do not disable the commitment check.
 
 The pool commits a pending block with the finder, height, block hash, mining
 header, nonce and original terms **before** calling `submitblock`. A reservation
-failure prevents submission. A pending row alone does not prove a send or
+failure prevents submission. After validation, miner disconnects cannot
+cancel the reservation. Reservation and submission each have a separate
+10-second cancellation budget. Allow at least 25 seconds for Zano Stratum
+drain on service stop. A **Zano candidate not submitted** alert means
+PostgreSQL did not confirm the reservation; a valid find can be lost.
+Check connectivity, locks and pending claims immediately. A local file
+cannot prove ownership on the approved payout ledger. This is not a
+direct-to-miner coinbase: do not send without confirmed finder evidence.
+A pending row alone does not prove a send or
 acceptance. A lost reply, explicit rejection or process exit cannot erase
 that row. Never resubmit the proof or grant a manual reward from a log line.
 
@@ -101,6 +139,14 @@ One template owns accepted nonces across workers, polls and retargets.
 See [receipt-time credit](difficulty-assignment-grace.md). This is not a
 distributed or durable nonce database. During qualification monitor template
 age, nonce count, managed memory, GC pauses and PostgreSQL table/index growth.
+Use the pool-labelled Prometheus series `miningcore_zano_template_issued_seconds`
+(Unix time, zero when withdrawn), `miningcore_zano_template_nonces` (sampled
+on successful template updates) and the counter
+`miningcore_zano_candidate_reservation_failures_total`. Alert on any counter
+increase and on a stalled or missing poll; a stale sample is not a memory
+bound. Monitor the process heap and GC alongside
+`SELECT pg_total_relation_size('shares'), pg_database_size(current_database());`
+(include individual partitions if applicable).
 At 100 accepted shares/second allow for 8.64 million rows per day. Stop intake
 before exhausting disk. Do not expire nonce entries or delete historical
 shares by date: the first stamped block cannot prove which earlier or later

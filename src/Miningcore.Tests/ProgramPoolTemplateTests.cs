@@ -47,6 +47,16 @@ public partial class ProgramPoolTemplateTests
     }
 
     [Fact]
+    public void ZanoWalletFee_SplitsIndivisibleAtomsWithoutOvercharging()
+    {
+        const ulong fee = 10000000000;
+        Assert.Equal(3333333334UL, ZanoPayoutHandler.FeeShare(fee, 3, 0));
+        Assert.Equal(3333333333UL, ZanoPayoutHandler.FeeShare(fee, 3, 1));
+        Assert.Equal(3333333333UL, ZanoPayoutHandler.FeeShare(fee, 3, 2));
+        Assert.Equal(0UL, ZanoPayoutHandler.FeeShare(1, 3, 1));
+    }
+
+    [Fact]
     public void ZanoDeployment_BindsUnitsAndRejectsMissingAddressPrefixes()
     {
         var coin = new ZanoCoinTemplate { AddressPrefix = 197, AddressPrefixTestnet = 42, AddressPrefixIntegrated = 17,

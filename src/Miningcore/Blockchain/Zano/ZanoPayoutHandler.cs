@@ -204,6 +204,9 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         return true;
     }
 
+    internal static ulong FeeShare(ulong fee, ulong count, ulong index) =>
+        fee / count + (index < fee % count ? 1UL : 0UL);
+
     private async Task<bool> PayoutBatch(Balance[] balances, CancellationToken ct)
     {
         var coin = poolConfig.Template.As<ZanoCoinTemplate>();
@@ -230,7 +233,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
             // Allocate an indivisible fee once, in deterministic batch order.
             // Never floor an individual payout or debit a zero-value transfer.
             var atomic = balance.Amount * coin.SmallestUnit;
-            var deduction = extraConfig.KeepTransactionFees ? fee / count + ((ulong)i < fee % count ? 1UL : 0UL) : 0UL;
+            var deduction = extraConfig.KeepTransactionFees ? FeeShare(fee, count, (ulong)i) : 0UL;
             if(atomic <= deduction || atomic > ulong.MaxValue || decimal.Truncate(atomic) != atomic)
                 throw new InvalidDataException("Zano payout is not representable after fees; retain the balance");
             request.Destinations[i] = new TransferDestination { Address = address, Amount = (ulong)atomic - deduction };
@@ -468,11 +471,10 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         if(simpleBalances.Length > 0)
         {
-            var maxBatchSize = extraConfig.MaximumDestinationPerTransfer.Value;
-            var pageSize = maxBatchSize;
+            var pageSize = extraConfig.MaximumDestinationPerTransfer.Value;
             var pageCount = (int) Math.Ceiling((double) simpleBalances.Length / pageSize);
 
-            logger.Info(() => $"[{LogCategory}] Maximum of simultaneous destination address in a single transaction: {maxBatchSize}");
+            logger.Info(() => $"[{LogCategory}] Maximum destinations per transfer: {pageSize}");
 
             for(var i = 0; i < pageCount; i++)
             {
