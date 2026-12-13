@@ -545,6 +545,30 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         } while(await timer.WaitForNextTickAsync(ct));
     }
 
+    internal void VerifyStartupFee(JToken info)
+    {
+        var fee = ZanoDeployment.WalletTerms(poolConfig).MaxFee.Value;
+        try
+        {
+            ZanoDeployment.VerifyNetworkFee(poolConfig, info, fee);
+        }
+        catch(PoolStartupException)
+        {
+            // Do not commission a ledger whose bound terms cannot be paid.
+            logger.Error(() => "Zano startup held: verify daemon minimum_fee and bound maxFee");
+            try
+            {
+                messageBus.SendMessage(new AdminNotification("Zano startup held",
+                    $"Pool {poolConfig.Id}: check minimum_fee and maxFee. Preserve and reconcile existing terms."));
+            }
+            catch(Exception notification)
+            {
+                RpcConsumerDiagnostics.Write(logger, LogLevel.Error, "ZanoJobManager.StartupFeeAlert", failure: notification);
+            }
+            throw;
+        }
+    }
+
     protected override async Task PostStartInitAsync(CancellationToken ct)
     {
         SetInstanceId();
@@ -565,7 +589,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                 throw new TrustedPoolStartupException("Wallet daemon does not own the configured pool address", poolConfig.Id);
         }
 
-        ZanoDeployment.VerifyNetworkFee(poolConfig, infoResponse.Response, ZanoDeployment.WalletTerms(poolConfig).MaxFee.Value);
+        VerifyStartupFee(infoResponse.Response);
         var info = infoResponse.Response.ToObject<GetInfoResponse>();
 
         // chain detection

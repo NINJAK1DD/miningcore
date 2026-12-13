@@ -494,6 +494,24 @@ public partial class PoolFamilyAssignmentTests
     });
 
     [Fact]
+    public async Task ZanoStartupRefusesUnpayableTermsEvenIfAlertFails()
+    {
+        foreach(var unavailable in new[] { false, true })
+        {
+            await using var f = await Fixture.Create(this, "Zano");
+            var manager = f.ZanoManager;
+            manager.VerifyStartupFee(new JObject { ["minimum_fee"] = 10000000000UL });
+            if(unavailable)
+                f.ShareBus.When(x => x.SendMessage(Arg.Any<Miningcore.Notifications.Messages.AdminNotification>()))
+                    .Do(_ => throw new IOException("notification unavailable"));
+            var error = Assert.Throws<PoolStartupException>(() =>
+                manager.VerifyStartupFee(new JObject { ["minimum_fee"] = 10000000001UL }));
+            Assert.Contains("minimum_fee", error.Message);
+            f.ShareBus.Received(1).SendMessage(Arg.Any<Miningcore.Notifications.Messages.AdminNotification>());
+        }
+    }
+
+    [Fact]
     public async Task ZanoActiveWorkRefreshesWithoutNotifications()
     {
         await using var f = await Fixture.Create(this, "Zano");

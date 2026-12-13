@@ -54,9 +54,19 @@ than zero and at most one, with at most 12 significant fractional digits), and t
 - `maxFee`: default and floor 10000000000 atoms (0.01 ZANO). This is
   the exact fee per transfer, not permission to increase it automatically.
   Startup, classification and each transfer check the daemon's `minimum_fee`.
-  If unavailable or above the bound fee, hold settlement, verify daemon
-  health and reconcile the old ledger before changing policy.
-- `maximumDestinationPerTransfer`: default 256, must be positive.
+  Missing evidence or a higher minimum prevents mining startup, including
+  on restart. Check the startup error even if the admin notification cannot
+  be delivered. On a running pool it holds settlement; the payout manager
+  alerts once per continuous fee outage per pool configuration. Verify
+  the daemon. If the increase persists, reconcile the old ledger and use
+  a fresh ID with suitable terms. Never raise the fee on the existing ID.
+- `maximumDestinationPerTransfer`: **1–31**, default **31**. The pinned
+  post-HF4 wallet permits 32 outputs including change and returns change
+  in one output. One slot is always reserved for it. Do not deploy on
+  pre-HF4 networks: they can split amounts and change into multiple outputs.
+  An explicit 32 or 256 fails startup. Older previews that
+  implicitly used 256 also have different recorded terms; do not lower
+  the value and reuse the ID. Reconcile before cutting over.
 
 An unrepresentable or zero award stays pending. A balance too small to
 cover its fee is retained without debit. The remaining recipients share
@@ -79,7 +89,10 @@ and ledger together. Never run old writers on new liabilities.
 
 Use a classic standard address (64-byte key payload) for the pool wallet.
 For miners and fee recipients, use a classic standard address or a classic
-integrated address with exactly eight embedded payment-ID bytes. Use
+integrated address with an eight-byte payment ID that is not all zero.
+An integrated destination must not resolve to the pool wallet's own
+spend and view keys. This applies at login, to fee recipients and before
+sending. Unsupported existing balances remain unpaid for reconciliation. Use
 `address.worker` for a named worker. Separate IDs such as
 `standard#64hexcharacters.worker` are refused on every login method, and
 are not supported for reward recipients even when payments are paused.
@@ -106,6 +119,17 @@ Pause payouts, preserve the batch and wallet history, and follow the
 [reconciliation procedure](emergency-wallet-stop.md#read-only-reconciliation-evidence-report).
 Do not replay a send or release ownership on the basis of an RPC error.
 
+Standard recipients are paid in separate pages. If a later reply is lost,
+earlier committed pages stay paid. Identify the uncertain page and verify
+wallet history against individual payment rows and balances before recovery.
+The destination limit does not bound the number of inputs or transaction
+size. For recurring failures, check wallet fragmentation and size limits.
+Only after reconciliation, consider wallet-supported consolidation under
+separate change control, or a lower prospective payout threshold to avoid
+accumulating large balances. A threshold change does not split existing
+debt. Keep Zano on isolated payout infrastructure during qualification:
+a single unresolved batch can hold ownership for other pools.
+
 ## Work withdrawal and candidate reconciliation
 
 A different parent at the same height, a difficulty change, a rollback or
@@ -116,9 +140,10 @@ daemon synchronisation, successful status, hexadecimal blob, serialized
 parent and generation height, ProgPoWZ epoch seed and committed `extra_text`.
 Publishing resumes on a verified template. Do not disable the commitment check.
 A slow refresh queues at most one further read. If `blockRefreshInterval`
-is absent, zero or negative, the manager polls every second while no work
-is available. Configure a positive interval for ongoing polling; otherwise
-an active pool relies on notifications to discover tip changes.
+is omitted, zero or negative, the manager polls every second even with active work.
+A positive interval sets the polling period in milliseconds. Notifications
+are hints, not a substitute for direct polling. A missing publisher or
+repeated topic cannot suspend the timer.
 Previously issued work withdrawn by the pool is stale (code 21), not
 an invalid-share strike. Even brief daemon failures can interrupt work:
 the manager does not assume the previous tip is still canonical.

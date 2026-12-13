@@ -260,6 +260,7 @@ internal static class RpcConsumerOperations
         "ZanoJobManager.ReservationAlert",
         "ZanoJobManager.ReservationMetric",
         "ZanoJobManager.ReserveCandidate",
+        "ZanoJobManager.StartupFeeAlert",
         "ZanoJobManager.SubmitBlockAsync",
         "ZanoJobManager.UpdateJob",
         "ZanoJobManager.UpdateNetworkStatsAsync",

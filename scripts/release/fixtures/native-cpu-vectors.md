@@ -64,6 +64,36 @@ remaining bytes. The block's field order comes from `currency_basic.h`.
 
 The block ID independently matches Zano's `currency::gdefault_genesis` constant in
 [currency_basic.h at 9a188e1531648a743e1b8633c24fa1e31be3f5e8](https://github.com/hyle-team/zano/blob/9a188e1531648a743e1b8633c24fa1e31be3f5e8/src/currency_core/currency_basic.h#L66).
+
+## Zano PoW coinbases
+
+`zano-pow-vectors.h` contains independent binary fixtures from the pinned
+[Zano daemon](https://github.com/hyle-team/zano/tree/09c052615e8327aca7d8c849f80d97f3342cc3d4)
+TESTNET build. Heights 31, 851, 852, 1051 and 500001 exercise transaction
+versions 1, 2, 3 and 4 (HF6 and HF7). These are constructed coinbases, not
+claims of mined mainnet history. No daemon is needed at CI runtime.
+
+To generate comparison vectors, first build the testnet daemon as described
+in the [lab guide](../../test-lab/README.md). Set `repo` to the absolute
+Miningcore checkout and run in the daemon build's `src` directory, using
+only your own verified CMake build outputs:
+
+```bash
+g++-12 -std=gnu++17 -O1 -DNDEBUG -fpermissive \
+  $(sed -n 's/^CXX_\(DEFINES\|INCLUDES\) = //p' CMakeFiles/currency_core.dir/flags.make) \
+  -c "$repo/scripts/test-lab/zano-template-vectors.cpp" -o vectors.o
+g++-12 -flto=2 -fuse-ld=bfd -pthread vectors.o -o vectors \
+  $(sed 's/^.* -o zanod  *//' CMakeFiles/daemon.dir/link.txt)
+./vectors
+```
+
+Each `ZVECTOR` line gives height, fork, transaction version, canonical
+block, mining hash, block ID and block ID with nonce 0x0102030405060708.
+Coinbase keys and proofs are randomized: keep each blob with its own
+upstream hashes. The fixture's fork offset points at the explicit fork byte
+for the negative mutation test (zero for older formats). The parent is
+the upstream fast hash of the six ASCII bytes `parent`. Never derive the
+expected hashes using the library under test.
 This is an explicit consensus genesis reference, not the same hex string's reuse
 as an unrelated example asset ID or key image in upstream documentation/tests.
 

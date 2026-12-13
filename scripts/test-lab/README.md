@@ -434,10 +434,22 @@ miner. It checks V1/V2 TCP submissions, duplicate rejection and separate
 manager lifetimes. Do not supply an external wallet or mainnet endpoint.
 
 For wallet qualification, also run the wallet compatibility matrix above.
-Require both Zano cases: the standard recipient with a dropped response and
-the classic eight-byte integrated recipient with a cancelled response. Each
-must first persist one successful payment, then retain the second admission
-for reconciliation. The CPU miner test alone does not test transfers.
+Require both Zano cases. First send to 31 standard recipients using multiple
+mined inputs and room for change, then drop a subsequent transfer reply.
+On this pre-HF4 chain the standard case deliberately uses 30 × 0.1 plus
+0.09 and a 0.01 fee, leaving one 0.9 change output from four coinbases.
+Other amounts can produce multiple change outputs here, unlike the modern
+wallet path. This is not a general pre-HF4 payout qualification.
+Separately pay a classic eight-byte integrated recipient, then cancel while
+waiting for the next reply. Each successful transfer must persist every
+recipient once; each ambiguous transfer must retain its batch for
+reconciliation. Never fund the deterministic test keys outside this
+disposable private network. The CPU miner test alone does not test transfers.
+
+The short chain does not activate the modern forks. Also run the required
+[native PoW vectors](../release/fixtures/native-cpu-vectors.md#zano-pow-coinbases)
+against the exact library being deployed. These complement, not replace,
+live modern-fork qualification under #334.
 
 These package names are for the documented Ubuntu 26.04 lab. Build Miningcore first
 with the verified SDK and export the ordinary lab daemon variables, including

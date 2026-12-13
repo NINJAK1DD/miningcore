@@ -37,7 +37,7 @@ ASSIGNMENT_FACTS = ("AlephiumAssignmentPinsTemplateThroughRetarget", "AlephiumWi
                     "ZanoTcpRetargetActivatesOnlyAfterQueueAdmission", "ZanoLostDaemonReplyKeepsOriginalReservedProof",
                     "ZanoCandidateSurvivesDisconnectAndShutdown", "ZanoReservationFailureCannotReachDaemon",
                     "ZanoWithdrawnWorkCannotBanMiner", "ZanoWithdrawalRecoversWithoutExternalNotification",
-                    "ZanoActiveWorkRefreshesWithoutNotifications",
+                    "ZanoActiveWorkRefreshesWithoutNotifications", "ZanoStartupRefusesUnpayableTermsEvenIfAlertFails",
                     "ZanoRepeatedSlowPollsRemainBounded")
 REQUIRED_FACTS = ERGO_FACTS + ASSIGNMENT_FACTS + (
     "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",

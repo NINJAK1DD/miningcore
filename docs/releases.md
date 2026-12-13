@@ -554,7 +554,9 @@ Custom recorders must implement `IBlockCandidateRecorder.ReserveZanoCandidateAsy
 and return only after a confirmed finder reservation. The public
 `ZanoWorkerJob.Submissions` field is gone; proof ownership belongs to the
 template, not the individual worker job. Rebuild and deploy the matching
-`libzanonote` with `verify_template_export` alongside the application.
+`libzanonote` with `verify_template_export` and `decode_zano_address_export`
+alongside the application. Older libraries cannot verify modern Zano PoW
+miner transactions or compare integrated destinations with the wallet.
 
 **Temporary Zano startup restriction ([#334](https://github.com/NINJAK1DD/miningcore/issues/334)):**
 enabled Zano requires explicit SOLO, local Stratum, PostgreSQL and direct
@@ -564,7 +566,10 @@ history and [follow the cutover guide](zano-solo.md) before upgrading.
 Never switch an existing pooled ledger to SOLO. New awards require the
 ordinary reward policy migration; unstamped legacy blocks prevent startup.
 The pool ID fixes reward and wallet units even for settled history. Configure
-fees before mining. The example pauses reconciliation as well as sends.
+fees before mining. A daemon minimum above the bound fee blocks startup
+and settlement. Set `maximumDestinationPerTransfer` to 1–31 (default 31)
+to reserve space for change. The old default of 256 is incompatible; do
+not rewrite existing terms. The example pauses reconciliation as well as sends.
 Winning proofs are reserved in PostgreSQL before daemon submission; lost
 replies remain pending for mature canonical verification. Invalid replacement
 templates withdraw work, including during same-height reorganisations.
@@ -572,12 +577,13 @@ Miner disconnects no longer cancel a validated find. The new fingerprint
 includes fee ownership, fee amount, batch size and all address prefixes;
 do not reuse a preview ID with incompatible recorded terms. Only native
 10¹² units, classic standard and eight-byte integrated addresses are
-supported. Separate payment IDs are refused, not stripped. The minimum
+supported. Integrated IDs must be nonzero and cannot point to the pool
+wallet. Separate payment IDs are refused, not stripped. The minimum
 fee is 0.01 ZANO or the higher daemon minimum. Unfunded fee shares are
 deferred without blocking eligible recipients. Generic wallet errors
 (including `-4`) retain payout ownership for reconciliation, never a split
-retry. Withdrawn jobs are stale, not ban strikes; missing work is polled
-even in notification-only mode. See [supported destinations](zano-solo.md#supported-destinations)
+retry. Withdrawn jobs are stale, not ban strikes. Direct polling continues
+even with active work and no functioning notification source. See [supported destinations](zano-solo.md#supported-destinations)
 before accepting work or enabling transfers.
 
 **Alephium, CryptoNote, Conceal and Zano** ([#319](https://github.com/NINJAK1DD/miningcore/issues/319)):
