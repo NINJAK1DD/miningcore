@@ -585,6 +585,7 @@ jobs:
       - name: Build
         shell: bash
         env:
+          MININGCORE_NATIVE_PARALLEL: ${{ github.event_name == 'pull_request' && '1' || '0' }}
           DOTNET_CLI_UI_LANGUAGE: en
           LC_ALL: C
         run: |
