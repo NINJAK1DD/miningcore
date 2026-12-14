@@ -65,12 +65,17 @@ remaining bytes. The block's field order comes from `currency_basic.h`.
 The block ID independently matches Zano's `currency::gdefault_genesis` constant in
 [currency_basic.h at 9a188e1531648a743e1b8633c24fa1e31be3f5e8](https://github.com/hyle-team/zano/blob/9a188e1531648a743e1b8633c24fa1e31be3f5e8/src/currency_core/currency_basic.h#L66).
 
+The mining hash zeros the nonce before hashing; the block-ID operation
+hashes the serialized hashing-blob object.
+
 ## Zano PoW coinbases
 
 `zano-pow-vectors.h` contains independent binary fixtures from the pinned
 [Zano daemon](https://github.com/hyle-team/zano/tree/09c052615e8327aca7d8c849f80d97f3342cc3d4)
 TESTNET build. Heights 31, 851, 852, 1051 and 500001 exercise transaction
-versions 1, 2, 3 and 4 (HF6 and HF7). These are constructed coinbases, not
+versions 1, 2, 3 and 4 (HF6 and HF7). Heights 1052 and 500002 add two
+and three synthetic transaction hashes (three and four tree leaves), and
+a size field of 32769 to exercise multibyte encoding. These are constructed coinbases, not
 claims of mined mainnet history. No daemon is needed at CI runtime.
 
 To generate comparison vectors, first build the testnet daemon as described
@@ -94,11 +99,13 @@ upstream hashes. The fixture's fork offset points at the explicit fork byte
 for the negative mutation test (zero for older formats). The parent is
 the upstream fast hash of the six ASCII bytes `parent`. Never derive the
 expected hashes using the library under test.
-This is an explicit consensus genesis reference, not the same hex string's reuse
-as an unrelated example asset ID or key image in upstream documentation/tests.
-
-The two IDs differ intentionally: the mining hash zeros the nonce before hashing;
-the block-ID operation hashes the serialized hashing-blob object. These positive
-cases exercise parsing, transaction/tree hashing and serialization in all four
-exports. Malformed truncated-varint checks remain separate. This does not claim
-exhaustive coverage of all transaction versions or consensus paths.
+For an independent check of the committed bytes, repeat the two compiler
+commands above with `zano-verify-vectors.cpp` instead of
+`zano-template-vectors.cpp`, then run `./vectors --epoch-proofs`. The
+reader must link only to pinned upstream libraries, not Miningcore. Require
+all seven canonical round trips, parent and generation evidence, mining
+hashes, block IDs and changed-nonce IDs. It also prints the upstream
+testnet genesis and finds deterministic difficulty-256 proofs on either
+side of height 30000 using upstream `check_hash`. Compare those outputs
+with the private CPU miner's epoch assertions. These are test vectors,
+not claims about the network difficulty or mined transactions.

@@ -451,6 +451,44 @@ The short chain does not activate the modern forks. Also run the required
 against the exact library being deployed. These complement, not replace,
 live modern-fork qualification under #334.
 
+### Zano fork rehearsal
+
+Only use the pinned, offline TESTNET fixture with disposable lab keys.
+The default tip is 30. To test activation, run from the repository root
+with the wallet root, SDK, native libraries and PostgreSQL configured as
+above. Do not mount production wallets or a production database.
+
+```bash
+set -e
+for tip in 850 1050; do
+  MININGCORE_ZANO_LAB_HEIGHT="$tip" python3 scripts/test-lab/with-wallets.py \
+    --root "$wallet_root" --zano-mining-only -- \
+    dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build \
+    --filter FullyQualifiedName~ZanoTestnetMiner
+done
+MININGCORE_ZANO_LAB_HEIGHT=1080 python3 scripts/test-lab/with-wallets.py \
+  --root "$wallet_root" --zano-mining-only -- bash -c '
+    export MININGCORE_TEST_WALLET_MANIFEST="$MININGCORE_ZANO_LAB"
+    bash scripts/test-lab/with-postgres.sh dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj \
+      --no-build --filter "FullyQualifiedName~ZanoTestnetMiner|(FullyQualifiedName~LiveWalletCompatibility&DisplayName~zano)"'
+MININGCORE_ZANO_LAB_HEIGHT=1080 MININGCORE_ZANO_LAB_OVERSIZE=1 \
+  python3 scripts/test-lab/with-wallets.py --root "$wallet_root" --zano-mining-only -- true
+```
+
+Require one miner pass per activation run (heights 851/852 and 1051/1052),
+then one miner and both wallet cases on HF6, with no skips. The last,
+independent negative control sends one 33-destination request to a throwaway
+wallet and requires generic `-4`. Check the private run's `zano.log` and
+`zano/wallet-internal.log` for the output-limit failure. It does not expose
+that wallet to subsequent tests. Never infer that a real `-4` means no
+broadcast. The pinned testnet activates HF7 at 500001; these runs do not
+reach it. Record modern-chain, independent miner, wallet restart, fee
+reserve, nonce-memory and database-growth evidence under #334 before
+production. Do not expire proof ownership or prune financial history to
+meet soak targets.
+
+### Wallet matrix environment
+
 These package names are for the documented Ubuntu 26.04 lab. Build Miningcore first
 with the verified SDK and export the ordinary lab daemon variables, including
 `MININGCORE_TEST_BITCOIND`, as described above. To include the matrix in the full

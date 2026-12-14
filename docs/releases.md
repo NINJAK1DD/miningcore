@@ -557,12 +557,22 @@ template, not the individual worker job. Rebuild and deploy the matching
 `libzanonote` with `verify_template_export` and `decode_zano_address_export`
 alongside the application. Older libraries cannot verify modern Zano PoW
 miner transactions or compare integrated destinations with the wallet.
+**Update and qualify the native library before every future Zano hard fork.**
+This release recognises through HF7. Unknown fork IDs withdraw work.
 
 **Temporary Zano startup restriction ([#334](https://github.com/NINJAK1DD/miningcore/issues/334)):**
 enabled Zano requires explicit SOLO, local Stratum, PostgreSQL and direct
 daemon templates. No relay or external template stream. This applies even
 with payments paused or disabled. Disable the affected pool, preserve its
 history and [follow the cutover guide](zano-solo.md) before upgrading.
+Keep Zano in its own cluster: an unresolved transfer holds all payouts in
+that cluster. Set `zanoNetwork` to `mainnet` (default) or `testnet`. The
+Zano v3 fingerprint binds the verified genesis; preserve and reconcile
+older preview IDs before using a fresh ID. The starter explicitly deducts
+fees from payouts (`keepTransactionFees: true`, fee 0.01 ZANO). The default
+when omitted is still pool-funded and needs a separately funded reserve.
+Delayed shares for the last eight evicted headers are stale, not ban strikes.
+Block candidates use exact integer targets independently of share statistics.
 Never switch an existing pooled ledger to SOLO. New awards require the
 ordinary reward policy migration; unstamped legacy blocks prevent startup.
 The pool ID fixes reward and wallet units even for settled history. Configure

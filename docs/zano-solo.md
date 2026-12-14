@@ -4,7 +4,11 @@ Until [#334](https://github.com/NINJAK1DD/miningcore/issues/334) is qualified,
 an enabled Zano pool must explicitly select **SOLO**. This is a financial
 integrity safeguard, not removal of pooled mining from the roadmap. The same
 proof must not earn pooled credit more than once. We have not established
-production loss or qualified distributed proof ownership.
+production loss or qualified distributed proof ownership. Do not start
+mainnet mining until the current fork and wallet have passed live
+qualification. Use a separate cluster, database, wallet and recovery
+directory for Zano. Payout ownership is cluster-wide: one unresolved
+Zano transfer can stop BTC or merged LTC/DOGE payouts in the same cluster.
 
 The check uses the resolved template, including custom coin aliases. It stops
 the whole live startup before hosted services start. PPLNS, PPLNSBF, PROP,
@@ -39,6 +43,27 @@ later settlement. There is no override.
    and test wallet, unpause there, and verify one finder credit, one wallet
    debit and no repeat after restart before enabling production transfers.
 
+## Network and wallet terms
+
+Set pool-level `zanoNetwork` to `mainnet` (the default) or `testnet`.
+The prefixes are identical; an address or missing `getinfo` fields cannot
+identify a chain. Miningcore checks `getblockheaderbyheight` at height zero
+against these pinned genesis hashes:
+
+| Network | Genesis |
+| --- | --- |
+| mainnet | `cc608f59f8080e2fbfe3c8c80eb6e6a953d47cf2d6aebd345bada3a1cab99852` |
+| testnet | `610f3b7d7bd87df12c4c56d7a48c111aa389700a49979d246c6366bf0243e5ed` |
+
+Checks run at startup, on direct template reads, before candidate submission,
+during classification and before wallet admission. If identity cannot be
+verified, check the selected network, daemon endpoint, wallet connection and
+genesis before resuming. Use a single trusted direct endpoint; separate
+RPC calls cannot authenticate an untrusted proxy or prevent routing changes
+between calls. Do not switch networks to get past a hold. The v3 Zano
+fingerprint binds genesis. Prior preview fingerprints cannot establish the
+network: preserve the old ledger, reconcile and use a fresh ID.
+
 Reward terms are fixed **for the life of a pool ID**, even after every block
 is confirmed or orphaned. A settled block can still back unpaid balances.
 The fingerprint covers the pool address, Zano subfamily, all standard,
@@ -47,7 +72,8 @@ formats), SOLO scheme, recipients (including zero-percent entries),
 `smallestUnit` (exactly **1000000000000**), `blockrewardMultiplier` (greater
 than zero and at most one, with at most 12 significant fractional digits), and these effective payment settings:
 
-- `keepTransactionFees`: false by default (pool pays). When true the
+- `keepTransactionFees`: the starter explicitly selects **true** (miner
+  pays). If omitted the unchanged default is false (pool pays). When true the
   transaction fee is deducted from the destinations in whole atoms. Spare
   atoms are charged first in descending balance order, breaking ties by
   ordinal address. The ledger debit includes the miner's fee.
@@ -67,6 +93,15 @@ than zero and at most one, with at most 12 significant fractional digits), and t
   An explicit 32 or 256 fails startup. Older previews that
   implicitly used 256 also have different recorded terms; do not lower
   the value and reuse the ID. Reconcile before cutting over.
+
+With a 1 ZANO finder liability, 1 ZANO unlocked and a 0.01 fee, the
+starter pays 0.99 and debits 1 including the fee. Pool-funded mode requires
+1.01 unlocked and pays the full 1. Without that reserve the liability stays
+on the ledger. Monitor unlocked funds **after subtracting all outstanding
+liabilities** against planned fees (one per page or integrated payment).
+Fund a separate reserve, never another miner's balance. Investigate
+`Payment deferred` warnings and check sync, maturity and pending batches.
+Do not change fee responsibility on an existing ID.
 
 An unrepresentable or zero award stays pending. A balance too small to
 cover its fee is retained without debit. The remaining recipients share
@@ -145,7 +180,11 @@ A positive interval sets the polling period in milliseconds. Notifications
 are hints, not a substitute for direct polling. A missing publisher or
 repeated topic cannot suspend the timer.
 Previously issued work withdrawn by the pool is stale (code 21), not
-an invalid-share strike. Even brief daemon failures can interrupt work:
+an invalid-share strike. The last eight distinct evicted header IDs per
+connection are retained for stale classification only, not for credit.
+Repeated polls of one replacement header cannot displace that history.
+Unknown or older IDs still count as invalid; current duplicates remain
+duplicates. Even brief daemon failures can interrupt work:
 the manager does not assume the previous tip is still canonical.
 
 The pool commits a pending block with the finder, height, block hash, mining
@@ -206,7 +245,12 @@ At 100 accepted shares/second allow for 8.64 million rows per day. Stop intake
 before exhausting disk. Do not expire nonce entries or delete historical
 shares by date: the first stamped block cannot prove which earlier or later
 rows belong to a reconciled ledger, especially after journal recovery.
-Testnet CPU submissions
+Before each future hard fork, update and verify `libzanonote` against
+the new daemon before activation. Unknown fork IDs (including 8) fail
+closed: work is withdrawn until a compatible library is installed.
+Rehearse [the activation and wallet checks](../scripts/test-lab/README.md#zano-fork-rehearsal).
+Keep live HF7, meaningful network difficulty, independent miner and wallet
+restart/reconciliation evidence open under #334. Testnet CPU submissions
 do not certify third-party miners, production difficulty, long-running memory
 use or live financial settlement. Keep pooled operation disabled until #334
 has independent review and complete production evidence.
