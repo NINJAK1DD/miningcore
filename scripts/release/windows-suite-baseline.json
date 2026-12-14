@@ -1467,6 +1467,11 @@
     },
     {
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "ZanoSolo_UncreditedRewardsCannotFundFees",
+      "case": "ZanoSolo_UncreditedRewardsCannotFundFees"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "CustodialPolicy_RetryCannotStrandEarlierWinner",
       "case": "CustodialPolicy_RetryCannotStrandEarlierWinner"
     },

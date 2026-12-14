@@ -14,6 +14,7 @@ using Miningcore.Payments;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Postgres;
+using Miningcore.Persistence.Postgres.Repositories;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Rpc;
 using Miningcore.Time;
@@ -173,6 +174,11 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         }
     }
 
+    private void WarnWalletSaveUnconfirmed() =>
+        WalletAlert("Zano wallet save unconfirmed",
+            "The wallet file save was not confirmed. Check wallet identity, storage and wallet history before restarting. " +
+            "Payment results are unchanged. Do not resend committed payments.");
+
     private async Task StoreWalletAsync(CancellationToken ct)
     {
         // A save failure is a wallet-maintenance incident, not evidence that
@@ -190,11 +196,58 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         catch(Exception ex)
         {
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.StoreWallet", failure: ex);
-            WalletAlert("Zano wallet save unconfirmed",
-                "The wallet file save was not confirmed. Check wallet identity, storage and wallet history before restarting. " +
-                "Payment results are unchanged. Do not resend committed payments.");
+            WarnWalletSaveUnconfirmed();
             ct.ThrowIfCancellationRequested();
         }
+    }
+
+    private sealed class ReserveRow : Block
+    {
+        public decimal Credited { get; set; }
+        public string CandidateStatus { get; set; }
+    }
+
+    private async Task<decimal?> ProtectedLiabilitiesAsync(ZanoCoinTemplate coin, CancellationToken ct)
+    {
+        // Read AFTER getbalance: finder reservations commit before submission.
+        // One statement sees each award either pending or credited, never a
+        // gap between two reads. Do not hold database locks across daemon RPCs.
+        var rows = await cf.RunTx(async (con, tx) =>
+        {
+            if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
+                // This scope pins the wallet tables AND blocks.
+                await financial.PinWalletLedgerAsync(con, tx, ct, WalletLedger.Scope.MergedWallet);
+            return (await con.QueryAsync<ReserveRow>(new CommandDefinition("""
+                SELECT ledger.credited, b.status AS CandidateStatus, b.poolid, b.blockheight,
+                       b.transactionconfirmationdata, b.hash, b.ordinaryrewardpolicy
+                FROM (SELECT COALESCE(sum(amount), 0) AS credited
+                      FROM balances WHERE poolid = @id AND amount > 0) ledger
+                LEFT JOIN blocks b ON b.poolid = @id AND b.status NOT IN ('confirmed', 'orphaned')
+                """, new { id = poolConfig.Id }, tx, cancellationToken: ct))).AsList();
+        }, ct: ct);
+
+        var total = rows.First().Credited;
+        foreach(var row in rows)
+        {
+            if(row.CandidateStatus == null) // LEFT JOIN: no unallocated awards
+                continue;
+            if(row.CandidateStatus != "pending")
+                return null;
+
+            row.Status = BlockStatus.Pending;
+            var reply = await rpcClient.ExecuteAsync<JToken>(logger, CNC.GetBlockHeaderByHeight, ct,
+                new GetBlockHeaderByHeightRequest { Height = row.BlockHeight });
+            ct.ThrowIfCancellationRequested();
+            // Protect even immature rewards. A competing tip is not final
+            // orphan evidence; only settlement may retire the reservation.
+            if(reply?.Error != null ||
+                !TryReadCandidateHeader(poolConfig, row, reply?.Response, out var matches, out _, out var atoms) ||
+                !matches || !TryReward(atoms, coin, out var award))
+                return null;
+            await ZanoDeployment.VerifyChainAsync(poolConfig, rpcClient, logger, ct);
+            total += award;
+        }
+        return total;
     }
 
     private async Task<bool> EnsureBalance(decimal requiredAmount, ZanoCoinTemplate coin, CancellationToken ct)
@@ -203,6 +256,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         decimal balance = 0.0m;
 
         var responseBalance = await rpcClientWallet.ExecuteAsync<GetBalanceResponse>(logger, ZanoWalletCommands.GetBalance, ct);
+        ct.ThrowIfCancellationRequested();
 
         if(responseBalance.Error != null)
         {
@@ -215,21 +269,15 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         if(!extraConfig.KeepTransactionFees)
         {
-            // Read all positive liabilities, even below threshold or excluded
-            // from this page. Never net a debtor against another miner.
-            var available = unlockedBalance - extraConfig.MaxFee.Value / coin.SmallestUnit;
-            var covered = await cf.RunTx(async (con, tx) =>
+            var required = await ProtectedLiabilitiesAsync(coin, ct) + extraConfig.MaxFee.Value / coin.SmallestUnit;
+            if(!required.HasValue || unlockedBalance < required.Value)
             {
-                if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
-                    await financial.PinWalletLedgerAsync(con, tx, ct);
-                return await con.ExecuteScalarAsync<bool>(new CommandDefinition("""
-                    SELECT COALESCE(sum(amount), 0) <= @available
-                    FROM balances WHERE poolid = @id AND amount > 0
-                    """, new { id = poolConfig.Id, available }, tx, cancellationToken: ct));
-            }, ct: ct);
-            if(!covered)
-            {
-                logger.Warn("Payment deferred: pool-funded Zano fee would encroach on outstanding balances. Check sync and fee reserves.");
+                if(!required.HasValue)
+                    logger.Warn("Payment deferred: cannot verify pending Zano rewards. Check canonical headers and outstanding reservations.");
+                else if(balance >= required.Value)
+                    logger.Warn("Payment deferred: awaiting unlocked Zano funds. Check sync, immature rewards and change from earlier transfers.");
+                else
+                    logger.Warn("Payment deferred: insufficient Zano funds for positive balances, pending rewards and the pool-funded fee. Check sync and fee reserves.");
                 try { ReserveDeferrals.WithLabels(poolConfig.Id).Inc(); }
                 catch(Exception ex)
                 {
@@ -393,8 +441,11 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
     // A daemon reply to submitblock is not settlement evidence. Only a
     // well-formed canonical header at the reserved height can decide the row.
-    internal static bool ClassifyCandidate(PoolConfig pool, Block block, JToken result)
+    private static bool TryReadCandidateHeader(PoolConfig pool, Block block, JToken result,
+        out bool matches, out ulong depth, out ulong reward)
     {
+        matches = false;
+        depth = reward = 0;
         static bool Integer(JToken token, out ulong value)
         {
             value = 0;
@@ -408,14 +459,19 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
             result is not JObject reply || reply["status"]?.Type != JTokenType.String || (string)reply["status"] != "OK" ||
             reply["block_header"] is not JObject header ||
             !Integer(header["height"], out var height) || height != block.BlockHeight ||
-            !Integer(header["depth"], out var depth) || depth > long.MaxValue ||
+            !Integer(header["depth"], out depth) || depth > long.MaxValue ||
             header["orphan_status"]?.Type != JTokenType.Boolean || (bool)header["orphan_status"] ||
             header["hash"]?.Type != JTokenType.String || !Stratum.ProofHex.IsExact((string)header["hash"], 64) ||
-            !Integer(header["nonce"], out var actualNonce) || !Integer(header["reward"], out var reward))
+            !Integer(header["nonce"], out var actualNonce) || !Integer(header["reward"], out reward))
             return false;
 
-        var matches = string.Equals((string)header["hash"], block.Hash, StringComparison.OrdinalIgnoreCase);
-        if(matches && (actualNonce != nonce || reward == 0))
+        matches = string.Equals((string)header["hash"], block.Hash, StringComparison.OrdinalIgnoreCase);
+        return !matches || actualNonce == nonce && reward != 0;
+    }
+
+    internal static bool ClassifyCandidate(PoolConfig pool, Block block, JToken result)
+    {
+        if(!TryReadCandidateHeader(pool, block, result, out var matches, out var depth, out var reward))
             return false;
 
         if(depth >= ZanoConstants.PayoutMinBlockConfirmations)
@@ -489,7 +545,18 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         await TrackPayoutAsync(balances, async () =>
         {
-            await PayoutTrackedAsync(balances, ct);
+            try
+            {
+                await PayoutTrackedAsync(balances, ct);
+            }
+            catch
+            {
+                // No further wallet RPC after cancellation, identity loss or
+                // uncertain delivery. Never replace the original batch outcome.
+                if(HasCommittedPayments)
+                    WarnWalletSaveUnconfirmed();
+                throw;
+            }
             if(HasCommittedPayments)
                 await StoreWalletAsync(ct);
         }, reportPartialResults: true);
