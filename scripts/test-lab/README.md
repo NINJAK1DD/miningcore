@@ -548,7 +548,10 @@ or the binary check fails; do not bypass isolation. Each session is bounded
 to 90 seconds with GPU temperature limits. A skipped case, no match,
 timeout, forced shutdown, miner disconnect, nonzero bridge exit or missing
 evidence is **not** a pass. Evidence is emitted only after both sessions
-shut down cleanly and the final ledger checks pass.
+shut down cleanly and the final ledger checks pass. The host allows ten
+seconds for shutdown (the bridge allows three seconds each for termination
+and forced cleanup). On failure inspect the bounded bridge stderr tail in
+the private test result; do not publish raw diagnostic logs.
 
 Require one passed `ZanoGpuMiner_RecordsCanonicalProofsOncePerFinder`
 and two result lines, one for each disposable wallet (standard and integrated).
@@ -561,15 +564,24 @@ the non-candidate stale-difficulty path and receipt-time credit are not
 exercised. Use `ZanoReceiptPinsCreditAcrossRetargetsAndEviction` and
 `ZanoTcpRetargetActivatesOnlyAfterQueueAdmission` for deterministic credit
 evidence and keep sustained real-miner retarget behaviour open under #334.
-The lab checks the returned mix and proof against the final advertised
-target, not just the difficulty-one network. Confirm four canonical pending
-finder rows and exactly one share per height with capped credit and network
-difficulty 1. The fixture explicitly persists published shares through
+Every work poll and push, including each new height, must advertise the
+expected header, seed, height and independently pinned target. The lab
+checks the returned mix and compares each proof with the captured wire target,
+not just the difficulty-one network. At shutdown all eight pending reservations
+must still match the pool, height, finder, canonical hash, proof and original
+reward policy. Require exactly one share per height with capped credit and
+network difficulty 1. The fixture explicitly persists published shares through
 `PersistSharesCoreAsync`; it does not exercise background recorder batching,
-maturity or wallet transfers. Count live repeated header/nonce pairs over
-all processed GPU submissions. Injected replays are excluded. Retired
-headers count only as stale, even if a nonce repeats. A GPU
-can find another nonce before the new tip reaches it. Only a previously
+maturity or wallet transfers.
+
+The counters cover **processed GPU submissions during the active collection
+window** ending at the fourth accepted proof per finder. They exclude injected
+replays and output drained during shutdown. A buffered repeat processed before
+retirement counts as a live repeat; one processed afterwards counts only as
+stale, even if already in transit. These are processing-order counts, not a
+capture of everything transmitted. For a sustained #334 run use continuous
+bounded capture with receipt ordering independent of database and RPC delays.
+A GPU can find another nonce before the new tip reaches it. Only a previously
 retired header may return `block expired`. These small, fast runs measure
 neither production duplicate rates nor HF7, pooled rewards, V2 GPU
 compatibility or payout readiness.

@@ -50,7 +50,43 @@ public partial class PoolFamilyAssignmentTests
         : ZanoJob(template, new byte[4], (ZanoCoinTemplate)pool.Template, pool, cluster, template.PreviousBlockhash, cache)
     {
         public string Header => EncodeBlob(0).ToHexString(true);
-        public string Target(int difficulty) => EncodeTarget(difficulty);
+        public byte[] ReadTarget(JToken result, int difficulty) =>
+            ReadAdvertisedTarget(result, Header, "0x" + BlockTemplate.SeedHash.ToLowerInvariant(), BlockTemplate.Height, difficulty);
+    }
+
+    private const int InitialGpuDifficulty = 33554432;
+    // Independent wire vectors: floor((2^256 - 1) / (255 * difficulty)) * 255,
+    // encoded as 32 big-endian bytes. Do not derive expectations from EncodeTarget.
+    private const string InitialGpuTarget = "0x0000007fffffffffffffffffffffffffffffffffffffffffffffffffffffff80";
+    private const string RaisedGpuTarget = "0x0000003fffffffffffffffffffffffffffffffffffffffffffffffffffffffc0";
+
+    private static byte[] ReadAdvertisedTarget(JToken result, string header, string seed, uint height, int difficulty)
+    {
+        var target = difficulty switch
+        {
+            InitialGpuDifficulty => InitialGpuTarget,
+            InitialGpuDifficulty * 2 => RaisedGpuTarget,
+            _ => throw new ArgumentOutOfRangeException(nameof(difficulty))
+        };
+        if(result is not JArray { Count: 4 } work || work.Any(x => x.Type != JTokenType.String) ||
+            (string)work[0] != header || (string)work[1] != seed || (string)work[3] != $"0x{height:x16}")
+            throw new InvalidDataException("Unexpected GPU work assignment");
+        var advertised = (string)work[2];
+        if(advertised != target)
+            throw new InvalidDataException("Unexpected advertised GPU target");
+        return Convert.FromHexString(advertised.AsSpan(2));
+    }
+
+    [Fact]
+    public void ZanoGpuEvidence_RejectsRetainedRaisedTargetOnNewWork()
+    {
+        var header = "0x" + new string('a', 64);
+        var seed = "0x" + new string('0', 64);
+        var work = new JArray(header, seed, RaisedGpuTarget, "0x000000000000043a");
+        Assert.Equal(RaisedGpuTarget, ReadAdvertisedTarget(work, header, seed, 1082, InitialGpuDifficulty * 2).ToHexString(true));
+        Assert.Throws<InvalidDataException>(() => ReadAdvertisedTarget(work, header, seed, 1082, InitialGpuDifficulty));
+        work[2] = InitialGpuTarget;
+        Assert.Equal(InitialGpuTarget, ReadAdvertisedTarget(work, header, seed, 1082, InitialGpuDifficulty).ToHexString(true));
     }
 
     private readonly record struct GpuProof(string Header, ulong Nonce)
@@ -104,9 +140,27 @@ public partial class PoolFamilyAssignmentTests
         Assert.Equal(expired ? "block expired" : "duplicate share", (string)response["error"]["message"]);
     }
 
-    private static async Task RunBridgeAsync(ProcessStartInfo start, Func<Process, Task> collect, TimeSpan grace)
+    private static async Task<string> BridgeErrorAsync(StreamReader reader)
     {
+        // Drain concurrently even during collection. Keep only the diagnostic tail;
+        // the miner itself has no access to this stream.
+        const int limit = 2048;
+        var buffer = new char[1024];
+        var tail = new StringBuilder();
+        int count;
+        while((count = await reader.ReadAsync(buffer.AsMemory())) > 0)
+        {
+            tail.Append(buffer, 0, count);
+            if(tail.Length > limit) tail.Remove(0, tail.Length - limit);
+        }
+        return tail.ToString().Trim();
+    }
+
+    private async Task RunBridgeAsync(ProcessStartInfo start, Func<Process, Task> collect, TimeSpan grace)
+    {
+        start.RedirectStandardError = true;
         using var gpu = Process.Start(start);
+        var errors = BridgeErrorAsync(gpu.StandardError);
         try
         {
             await collect(gpu);
@@ -116,8 +170,9 @@ public partial class PoolFamilyAssignmentTests
             // so that it cannot block while processing our shutdown request.
             await gpu.StandardOutput.BaseStream.CopyToAsync(Stream.Null, drain.Token);
             await gpu.WaitForExitAsync(drain.Token);
+            var detail = await errors.WaitAsync(drain.Token);
             if(gpu.ExitCode != 0)
-                throw new InvalidDataException($"GPU bridge exited with status {gpu.ExitCode}");
+                throw new InvalidDataException($"GPU bridge exited with status {gpu.ExitCode}: {detail}");
         }
         catch
         {
@@ -125,6 +180,8 @@ public partial class PoolFamilyAssignmentTests
             {
                 if(!gpu.HasExited) gpu.Kill(entireProcessTree: true);
                 await gpu.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
+                var detail = await errors.WaitAsync(TimeSpan.FromSeconds(1));
+                if(detail.Length != 0) output.WriteLine("GPU bridge stderr: " + detail);
             }
             catch(Exception) { /* Do not replace the original qualification failure. */ }
             throw;
@@ -134,6 +191,28 @@ public partial class PoolFamilyAssignmentTests
     private static bool ExactCredits(IReadOnlyList<(string Pool, string Finder, long Height)> expected,
         IEnumerable<(string Pool, string Finder, long Height, double Credit, double Network)> rows) =>
         expected.Select(x => (x.Pool, x.Finder, x.Height, 1d, 1d)).SequenceEqual(rows);
+
+    private sealed record GpuReservation(string PoolId, long BlockHeight, string Miner, string Hash,
+        string TransactionConfirmationData, string Status, string OrdinaryRewardPolicy);
+
+    private static bool ExactReservations(IReadOnlyList<GpuReservation> expected, IEnumerable<GpuReservation> rows) =>
+        expected.SequenceEqual(rows);
+
+    [Fact]
+    public void ZanoGpuEvidence_RejectsRewrittenEarlierReservation()
+    {
+        var first = new GpuReservation("pool", 1081, "alice", "hash1", "proof1", "pending", "terms");
+        var second = new GpuReservation("pool", 1082, "bob", "hash2", "proof2", "pending", "terms");
+        GpuReservation[] expected = [first, second];
+        Assert.True(ExactReservations(expected, [first, second]));
+        foreach(var changed in new[]
+        {
+            first with { PoolId = "other" }, first with { BlockHeight = 1082 }, first with { Miner = "bob" },
+            first with { Hash = "hash2" }, first with { TransactionConfirmationData = "proof2" },
+            first with { Status = "confirmed" }, first with { OrdinaryRewardPolicy = "changed" }
+        })
+            Assert.False(ExactReservations(expected, [changed, second]));
+    }
 
     [Fact]
     public void ZanoGpuEvidence_RejectsOffsettingDuplicatesAndWrongTerms()
@@ -192,7 +271,13 @@ public partial class PoolFamilyAssignmentTests
         if(status == 0) Assert.Null(error);
         else if(status == -2) Assert.Same(original, error);
         else if(status == -1) Assert.IsAssignableFrom<OperationCanceledException>(error);
-        else Assert.Contains($"status {status}", Assert.IsType<InvalidDataException>(error).Message);
+        else
+        {
+            var message = Assert.IsType<InvalidDataException>(error).Message;
+            Assert.Contains($"status {status}", message);
+            Assert.Contains("bridge probe diagnostic", message);
+            Assert.True(message.Length < 2200);
+        }
     }
 
     [ZanoGpuFact]
@@ -212,6 +297,7 @@ public partial class PoolFamilyAssignmentTests
         var proofs = new HashSet<GpuProof>();
         var evidence = new List<string>();
         var credits = new List<(string Pool, string Finder, long Height)>();
+        var reservations = new List<GpuReservation>();
         var height = 1080u;
         const int rounds = 4;
         var root = new DirectoryInfo(AppContext.BaseDirectory);
@@ -227,6 +313,8 @@ public partial class PoolFamilyAssignmentTests
             var rpc = ConfigureZanoTestnet(f, fixture);
             var cfg = f.Pool.Config;
             cfg.Enabled = true;
+            var policy = Miningcore.Payments.OrdinaryRewardPolicy.Capture(cfg);
+            Assert.False(string.IsNullOrEmpty(policy));
             var cluster = new ClusterConfig { Pools = [cfg] };
             using var recorder = new ShareRecorder(db.Factory, mapper, jsonSerializerSettings,
                 new ShareRepository(mapper), blocks, cluster, new MessageBus());
@@ -270,9 +358,8 @@ public partial class PoolFamilyAssignmentTests
                     return response;
                 }
 
-                const int initial = 33554432;
                 var accepted = 0;
-                var issued = false;
+                byte[] advertisedTarget = null;
                 Task<string> buffered = null;
                 while(accepted < rounds)
                 {
@@ -289,26 +376,24 @@ public partial class PoolFamilyAssignmentTests
                     Assert.Equal((int)request["id"], (int)reply["id"]);
                     if(expected != GpuReply.Success)
                         continue;
-                    if(method == "eth_getWork" && !issued)
+                    if(method == "eth_getWork")
                     {
-                        var header = (string)reply["result"][0];
-                        Assert.Equal(current.Header, header);
-                        Assert.Equal(current.Target(initial), (string)reply["result"][2]);
+                        var firstPoll = advertisedTarget == null;
+                        advertisedTarget = current.ReadTarget(reply["result"], InitialGpuDifficulty);
+                        if(!firstPoll) continue;
                         // Publish in both directions on the very same header.
-                        foreach(var diff in new[] { initial * 2, initial })
+                        foreach(var diff in new[] { InitialGpuDifficulty * 2, InitialGpuDifficulty })
                         {
                             f.Connection.Context.EnqueueNewDifficulty(diff, DifficultyOrigin.Static);
                             await f.Broadcast();
                             var pushed = (await ForwardReply())["result"];
-                            Assert.Equal(header, (string)pushed[0]);
-                            Assert.Equal(current.Target(diff), (string)pushed[2]);
+                            advertisedTarget = current.ReadTarget(pushed, diff);
                         }
-                        issued = true;
                     }
                     if(method != "eth_submitWork")
                         continue;
 
-                    Assert.True(issued);
+                    Assert.NotNull(advertisedTarget);
                     Assert.Equal("OK", (string)reply["result"]["status"]);
                     Assert.Equal(current.Header.StripHexPrefix(), proof.Header);
                     Assert.True(proofs.Add(proof));
@@ -317,7 +402,7 @@ public partial class PoolFamilyAssignmentTests
                     Assert.True(cache.Compute(logger, (int)height, proof.Header.HexToByteArray(),
                         proof.Nonce, out var mix, out var hash));
                     Assert.Equal(mix.ToHexString(), GpuProof.Hex(request["params"][2], 64));
-                    Assert.True(hash.AsSpan().SequenceCompareTo(current.Target(initial).StripHexPrefix().HexToByteArray()) <= 0);
+                    Assert.True(hash.AsSpan().SequenceCompareTo(advertisedTarget) <= 0);
 
                     // Replay before refreshing the tip, not against an expired job.
                     await writer.WriteLineAsync(line.AsMemory(), ct);
@@ -345,7 +430,9 @@ public partial class PoolFamilyAssignmentTests
                     Assert.Equal(finder, row.Miner);
                     Assert.Equal(share.BlockHash, (string)canonical.Response["block_header"]["hash"]);
                     Assert.Equal(share.BlockHash, row.Hash);
-                    Assert.Equal($"zano-v1:{proof.Header}:{proof.Nonce:x16}:{row.Hash}", row.TransactionConfirmationData);
+                    var confirmation = $"zano-v1:{proof.Header}:{proof.Nonce:x16}:{share.BlockHash}";
+                    Assert.Equal(confirmation, row.TransactionConfirmationData);
+                    reservations.Add(new GpuReservation(cfg.Id, height, finder, share.BlockHash, confirmation, "pending", policy));
                     Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, row, canonical.Response));
                     if(++accepted < rounds)
                     {
@@ -367,7 +454,7 @@ public partial class PoolFamilyAssignmentTests
                         session.Retire(proof);
                         current = await Next();
                         await f.Broadcast();
-                        Assert.Equal(current.Header, (string)(await ForwardReply())["result"][0]);
+                        advertisedTarget = current.ReadTarget((await ForwardReply())["result"], InitialGpuDifficulty);
                     }
                 }
                 Assert.Equal(rounds, f.Candidates.ReceivedCalls().Count(c => c.GetMethodInfo().Name == "ReserveZanoCandidateAsync"));
@@ -375,12 +462,18 @@ public partial class PoolFamilyAssignmentTests
                 Assert.Equal(rounds, await db.Admin.ExecuteScalarAsync<int>(
                     "SELECT count(*) FROM shares WHERE poolid=@id AND miner=@finder AND difficulty=1",
                     new { id = cfg.Id, finder }));
-            }, TimeSpan.FromSeconds(6));
-            evidence.Add($"{key}: GPU submissions={rounds + session.Stale + session.Repeated}, repeated={session.Repeated}, stale={session.Stale}, canonical={rounds}, injected duplicates refused={rounds}, shutdown=clean");
+            }, TimeSpan.FromSeconds(10));
+            evidence.Add($"{key}: active window processed GPU submissions={rounds + session.Stale + session.Repeated}, repeated={session.Repeated}, stale={session.Stale}, canonical={rounds}, injected duplicates refused={rounds}, shutdown=clean");
         }
         Assert.Equal(2 * rounds, proofs.Count);
         Assert.Equal(proofs.Count, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks"));
         Assert.Equal(proofs.Count, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM shares"));
+        // Include both finders and every status. Never dump wallet identities on a mismatch.
+        var persisted = await db.Admin.QueryAsync<GpuReservation>("""
+            SELECT poolid, blockheight, miner, hash, transactionconfirmationdata, status, ordinaryrewardpolicy
+            FROM blocks ORDER BY blockheight
+            """);
+        Assert.True(ExactReservations(reservations, persisted), "Final GPU reservation ledger mismatch");
         ct.ThrowIfCancellationRequested();
         foreach(var result in evidence) output.WriteLine(result);
     }

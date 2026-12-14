@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 NAME = 'ZanoGpuMiner_RecordsCanonicalProofsOncePerFinder'
 CLASS = 'Miningcore.Tests.Mining.PoolFamilyAssignmentTests'
 LINE = re.compile(
-    r'(recipient|secondIntegrated): GPU submissions=([0-9]+), repeated=([0-9]+), stale=([0-9]+), '
+    r'(recipient|secondIntegrated): active window processed GPU submissions=([0-9]+), repeated=([0-9]+), stale=([0-9]+), '
     r'canonical=4, injected duplicates refused=4, shutdown=clean')
 
 
@@ -44,7 +44,8 @@ def verify(root):
     return lines
 
 def self_test():
-    line = 'GPU submissions=7, repeated=1, stale=2, canonical=4, injected duplicates refused=4, shutdown=clean'
+    line = ('active window processed GPU submissions=7, repeated=1, stale=2, '
+            'canonical=4, injected duplicates refused=4, shutdown=clean')
     sample = f"""<TestRun xmlns="urn:trx"><Results>
       <UnitTestResult testName="{NAME}" outcome="Passed" testId="test" executionId="run">
         <Output><StdOut>recipient: {line}
@@ -57,7 +58,7 @@ secondIntegrated: {line}</StdOut></Output></UnitTestResult></Results>
     for before, after in [('Passed', 'NotExecuted'), ('Passed', 'Failed'), ('Completed', 'Aborted'),
                           ('failed="0"', 'failed="1"'), (CLASS, 'Other'), ('executionId="run"', 'executionId="x"'),
                           ('secondIntegrated', 'recipient'), (f'secondIntegrated: {line}', ''),
-                          ('submissions=7', 'submissions=6'), ('refused=4', 'refused=3'),
+                          ('active window processed ', ''), ('submissions=7', 'submissions=6'), ('refused=4', 'refused=3'),
                           ('shutdown=clean', 'shutdown=timeout'), ('canonical=4', 'canonical=3')]:
         try:
             verify(ET.fromstring(sample.replace(before, after, 1)))
