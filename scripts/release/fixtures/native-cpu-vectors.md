@@ -78,6 +78,13 @@ and three synthetic transaction hashes (three and four tree leaves), and
 a size field of 32769 to exercise multibyte encoding. These are constructed coinbases, not
 claims of mined mainnet history. No daemon is needed at CI runtime.
 
+The committed vectors predate the generator's label correction. Their
+ordinary transaction hashes use the exact three ASCII bytes of `tx0`, `x01`
+(1052) and `tx0`, `x01`, `012` (500002), with no terminator. The upstream-only
+reader checks these inputs as well as the block hashes. Newly generated
+comparisons use `tx0`, `tx1` and, for the third transaction, `tx2`. Do not
+mix these inputs or their derived hashes with the committed coinbases.
+
 To generate comparison vectors, first build the testnet daemon as described
 in the [lab guide](../../test-lab/README.md). Set `repo` to the absolute
 Miningcore checkout and run in the daemon build's `src` directory, using

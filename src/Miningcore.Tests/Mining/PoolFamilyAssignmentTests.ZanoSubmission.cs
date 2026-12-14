@@ -843,6 +843,49 @@ public partial class PoolFamilyAssignmentTests
     }
 
     [Fact]
+    public async Task ZanoThrowingCandidateNotificationsPreserveWireAckAndCredit()
+    {
+        foreach(var lost in new[] { false, true })
+        {
+            await using var f = await Fixture.Create(this, "Zano");
+            f.UseWire();
+            f.LoseSubmissionReply = lost;
+            using var cache = new ZanoProofCache { Difficulty = 2000 };
+            f.InstallTemplate(new ZanoProofJob(cache));
+            var worker = f.Connection.ContextAs<ZanoWorkerContext>();
+            worker.Miner = "finder";
+            await f.Broadcast();
+            await f.Flush();
+            var header = worker.validJobs.Single().Id;
+            var notifications = 0;
+            void Fail()
+            {
+                Interlocked.Increment(ref notifications);
+                throw new IOException("private-subscriber-detail");
+            }
+            if(lost)
+                f.ShareBus.When(b => b.SendMessage(Arg.Is<Miningcore.Notifications.Messages.AdminNotification>(
+                    n => n.Subject == "Zano candidate awaiting reconciliation"))).Do(_ => Fail());
+            else
+                f.ShareBus.When(b => b.SendMessage(Arg.Any<Miningcore.Notifications.Messages.BlockFoundNotification>()))
+                    .Do(_ => Fail());
+            Task Submit(int id) => f.DispatchRequest(new JsonRpcRequest("mining.submit",
+                new[] { "finder", header, "0000000000000001", header, new string('0', 64) }, id));
+            await Submit(71);
+            f.AssertOneSuccess(71);
+            Assert.Equal(1, notifications);
+            Assert.Contains(f.Errors.Logs, line => line.Contains("ZanoJobManager.CandidateNotification"));
+            Assert.DoesNotContain(f.Errors.Logs, line => line.Contains("private-subscriber-detail"));
+            await Submit(72);
+            f.AssertError(72, StratumError.MinusOne, "duplicate share");
+            Assert.Equal(1, f.DaemonCalls);
+            Assert.Single(f.Candidates.ReceivedCalls().Where(c => c.GetMethodInfo().Name == "ReserveZanoCandidateAsync"));
+            f.ShareBus.Received(1).SendMessage(Arg.Is<Share>(s => s.BlockRecordEmitted && s.IsBlockCandidate && s.Miner == "finder"));
+            Assert.True(worker.IsAuthorized && f.Connection.IsAlive);
+        }
+    }
+
+    [Fact]
     public async Task ZanoLostDaemonReplyKeepsOriginalReservedProof()
     {
         await using var f = await Fixture.Create(this, "Zano");

@@ -40,6 +40,15 @@ int main(int argc, char** argv)
            epee::string_tools::pod_to_hex(get_block_header_mining_hash(b)) != v.header ||
            epee::string_tools::pod_to_hex(get_block_hash(b)) != v.id)
             return 1;
+        // These committed coinbases predate the generator's tx0/tx1/tx2
+        // correction. Verify the original three-byte inputs independently.
+        const char* labels[] = {"tx0", "x01", "012"};
+        const size_t count = v.height == 1052 ? 2 : v.height == 500002 ? 3 : 0;
+        if(b.tx_hashes.size() != count)
+            return 4;
+        for(size_t i = 0; i < count; ++i)
+            if(b.tx_hashes[i] != crypto::cn_fast_hash(labels[i], 3))
+                return 5;
         b.nonce = 0x0102030405060708ULL;
         if(epee::string_tools::pod_to_hex(get_block_hash(b)) != v.changedId ||
            epee::string_tools::pod_to_hex(get_block_header_mining_hash(b)) != v.header)

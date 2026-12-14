@@ -461,8 +461,10 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             if(outcome == Submission.Accepted)
             {
                 logger.Info(() => $"Daemon accepted block {share.BlockHeight} [{share.BlockHash[..6]}] (miner identity withheld)");
-                OnBlockFound();
-                messageBus.NotifyBlockFound(poolConfig.Id, reservation, poolConfig.Template);
+                // Neither a refresh observer nor an alert subscriber owns the
+                // already reserved proof. Try each independently before ack.
+                NotifyCandidateSafely(OnBlockFound);
+                NotifyCandidateSafely(() => messageBus.NotifyBlockFound(poolConfig.Id, reservation, poolConfig.Template));
             }
             else
             {
@@ -471,12 +473,22 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
                 share.IsBlockCandidate = outcome != Submission.Rejected;
                 var reason = outcome == Submission.Unknown ? "unconfirmed" : "rejected";
                 logger.Warn(() => $"Zano block {share.BlockHeight} submission {reason}; retained for reconciliation");
-                messageBus.SendMessage(new AdminNotification("Zano candidate awaiting reconciliation",
-                    $"Pool {poolConfig.Id}: block {share.BlockHeight} submission {reason}. Check canonical history; do not resubmit."));
+                NotifyCandidateSafely(() => messageBus.SendMessage(new AdminNotification("Zano candidate awaiting reconciliation",
+                    $"Pool {poolConfig.Id}: block {share.BlockHeight} submission {reason}. Check canonical history; do not resubmit.",
+                    AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id)));
             }
         }
 
         return share;
+    }
+
+    private void NotifyCandidateSafely(Action notify)
+    {
+        try { notify(); }
+        catch(Exception ex)
+        {
+            RpcConsumerDiagnostics.Write(logger, LogLevel.Error, "ZanoJobManager.CandidateNotification", failure: ex);
+        }
     }
 
     #endregion // API-Surface
