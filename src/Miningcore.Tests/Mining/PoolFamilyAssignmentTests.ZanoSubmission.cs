@@ -23,7 +23,7 @@ namespace Miningcore.Tests.Mining;
 
 public partial class PoolFamilyAssignmentTests
 {
-    private sealed class ZanoTestnetFactAttribute : FactAttribute
+    private class ZanoTestnetFactAttribute : FactAttribute
     {
         public ZanoTestnetFactAttribute()
         {
@@ -53,6 +53,20 @@ public partial class PoolFamilyAssignmentTests
         }
     }
 
+    private RpcClient ConfigureZanoTestnet(Fixture f, JToken fixture)
+    {
+        f.Pool.Config.Address = (string) fixture["address"];
+        f.Pool.Config.Extra = new System.Collections.Generic.Dictionary<string, object> { ["zanoNetwork"] = "testnet" };
+        f.Pool.Config.Template = ModuleInitializer.CoinTemplates["zano"];
+        f.Pool.Config.OrdinaryRewardPolicy = Miningcore.Payments.OrdinaryRewardPolicy.Capture(f.Pool.Config);
+        SetField(f.ZanoManager, "coin", f.Pool.Config.Template);
+        SetField(f.ZanoManager, "networkType", ZanoNetworkType.Test);
+        var rpc = new RpcClient(new DaemonEndpointConfig { Host = "127.0.0.1",
+            Port = (int) fixture["daemonPort"], HttpPath = "json_rpc" }, jsonSerializerSettings, f.ShareBus, f.Pool.Config.Id);
+        SetField(f.ZanoManager, "rpc", rpc);
+        return rpc;
+    }
+
     [ZanoTestnetFact]
     public async Task ZanoTestnetMiner_BindsWorkToManagerAndSubmitsNativeCandidates()
     {
@@ -62,20 +76,12 @@ public partial class PoolFamilyAssignmentTests
         await cache.GenerateAsync(logger, CancellationToken.None);
         async Task<ZanoJob> Work(Fixture f)
         {
-            f.Pool.Config.Address = (string) fixture["address"];
-            f.Pool.Config.Extra = new System.Collections.Generic.Dictionary<string, object> { ["zanoNetwork"] = "testnet" };
-            f.Pool.Config.Template = ModuleInitializer.CoinTemplates["zano"];
-            f.Pool.Config.OrdinaryRewardPolicy = Miningcore.Payments.OrdinaryRewardPolicy.Capture(f.Pool.Config);
-            SetField(f.ZanoManager, "coin", f.Pool.Config.Template);
-            SetField(f.ZanoManager, "networkType", ZanoNetworkType.Test);
+            var rpc = ConfigureZanoTestnet(f, fixture);
             Assert.False(f.ZanoManager.ValidateAddress("not-an-address"));
             Assert.True(f.ZanoManager.ValidateAddress((string)fixture["integrated"]));
             Assert.False(f.ZanoManager.ValidateAddress((string)fixture["selfIntegrated"]));
             Assert.False(f.ZanoManager.ValidateAddress(
                 "48nhyWcSey31ngSEhV8j8NPm6B8PistCQJBjjDjmTvRSTWYg6iocAw131vE2JPh3ps33vgQDKLrUx3fcErusYWcMJBxpm1d"));
-            var rpc = new RpcClient(new DaemonEndpointConfig { Host = "127.0.0.1",
-                Port = (int) fixture["daemonPort"], HttpPath = "json_rpc" }, jsonSerializerSettings, f.ShareBus, f.Pool.Config.Id);
-            SetField(f.ZanoManager, "rpc", rpc);
             await Assert.ThrowsAsync<PoolStartupException>(() =>
                 ZanoDeployment.VerifyChainAsync(new PoolConfig(), rpc, logger, default));
             var response = await f.ZanoManager.GetBlockTemplateAsync(CancellationToken.None);

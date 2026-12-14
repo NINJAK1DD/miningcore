@@ -103,6 +103,11 @@ jobs:
       shell: bash
       run: python3 scripts/release/test-stratum-diagnostic-sources.py
 
+    - name: Verify Zano bridge shutdown and GPU evidence checks without hardware
+      run: |
+        timeout 30 python3 -B scripts/test-lab/test-zano-rigel.py
+        python3 -B scripts/test-lab/verify-zano-gpu.py --self-test
+
     - name: Test Linux native build failure propagation
       shell: bash
       run: |

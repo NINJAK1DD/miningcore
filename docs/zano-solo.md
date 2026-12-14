@@ -317,8 +317,15 @@ Before each future hard fork, update and verify `libzanonote` against
 the new daemon before activation. Unknown fork IDs (including 8) fail
 closed: work is withdrawn until a compatible library is installed.
 Rehearse [the activation and wallet checks](../scripts/test-lab/README.md#zano-fork-rehearsal).
-Keep live HF7, meaningful network difficulty, independent miner and wallet
-restart/reconciliation evidence open under #334. Testnet CPU submissions
-do not certify third-party miners, production difficulty, long-running memory
-use or live financial settlement. Keep pooled operation disabled until #334
+Use the [NVIDIA GPU rehearsal](../scripts/test-lab/README.md#zano-nvidia-gpu-rehearsal)
+for real V1 proofs, target checks on every push and poll, and per-height
+PostgreSQL checks on the private HF6 chain. Duplicate and stale counts cover
+submissions processed during active collection only, not wire arrival order
+or frames drained at shutdown.
+Every valid hash is a candidate at network difficulty one, so credit is
+capped at one. This does not test the pool's non-candidate difficulty
+enforcement, receipt-time credit or miner adoption of the raised target.
+Neither that sample nor the CPU submissions qualify other miner versions, live HF7, production
+difficulty, long-running memory use or wallet restart/reconciliation.
+Keep those gates open and pooled operation disabled until #334
 has independent review and complete production evidence.

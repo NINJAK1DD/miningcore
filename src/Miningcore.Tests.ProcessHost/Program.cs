@@ -12,6 +12,17 @@ using Miningcore.Mining;
 using Newtonsoft.Json;
 using MiningcoreProgram = Miningcore.Program;
 
+if(args.Length == 2 && args[0] == "gpu-bridge-probe")
+{
+    for(var i = 0; i < 4; i++) Console.WriteLine("proof");
+    var status = int.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture);
+    await Console.In.ReadToEndAsync();
+    if(status > 0)
+        Console.Error.WriteLine(new string('x', 128 * 1024) + "bridge probe diagnostic");
+    if(status < 0) await Task.Delay(TimeSpan.FromSeconds(15));
+    return status;
+}
+
 if(args.Length > 1 && args[0] is "config-dump" or "config-dump-closed-output" or "config-dump-isolated-schema")
 {
     var target = new NLog.Targets.FileTarget("captured-dump-logs")
