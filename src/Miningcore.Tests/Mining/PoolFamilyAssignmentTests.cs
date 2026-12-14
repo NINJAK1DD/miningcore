@@ -1099,8 +1099,8 @@ public partial class PoolFamilyAssignmentTests : TestBase
             }}));
 
         internal Func<CancellationToken, Task<RpcResponse<ZanoTemplate>>> ReadTemplate;
-        internal override Task<RpcResponse<ZanoTemplate>> GetBlockTemplateAsync(CancellationToken ct) =>
-            ReadTemplate?.Invoke(ct) ?? base.GetBlockTemplateAsync(ct);
+        internal override Task<RpcResponse<ZanoTemplate>> FetchBlockTemplateAsync(CancellationToken ct) =>
+            ReadTemplate?.Invoke(ct) ?? base.FetchBlockTemplateAsync(ct);
 
         internal void StartRefresh(CancellationToken ct) => SetupJobUpdates(ct);
         internal void TriggerRefresh() => OnBlockFound();
@@ -1152,6 +1152,8 @@ public partial class PoolFamilyAssignmentTests : TestBase
         private ILogger logger;
         private readonly IBanManager bans = Substitute.For<IBanManager>();
         internal int DaemonCalls => daemon.Calls;
+        internal int GenesisCalls => Volatile.Read(ref daemon.GenesisCalls);
+        internal Func<Task<string>> GenesisReply { set => daemon.GenesisReply = value; }
         internal bool LoseSubmissionReply { set => daemon.LoseSubmissionReply = value; }
         internal Action OnSubmission { set => daemon.OnSubmission = value; }
         internal CancellationToken RequestToken { get; private set; }
@@ -1758,6 +1760,8 @@ public partial class PoolFamilyAssignmentTests : TestBase
     {
         internal int Calls;
         internal volatile bool LoseSubmissionReply;
+        internal int GenesisCalls;
+        internal volatile Func<Task<string>> GenesisReply;
         internal Action OnSubmission;
         internal string XelisAlgorithm = "xel/v1";
         private readonly TcpListener listener = new(IPAddress.Loopback, 0);
@@ -1780,7 +1784,14 @@ public partial class PoolFamilyAssignmentTests : TestBase
                     var data = new char[length];
                     await reader.ReadBlockAsync(data, stop.Token);
                     var request = JObject.Parse(new string(data));
-                    if((string)request["method"] != ZanoCommands.GetBlockHeaderByHeight)
+                    var genesis = ZanoDeployment.MainGenesis;
+                    if((string)request["method"] == ZanoCommands.GetBlockHeaderByHeight)
+                    {
+                        Interlocked.Increment(ref GenesisCalls);
+                        if(GenesisReply is { } reply)
+                            genesis = await reply().WaitAsync(stop.Token);
+                    }
+                    else
                     {
                         Interlocked.Increment(ref Calls);
                         OnSubmission?.Invoke();
@@ -1789,7 +1800,7 @@ public partial class PoolFamilyAssignmentTests : TestBase
                     var id = request["id"];
                     var response = Encoding.UTF8.GetBytes(new JObject { ["id"] = id, ["result"] = new JObject
                         { ["status"] = "OK", ["isvalid"] = true, ["is_valid"] = true, ["type"] = "regular", ["address"] = "fixture",
-                          ["block_header"] = new JObject { ["height"] = 0, ["hash"] = ZanoDeployment.MainGenesis },
+                          ["block_header"] = new JObject { ["height"] = 0, ["hash"] = genesis },
                           ["difficulty"] = "100", ["algorithm"] = XelisAlgorithm, ["topoheight"] = 1,
                           ["template"] = new string('0', 256), ["miner_work"] = new string('a', 224) }, ["error"] = null }.ToString(Formatting.None));
                     var headers = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {response.Length}\r\nConnection: close\r\n\r\n");

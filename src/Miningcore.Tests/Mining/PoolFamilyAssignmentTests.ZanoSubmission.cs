@@ -34,8 +34,10 @@ public partial class PoolFamilyAssignmentTests
 
     // Generated and checked with currency::get_block_longhash and check_hash
     // from upstream 09c052615e83 (zano-verify-vectors.cpp --epoch-proofs).
-    private static async Task VerifyEpochTransition(ILogger logger)
+    [Miningcore.Tests.Crypto.LinuxNativeFact]
+    public async Task ZanoEpochTransitionMatchesUpstreamProofs()
     {
+        var logger = LogManager.GetLogger("zano-epoch");
         const string header = "7c2518396795a0874a8bceac66f007e54d69c9cdbf3e1e796439ab70bacaff18";
         foreach(var (height, nonce, expected) in new[]
         {
@@ -56,7 +58,6 @@ public partial class PoolFamilyAssignmentTests
     {
         var fixture = JObject.Parse(await File.ReadAllTextAsync(Environment.GetEnvironmentVariable("MININGCORE_ZANO_LAB")))["zano"];
         var logger = LogManager.GetLogger("zano-testnet");
-        await VerifyEpochTransition(logger);
         using var cache = new Miningcore.Crypto.Hashing.Progpow.ProgpowZ.Cache(0);
         await cache.GenerateAsync(logger, CancellationToken.None);
         async Task<ZanoJob> Work(Fixture f)
@@ -632,6 +633,57 @@ public partial class PoolFamilyAssignmentTests
     }
 
     [Fact]
+    public async Task ZanoReplacementWithdrawsWorkWhileGenesisIsPending()
+    {
+        foreach(var v1 in new[] { true, false })
+        {
+            await using var f = await Fixture.Create(this, "Zano");
+            f.UseWire();
+            var manager = (ObservedZanoManager) f.ZanoManager;
+            var worker = f.Connection.ContextAs<ZanoWorkerContext>();
+            worker.ProtocolVersion = v1 ? 1 : 2;
+            Assert.True(await manager.Observe(101, 'a'));
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            f.GenesisReply = () =>
+            {
+                started.TrySetResult();
+                return release.Task;
+            };
+            // Cover both an advancing height and a same-height reorg.
+            var next = v1 ? 102u : 101u;
+            var refresh = manager.Observe(next, 'b');
+            try
+            {
+                await started.Task.WaitAsync(Timeout);
+                Assert.False(refresh.IsCompleted);
+                Assert.Null(manager.GetJobForStratum());
+                if(v1)
+                {
+                    await f.ZanoGetJob();
+                    f.AssertError(30, StratumError.MinusOne, "work temporarily unavailable");
+                }
+                else
+                {
+                    await f.Broadcast();
+                    await f.Flush();
+                    Assert.Empty(f.Messages);
+                }
+                Assert.Empty(worker.validJobs);
+            }
+            finally { release.TrySetResult(ZanoDeployment.TestGenesis); }
+            Assert.False(await refresh.WaitAsync(Timeout));
+            Assert.Null(manager.GetJobForStratum());
+            f.GenesisReply = null;
+            Assert.True(await manager.Observe(next, 'b'));
+            if(v1) await f.ZanoGetJob(); else await f.Broadcast();
+            await f.Flush();
+            Assert.Single(worker.validJobs);
+            Assert.Equal(new string('b', 64), manager.GetJobForStratum().PrevHash);
+        }
+    }
+
+    [Fact]
     public async Task ZanoActiveWorkRefreshesWithoutNotifications()
     {
         await using var f = await Fixture.Create(this, "Zano");
@@ -791,6 +843,8 @@ public partial class PoolFamilyAssignmentTests
         worker.Miner = "finder";
         var job = worker.validJobs.Single();
         f.LoseSubmissionReply = true;
+        // A failing height-zero RPC must not consume the one send attempt.
+        f.GenesisReply = () => Task.FromResult<string>(null);
         var reserved = false;
         f.Candidates.ReserveZanoCandidateAsync(Arg.Any<Share>(), Arg.Any<CancellationToken>()).Returns(call =>
         {
@@ -806,6 +860,7 @@ public partial class PoolFamilyAssignmentTests
             new ZanoSubmitShareRequest { Nonce = "0000000000000001" }, job, default);
         var result = await Send();
         Assert.True(reserved && result.BlockRecordEmitted && result.IsBlockCandidate);
+        Assert.Equal(0, f.GenesisCalls);
         Assert.Equal(1, f.DaemonCalls);
         Assert.Equal("duplicate share", (await Assert.ThrowsAsync<StratumException>(Send)).Message);
         Assert.Equal(1, f.DaemonCalls);

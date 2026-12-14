@@ -52,8 +52,12 @@ against the pinned genesis for the selected network. Compare the full
 `block_header.hash` with `MainGenesis` or `TestGenesis` in the
 [Zano network policy](https://github.com/NINJAK1DD/miningcore/blob/00c914f199d8e44170d5ae77badab3dc051878f1/src/Miningcore/Blockchain/Zano/ZanoDeployment.cs#L20-L21).
 
-Checks run at startup, on direct template reads, before candidate submission,
-during classification and before wallet admission. If identity cannot be
+Checks run at startup, on template reads, during classification and before
+wallet admission. The template and genesis RPCs share a five-second refresh
+budget. A changed height, parent or difficulty withdraws old work immediately;
+replacement work waits for verification. After a validated find is durably
+reserved, the pool attempts `submitblock` once without another genesis RPC.
+The submission response never authorizes settlement. If identity cannot be
 verified, check the selected network, daemon endpoint, wallet connection and
 genesis before resuming. Use a single trusted direct endpoint; separate
 RPC calls cannot authenticate an untrusted proxy or prevent routing changes

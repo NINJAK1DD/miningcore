@@ -1272,6 +1272,11 @@
     },
     {
       "class": "Miningcore.Tests.Mining.PoolFamilyAssignmentTests",
+      "method": "ZanoEpochTransitionMatchesUpstreamProofs",
+      "case": "ZanoEpochTransitionMatchesUpstreamProofs"
+    },
+    {
+      "class": "Miningcore.Tests.Mining.PoolFamilyAssignmentTests",
       "method": "ZanoTestnetMiner_BindsWorkToManagerAndSubmitsNativeCandidates",
       "case": "ZanoTestnetMiner_BindsWorkToManagerAndSubmitsNativeCandidates"
     },

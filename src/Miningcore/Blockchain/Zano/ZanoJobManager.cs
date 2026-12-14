@@ -52,6 +52,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
     private string workDomain = NewDomain();
     private bool workWithdrawn;
     internal static readonly TimeSpan CandidateStageTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan RefreshRpcTimeout = TimeSpan.FromSeconds(5);
     private static readonly Prometheus.Counter reservationFailures = Prometheus.Metrics.CreateCounter(
         "miningcore_zano_candidate_reservation_failures_total", "Unconfirmed Zano finder reservations", "pool");
     internal static double ReservationFailures(string poolId) => reservationFailures.WithLabels(poolId).Value;
@@ -87,7 +88,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
     {
         try
         {
-            var response = string.IsNullOrEmpty(json) ? await GetBlockTemplateAsync(ct) : GetBlockTemplateFromJson(json);
+            var response = await GetBlockTemplateAsync(ct, json);
 
             // Unavailable/undecodable replies cannot vouch for the current tip.
             if(response.Error != null)
@@ -96,16 +97,11 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             var blockTemplate = response.Response;
             var job = GetJobForStratum();
             var parent = blockTemplate?.PreviousBlockhash;
-            ZanoJob.ValidateMetadata(blockTemplate);
             var newHash = parent.ToLowerInvariant();
-            var isNew = job == null || job.BlockTemplate.Height != blockTemplate.Height || newHash != job.PrevHash ||
-                job.BlockTemplate.Difficulty != blockTemplate.Difficulty;
+            var isNew = job == null;
 
             if(isNew)
             {
-                // Withdraw stale work before waiting on a cache or native checks.
-                // The refresh channel has a single reader.
-                Volatile.Write(ref currentJob, null);
                 job = await BuildVerifiedJobAsync(blockTemplate, newHash, ct);
                 // A -> B -> A (or withdrawal followed by recovery) must not
                 // recreate an old header with a fresh accepted-nonce set.
@@ -193,7 +189,36 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
 
     internal void VerifyWorkDomain(ZanoJob job) => job.ValidateWorkDomain(Encoding.ASCII.GetBytes(workDomain));
 
-    internal virtual async Task<RpcResponse<GetBlockTemplateResponse>> GetBlockTemplateAsync(CancellationToken ct)
+    internal async Task<RpcResponse<GetBlockTemplateResponse>> GetBlockTemplateAsync(CancellationToken ct, string json = null)
+    {
+        // Bound both RPCs together, independently of native cache generation.
+        using var refresh = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        refresh.CancelAfter(RefreshRpcTimeout);
+        var reply = string.IsNullOrEmpty(json)
+            ? await FetchBlockTemplateAsync(refresh.Token)
+            : GetBlockTemplateFromJson(json);
+        if(reply.Error != null)
+            return reply;
+
+        var template = reply.Response;
+        ZanoJob.ValidateMetadata(template);
+        // Refreshes are serialized. Stop issuing obsolete work as soon as the
+        // tip changes, even if the height-zero lookup is slow or unavailable.
+        var issued = Volatile.Read(ref currentJob);
+        if(issued != null && (issued.BlockTemplate.Height != template.Height ||
+            !string.Equals(issued.PrevHash, template.PreviousBlockhash, StringComparison.OrdinalIgnoreCase) ||
+            issued.BlockTemplate.Difficulty != template.Difficulty))
+        {
+            Volatile.Write(ref currentJob, null);
+            ObserveTemplate(true);
+        }
+
+        await ZanoDeployment.VerifyChainAsync(poolConfig, rpc, logger, refresh.Token);
+        refresh.Token.ThrowIfCancellationRequested();
+        return reply;
+    }
+
+    internal virtual Task<RpcResponse<GetBlockTemplateResponse>> FetchBlockTemplateAsync(CancellationToken ct)
     {
         var request = new GetBlockTemplateRequest
         {
@@ -202,10 +227,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             ReserveSize = ZanoConstants.ReserveSize
         };
 
-        var reply = await rpc.ExecuteAsync<GetBlockTemplateResponse>(logger, ZanoCommands.GetBlockTemplate, ct, request);
-        if(reply.Error == null)
-            await ZanoDeployment.VerifyChainAsync(poolConfig, rpc, logger, ct);
-        return reply;
+        return rpc.ExecuteAsync<GetBlockTemplateResponse>(logger, ZanoCommands.GetBlockTemplate, ct, request);
     }
 
     private RpcResponse<GetBlockTemplateResponse> GetBlockTemplateFromJson(string json)
@@ -279,7 +301,9 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         try
         {
             using var timeout = new CancellationTokenSource(CandidateStageTimeout);
-            await ZanoDeployment.VerifyChainAsync(poolConfig, rpc, logger, timeout.Token);
+            // This template was chain-verified before publication and the finder
+            // is durably reserved. Spend the entire send budget on the one
+            // submitblock attempt. Settlement independently verifies genesis.
             return Outcome(await rpc.ExecuteAsync<SubmitResponse>(logger, ZanoCommands.SubmitBlock,
                 timeout.Token, new[] { blobHex }));
         }

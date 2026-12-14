@@ -5,6 +5,7 @@
 #include "currency_core/basic_pow_helpers.h"
 #include "currency_core/core_runtime_config.h"
 #include <iostream>
+#include <string>
 
 int main()
 {
@@ -36,7 +37,10 @@ int main()
                 if(auto size = boost::get<etc_coinbase_block_cumulative_size>(&extra))
                     size->v = 32769;
             for(unsigned i = 0; i < (height == 1052 ? 2u : 3u); ++i)
-                b.tx_hashes.push_back(crypto::cn_fast_hash("tx012" + i, 3));
+            {
+                const auto label = std::string("tx") + std::to_string(i);
+                b.tx_hashes.push_back(crypto::cn_fast_hash(label.data(), label.size()));
+            }
         }
         const auto bytes = block_to_blob(b);
         block parsed{};
