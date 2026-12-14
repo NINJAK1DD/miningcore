@@ -1,0 +1,21 @@
+[package]
+name = "sv2-server-identity"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Offline-issued SV2 certificate provisioning and verified SRI responder construction"
+
+[dependencies]
+bs58 = { version = "=0.4.0", features = ["check"] }
+noise_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "8228904217e51d8a1d06e2640f98cba5c71c22e9" }
+secp256k1 = { version = "=0.28.2", features = ["rand-std"] }
+tempfile = "=3.27.0"
+zeroize = "=1.8.2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", features = ["fs", "process"] }
+
+[[bin]]
+name = "sv2-cert"
+path = "src/main.rs"
