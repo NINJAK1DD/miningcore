@@ -258,7 +258,8 @@ public partial class WalletPayoutControlIntegrationTests
                 {
                     status = "OK", block_header = new
                     {
-                        height, depth = 12, orphan_status = false, reward = unit, nonce = 1,
+                        height, depth = 12, orphan_status = false, reward = unit,
+                        nonce = evidence == "wrong-nonce" ? 2 : 1,
                         hash = evidence == "competing" ? new string('f', 64) : height.ToString("x64")
                     }
                 },
@@ -382,6 +383,36 @@ public partial class WalletPayoutControlIntegrationTests
         evidence = "missing";
         await Pay(6);
         Assert.Equal(unit, Interlocked.Read(ref funds));
+
+        // Isolate evidence failures from affordability. Use the same wallet,
+        // pending proof and ledger throughout, then prove payment is possible.
+        cfg.Id = "excess-liquidity";
+        cfg.PaymentProcessing.Extra.Remove("keepTransactionFees");
+        OrdinaryRewardPolicy.Install(cluster);
+        await Seed(106, recipient);
+        Interlocked.Exchange(ref funds, 100 * unit);
+
+        async Task Withhold(string response)
+        {
+            evidence = response;
+            var before = ZanoPayoutHandler.ReserveDeferralCount(cfg.Id);
+            await Pay(6);
+            Assert.Equal(before + 1, ZanoPayoutHandler.ReserveDeferralCount(cfg.Id));
+            Assert.Equal(100 * unit, Interlocked.Read(ref funds));
+            Assert.Equal(1m, await db.Admin.ExecuteScalarAsync<decimal>(
+                "SELECT amount FROM balances WHERE poolid=@id AND address=@recipient", new { id = cfg.Id, recipient }));
+        }
+
+        await Withhold("missing");
+        await Withhold("wrong-nonce");
+        await Withhold("competing");
+        Assert.Equal(1, await db.Admin.ExecuteAsync(
+            "UPDATE blocks SET status='quarantined' WHERE poolid=@id", new { id = cfg.Id }));
+        await Withhold("canonical");
+        Assert.Equal(1, await db.Admin.ExecuteAsync(
+            "UPDATE blocks SET status='pending' WHERE poolid=@id", new { id = cfg.Id }));
+        await Pay(7);
+        Assert.Equal(99 * unit - fee, Interlocked.Read(ref funds));
     }
 
     [PostgresIntegrationFact]

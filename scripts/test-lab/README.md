@@ -495,6 +495,36 @@ reserve, nonce-memory and database-growth evidence under #334 before
 production. Do not expire proof ownership or prune financial history to
 meet soak targets.
 
+#### Pool-funded reserve qualification (#334)
+
+Use the isolated wallet, PostgreSQL ledger and single payout writer above.
+Keep the starter miner-funded. Use separate disposable pool IDs with fixed
+pool-funded terms for this comparison. First require a passing
+`ZanoSolo_UncreditedRewardsCannotFundFees` (not skipped). It checks that
+even 100 unlocked ZANO cannot override missing or contradictory evidence
+or quarantine, then permits the same payment with a valid pending proof.
+
+For sustained runs vary pending candidates (0, 5, 30, 60), standard pages
+(1, 10, 50) and integrated recipients. Each integrated recipient adds a
+separate transfer. With no early deferral, expect two additional daemon
+calls per pending candidate per transfer: canonical header and genesis.
+Do not cache evidence between pages or disable the final identity checks.
+
+- Record end-to-end payout cycle time, actual pages and integrated sends,
+  pending count per page, and median/p95 header and genesis RPC latency.
+  Separate classification and final admission calls from reserve checks.
+- Time the ledger query separately using `EXPLAIN (ANALYZE, BUFFERS)`
+  on the disposable database. Record row counts, query plan and duration.
+- Compare fully funded runs with rapid wins and change locked after page
+  one. Record unlocked versus total funds, payment delay in blocks, and
+  the delta of `miningcore_zano_fee_reserve_deferrals_total` per pool over
+  attempted pages. Use warnings to distinguish locked funds, shortfalls
+  and missing evidence. Verify no deferred page was debited or sent and
+  each eligible payment committed once after unlock.
+
+Attach aggregate results to #334 without wallet identifiers or RPC payloads.
+A synthetic timing run is not evidence of live HF7 or mainnet capacity.
+
 ### Wallet matrix environment
 
 These package names are for the documented Ubuntu 26.04 lab. Build Miningcore first

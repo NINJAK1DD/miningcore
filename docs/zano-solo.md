@@ -112,6 +112,17 @@ confirmation threshold. That reward is not fee capital. For example, with
 1 ZANO credited and 1 ZANO awaiting credit, 2 unlocked is insufficient:
 the pool needs 2.01 for a 0.01 fee.
 
+This deliberately requires more liquidity than the current transfer alone.
+The [pinned wallet's total](https://github.com/hyle-team/zano/blob/09c052615e8327aca7d8c849f80d97f3342cc3d4/src/wallet/wallet2.cpp#L3772)
+can include unconfirmed incoming funds. Do not treat it as proven backing.
+For pool-funded fees, budget extra **unlocked** funds equal to the awards
+still inside the roughly 10-block coinbase unlock window, plus headroom for
+locked change. For example, 10 ZANO credited, 5 pending and a 0.01 fee
+require 15.01 unlocked. With 10.01 unlocked and 5 locked, the page waits
+even if the wallet reports 15.01 total. Frequent wins can prolong this
+delay. Keep the starter's miner-funded fees for initial qualification;
+never change existing fee terms to bypass a deferral.
+
 The handler checks each pending proof against the canonical header and
 bound reward terms, including immature rewards. Confirmation replaces the
 provisional award with ledger balances in one transaction. Final orphaning
