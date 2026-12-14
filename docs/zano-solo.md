@@ -48,12 +48,9 @@ later settlement. There is no override.
 Set pool-level `zanoNetwork` to `mainnet` (the default) or `testnet`.
 The prefixes are identical; an address or missing `getinfo` fields cannot
 identify a chain. Miningcore checks `getblockheaderbyheight` at height zero
-against these pinned genesis hashes:
-
-| Network | Genesis |
-| --- | --- |
-| mainnet | `cc608f59f8080e2fbfe3c8c80eb6e6a953d47cf2d6aebd345bada3a1cab99852` |
-| testnet | `610f3b7d7bd87df12c4c56d7a48c111aa389700a49979d246c6366bf0243e5ed` |
+against the pinned genesis for the selected network. Compare the full
+`block_header.hash` with `MainGenesis` or `TestGenesis` in the
+[Zano network policy](https://github.com/NINJAK1DD/miningcore/blob/00c914f199d8e44170d5ae77badab3dc051878f1/src/Miningcore/Blockchain/Zano/ZanoDeployment.cs#L20-L21).
 
 Checks run at startup, on direct template reads, before candidate submission,
 during classification and before wallet admission. If identity cannot be
