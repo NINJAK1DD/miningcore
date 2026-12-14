@@ -69,6 +69,8 @@ public partial class WalletPayoutControlIntegrationTests
         var responses = new ConcurrentQueue<string>();
         var loseResponse = false;
         var staleXelisHeight = false;
+        var replaceWallet = false;
+        var savedWallet = false;
         var forwardedSubmission = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var lastSubmission = "";
         async Task Forward(HttpContext context, bool wallet)
@@ -89,13 +91,22 @@ public partial class WalletPayoutControlIntegrationTests
                 "build_transaction" => namedParameters?["broadcast"]?.Value<bool>() == true,
                 _ => false,
             };
+            var portKey = wallet ? "walletPort" : "daemonPort";
+            if(wallet && Volatile.Read(ref replaceWallet))
+            {
+                Assert.False(submission);
+                if(method == "getaddress")
+                    portKey = "replacementWalletPort";
+            }
             using var outgoing = new HttpRequestMessage(new HttpMethod(context.Request.Method),
-                $"http://127.0.0.1:{fixture.Value<int>(wallet ? "walletPort" : "daemonPort")}{context.Request.Path}{context.Request.QueryString}");
+                $"http://127.0.0.1:{fixture.Value<int>(portKey)}{context.Request.Path}{context.Request.QueryString}");
             if(fixture.Value<string>("user") is { } user)
                 outgoing.Headers.Authorization = new("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + fixture.Value<string>("password"))));
             if(body.Length != 0) outgoing.Content = new StringContent(body, Encoding.UTF8, "application/json");
             using var response = await http.SendAsync(outgoing);
             var returned = await response.Content.ReadAsStringAsync();
+            if(coin == "zano" && wallet && method == "store" && lastSubmission.Length > 0)
+                Volatile.Write(ref savedWallet, JObject.Parse(returned)["result"]?["wallet_file_size"]?.Value<ulong>() > 0);
             if(method is "get_balance" or "get_topoheight" or "is_online" or "z_getbalance" or "getBalance" or "z_getoperationresult")
                 responses.Enqueue(method + ": " + returned);
             if(coin == "xelis" && method == "get_topoheight" && staleXelisHeight)
@@ -213,6 +224,18 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(0, await PaymentCount(db));
         Assert.Empty(lastSubmission);
         await db.SetPaused(false);
+        if(coin == "zano")
+        {
+            Assert.True(fixture.Value<int>("replacementWalletPort") > 0);
+            Volatile.Write(ref replaceWallet, true);
+            await Assert.ThrowsAsync<TrustedPoolStartupException>(() => handler.ConfigureAsync(cluster, config, default));
+            Assert.Empty(lastSubmission);
+            Assert.Equal(0, await PaymentCount(db));
+            Assert.Equal(firstAmount + (expectedPayments - 1) * .1m,
+                await db.Admin.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances"));
+            Volatile.Write(ref replaceWallet, false);
+            await handler.ConfigureAsync(cluster, config, default);
+        }
         if(coin == "xelis")
         {
             await manager.PayoutPoolBalancesAsync(pool, config, handler, CancellationToken.None);
@@ -234,6 +257,8 @@ public partial class WalletPayoutControlIntegrationTests
         }
         Assert.True(await PaymentCount(db) == expectedPayments, $"No successful {coin} payment. Last wallet response: {lastSubmission}; reads: {string.Join("; ", responses.Distinct())}");
         Assert.Equal(0m, await db.Admin.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances"));
+        if(coin == "zano")
+            Assert.True(Volatile.Read(ref savedWallet));
         Assert.Equal(0, (await db.State()).OutstandingBatches);
         if(expectedPayments > 1)
         {

@@ -40,7 +40,8 @@ try:
     recipient_process.terminate();recipient_process.wait(timeout=20)
     subprocess.run(common+['--generate-new-wallet',str(run/'pool.wallet'),'address'],stdout=(run/'wallet-create.log').open('w'),stderr=subprocess.STDOUT,timeout=30)
     assert (run/'pool.wallet').exists()
-    start('wallet',common+['--wallet-file',str(run/'pool.wallet'),'--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(wp),'--unsecure-no-auth'])
+    wallet_args=common+['--wallet-file',str(run/'pool.wallet'),'--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(wp),'--unsecure-no-auth']
+    wallet=start('wallet',wallet_args)
     address=wait(lambda:rpc(wp,'getaddress'))['address']
     # Keep the default fast smoke test. Opt in to the pinned upstream
     # TESTNET activation heights without modifying consensus or the daemon.
@@ -87,8 +88,23 @@ try:
         print('HF6: oversized transfer returned generic -4; no retry',flush=True)
         manifest={'zano':{'oversizeProbeOnly':True}}
     else:
+        # Reopen the funded wallet and a distinct file behind the lab RPC
+        # proxy. Only identity reads may be routed to the replacement.
+        if rpc(wp,'store')['wallet_file_size'] <= 0:
+            raise RuntimeError('wallet save not acknowledged')
+        wallet.terminate();wallet.wait(timeout=20)
+        start('wallet-reopened',wallet_args)
+        if wait(lambda:rpc(wp,'getaddress'))['address'] != address:
+            raise RuntimeError('wallet identity changed across restart')
+        replacement_port=port()
+        replacement=common.copy()
+        replacement[replacement.index('--log-file')+1]=str(run/'replacement-internal.log')
+        start('replacement',replacement+['--wallet-file',str(run/'recipient.wallet'),'--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(replacement_port),'--unsecure-no-auth'])
+        if wait(lambda:rpc(replacement_port,'getaddress'))['address'] != recipient:
+            raise RuntimeError('replacement wallet identity mismatch')
         self_integrated=rpc(wp,'make_integrated_address',{'payment_id':'0102030405060708'})['integrated_address']
         manifest={'zano':{'height':tip,'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated,'selfIntegrated':self_integrated}}
+        manifest['zano']['replacementWalletPort']=replacement_port
     (run/'manifest.json').write_text(json.dumps(manifest,indent=2));os.chmod(run/'manifest.json',0o600)
     print('MANIFEST',run/'manifest.json',flush=True)
     end=time.monotonic()+14400
