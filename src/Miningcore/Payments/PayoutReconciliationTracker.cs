@@ -183,6 +183,15 @@ internal sealed class PayoutReconciliationTracker
         }
     }
 
+    internal bool HasAccepted
+    {
+        get
+        {
+            lock(gate)
+                return entries.Any(x => x.State == PayoutState.Accepted);
+        }
+    }
+
     public PayoutReconciliation ConclusiveResults()
     {
         lock(gate)

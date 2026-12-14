@@ -434,7 +434,11 @@ miner. It checks V1/V2 TCP submissions, duplicate rejection and separate
 manager lifetimes. Do not supply an external wallet or mainnet endpoint.
 
 For wallet qualification, also run the wallet compatibility matrix above.
-Require both Zano cases. First send to 31 standard recipients using multiple
+Require both Zano cases. The fixture saves and restarts the funded wallet.
+Before spending, route identity reads to a second, distinct reopened wallet
+through the same proxy. Require configuration refusal and unchanged balances,
+then restore the original wallet, reconfigure and require a positive wallet
+file size on the post-payment save. Send to 31 standard recipients using multiple
 mined inputs and room for change, then drop a subsequent transfer reply.
 On this pre-HF4 chain the standard case deliberately uses 30 × 0.1 plus
 0.09 and a 0.01 fee, leaving one 0.9 change output from four coinbases.

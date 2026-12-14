@@ -104,6 +104,15 @@ Fund a separate reserve, never another miner's balance. Investigate
 `Payment deferred` warnings and check sync, maturity and pending batches.
 Do not change fee responsibility on an existing ID.
 
+Before each pool-funded transfer, the unlocked wallet must also cover the
+sum of **all positive balances for this pool ID** plus the requested fee.
+This includes miners below threshold. Negative balances cannot offset
+another miner's liability. If coverage is short, the page is deferred
+without a send or debit and retried on a later payout run. Monitor increases
+in `miningcore_zano_fee_reserve_deferrals_total` by pool. This is a snapshot,
+not a reservation of funds: use one dedicated wallet and one payout writer.
+The check cannot account for external obligations or concurrent external spends.
+
 An unrepresentable or zero award stays pending. A balance too small to
 cover its fee is retained without debit. The remaining recipients share
 the exact fee, recalculated until every payment is positive. Integrated
@@ -145,6 +154,14 @@ proof that a wallet supports the payload.
 
 ## Wallet outcome and reconciliation
 
+The manager and payout handler check the loaded wallet's `getaddress` at
+startup and payout configuration. The handler checks again immediately
+before each transfer. On **Zano wallet identity check failed**, the affected
+transfer was withheld. Verify the service, network and wallet file, restore
+the original wallet and recheck existing payments before resuming. Never
+rotate addresses to clear a mismatch. Identity and transfer are separate
+RPCs: do not load-balance wallets or switch files behind a running endpoint.
+
 Only a signed transfer response with a valid transaction hash is recorded
 as paid. The pinned wallet's address, payment-ID and argument validation
 errors (`-2`, `-5`, `-6`) are pre-submission refusals. Error `-4` is a
@@ -156,13 +173,21 @@ Pause payouts, preserve the batch and wallet history, and follow the
 Do not replay a send or release ownership on the basis of an RPC error.
 
 Standard recipients are paid in separate pages. Success alerts show the
-actual destination total, gross ledger debit, fee and who paid it. A
+submitted destination total, gross ledger debit, requested fee and who
+funded it. A conflicting or malformed returned `tx_details.fee` requires
+reconciliation; a missing fee is not independent confirmation. A
 **Payout Processing Interrupted** notice reports conclusive results by
 category, in gross ledger units. For example, if genesis verification fails
 before the second page of 63 recipients, 31 may already have been paid and
 32 not attempted. Verify the daemon and the payment records before resuming.
 Do not resend the first page. A pre-send check alone does not leave wallet
 ownership on hold.
+
+**Zano wallet save unconfirmed** means `store` did not confirm a positive
+wallet file size or wallet identity could not be verified for the save.
+Check storage, permissions, the active file and transaction history before
+restarting. This alert does not undo a committed debit. Do not resend a
+payment because of a save warning.
 
 If a later reply is lost,
 earlier committed pages stay paid. Identify the uncertain page and verify

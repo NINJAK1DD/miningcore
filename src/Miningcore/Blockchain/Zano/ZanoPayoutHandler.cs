@@ -490,7 +490,8 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         await TrackPayoutAsync(balances, async () =>
         {
             await PayoutTrackedAsync(balances, ct);
-            await StoreWalletAsync(ct);
+            if(HasCommittedPayments)
+                await StoreWalletAsync(ct);
         }, reportPartialResults: true);
     }
 

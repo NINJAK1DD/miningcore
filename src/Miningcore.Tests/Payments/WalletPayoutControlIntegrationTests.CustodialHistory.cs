@@ -271,6 +271,7 @@ public partial class WalletPayoutControlIntegrationTests
         var genesis = ZanoDeployment.MainGenesis;
         var loadedWallet = sender;
         var failStore = false;
+        var storeCalls = 0;
         var ambiguous = false;
         var loseSecondPage = false;
         var replaceDaemon = false;
@@ -280,6 +281,7 @@ public partial class WalletPayoutControlIntegrationTests
             var request = JObject.Parse(await reader.ReadToEndAsync());
             var method = (string)request["method"];
             if(method == "transfer_split") Interlocked.Increment(ref splitCalls);
+            if(method == "store") Interlocked.Increment(ref storeCalls);
             if(method == "transfer")
             {
                 transfers.Enqueue((JObject)request["params"]);
@@ -522,7 +524,9 @@ public partial class WalletPayoutControlIntegrationTests
                     (@id,@small,.0005,now(),now()), ('separate',@small,100,now(),now())
                     """, new { id, small });
                 var deferred = ZanoPayoutHandler.ReserveDeferralCount(id);
+                var saves = Volatile.Read(ref storeCalls);
                 await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
+                Assert.Equal(saves, Volatile.Read(ref storeCalls));
                 Assert.Equal(deferred + 1, ZanoPayoutHandler.ReserveDeferralCount(id));
                 Assert.Empty(transfers);
                 Assert.Equal(0, (await db.State()).OutstandingBatches);

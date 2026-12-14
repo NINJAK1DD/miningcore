@@ -432,6 +432,8 @@ public abstract class PayoutHandlerBase
         }
     }
 
+    private protected bool HasCommittedPayments => activePayout.Value?.HasAccepted == true;
+
     /// <summary>
     /// Marks balances immediately before invoking a wallet submission RPC. An interrupted or
     /// otherwise ambiguous call is therefore distinguishable from recipients not yet attempted.

@@ -344,8 +344,9 @@ omitted.
 For Zano, a `failure` event after a conclusive partial payout covers the selected
 batch. Check `acceptedCount`, `failedCount`, `uncertainCount` and `notAttemptedCount`;
 do not treat all selected miners as unpaid. Successful Zano events report the gross
-ledger debit in `amount`, the destination total in `submittedAmount`, the wallet fee
-in `txFee` and its payer in `feePaidByMiners` (false means pool-funded). A miner-funded
+ledger debit in `amount`, the destination total in `submittedAmount`, the requested
+wallet fee in `txFee` and its payer in `feePaidByMiners` (false means pool-funded).
+This fee comes from the transfer request, not an independent on-chain measurement. A miner-funded
 fee reduces the destination total, not the gross debit. It is not a precision adjustment.
 
 The payout manager is the sole notification owner for uncertain outcomes across supported coin
