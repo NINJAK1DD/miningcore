@@ -376,7 +376,7 @@ public partial class PoolFamilyAssignmentTests
                     "SELECT count(*) FROM shares WHERE poolid=@id AND miner=@finder AND difficulty=1",
                     new { id = cfg.Id, finder }));
             }, TimeSpan.FromSeconds(6));
-            evidence.Add($"{key}: GPU submissions={rounds + session.Stale + session.Repeated}, repeated={session.Repeated}, stale={session.Stale}, canonical={rounds}, injected duplicates refused={rounds}");
+            evidence.Add($"{key}: GPU submissions={rounds + session.Stale + session.Repeated}, repeated={session.Repeated}, stale={session.Stale}, canonical={rounds}, injected duplicates refused={rounds}, shutdown=clean");
         }
         Assert.Equal(2 * rounds, proofs.Count);
         Assert.Equal(proofs.Count, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM blocks"));
