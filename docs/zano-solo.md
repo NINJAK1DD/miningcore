@@ -318,9 +318,12 @@ the new daemon before activation. Unknown fork IDs (including 8) fail
 closed: work is withdrawn until a compatible library is installed.
 Rehearse [the activation and wallet checks](../scripts/test-lab/README.md#zano-fork-rehearsal).
 Use the [NVIDIA GPU rehearsal](../scripts/test-lab/README.md#zano-nvidia-gpu-rehearsal)
-for real V1 proofs, same-header target changes, duplicate counts and
-per-finder PostgreSQL checks on the private HF6 chain. Neither that sample
-nor the CPU submissions qualify other miner versions, live HF7, production
+for real V1 proofs, wire publication of two same-header target updates,
+duplicate counts and per-height PostgreSQL checks on the private HF6 chain.
+Every valid hash is a candidate at network difficulty one, so credit is
+capped at one. This does not test the pool's non-candidate difficulty
+enforcement, receipt-time credit or miner adoption of the raised target.
+Neither that sample nor the CPU submissions qualify other miner versions, live HF7, production
 difficulty, long-running memory use or wallet restart/reconciliation.
 Keep those gates open and pooled operation disabled until #334
 has independent review and complete production evidence.

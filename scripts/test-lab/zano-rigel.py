@@ -27,6 +27,9 @@ def relay(client, miner, parent, output):
                         raise RuntimeError('Exceeded bounded Stratum session size')
                     output.write(data)
                     output.flush()
+                    # Check for a queued FIN after the last data packet before
+                    # accepting simultaneous EOF on the parent pipe.
+                    break
                 elif not data:
                     return
                 else:
