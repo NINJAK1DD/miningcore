@@ -172,6 +172,8 @@ public partial class WalletPayoutControlIntegrationTests
             Extra = new Dictionary<string, object> { ["z-address"] = fixture.Value<string>("zAddress") ?? fixture.Value<string>("address") },
             RewardRecipients = Array.Empty<RewardRecipient>(),
             PaymentProcessing = new() { Enabled = true, MinimumPayment = .01m, PayoutScheme = PayoutScheme.SOLO } };
+        if(coin == "zano")
+            config.Extra["zanoNetwork"] = "testnet";
         var cluster = new ClusterConfig { PaymentProcessing = new() { Enabled = true }, Pools = new[] { config } };
         var handler = scope.Resolve<IPayoutHandler>();
         if(coin == "xelis")

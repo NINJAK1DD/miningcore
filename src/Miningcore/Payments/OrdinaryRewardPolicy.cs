@@ -67,7 +67,7 @@ internal static class OrdinaryRewardPolicy
             var coin = ZanoDeployment.RequireTerms(pool);
             var wallet = ZanoDeployment.WalletTerms(pool);
             terms = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
-                Terms = terms, Chain = "zano-v2", coin.Subfamily, coin.AddressPrefix,
+                Terms = terms, Chain = "zano-v3", Genesis = ZanoDeployment.ExpectedGenesis(pool), coin.Subfamily, coin.AddressPrefix,
                 coin.AddressPrefixTestnet, pool.Address,
                 coin.AddressPrefixIntegrated, coin.AddressPrefixIntegratedTestnet,
                 coin.AddressV2PrefixIntegrated, coin.AddressV2PrefixIntegratedTestnet,

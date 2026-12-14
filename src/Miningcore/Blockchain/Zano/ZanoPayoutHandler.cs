@@ -114,17 +114,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
             }
             throw;
         }
-        var info = reply.Response.ToObject<GetInfoResponse>();
-        var network = info.NetType?.ToLowerInvariant() switch
-        {
-            "mainnet" => ZanoNetworkType.Main,
-            "testnet" => ZanoNetworkType.Test,
-            null or "" => info.IsTestnet ? ZanoNetworkType.Test : ZanoNetworkType.Main,
-            _ => throw new PoolStartupException("Unsupported Zano network type", poolConfig.Id)
-        };
-        if(networkType.HasValue && network != networkType)
-            throw new PoolStartupException("Zano network changed during settlement", poolConfig.Id);
-        networkType = network;
+        networkType = await ZanoDeployment.VerifyChainAsync(poolConfig, rpcClient, logger, ct, reply.Response);
     }
 
     private async Task<bool> EnsureBalance(decimal requiredAmount, ZanoCoinTemplate coin, CancellationToken ct)
@@ -371,6 +361,9 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
                     continue;
                 }
 
+                // A reconnect may have occurred mid-page. Never classify
+                // (including orphaning) against a replacement chain.
+                await ZanoDeployment.VerifyChainAsync(poolConfig, rpcClient, logger, ct);
                 if(ClassifyCandidate(poolConfig, block, rpcResult.Response))
                     result.Add(block);
                 else

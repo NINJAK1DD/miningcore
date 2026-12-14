@@ -42,8 +42,13 @@ try:
     assert (run/'pool.wallet').exists()
     start('wallet',common+['--wallet-file',str(run/'pool.wallet'),'--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(wp),'--unsecure-no-auth'])
     address=wait(lambda:rpc(wp,'getaddress'))['address']
-    base=int(time.time())-86400
-    for height in range(1,31):
+    # Keep the default fast smoke test. Opt in to the pinned upstream
+    # TESTNET activation heights without modifying consensus or the daemon.
+    tip=int(os.environ.get('MININGCORE_ZANO_LAB_HEIGHT','30'))
+    if tip not in (30,850,1050,1080):
+        raise ValueError('unsupported private Zano height')
+    base=int(time.time())-86400-tip*120
+    for height in range(1,tip+1):
         template=rpc(dp,'getblocktemplate',{'wallet_address':address,'extra_text':'issue291-lab','pos_block':False})
         blob=bytearray.fromhex(template['blocktemplate_blob'])
         assert template['height']==height
@@ -61,7 +66,7 @@ try:
         print('Zano height',height,'difficulty',template['difficulty'],flush=True)
     assert recipient!=address
     self_integrated=rpc(wp,'make_integrated_address',{'payment_id':'0102030405060708'})['integrated_address']
-    manifest={'zano':{'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated,'selfIntegrated':self_integrated}}
+    manifest={'zano':{'height':tip,'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated,'selfIntegrated':self_integrated}}
     (run/'manifest.json').write_text(json.dumps(manifest,indent=2));os.chmod(run/'manifest.json',0o600)
     print('MANIFEST',run/'manifest.json',flush=True)
     end=time.monotonic()+14400

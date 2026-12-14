@@ -34,7 +34,11 @@ public class ZanoWorkerContext : WorkerContextBase
     // publication window that existed at transport receipt, even across a
     // subsequent retarget, repeated polls or eviction while the frame waits.
     private sealed record Binding(ZanoWorkerJob Job, IssuedDifficulty Assignment, IssuedDifficulty Previous);
-    private Binding[] published = [];
+    // Keep only identifiers for recently evicted headers, never their jobs,
+    // nonce sets or credit assignments. Reissuing one header costs no slots.
+    private sealed record Window(Binding[] Active, string[] Retired);
+    internal const int RetiredHeaderLimit = 8;
+    private Window published = new([], []);
     private readonly object publication = new();
 
     internal override ShareReceipt CaptureShareReceipt()
@@ -43,7 +47,7 @@ public class ZanoWorkerContext : WorkerContextBase
             return base.CaptureShareReceipt() with { JobWindow = published };
     }
 
-    private Binding[] Received => TransportShareReceipt?.JobWindow as Binding[] ?? Volatile.Read(ref published);
+    private Window Received => TransportShareReceipt?.JobWindow as Window ?? Volatile.Read(ref published);
 
     public virtual void AddJob(ZanoWorkerJob job, int maxActiveJobs) =>
         Publish(job, maxActiveJobs, () => Task.CompletedTask);
@@ -57,7 +61,7 @@ public class ZanoWorkerContext : WorkerContextBase
         {
             if(validJobs.Contains(job)) return;
             var issued = RegisterBlobDifficulty(job.DifficultyTemplate, job.ExtraNonce);
-            var prior = published;
+            var prior = published.Active;
             var next = new Binding[Math.Min(prior.Length + 1, Math.Max(1, maxActiveJobs))];
             var last = prior.FirstOrDefault(b => ReferenceEquals(b.Job.DifficultyTemplate, job.DifficultyTemplate));
             var previous = last?.Assignment == issued ? last.Previous : last?.Assignment;
@@ -79,16 +83,32 @@ public class ZanoWorkerContext : WorkerContextBase
                 var expired = validJobs.Dequeue();
                 ForgetBlobDifficulty(expired.DifficultyTemplate, expired.ExtraNonce);
             }
-            Volatile.Write(ref published, next);
+            var retired = published.Retired;
+            foreach(var old in prior.Skip(next.Length - 1))
+            {
+                var id = old.Job.Id;
+                if(!next.Any(b => b.Job.Id == id) && !retired.Contains(id))
+                    retired = retired.Prepend(id).Take(RetiredHeaderLimit).ToArray();
+            }
+            Volatile.Write(ref published, new Window(next, retired));
         }
     }
 
     public ZanoWorkerJob GetJob(string jobId) =>
-        Array.Find(Received, entry => entry.Job.Id == jobId)?.Job;
+        Array.Find(Received.Active, entry => entry.Job.Id == jobId)?.Job;
+
+    internal ZanoWorkerJob RequireSubmittedJob(string id)
+    {
+        var window = Received;
+        return Array.Find(window.Active, entry => entry.Job.Id == id)?.Job ??
+            throw (window.Retired.Contains(id)
+                ? new StratumException(StratumError.JobNotFound, "block expired")
+                : new StratumException(StratumError.MinusOne, "invalid jobid"));
+    }
 
     internal double ValidateHeaderDifficulty(ZanoJob template, uint extraNonce, double proof, bool candidate)
     {
-        var window = Received;
+        var window = Received.Active;
         var binding = Array.Find(window, entry => ReferenceEquals(entry.Job.DifficultyTemplate, template) &&
             entry.Job.ExtraNonce == extraNonce);
         // An accepted buffered share can itself trigger another retarget.
@@ -104,7 +124,7 @@ public class ZanoWorkerContext : WorkerContextBase
         if(binding != null)
             return ValidateReceivedDifficulty(binding.Assignment, proof, candidate, template);
         // Direct verifier callers do not have a transport or a published job.
-        if(TransportShareReceipt == null && Volatile.Read(ref published).Length == 0)
+        if(TransportShareReceipt == null && Volatile.Read(ref published).Active.Length == 0)
             return ValidateShareDifficulty(proof, candidate, ((object) template, extraNonce));
         throw new StratumException(StratumError.JobNotFound, "invalid jobid");
     }

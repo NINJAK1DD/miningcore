@@ -178,6 +178,8 @@ public class WalletPayoutSetupTests : TestBase
             JToken result = new JObject { ["chain"] = "main", ["network"] = "mainnet", ["nettype"] = "mainnet", ["minimum_fee"] = 10000000000UL,
                 ["incoming_connections_count"] = peers, ["outgoing_connections_count"] = peers, ["peer_count"] = peers };
             JToken error = JValue.CreateNull();
+            if(coin == "zano" && method == ZanoCommands.GetBlockHeaderByHeight)
+                result = JObject.FromObject(new { status = "OK", block_header = new { height = 0, hash = ZanoDeployment.MainGenesis } });
             if(method == "is_online") result = new JValue(false);
             if(method == mutation)
             {

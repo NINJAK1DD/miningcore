@@ -42,6 +42,7 @@ public partial class PoolFamilyAssignmentTests
         async Task<ZanoJob> Work(Fixture f)
         {
             f.Pool.Config.Address = (string) fixture["address"];
+            f.Pool.Config.Extra = new System.Collections.Generic.Dictionary<string, object> { ["zanoNetwork"] = "testnet" };
             f.Pool.Config.Template = ModuleInitializer.CoinTemplates["zano"];
             f.Pool.Config.OrdinaryRewardPolicy = Miningcore.Payments.OrdinaryRewardPolicy.Capture(f.Pool.Config);
             SetField(f.ZanoManager, "coin", f.Pool.Config.Template);
@@ -57,7 +58,8 @@ public partial class PoolFamilyAssignmentTests
             var response = await f.ZanoManager.GetBlockTemplateAsync(CancellationToken.None);
             Assert.Null(response.Error);
             var template = response.Response;
-            Assert.InRange(template.Height, 1u, 100u);
+            var tip = fixture.Value<uint>("height");
+            Assert.InRange(template.Height, tip + 1, tip + 3);
             Assert.Equal(1, template.Difficulty);
             var source = new ZanoJob(template, new byte[4], (ZanoCoinTemplate) f.Pool.Config.Template,
                 f.Pool.Config, new ClusterConfig(), template.PreviousBlockhash, cache);
@@ -195,7 +197,8 @@ public partial class PoolFamilyAssignmentTests
             return result;
         }
 
-        protected override byte[] EncodeBlob(uint nonce) => Enumerable.Repeat((byte) 0xab, 32).ToArray();
+        public byte HeaderByte { get; init; } = 0xab;
+        protected override byte[] EncodeBlob(uint nonce) => Enumerable.Repeat(HeaderByte, 32).ToArray();
         protected override byte[] SerializeSubmittedBlock(ulong nonce) => BitConverter.GetBytes(nonce);
         protected override void ComputeBlockId(byte[] block, byte[] hash) => block.CopyTo(hash, 0);
     }
@@ -443,6 +446,73 @@ public partial class PoolFamilyAssignmentTests
         Assert.Equal("block expired", ex.Message);
         Assert.True(await manager.Observe(101, 'd'));
         Assert.Equal(new string('d', 64), manager.GetJobForStratum().PrevHash);
+    }
+
+    [Fact]
+    public void ZanoCandidateDifficultyUsesExactIntegerBoundary()
+    {
+        foreach(var difficulty in new long[] { 1, 5, 1000, (1L << 53) + 1, long.MaxValue })
+        {
+            var limit = ZanoConstants.Diff1b / difficulty;
+            Assert.True(ZanoJob.MeetsNetworkTarget(limit - 1, difficulty));
+            Assert.True(ZanoJob.MeetsNetworkTarget(limit, difficulty));
+            Assert.False(ZanoJob.MeetsNetworkTarget(limit + 1, difficulty));
+        }
+        Assert.True(ZanoJob.MeetsNetworkTarget(0, 5));
+        Assert.False(ZanoJob.MeetsNetworkTarget(-1, 5));
+        Assert.False(ZanoJob.MeetsNetworkTarget(1, 0));
+    }
+
+    [Fact]
+    public async Task ZanoWithdrawnHeaderAfterRepeatedPollsDoesNotBanMiner()
+    {
+        foreach(var v1 in new[] { true, false })
+        {
+            await using var f = await Fixture.Create(this, "Zano");
+            f.UseWire();
+            var worker = f.Connection.ContextAs<ZanoWorkerContext>();
+            worker.ProtocolVersion = v1 ? 1 : 2;
+            worker.Miner = "finder";
+            f.Pool.Config.Banning = new PoolShareBasedBanningConfig
+                { Enabled = true, CheckThreshold = 2, InvalidPercent = 50, Time = 60 };
+            using var cache = new ZanoProofCache();
+            async Task Issue()
+            {
+                if(v1) await f.ZanoGetJob();
+                else await f.Broadcast();
+                await f.Flush();
+            }
+            f.InstallTemplate(new ZanoProofJob(cache));
+            await Issue();
+            var old = worker.validJobs.Last().Id;
+            f.InstallTemplate(new ZanoProofJob(cache, 102) { HeaderByte = 0xcd });
+            for(var i = 0; i < 12; i++)
+                await Issue();
+            Assert.Null(worker.GetJob(old));
+            const string nonce = "00000000000000ab";
+            var mix = new string('0', 64);
+            Task Send(int id, string header) => f.DispatchRequest(new JsonRpcRequest(v1 ? "eth_submitWork" : "mining.submit",
+                v1 ? new[] { nonce, header, mix } : new[] { "finder", header, nonce, header, mix }, id));
+            for(var i = 1; i <= 5; i++)
+            {
+                await Send(i, old);
+                f.AssertError(i, StratumError.JobNotFound, "block expired");
+            }
+            Assert.Equal(0, worker.Stats.InvalidShares);
+            f.AssertNoBan();
+            f.ShareBus.DidNotReceive().SendMessage(Arg.Any<Share>());
+            var active = worker.validJobs.Last().Id;
+            await Send(6, active);
+            f.AssertOneSuccess(6);
+            f.ShareBus.Received(1).SendMessage(Arg.Any<Share>());
+            f.Pool.Config.Banning.Enabled = false;
+            await Send(7, active);
+            f.AssertError(7, StratumError.MinusOne, "duplicate share");
+            await Send(8, "0x" + new string('f', 64));
+            f.AssertError(8, StratumError.MinusOne, "invalid jobid");
+            Assert.Equal(2, worker.Stats.InvalidShares);
+            f.ShareBus.Received(1).SendMessage(Arg.Any<Share>());
+        }
     }
 
     [Fact]

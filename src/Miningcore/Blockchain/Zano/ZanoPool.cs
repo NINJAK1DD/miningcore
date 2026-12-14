@@ -236,8 +236,7 @@ public class ZanoPool : PoolBase
             throw new StratumException(StratumError.MinusOne, "invalid request");
 
         var context = connection.ContextAs<ZanoWorkerContext>();
-        var job = context.GetJob("0x" + jobId) ??
-            throw new StratumException(StratumError.MinusOne, "invalid jobid");
+        var job = context.RequireSubmittedJob("0x" + jobId);
         context.LastActivity = clock.Now;
         return manager.SubmitShareAsync(connection, new ZanoSubmitShareRequest
         {

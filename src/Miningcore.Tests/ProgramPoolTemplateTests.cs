@@ -77,6 +77,12 @@ public partial class ProgramPoolTemplateTests
             SmallestUnit = 1000000000000m, BlockrewardMultiplier = 1 };
         var pool = new PoolConfig { Id = "zano", Template = coin, PaymentProcessing = new() { PayoutScheme = PayoutScheme.SOLO } };
         var policy = OrdinaryRewardPolicy.Capture(pool);
+        pool.Extra = new Dictionary<string, object> { ["zanoNetwork"] = "testnet" };
+        Assert.NotEqual(policy, OrdinaryRewardPolicy.Capture(pool));
+        pool.Extra["zanoNetwork"] = "unknown";
+        Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        pool.Extra["zanoNetwork"] = "mainnet";
+        Assert.Equal(policy, OrdinaryRewardPolicy.Capture(pool));
         coin.BlockrewardMultiplier = 0.5m;
         Assert.NotEqual(policy, OrdinaryRewardPolicy.Capture(pool));
         coin.BlockrewardMultiplier = 1.00m;

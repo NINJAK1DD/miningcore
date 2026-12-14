@@ -266,6 +266,8 @@ public partial class WalletPayoutControlIntegrationTests
         var nextTx = 0;
         var splitCalls = 0;
         long minimumFee = 10000000000;
+        long unlocked = 10_000_000_000_000;
+        var genesis = ZanoDeployment.MainGenesis;
         var ambiguous = false;
         var loseSecondPage = false;
         await using var server = await RpcDiagnosticTests.Server.Start(async context =>
@@ -295,7 +297,8 @@ public partial class WalletPayoutControlIntegrationTests
                 result = method switch
                 {
                     "getinfo" => (object)new { nettype = "mainnet", minimum_fee = Interlocked.Read(ref minimumFee), incoming_connections_count = 4 },
-                    "getbalance" => new { balance = 10_000_000_000_000UL, unlocked_balance = 10_000_000_000_000UL },
+                    "getblockheaderbyheight" => new { status = "OK", block_header = new { height = 0, hash = Volatile.Read(ref genesis) } },
+                    "getbalance" => new { balance = 10_000_000_000_000UL, unlocked_balance = Interlocked.Read(ref unlocked) },
                     "transfer" => new { tx_hash = Interlocked.Increment(ref nextTx).ToString("x64") },
                     "store" => new { status = "OK" },
                     _ => null
@@ -430,7 +433,34 @@ public partial class WalletPayoutControlIntegrationTests
                 await Assert.ThrowsAsync<PoolStartupException>(() => handler.ClassifyBlocksAsync(pool, [], default));
                 alerts.Received(2).SendMessage(Arg.Any<AdminNotification>());
                 Interlocked.Decrement(ref minimumFee);
+
+                // Replacing a healthy daemon must not silently switch chains,
+                // even though the address prefixes and fee are identical.
+                foreach(var wrong in new[] { ZanoDeployment.TestGenesis, "", null, new string('0', 64) })
+                {
+                    Volatile.Write(ref genesis, wrong);
+                    await Assert.ThrowsAsync<PoolStartupException>(() => replacementHandler.ConfigureAsync(cluster, cfg, default));
+                    await Assert.ThrowsAsync<PoolStartupException>(() => handler.ClassifyBlocksAsync(pool, [], default));
+                    await Assert.ThrowsAsync<PoolStartupException>(() => manager.PayoutPoolBalancesAsync(pool, cfg, handler, default));
+                    Assert.Empty(transfers);
+                    Assert.Equal(0, (await db.State()).OutstandingBatches);
+                }
+                Volatile.Write(ref genesis, ZanoDeployment.MainGenesis);
+
+                // A wallet containing the finder liability but no fee reserve
+                // cannot send under pool-funded terms. Fund the exact shortfall.
+                Interlocked.Exchange(ref unlocked, 1_000_000_000_000);
+                await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
+                Assert.Empty(transfers);
+                Assert.Equal(1m, await db.Admin.QuerySingleAsync<decimal>("SELECT amount FROM balances WHERE poolid=@id", new { id }));
+                Assert.Equal(0, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM payments WHERE poolid=@id", new { id }));
+                Assert.Equal(0, (await db.State()).OutstandingBatches);
+                Interlocked.Add(ref unlocked, minimumFee);
             }
+            if(id == "integrated")
+                Interlocked.Exchange(ref unlocked, 1_000_000_000_000); // miner-funded, no reserve
+            if(id == "mixed")
+                Interlocked.Exchange(ref unlocked, 10_000_000_000_000);
             if(id == "unknown")
             {
                 ambiguous = true;
@@ -449,7 +479,7 @@ public partial class WalletPayoutControlIntegrationTests
                 break;
             }
             await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
-            if(id == "mixed")
+            if(id != "unknown")
             {
                 manager = new PayoutManager(container, db.Factory, blocks, shares, balances, cluster, new MessageBus(), lease, new ProcessStatus());
                 handler = new ZanoPayoutHandler(container, db.Factory, mapper, shares, blocks, balances,

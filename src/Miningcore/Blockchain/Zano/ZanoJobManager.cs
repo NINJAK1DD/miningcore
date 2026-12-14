@@ -202,7 +202,10 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
             ReserveSize = ZanoConstants.ReserveSize
         };
 
-        return await rpc.ExecuteAsync<GetBlockTemplateResponse>(logger, ZanoCommands.GetBlockTemplate, ct, request);
+        var reply = await rpc.ExecuteAsync<GetBlockTemplateResponse>(logger, ZanoCommands.GetBlockTemplate, ct, request);
+        if(reply.Error == null)
+            await ZanoDeployment.VerifyChainAsync(poolConfig, rpc, logger, ct);
+        return reply;
     }
 
     private RpcResponse<GetBlockTemplateResponse> GetBlockTemplateFromJson(string json)
@@ -276,6 +279,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         try
         {
             using var timeout = new CancellationTokenSource(CandidateStageTimeout);
+            await ZanoDeployment.VerifyChainAsync(poolConfig, rpc, logger, timeout.Token);
             return Outcome(await rpc.ExecuteAsync<SubmitResponse>(logger, ZanoCommands.SubmitBlock,
                 timeout.Token, new[] { blobHex }));
         }
@@ -590,26 +594,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
         }
 
         VerifyStartupFee(infoResponse.Response);
-        var info = infoResponse.Response.ToObject<GetInfoResponse>();
-
-        // chain detection
-        if(!string.IsNullOrEmpty(info.NetType))
-        {
-            switch(info.NetType.ToLower())
-            {
-                case "mainnet":
-                    networkType = ZanoNetworkType.Main;
-                    break;
-                case "testnet":
-                    networkType = ZanoNetworkType.Test;
-                    break;
-                default:
-                    throw new TrustedPoolStartupException("Unsupported network type; verify daemon network and coin configuration", poolConfig.Id);
-            }
-        }
-
-        else
-            networkType = info.IsTestnet ? ZanoNetworkType.Test : ZanoNetworkType.Main;
+        networkType = await ZanoDeployment.VerifyChainAsync(poolConfig, rpc, logger, ct, infoResponse.Response);
 
         // address validation
         if(ZanoAddress.Classify(coin, networkType, poolConfig.Address) != ZanoAddressKind.Standard)

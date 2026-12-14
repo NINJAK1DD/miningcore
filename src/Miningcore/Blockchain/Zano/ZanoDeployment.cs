@@ -15,6 +15,44 @@ internal static class ZanoDeployment
     // The pinned wallet allows 32 outputs in total. Always reserve one for change.
     internal const int MaximumStandardDestinations = 31;
 
+    // Pinned upstream 09c052615e83: mainnet genesis and TESTNET genesis
+    // are distinct even though both networks use the same address prefixes.
+    internal const string MainGenesis = "cc608f59f8080e2fbfe3c8c80eb6e6a953d47cf2d6aebd345bada3a1cab99852";
+    internal const string TestGenesis = "610f3b7d7bd87df12c4c56d7a48c111aa389700a49979d246c6366bf0243e5ed";
+
+    internal static string ExpectedGenesis(PoolConfig pool)
+    {
+        var settings = pool.Extra?.Where(kv => string.Equals(kv.Key, "zanoNetwork",
+            StringComparison.OrdinalIgnoreCase)).ToArray();
+        if(settings is null or { Length: 0 })
+            return MainGenesis;
+        return settings.Length == 1 && settings[0].Value is string name ? name switch
+        {
+            "mainnet" => MainGenesis,
+            "testnet" => TestGenesis,
+            _ => throw Refuse(pool, "zanoNetwork must be mainnet or testnet.")
+        } : throw Refuse(pool, "Specify zanoNetwork once as mainnet or testnet.");
+    }
+
+    internal static async Task<ZanoNetworkType> VerifyChainAsync(PoolConfig pool, Rpc.RpcClient client,
+        NLog.ILogger logger, CancellationToken ct, JToken info = null)
+    {
+        var expected = ExpectedGenesis(pool);
+        var test = expected == TestGenesis;
+        var reply = await client.ExecuteAsync<JToken>(logger, ZanoCommands.GetBlockHeaderByHeight, ct,
+            new DaemonRequests.GetBlockHeaderByHeightRequest { Height = 0 });
+        if(reply.Error != null || reply.Response is not JObject result || (string)result["status"] != "OK" ||
+            result["block_header"] is not JObject header || header["height"]?.Type != JTokenType.Integer ||
+            header["height"].ToString() != "0" || header["hash"]?.Type != JTokenType.String ||
+            !string.Equals((string)header["hash"], expected, StringComparison.OrdinalIgnoreCase) ||
+            header["orphan_status"] is { } orphan && (orphan.Type != JTokenType.Boolean || (bool)orphan) ||
+            info?["nettype"] is { } net && (net.Type != JTokenType.String ||
+                !string.Equals((string)net, test ? "testnet" : "mainnet", StringComparison.OrdinalIgnoreCase)) ||
+            info?["testnet"] is { } flag && (flag.Type != JTokenType.Boolean || (bool)flag != test))
+            throw Refuse(pool, "Cannot verify the configured Zano genesis. Check zanoNetwork and the trusted daemon.");
+        return test ? ZanoNetworkType.Test : ZanoNetworkType.Main;
+    }
+
     internal static bool IsZano(PoolConfig pool) =>
         pool.Template is ZanoCoinTemplate || pool.Template?.Family == CoinFamily.Zano;
 
@@ -56,6 +94,7 @@ internal static class ZanoDeployment
         foreach(var pool in cluster.Pools.Where(p => p.Enabled && IsZano(p)))
         {
             RequireTerms(pool);
+            ExpectedGenesis(pool);
             if(pool.PaymentProcessing?.PayoutScheme != PayoutScheme.SOLO)
                 throw Refuse(pool, "Only SOLO is temporarily supported, even with local payments disabled. " +
                     "Disable this pool; never convert a pooled ledger to SOLO.");

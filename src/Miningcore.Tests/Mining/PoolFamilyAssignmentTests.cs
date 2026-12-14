@@ -1779,12 +1779,17 @@ public partial class PoolFamilyAssignmentTests : TestBase
                         if(line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) length = int.Parse(line[15..]);
                     var data = new char[length];
                     await reader.ReadBlockAsync(data, stop.Token);
-                    Interlocked.Increment(ref Calls);
-                    OnSubmission?.Invoke();
-                    if(LoseSubmissionReply) continue;
-                    var id = JObject.Parse(new string(data))["id"];
+                    var request = JObject.Parse(new string(data));
+                    if((string)request["method"] != ZanoCommands.GetBlockHeaderByHeight)
+                    {
+                        Interlocked.Increment(ref Calls);
+                        OnSubmission?.Invoke();
+                        if(LoseSubmissionReply) continue;
+                    }
+                    var id = request["id"];
                     var response = Encoding.UTF8.GetBytes(new JObject { ["id"] = id, ["result"] = new JObject
                         { ["status"] = "OK", ["isvalid"] = true, ["is_valid"] = true, ["type"] = "regular", ["address"] = "fixture",
+                          ["block_header"] = new JObject { ["height"] = 0, ["hash"] = ZanoDeployment.MainGenesis },
                           ["difficulty"] = "100", ["algorithm"] = XelisAlgorithm, ["topoheight"] = 1,
                           ["template"] = new string('0', 256), ["miner_work"] = new string('a', 224) }, ["error"] = null }.ToString(Formatting.None));
                     var headers = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {response.Length}\r\nConnection: close\r\n\r\n");

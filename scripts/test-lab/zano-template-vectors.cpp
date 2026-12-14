@@ -14,7 +14,7 @@ int main()
     if(!get_account_address_from_str(miner, "ZxCUF69qnXfJ8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzmJ8QZTJpRac5J8QgRfFWTzmJ8QgRfFWTzmJ8QgRfFWTzm1szXwYhs1"))
         return 1;
     const auto config = get_default_core_runtime_config();
-    for(unsigned height : {31u, 851u, 852u, 1051u, 500001u})
+    for(unsigned height : {31u, 851u, 852u, 1051u, 500001u, 1052u, 500002u})
     {
         block b{};
         b.major_version = height < 851 ? 2 : 3;
@@ -28,6 +28,16 @@ int main()
         if(!construct_miner_tx(height, 100000, 0, 0, 0, miner, miner, b.miner_tx,
             reward, total, version, fork, "mc-0123456789abcdef0123456789abcdef"))
             return 2;
+        // Three and four tree leaves including coinbase. Synthetic hash
+        // lists exercise the block serializer, not transaction validation.
+        if(height == 1052 || height == 500002)
+        {
+            for(auto& extra : b.miner_tx.extra)
+                if(auto size = boost::get<etc_coinbase_block_cumulative_size>(&extra))
+                    size->v = 32769;
+            for(unsigned i = 0; i < (height == 1052 ? 2u : 3u); ++i)
+                b.tx_hashes.push_back(crypto::cn_fast_hash("tx012" + i, 3));
+        }
         const auto bytes = block_to_blob(b);
         block parsed{};
         if(!parse_and_validate_block_from_blob(bytes, parsed) || block_to_blob(parsed) != bytes ||

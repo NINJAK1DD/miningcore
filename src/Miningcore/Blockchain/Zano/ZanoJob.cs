@@ -165,6 +165,11 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
         return workerJob;
     }
 
+    // Zano check_hash: the full unsigned 256-bit product must not overflow.
+    // Avoid rounding an adjacent non-winning hash onto the network target.
+    internal static bool MeetsNetworkTarget(System.Numerics.BigInteger hash, long difficulty) =>
+        difficulty > 0 && hash.Sign >= 0 && hash * difficulty <= ZanoConstants.Diff1b;
+
     public virtual (Share Share, string BlobHex) ProcessShare(ILogger logger, string nonce, uint workerExtraNonce, StratumConnection worker)
     {
         Contract.Requires<ArgumentException>(!string.IsNullOrEmpty(nonce));
@@ -187,8 +192,9 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
 
         // check difficulty
         var headerValue = resultBytes.AsSpan().ToBigInteger();
-        var shareDiff = (double) new BigRational(ZanoConstants.Diff1b, headerValue) * shareMultiplier;
-        var isBlockCandidate = shareDiff >= BlockTemplate.Difficulty;
+        var isBlockCandidate = MeetsNetworkTarget(headerValue, BlockTemplate.Difficulty);
+        var shareDiff = headerValue.IsZero ? double.MaxValue :
+            (double) new BigRational(ZanoConstants.Diff1b, headerValue) * shareMultiplier;
 
         var stratumDifficulty = context.ValidateHeaderDifficulty(this, workerExtraNonce, shareDiff, isBlockCandidate);
 
