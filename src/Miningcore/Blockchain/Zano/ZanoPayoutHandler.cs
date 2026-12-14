@@ -1,6 +1,7 @@
 using System.Data;
 using Autofac;
 using AutoMapper;
+using Dapper;
 using Miningcore.Blockchain.Zano.Configuration;
 using Miningcore.Blockchain.Zano.DaemonRequests;
 using Miningcore.Blockchain.Zano.DaemonResponses;
@@ -12,6 +13,7 @@ using Miningcore.Notifications.Messages;
 using Miningcore.Payments;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Model;
+using Miningcore.Persistence.Postgres;
 using Miningcore.Persistence.Repositories;
 using Miningcore.Rpc;
 using Miningcore.Time;
@@ -56,6 +58,11 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
     // PoolConfig lives across payout scopes; do not keep retired pools alive.
     private sealed class FeeOutage { internal int Notified; }
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PoolConfig, FeeOutage> FeeOutages = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PoolConfig, FeeOutage> IdentityOutages = new();
+    private static readonly Prometheus.Counter ReserveDeferrals = Prometheus.Metrics.CreateCounter(
+        "miningcore_zano_fee_reserve_deferrals_total",
+        "Pool-funded Zano payment pages deferred to protect outstanding balances", "pool");
+    internal static double ReserveDeferralCount(string poolId) => ReserveDeferrals.WithLabels(poolId).Value;
 
     protected override string LogCategory => "Zano Payout Handler";
 
@@ -84,6 +91,16 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
             throw new PayoutOutcomeUncertainException("Zano transfer outcome unknown; reconcile wallet history before retrying");
 
         var txHash = RequireTransferId(response.Response);
+        // The pinned wallet only sometimes includes transaction details. A
+        // contradictory fee after a possible broadcast is not a safe retry.
+        if(response.Response["tx_details"] is { Type: not JTokenType.Null } details &&
+            (details is not JObject || details["fee"] is { } reported &&
+                (reported.Type != JTokenType.Integer || !ulong.TryParse(reported.ToString(), out var actual) ||
+                    actual != request.Fee)))
+        {
+            TrackPayoutTransaction(balances, txHash);
+            throw new PayoutOutcomeUncertainException("Zano wallet fee evidence conflicts with the request; reconcile the transaction");
+        }
         await PersistPaymentsAsync(balances, txHash);
         // Report the wire amounts, not a reconstruction from post-debit balances.
         var unit = ((ZanoCoinTemplate)poolConfig.Template).SmallestUnit;
@@ -122,6 +139,64 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         networkType = await ZanoDeployment.VerifyChainAsync(poolConfig, rpcClient, logger, ct, reply.Response);
     }
 
+    private bool WalletAlert(string subject, string guidance)
+    {
+        try
+        {
+            messageBus.SendMessage(new AdminNotification(subject, $"Pool {poolConfig.Id}: {guidance}",
+                AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id));
+            return true;
+        }
+        catch(Exception ex)
+        {
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.WalletAlert", failure: ex);
+            return false;
+        }
+    }
+
+    private async Task VerifyWalletAsync(CancellationToken ct)
+    {
+        var outage = IdentityOutages.GetValue(poolConfig, static _ => new FeeOutage());
+        try
+        {
+            await ZanoDeployment.VerifyWalletAsync(poolConfig, rpcClientWallet, logger, ct);
+            Interlocked.Exchange(ref outage.Notified, 0);
+        }
+        catch(Exception ex) when(!ct.IsCancellationRequested)
+        {
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.WalletIdentity", failure: ex);
+            if(Interlocked.Exchange(ref outage.Notified, 1) == 0 &&
+                !WalletAlert("Zano wallet identity check failed",
+                    "Transfer withheld. Verify the configured wallet service and loaded file before resuming."))
+                Interlocked.Exchange(ref outage.Notified, 0);
+            throw new TrustedPoolStartupException("Zano wallet identity check failed; verify the dedicated wallet.", poolConfig.Id);
+        }
+    }
+
+    private async Task StoreWalletAsync(CancellationToken ct)
+    {
+        // A save failure is a wallet-maintenance incident, not evidence that
+        // a conclusive transfer failed. Preserve the queued payment notices.
+        try
+        {
+            await ZanoDeployment.VerifyWalletAsync(poolConfig, rpcClientWallet, logger, ct);
+            var reply = await rpcClientWallet.ExecuteAsync<JToken>(logger, ZanoWalletCommands.Store, ct);
+            if(reply.Error == null && reply.Response is JObject result &&
+                result["wallet_file_size"] is { Type: JTokenType.Integer } value &&
+                ulong.TryParse(value.ToString(), out var size) && size > 0)
+                return;
+            throw new InvalidDataException("Wallet save not confirmed");
+        }
+        catch(Exception ex)
+        {
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.StoreWallet", failure: ex);
+            WalletAlert("Zano wallet save unconfirmed",
+                "The wallet file save was not confirmed. Check wallet identity, storage and wallet history before restarting. " +
+                "Payment results are unchanged. Do not resend committed payments.");
+            ct.ThrowIfCancellationRequested();
+        }
+    }
+
     private async Task<bool> EnsureBalance(decimal requiredAmount, ZanoCoinTemplate coin, CancellationToken ct)
     {
         decimal unlockedBalance = 0.0m;
@@ -137,6 +212,32 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         unlockedBalance = responseBalance.Response.UnlockedBalance / coin.SmallestUnit;
         balance = responseBalance.Response.Balance / coin.SmallestUnit;
+
+        if(!extraConfig.KeepTransactionFees)
+        {
+            // Read all positive liabilities, even below threshold or excluded
+            // from this page. Never net a debtor against another miner.
+            var available = unlockedBalance - extraConfig.MaxFee.Value / coin.SmallestUnit;
+            var covered = await cf.RunTx(async (con, tx) =>
+            {
+                if(cf is PgConnectionFactory { RequiresWalletBinding: true } financial)
+                    await financial.PinWalletLedgerAsync(con, tx, ct);
+                return await con.ExecuteScalarAsync<bool>(new CommandDefinition("""
+                    SELECT COALESCE(sum(amount), 0) <= @available
+                    FROM balances WHERE poolid = @id AND amount > 0
+                    """, new { id = poolConfig.Id, available }, tx, cancellationToken: ct));
+            }, ct: ct);
+            if(!covered)
+            {
+                logger.Warn("Payment deferred: pool-funded Zano fee would encroach on outstanding balances. Check sync and fee reserves.");
+                try { ReserveDeferrals.WithLabels(poolConfig.Id).Inc(); }
+                catch(Exception ex)
+                {
+                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Debug, "ZanoPayoutHandler.ReserveMetric", failure: ex);
+                }
+                return false;
+            }
+        }
 
         if(unlockedBalance < requiredAmount)
         {
@@ -210,6 +311,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
             return false;
 
         await VerifyDaemonAsync(ct);
+        await VerifyWalletAsync(ct);
         TrackPayoutSubmission(ct, balances);
         RpcResponse<JToken> response;
         try
@@ -268,6 +370,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         // detect network
         await VerifyDaemonAsync(ct);
+        await VerifyWalletAsync(ct);
 
         revealPoolAddress = pc.PaymentProcessing.Extra == null || extraConfig.RevealPoolAddress;
         hideMinerAddress = extraConfig?.HideMinerAddress ?? false;
@@ -387,7 +490,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         await TrackPayoutAsync(balances, async () =>
         {
             await PayoutTrackedAsync(balances, ct);
-            await rpcClientWallet.ExecuteAsync<JToken>(logger, ZanoWalletCommands.Store, ct);
+            await StoreWalletAsync(ct);
         }, reportPartialResults: true);
     }
 

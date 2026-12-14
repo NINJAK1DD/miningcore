@@ -622,11 +622,7 @@ public class ZanoJobManager : JobManagerBase<ZanoJob>
 
         if(clusterConfig.PaymentProcessing?.Enabled == true && poolConfig.PaymentProcessing?.Enabled == true)
         {
-            var addressResponse = await walletRpc.ExecuteAsync<GetAddressResponse>(logger, ZanoWalletCommands.GetAddress, ct);
-
-            // ensure pool owns wallet
-            if(clusterConfig.PaymentProcessing?.Enabled == true && addressResponse.Response?.Address != poolConfig.Address)
-                throw new TrustedPoolStartupException("Wallet daemon does not own the configured pool address", poolConfig.Id);
+            await ZanoDeployment.VerifyWalletAsync(poolConfig, walletRpc, logger, ct);
         }
 
         VerifyStartupFee(infoResponse.Response);

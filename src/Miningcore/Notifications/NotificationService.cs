@@ -589,7 +589,7 @@ public class NotificationService : StartupGatedBackgroundService,
 
         string Format(decimal amount) => html ? FormatExactHtmlAmount(amount, symbol) : FormatExactAmount(amount, symbol);
         return $"Paid {Format(delivered)} (gross ledger debit {Format(notification.Amount)}; " +
-            $"transaction fee {Format(fee)} paid by {(miners ? "miners" : "pool")})";
+            $"requested transaction fee {Format(fee)} paid by {(miners ? "miners" : "pool")})";
     }
 
     private static string FormatHtmlSuccessfulAmount(PaymentNotification notification,

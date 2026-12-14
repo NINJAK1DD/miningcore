@@ -56,6 +56,18 @@ internal static class ZanoDeployment
         return test ? ZanoNetworkType.Test : ZanoNetworkType.Main;
     }
 
+    internal static async Task VerifyWalletAsync(PoolConfig pool, Rpc.RpcClient client,
+        NLog.ILogger logger, CancellationToken ct)
+    {
+        var reply = await client.ExecuteAsync<JToken>(logger, ZanoWalletCommands.GetAddress, ct);
+        ct.ThrowIfCancellationRequested();
+        if(reply?.Error != null || reply?.Response is not JObject result ||
+            result["address"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace(pool.Address) ||
+            !string.Equals((string)result["address"], pool.Address, StringComparison.Ordinal))
+            throw new TrustedPoolStartupException("Zano wallet identity could not be verified. " +
+                "Check the dedicated wallet endpoint and loaded wallet file before resuming.", pool.Id);
+    }
+
     internal static bool IsZano(PoolConfig pool) =>
         pool.Template is ZanoCoinTemplate || pool.Template?.Family == CoinFamily.Zano;
 

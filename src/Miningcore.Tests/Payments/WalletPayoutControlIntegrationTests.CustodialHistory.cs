@@ -269,6 +269,8 @@ public partial class WalletPayoutControlIntegrationTests
         long minimumFee = 10000000000;
         long unlocked = 10_000_000_000_000;
         var genesis = ZanoDeployment.MainGenesis;
+        var loadedWallet = sender;
+        var failStore = false;
         var ambiguous = false;
         var loseSecondPage = false;
         var replaceDaemon = false;
@@ -302,12 +304,14 @@ public partial class WalletPayoutControlIntegrationTests
                 {
                     "getinfo" => (object)new { nettype = "mainnet", minimum_fee = Interlocked.Read(ref minimumFee), incoming_connections_count = 4 },
                     "getblockheaderbyheight" => new { status = "OK", block_header = new { height = 0, hash = Volatile.Read(ref genesis) } },
+                    "getaddress" => new { address = Volatile.Read(ref loadedWallet) },
                     "getbalance" => new { balance = 10_000_000_000_000UL, unlocked_balance = Interlocked.Read(ref unlocked) },
                     "transfer" => new { tx_hash = Interlocked.Increment(ref nextTx).ToString("x64") },
-                    "store" => new { status = "OK" },
+                    "store" when !failStore => new { wallet_file_size = 512 },
                     _ => null
                 },
-                error = method == "transfer_split" ? new { code = -32601, message = "unsupported" } : null
+                error = method == "store" && failStore ? new { code = -4, message = "private wallet path" } :
+                    method == "transfer_split" ? new { code = -32601, message = "unsupported" } : null
             });
         });
         static PaymentNotification[] Notices(IMessageBus bus) => bus.ReceivedCalls()
@@ -488,6 +492,20 @@ public partial class WalletPayoutControlIntegrationTests
                 }
                 Volatile.Write(ref genesis, ZanoDeployment.MainGenesis);
 
+                // A wallet replacement must fail both session setup and an
+                // existing session's final pre-send identity check.
+                Volatile.Write(ref loadedWallet, standard);
+                await Assert.ThrowsAsync<TrustedPoolStartupException>(() => replacementHandler.ConfigureAsync(cluster, cfg, default));
+                await Assert.ThrowsAsync<TrustedPoolStartupException>(() => manager.PayoutPoolBalancesAsync(pool, cfg, handler, default));
+                var identityAlert = Assert.Single(alerts.ReceivedCalls().SelectMany(c => c.GetArguments())
+                    .OfType<AdminNotification>().Where(n => n.Subject == "Zano wallet identity check failed"));
+                Assert.DoesNotContain(standard, identityAlert.Message);
+                Assert.DoesNotContain(sender, identityAlert.Message);
+                Assert.Empty(transfers);
+                Assert.Equal(0, (await db.State()).OutstandingBatches);
+                Volatile.Write(ref loadedWallet, sender);
+                await replacementHandler.ConfigureAsync(cluster, cfg, default);
+
                 // A wallet containing the finder liability but no fee reserve
                 // cannot send under pool-funded terms. Fund the exact shortfall.
                 Interlocked.Exchange(ref unlocked, 1_000_000_000_000);
@@ -497,6 +515,21 @@ public partial class WalletPayoutControlIntegrationTests
                 Assert.Equal(0, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM payments WHERE poolid=@id", new { id }));
                 Assert.Equal(0, (await db.State()).OutstandingBatches);
                 Interlocked.Add(ref unlocked, minimumFee);
+                // The selected page fits exactly, but paying the fee would use
+                // an ineligible miner's funds. A second pool must not affect it.
+                await db.Admin.ExecuteAsync("""
+                    INSERT INTO balances(poolid,address,amount,created,updated) VALUES
+                    (@id,@small,.0005,now(),now()), ('separate',@small,100,now(),now())
+                    """, new { id, small });
+                var deferred = ZanoPayoutHandler.ReserveDeferralCount(id);
+                await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
+                Assert.Equal(deferred + 1, ZanoPayoutHandler.ReserveDeferralCount(id));
+                Assert.Empty(transfers);
+                Assert.Equal(0, (await db.State()).OutstandingBatches);
+                Assert.Equal(1.0005m, await db.Admin.ExecuteScalarAsync<decimal>(
+                    "SELECT sum(amount) FROM balances WHERE poolid=@id", new { id }));
+                Interlocked.Add(ref unlocked, 500_000_000);
+                failStore = true;
             }
             if(id == "integrated")
                 Interlocked.Exchange(ref unlocked, 1_000_000_000_000); // miner-funded, no reserve
@@ -520,6 +553,18 @@ public partial class WalletPayoutControlIntegrationTests
                 break;
             }
             await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
+            if(id == "standard")
+            {
+                failStore = false;
+                var save = Assert.Single(alerts.ReceivedCalls().SelectMany(c => c.GetArguments())
+                    .OfType<AdminNotification>().Where(n => n.Subject == "Zano wallet save unconfirmed"));
+                Assert.Contains("Do not resend", save.Message);
+                Assert.DoesNotContain("private wallet path", save.Message);
+                Assert.True(lease.CanReleaseOwnership);
+                Assert.Equal(0, (await db.State()).OutstandingBatches);
+                Assert.Equal(.0005m, await db.Admin.ExecuteScalarAsync<decimal>(
+                    "SELECT amount FROM balances WHERE poolid=@id AND address=@small", new { id, small }));
+            }
             if(id != "unknown")
             {
                 manager = new PayoutManager(container, db.Factory, blocks, shares, balances, cluster, new MessageBus(), lease, new ProcessStatus());
@@ -544,7 +589,7 @@ public partial class WalletPayoutControlIntegrationTests
                 {
                     Assert.Contains(deduct ? "Paid 0.99 ZANO" : "Paid 1 ZANO", body);
                     Assert.Contains("gross ledger debit 1 ZANO", body);
-                    Assert.Contains("transaction fee 0.01 ZANO paid by " + (deduct ? "miners" : "pool"), body);
+                    Assert.Contains("requested transaction fee 0.01 ZANO paid by " + (deduct ? "miners" : "pool"), body);
                     Assert.DoesNotContain("precision adjustment", body);
                 }
             }

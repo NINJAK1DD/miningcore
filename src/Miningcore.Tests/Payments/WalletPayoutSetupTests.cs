@@ -180,6 +180,10 @@ public class WalletPayoutSetupTests : TestBase
             JToken error = JValue.CreateNull();
             if(coin == "zano" && method == ZanoCommands.GetBlockHeaderByHeight)
                 result = JObject.FromObject(new { status = "OK", block_header = new { height = 0, hash = ZanoDeployment.MainGenesis } });
+            if(coin == "zano" && method == ZanoWalletCommands.GetAddress)
+                result = JObject.FromObject(new { address = "setup-wallet" });
+            if(coin == "zano" && method == ZanoWalletCommands.Store)
+                result = JObject.FromObject(new { wallet_file_size = 100 });
             if(method == "is_online") result = new JValue(false);
             if(method == mutation)
             {
@@ -214,6 +218,7 @@ public class WalletPayoutSetupTests : TestBase
         var config = new PoolConfig
         {
             Id = "setup", Template = ModuleInitializer.CoinTemplates[coin],
+            Address = coin == "zano" ? "setup-wallet" : null,
             Daemons = new[] { server.Endpoint(), wallet },
             Extra = new Dictionary<string, object>(), PaymentProcessing = new PoolPaymentProcessingConfig(),
         };

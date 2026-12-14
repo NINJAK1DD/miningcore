@@ -77,6 +77,12 @@ public class SplitTransferResponseTests
                 fixture.Handler.HandleTransferResponseAsync(new(null, new JsonRpcError(code, "unknown", null)), new()));
         await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() => fixture.Handler.HandleTransferResponseAsync(null, new()));
         await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() => fixture.Handler.HandleTransferResponseAsync(new(null), new()));
+        foreach(var fee in new JToken[] { 9, "10", 10.1m, JValue.CreateNull() })
+        {
+            var result = new JObject { ["tx_hash"] = new string('a', 64), ["tx_details"] = new JObject { ["fee"] = fee } };
+            await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() =>
+                fixture.Handler.HandleTransferResponseAsync(new(result), new() { Fee = 10 }));
+        }
 
         await fixture.ConnectionFactory.DidNotReceive().OpenConnectionAsync();
         await fixture.PaymentRepository.DidNotReceiveWithAnyArgs()
