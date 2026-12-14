@@ -24,6 +24,8 @@ using Miningcore.Extensions;
 using NSubstitute;
 using Xunit;
 
+using Database = Miningcore.Tests.Util.Postgres.WalletControlTestDatabase;
+
 namespace Miningcore.Tests.Payments;
 
 public partial class WalletPayoutControlIntegrationTests

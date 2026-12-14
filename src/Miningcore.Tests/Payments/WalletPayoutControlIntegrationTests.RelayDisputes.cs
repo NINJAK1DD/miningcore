@@ -30,6 +30,8 @@ using Xunit;
 using ZeroMQ;
 using Share = Miningcore.Blockchain.Share;
 
+using Database = Miningcore.Tests.Util.Postgres.WalletControlTestDatabase;
+
 namespace Miningcore.Tests.Payments;
 
 public partial class WalletPayoutControlIntegrationTests

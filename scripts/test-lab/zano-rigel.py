@@ -2,9 +2,49 @@
 import hashlib
 import os
 import selectors
+import signal
 import socket
 import subprocess
 import sys
+
+
+def relay(client, miner, parent, output):
+    remaining = 256 * 1024
+    with selectors.DefaultSelector() as selector:
+        selector.register(client, selectors.EVENT_READ)
+        selector.register(parent, selectors.EVENT_READ)
+        while True:
+            if miner.poll() is not None:
+                raise RuntimeError(f'Miner exited before shutdown (status {miner.returncode})')
+            # Give a simultaneous miner EOF priority over a parent stop request.
+            for key, _ in sorted(selector.select(1), key=lambda event: event[0].fileobj is parent):
+                data = os.read(key.fd, 4096)
+                if key.fileobj is client:
+                    if not data:
+                        raise ConnectionError('Miner disconnected before shutdown')
+                    remaining -= len(data)
+                    if remaining < 0:
+                        raise RuntimeError('Exceeded bounded Stratum session size')
+                    output.write(data)
+                    output.flush()
+                elif not data:
+                    return
+                else:
+                    client.sendall(data)
+
+
+def stop_miner(miner, timeout=3):
+    if miner.poll() is not None:
+        raise RuntimeError(f'Miner exited before shutdown (status {miner.returncode})')
+    miner.terminate()
+    try:
+        status = miner.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        miner.kill()
+        miner.wait(timeout=timeout)
+        raise RuntimeError('Forced miner shutdown') from None
+    if status not in (0, -signal.SIGTERM):
+        raise RuntimeError(f'Miner failed during shutdown (status {status})')
 
 
 def main():
@@ -28,30 +68,17 @@ def main():
         ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             client, _ = listener.accept()
-            with client, selectors.DefaultSelector() as selector:
-                selector.register(client, selectors.EVENT_READ)
-                selector.register(sys.stdin, selectors.EVENT_READ)
-                remaining = 256 * 1024
-                while True:
-                    for key, _ in selector.select():
-                        data = os.read(key.fd, 4096)
-                        if not data:
-                            return
-                        if key.fileobj is client:
-                            remaining -= len(data)
-                            if remaining < 0:
-                                raise RuntimeError('Exceeded bounded Stratum session size')
-                            sys.stdout.buffer.write(data)
-                            sys.stdout.buffer.flush()
-                        else:
-                            client.sendall(data)
-        finally:
-            miner.terminate()
-            try:
-                miner.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                miner.kill()
-                miner.wait()
+            with client:
+                relay(client, miner, sys.stdin, sys.stdout.buffer)
+                # Keep the socket open until we have requested termination.
+                stop_miner(miner)
+        except BaseException:
+            if miner.poll() is None:
+                try:
+                    stop_miner(miner)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    pass  # Preserve the original bridge failure.
+            raise
 
 
 if __name__ == '__main__':
