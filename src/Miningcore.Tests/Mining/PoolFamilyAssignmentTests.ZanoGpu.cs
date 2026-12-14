@@ -127,17 +127,52 @@ public partial class PoolFamilyAssignmentTests
         }
     }
 
-    private static void CheckGpuReply(JObject response, GpuReply expected)
+    private static void CheckGpuReply(JObject response, GpuReply expected, JObject request)
     {
+        // Only unsolicited work pushes lack a corresponding request.
+        if(request != null && (request["id"]?.Type is not (JTokenType.Integer or JTokenType.String) ||
+            !JToken.DeepEquals(request["id"], response["id"])))
+            throw new InvalidDataException("Missing or mismatched GPU response ID");
+
+        var error = response["error"];
         if(expected == GpuReply.Success)
         {
-            Assert.True(response["error"]?.Type is null or JTokenType.Null,
-                (string)response["error"]?["message"]);
+            if(error?.Type is not (null or JTokenType.Null))
+                throw new InvalidDataException("Unexpected GPU response error");
             return;
         }
+        var failure = Assert.IsType<JObject>(error);
         var expired = expected == GpuReply.Expired;
-        Assert.Equal((int)(expired ? StratumError.JobNotFound : StratumError.MinusOne), (int)response["error"]["code"]);
-        Assert.Equal(expired ? "block expired" : "duplicate share", (string)response["error"]["message"]);
+        Assert.Equal((int)(expired ? StratumError.JobNotFound : StratumError.MinusOne), (int)failure["code"]);
+        Assert.Equal(expired ? "block expired" : "duplicate share", (string)failure["message"]);
+    }
+
+    [Fact]
+    public void ZanoGpuEvidence_AcceptsOnlyMissingOrNullErrorOnSuccess()
+    {
+        var request = new JObject { ["id"] = 1 };
+        var reply = JObject.Parse("""{"id":1,"result":true}""");
+        CheckGpuReply(reply, GpuReply.Success, request);
+        reply["error"] = JValue.CreateNull();
+        CheckGpuReply(reply, GpuReply.Success, request);
+        reply["error"] = "null";
+        Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Success, request));
+        reply["error"] = new JObject { ["message"] = "rejected" };
+        Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Success, request));
+    }
+
+    [Fact]
+    public void ZanoGpuEvidence_RequiresExactReplayResponseId()
+    {
+        var replay = new JObject { ["id"] = "42" };
+        var reply = JObject.Parse("""{"error":{"code":-1,"message":"duplicate share"}}""");
+        Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Duplicate, replay));
+        reply["id"] = 42;
+        Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Duplicate, replay));
+        reply["id"] = "41";
+        Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Duplicate, replay));
+        reply["id"] = "42";
+        CheckGpuReply(reply, GpuReply.Duplicate, replay);
     }
 
     private static async Task<string> BridgeErrorAsync(StreamReader reader)
@@ -236,7 +271,6 @@ public partial class PoolFamilyAssignmentTests
         Assert.Equal(ulong.MaxValue, proof.Nonce);
         Assert.Equal(GpuReply.Success, session.Observe(proof));
         Assert.Equal(GpuReply.Duplicate, session.Observe(repeat));
-        CheckGpuReply(JObject.Parse("""{"error":{"code":-1,"message":"duplicate share"}}"""), GpuReply.Duplicate);
         session.Retire(proof);
         Assert.Equal(GpuReply.Expired, session.Observe(repeat));
         Assert.Equal(GpuReply.Success, session.Observe(proof with { Header = new string('b', 64) }));
@@ -348,12 +382,12 @@ public partial class PoolFamilyAssignmentTests
             start.Environment["PATH"] = "/usr/bin:/bin";
             await RunBridgeAsync(start, async gpu =>
             {
-                async Task<JObject> ForwardReply(GpuReply expected = GpuReply.Success)
+                async Task<JObject> ForwardReply(JObject request = null, GpuReply expected = GpuReply.Success)
                 {
                     var reply = await reader.ReadLineAsync(ct);
                     Assert.NotNull(reply);
                     var response = JObject.Parse(reply);
-                    CheckGpuReply(response, expected);
+                    CheckGpuReply(response, expected, request);
                     await gpu.StandardInput.WriteLineAsync(reply.AsMemory(), ct);
                     return response;
                 }
@@ -372,8 +406,7 @@ public partial class PoolFamilyAssignmentTests
                     var proof = method == "eth_submitWork" ? GpuProof.Read(request["params"]) : default;
                     var expected = method == "eth_submitWork" ? session.Observe(proof) : GpuReply.Success;
                     await writer.WriteLineAsync(line.AsMemory(), ct);
-                    var reply = await ForwardReply(expected);
-                    Assert.Equal((int)request["id"], (int)reply["id"]);
+                    var reply = await ForwardReply(request, expected);
                     if(expected != GpuReply.Success)
                         continue;
                     if(method == "eth_getWork")
@@ -404,10 +437,12 @@ public partial class PoolFamilyAssignmentTests
                     Assert.Equal(mix.ToHexString(), GpuProof.Hex(request["params"][2], 64));
                     Assert.True(hash.AsSpan().SequenceCompareTo(advertisedTarget) <= 0);
 
-                    // Replay before refreshing the tip, not against an expired job.
-                    await writer.WriteLineAsync(line.AsMemory(), ct);
+                    // Replay the same proof with a distinct ID before retiring the job.
+                    var replay = new JObject(request) { ["id"] = $"gpu-replay-{height}" };
+                    Assert.False(JToken.DeepEquals(request["id"], replay["id"]));
+                    await writer.WriteLineAsync(replay.ToString(Newtonsoft.Json.Formatting.None).AsMemory(), ct);
                     var duplicate = JObject.Parse(await reader.ReadLineAsync(ct));
-                    CheckGpuReply(duplicate, GpuReply.Duplicate);
+                    CheckGpuReply(duplicate, GpuReply.Duplicate, replay);
                     if(accepted + 1 < rounds)
                         buffered = gpu.StandardOutput.ReadLineAsync(ct).AsTask();
                     var share = Assert.Single(f.ShareBus.ReceivedCalls()
@@ -447,8 +482,7 @@ public partial class PoolFamilyAssignmentTests
                             if((string)next["method"] != "eth_submitWork" || GpuProof.Read(next["params"]) != proof)
                                 break;
                             await writer.WriteLineAsync(pending.AsMemory(), ct);
-                            var response = await ForwardReply(session.Observe(proof));
-                            Assert.Equal((int)next["id"], (int)response["id"]);
+                            await ForwardReply(next, session.Observe(proof));
                             buffered = gpu.StandardOutput.ReadLineAsync(ct).AsTask();
                         }
                         session.Retire(proof);
