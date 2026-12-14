@@ -16,7 +16,7 @@ using NLog;
 using NSubstitute;
 using Xunit;
 using CryptonoteSplitResponse = Miningcore.Blockchain.Cryptonote.DaemonResponses.TransferSplitResponse;
-using ZanoSplitResponse = Miningcore.Blockchain.Zano.DaemonResponses.TransferSplitResponse;
+using Newtonsoft.Json.Linq;
 
 namespace Miningcore.Tests.Blockchain.Cryptonote;
 
@@ -45,19 +45,11 @@ public class SplitTransferResponseTests
     [Fact]
     public void ZanoMalformedSuccessesAreUncertain()
     {
-        var malformed = new ZanoSplitResponse[]
-        {
-            null,
-            new() { TxHashList = null },
-            new() { TxHashList = Array.Empty<string>() },
-            new() { TxHashList = new[] { "tx-1", " " } },
-        };
-
-        foreach(var payload in malformed)
-        {
-            Assert.Throws<PayoutOutcomeUncertainException>(() =>
-                ZanoPayoutHandler.ParseTransferSplitSuccess(payload));
-        }
+        foreach(var payload in new JToken[] { null, new JObject(), new JArray(), new JObject { ["tx_hash"] = 1 },
+            new JObject { ["tx_hash"] = "tx-1" }, new JObject { ["tx_hash"] = new string('0', 64) },
+            new JObject { ["tx_hash"] = new string('g', 64) },
+            new JObject { ["tx_hash"] = new string('a', 64), ["tx_unsigned_hex"] = "abc" } })
+            Assert.Throws<PayoutOutcomeUncertainException>(() => ZanoPayoutHandler.RequireTransferId(payload));
     }
 
     [Fact]
@@ -80,10 +72,17 @@ public class SplitTransferResponseTests
     public async Task ZanoNullSuccessBodyDoesNotWritePaymentsOrBalances()
     {
         var fixture = CreateZanoFixture();
-        var response = new RpcResponse<ZanoSplitResponse>(null);
-
-        await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() =>
-            fixture.Handler.HandleTransferSplitResponseAsync(response));
+        foreach(var code in new[] { -1, -3, -4, -500, 999 })
+            await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() =>
+                fixture.Handler.HandleTransferResponseAsync(new(null, new JsonRpcError(code, "unknown", null)), new()));
+        await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() => fixture.Handler.HandleTransferResponseAsync(null, new()));
+        await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() => fixture.Handler.HandleTransferResponseAsync(new(null), new()));
+        foreach(var fee in new JToken[] { 9, "10", 10.1m, JValue.CreateNull() })
+        {
+            var result = new JObject { ["tx_hash"] = new string('a', 64), ["tx_details"] = new JObject { ["fee"] = fee } };
+            await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() =>
+                fixture.Handler.HandleTransferResponseAsync(new(result), new() { Fee = 10 }));
+        }
 
         await fixture.ConnectionFactory.DidNotReceive().OpenConnectionAsync();
         await fixture.PaymentRepository.DidNotReceiveWithAnyArgs()
@@ -111,10 +110,8 @@ public class SplitTransferResponseTests
         var fixture = CreateZanoFixture();
         InitializeHandler(fixture.Handler,
             new ZanoCoinTemplate { Symbol = "ZANO", Name = "Zano" });
-        var response = new RpcResponse<ZanoSplitResponse>(null,
-            new JsonRpcError(-4, "transaction too large", null));
-
-        Assert.False(await fixture.Handler.HandleTransferSplitResponseAsync(response));
+        foreach(var code in new[] { -2, -5, -6 })
+            Assert.False(await fixture.Handler.HandleTransferResponseAsync(new(null, new JsonRpcError(code, "rejected", null)), new()));
         await fixture.ConnectionFactory.DidNotReceive().OpenConnectionAsync();
     }
 

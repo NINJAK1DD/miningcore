@@ -56,6 +56,7 @@ wallet balances or recovery files.
 | Configure and operate Bitcoin-family PPS | [PPS](pps.md) |
 | Activate exact PPS arithmetic while preserving legacy liabilities | [PPS arithmetic migration](pps-arithmetic-migration.md) |
 | Configure Litecoin–Dogecoin merged mining | [Merged mining](merged-mining-litecoin-dogecoin.md) |
+| Preserve pooled liabilities and check temporary Zano startup restrictions | [Zano SOLO cutover](zano-solo.md) |
 | Configure and commission DigiByte direct mining | [DigiByte](digibyte.md) |
 | Configure the separate Bitcoin BLAKE2b header-v2 chain | [Bitcoin BLAKE2b](bitcoin-blake2b.md) |
 | Review the Knots 29.4.3 rolling maturity/RPC upgrade and DATUM handoff | [Knots 29.4.3 compatibility review](bitcoin-blake2b-knots-29.4.3-review.md) |

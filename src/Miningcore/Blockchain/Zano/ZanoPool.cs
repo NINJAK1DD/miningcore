@@ -21,6 +21,7 @@ using Miningcore.Persistence.Repositories;
 using Miningcore.Stratum;
 using Miningcore.Time;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using static Miningcore.Util.ActionUtils;
 
 namespace Miningcore.Blockchain.Zano;
@@ -39,6 +40,8 @@ public class ZanoPool : PoolBase
         NicehashService nicehashService) :
         base(ctx, serializerSettings, cf, statsRepo, mapper, clock, messageBus, rmsm, nicehashService)
     {
+        // Allow both bounded candidate stages plus transaction cleanup.
+        ConnectionDrainTimeout = ZanoJobManager.CandidateStageTimeout * 2 + TimeSpan.FromSeconds(5);
     }
 
     private long currentJobId;
@@ -120,25 +123,8 @@ public class ZanoPool : PoolBase
         var miner = workerParts?.FirstOrDefault()?.Trim() ?? string.Empty;
         var worker = workerParts?.Length > 1 ? workerParts[1].Trim() : "0";
 
-        var addressToValidate = miner;
-
-        // extract paymentid
-        var index = miner.IndexOf('#');
-        if(index != -1)
-        {
-            var paymentId = miner[(index + 1)..].Trim();
-
-            // validate
-            if(!string.IsNullOrEmpty(paymentId) && paymentId.Length != ZanoConstants.PaymentIdHexLength)
-                throw new StratumException(StratumError.MinusOne, "invalid payment id");
-
-            // re-append to address
-            addressToValidate = miner[..index].Trim();
-            miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
-        }
-
-        // validate login
-        var result = manager.ValidateAddress(addressToValidate);
+        // Never strip a separate payment ID or convert it into a worker name.
+        var result = manager.ValidateDestination(miner);
 
         if(result)
         {
@@ -182,7 +168,7 @@ public class ZanoPool : PoolBase
                 await RespondAuthorizationAsync(connection, request.Id, true);
 
                 await connection.NotifyAsync(ZanoStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-                await connection.NotifyAsync(ZanoStratumMethods.MiningNotify, job);
+                context.Publish(job, 4, () => connection.NotifyAsync(ZanoStratumMethods.MiningNotify, Payload(job)));
 
                 // log association
                 logger.Info(() => $"[{connection.ConnectionId}] Authorized worker (identity withheld)");
@@ -220,6 +206,44 @@ public class ZanoPool : PoolBase
         return connection.RespondAsync(response);
     }
 
+    private ValueTask<Share> SubmitWorkAsync(StratumConnection connection, JsonRpcRequest request, bool v1, CancellationToken ct)
+    {
+        // Do not let Json.NET coerce numbers, objects or nulls into proof fields.
+        var count = v1 ? 3 : 5;
+        var fields = request.Params switch
+        {
+            JArray items when items.Count == count && items.All(x => x.Type == JTokenType.String) =>
+                items.Values<string>().ToArray(),
+            string[] values when values.Length == count => values,
+            _ => null
+        };
+        if(fields == null || fields.Any(string.IsNullOrWhiteSpace))
+            throw new StratumException(StratumError.MinusOne, "invalid request");
+
+        static string Hex(string value, int width)
+        {
+            if(value.Length == width + 2 && value.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                value = value[2..];
+            if(!ProofHex.IsExact(value, width))
+                throw new StratumException(StratumError.MinusOne, "invalid request");
+            return value.ToLowerInvariant();
+        }
+
+        var jobId = Hex(fields[1], 64);
+        var nonce = Hex(fields[v1 ? 0 : 2], 16);
+        var hash = Hex(fields[^1], 64);
+        if(!v1 && Hex(fields[3], 64) != jobId)
+            throw new StratumException(StratumError.MinusOne, "invalid request");
+
+        var context = connection.ContextAs<ZanoWorkerContext>();
+        var job = context.RequireSubmittedJob("0x" + jobId);
+        context.LastActivity = clock.Now;
+        return manager.SubmitShareAsync(connection, new ZanoSubmitShareRequest
+        {
+            JobId = jobId, Nonce = nonce, Hash = hash
+        }, job, ct);
+    }
+
     private async Task OnSubmitAsync(StratumConnection connection, Timestamped<JsonRpcRequest> tsRequest, CancellationToken ct)
     {
         var request = tsRequest.Value;
@@ -243,33 +267,7 @@ public class ZanoPool : PoolBase
                 return;
             }
 
-            var requestParams = request.ParamsAs<string[]>();
-
-            if(requestParams == null || requestParams.Length < 3 || requestParams.Any(string.IsNullOrEmpty))
-                throw new StratumException(StratumError.MinusOne, "invalid request");
-
-            // recognize activity
-            context.LastActivity = clock.Now;
-
-            ZanoWorkerJob job;
-
-            lock(context)
-            {
-                var jobId = requestParams[1];
-
-                if((job = context.GetJob(jobId)) == null)
-                    throw new StratumException(StratumError.MinusOne, "invalid jobid");
-            }
-
-            var submitRequest = new ZanoSubmitShareRequest
-            {
-                JobId = requestParams[1].StripHexPrefix(),
-                Nonce = requestParams[2].StripHexPrefix(),
-                Hash = requestParams[4].StripHexPrefix()
-            };
-
-            // submit
-            var share = await manager.SubmitShareAsync(connection, submitRequest, job, ct);
+            var share = await SubmitWorkAsync(connection, request, v1: false, ct);
 
             // Nicehash's stupid validator insists on "error" property present
             // in successful responses which is a violation of the JSON-RPC spec
@@ -300,7 +298,7 @@ public class ZanoPool : PoolBase
             await UpdateVarDiffAsync(connection, false, ct);
         }
 
-        catch(StratumException ex)
+        catch(StratumException ex) when(ex.Code != StratumError.JobNotFound)
         {
             // telemetry
             PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, false);
@@ -344,25 +342,8 @@ public class ZanoPool : PoolBase
         var miner = split[0].Trim();
         var worker = split.Length > 1 ? split[1].Trim() : null;
 
-        var addressToValidate = miner;
-
-        // extract paymentid
-        var index = miner.IndexOf('#');
-        if(index != -1)
-        {
-            var paymentId = miner[(index + 1)..].Trim();
-
-            // validate
-            if(!string.IsNullOrEmpty(paymentId) && paymentId.Length != ZanoConstants.PaymentIdHexLength)
-                throw new StratumException(StratumError.MinusOne, "invalid payment id");
-
-            // re-append to address
-            addressToValidate = miner[..index].Trim();
-            miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
-        }
-
-        // validate login
-        var result = manager.ValidateAddress(addressToValidate);
+        // Never strip a separate payment ID or convert it into a worker name.
+        var result = manager.ValidateDestination(miner);
 
         if(result)
         {
@@ -471,25 +452,8 @@ public class ZanoPool : PoolBase
             loginRequestsDifficulty: staticDiff.HasValue || WorkerContextBase.IsNicehashAgent(agent)))
             return;
 
-        var addressToValidate = miner;
-
-        // extract paymentid
-        var index = miner.IndexOf('#');
-        if(index != -1)
-        {
-            var paymentId = miner[(index + 1)..].Trim();
-
-            // validate
-            if(!string.IsNullOrEmpty(paymentId) && paymentId.Length != ZanoConstants.PaymentIdHexLength)
-                throw new StratumException(StratumError.MinusOne, "invalid payment id");
-
-            // re-append to address
-            addressToValidate = miner[..index].Trim();
-            miner = addressToValidate + PayoutConstants.PayoutInfoSeperator + paymentId;
-        }
-
-        // validate login
-        var result = manager.ValidateAddress(addressToValidate);
+        // Never strip a separate payment ID or convert it into a worker name.
+        var result = manager.ValidateDestination(miner);
 
         if(result)
         {
@@ -601,7 +565,7 @@ public class ZanoPool : PoolBase
             // Nicehash's stupid validator insists on "error" property present
             // in successful responses which is a violation of the JSON-RPC spec
             // [Respect the goddamn standards Nicehack :(]
-            var response = new JsonRpcResponse<object[]>(job, request.Id);
+            var response = new JsonRpcResponse<object[]>(Payload(job), request.Id);
 
             if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
             {
@@ -609,8 +573,7 @@ public class ZanoPool : PoolBase
                 response.Extra["error"] = null;
             }
 
-            // respond
-            await connection.RespondAsync(response);
+            context.Publish(job, 4, () => connection.RespondAsync(response));
         }
         catch(Exception ex) when(issuingWork || ex is not StratumException)
         {
@@ -643,37 +606,7 @@ public class ZanoPool : PoolBase
                 return;
             }
 
-            var requestParams = request.ParamsAs<string[]>();
-
-            if(requestParams == null || requestParams.Length < 3 || requestParams.Any(string.IsNullOrEmpty))
-                throw new StratumException(StratumError.MinusOne, "invalid request");
-
-            // recognize activity
-            context.LastActivity = clock.Now;
-
-            ZanoWorkerJob job;
-
-            lock(context)
-            {
-                var jobId = requestParams[1];
-
-                if((job = context.GetJob(jobId)) == null)
-                    throw new StratumException(StratumError.MinusOne, "invalid jobid");
-            }
-
-            var submitRequest = new ZanoSubmitShareRequest
-            {
-                JobId = requestParams[1].StripHexPrefix(),
-                Nonce = requestParams[0].StripHexPrefix(),
-                Hash = requestParams[2].StripHexPrefix()
-            };
-
-            // dupe check
-            if(!job.Submissions.TryAdd(submitRequest.Nonce, true))
-                throw new StratumException(StratumError.MinusOne, "duplicate share");
-
-            // submit
-            var share = await manager.SubmitShareAsync(connection, submitRequest, job, ct);
+            var share = await SubmitWorkAsync(connection, request, v1: true, ct);
 
             // Nicehash's stupid validator insists on "error" property present
             // in successful responses which is a violation of the JSON-RPC spec
@@ -704,7 +637,7 @@ public class ZanoPool : PoolBase
             await UpdateVarDiffAsync(connection, false, ct);
         }
 
-        catch(StratumException ex)
+        catch(StratumException ex) when(ex.Code != StratumError.JobNotFound)
         {
             // telemetry
             PublishTelemetry(TelemetryCategory.Share, clock.Now - tsRequest.Timestamp.UtcDateTime, false);
@@ -722,38 +655,28 @@ public class ZanoPool : PoolBase
 
     #endregion // Protocol V1 handlers
 
-    private object[] CreateWorkerJob(StratumConnection connection) => CreateWorkerJob(connection, out _);
+    private ZanoWorkerJob CreateWorkerJob(StratumConnection connection) => CreateWorkerJob(connection, out _);
 
-    private object[] CreateWorkerJob(StratumConnection connection, out bool changedDifficulty)
+    private ZanoWorkerJob CreateWorkerJob(StratumConnection connection, out bool changedDifficulty)
     {
         var source = manager.GetJobForStratum();
         changedDifficulty = source != null && connection.Context.ApplyPendingDifficultyForJob(source);
         return source == null ? null : PrepareWorkerJob(connection, source);
     }
 
-    private static object[] PrepareWorkerJob(StratumConnection connection, ZanoJob source)
+    private ZanoWorkerJob PrepareWorkerJob(StratumConnection connection, ZanoJob source)
     {
         var context = connection.ContextAs<ZanoWorkerContext>();
         var job = source.PrepareWorkerJob(context.Difficulty);
         if(job == null || string.IsNullOrEmpty(job.Id) || string.IsNullOrEmpty(job.Target))
             throw new InvalidOperationException("Failed to prepare Zano work");
 
-        var result = new object[]
-        {
-            job.Id,
-            job.SeedHash,
-            job.Target,
-            job.Height
-        };
+        logger.Debug(() => $"JobId: {job.Id} - Target: {job.Target} - Height: {job.Height} - SeedHash: {job.SeedHash}");
 
-        // update context
-        lock(context)
-        {
-            context.AddJob(job, 4);
-        }
-
-        return result;
+        return job;
     }
+
+    private static object[] Payload(ZanoWorkerJob job) => [job.Id, job.SeedHash, job.Target, job.Height];
 
     private string NextJobId()
     {
@@ -772,21 +695,21 @@ public class ZanoPool : PoolBase
         }));
     }
 
-    private async Task PublishJobAsync(StratumConnection connection, object[] job, bool changedDifficulty)
+    private async Task PublishJobAsync(StratumConnection connection, ZanoWorkerJob job, bool changedDifficulty)
     {
         var context = connection.ContextAs<ZanoWorkerContext>();
         if(context.ProtocolVersion == 1)
         {
-            var response = new JsonRpcResponse<object[]>(job);
+            var response = new JsonRpcResponse<object[]>(Payload(job));
             if(context.IsNicehash || poolConfig.EnableAsicBoost == true)
                 response.Extra = new Dictionary<string, object> { ["error"] = null };
-            await connection.PushV1WorkAsync(response);
+            context.Publish(job, 4, () => connection.PushV1WorkAsync(response));
         }
         else if(context.ProtocolVersion == 2)
         {
             if(changedDifficulty)
                 await connection.NotifyAsync(ZanoStratumMethods.SetDifficulty, new object[] { context.Difficulty });
-            await connection.NotifyAsync(ZanoStratumMethods.MiningNotify, job);
+            context.Publish(job, 4, () => connection.NotifyAsync(ZanoStratumMethods.MiningNotify, Payload(job)));
         }
     }
 

@@ -43,6 +43,8 @@
     },
     "paymentProcessing": {
         "enabled": true,
+        // Pauses block reconciliation as well as sends. Rehearse on an isolated ledger first.
+        "paused": true,
         "interval": 600,
         "coinbaseString": "Miningcore"
     },
@@ -62,10 +64,12 @@
     },
     "pools": [
         {
-            "id": "zano1",
+            // Temporary #334 restriction: use a fresh ID, never a pooled ledger.
+            "id": "zano-solo",
             "enabled": true,
             "coin": "zano",
             "address": "CHANGE_ME_ZANO_POOL_WALLET_ADDRESS",
+            "zanoNetwork": "mainnet",
             "rewardRecipients": [
                 {
                     "type": "op",
@@ -132,10 +136,11 @@
             "paymentProcessing": {
                 "enabled": true,
                 "minimumPayment": 0.1,
-                "payoutScheme": "PPLNS",
-                "payoutSchemeConfig": {
-                    "factor": 0.5
-                }
+                // Miner-funded: the finder receives the balance minus the fee.
+                "keepTransactionFees": true,
+                "maxFee": 10000000000,
+                "maximumDestinationPerTransfer": 31,
+                "payoutScheme": "SOLO"
             }
         }
     ]

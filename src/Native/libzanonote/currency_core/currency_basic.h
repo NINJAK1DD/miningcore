@@ -356,6 +356,7 @@ namespace currency
     crypto::public_key  amount_commitment; // premultiplied by 1/8
     crypto::public_key  blinded_asset_id;  // group element T, premultiplied by 1/8
     uint64_t            encrypted_amount = 0;
+    uint64_t            encrypted_payment_id = 0; // serialized only with tag 63
     uint8_t             mix_attr = 0;
 
     BEGIN_SERIALIZE_OBJECT()
@@ -375,6 +376,24 @@ namespace currency
       BOOST_SERIALIZE(encrypted_amount)
       BOOST_SERIALIZE(mix_attr)
     END_BOOST_SERIALIZATION()
+  };
+
+  // In the pinned daemon v2/v3 use the original tag 38. The HF6
+  // representation has a version varint and an encrypted intrinsic ID.
+  // This library reads PoW coinbases, not general gateway transactions.
+  struct pow_output_hf6 : tx_out_zarcanum
+  {
+    uint8_t wire_version = 0;
+
+    BEGIN_VERSIONED_SERIALIZE(0, wire_version)
+      FIELD(stealth_address)
+      FIELD(concealing_point)
+      FIELD(amount_commitment)
+      FIELD(blinded_asset_id)
+      FIELD(encrypted_amount)
+      FIELD(encrypted_payment_id)
+      FIELD(mix_attr)
+    END_SERIALIZE()
   };
 
   struct zarcanum_tx_data_v1
@@ -983,10 +1002,18 @@ namespace currency
     END_SERIALIZE()
   };
 
-  typedef boost::mpl::vector23<
+  struct etc_coinbase_block_cumulative_size
+  {
+    uint64_t v = 0;
+    BEGIN_SERIALIZE()
+      VARINT_FIELD(v)
+    END_SERIALIZE()
+  };
+
+  typedef boost::mpl::vector24<
     tx_service_attachment, tx_comment, tx_payer_old, tx_receiver_old, tx_derivation_hint, std::string, tx_crypto_checksum, etc_tx_time, etc_tx_details_unlock_time, etc_tx_details_expiration_time,
     etc_tx_details_flags, crypto::public_key, extra_attachment_info, extra_alias_entry_old, extra_user_data, extra_padding, etc_tx_flags16_t, etc_tx_details_unlock_time2,
-    tx_payer, tx_receiver, extra_alias_entry, zarcanum_tx_data_v1, asset_descriptor_operation
+    tx_payer, tx_receiver, extra_alias_entry, zarcanum_tx_data_v1, asset_descriptor_operation, etc_coinbase_block_cumulative_size
   > all_payload_types;
   
   typedef boost::make_variant_over<all_payload_types>::type payload_items_v;
@@ -1032,6 +1059,7 @@ namespace currency
   {
   public:
     uint64_t version = 0;
+    uint8_t hardfork_id = 0;
     std::vector<txin_v> vin;
     std::vector<extra_v> extra;
     std::vector<tx_out_v> vout;
@@ -1043,7 +1071,38 @@ namespace currency
       if(CURRENT_TRANSACTION_VERSION < version) return false;
       FIELD(vin)
       FIELD(extra)
-      FIELD(vout)
+      if(version < TRANSACTION_VERSION_POST_HF6)
+      {
+        FIELD(vout)
+      }
+      else
+      {
+        std::vector<boost::variant<pow_output_hf6>> outputs;
+        if constexpr(W)
+        {
+          for(const auto& item : vout)
+          {
+            const auto* original = boost::get<tx_out_zarcanum>(&item);
+            if(!original) return false;
+            pow_output_hf6 out;
+            static_cast<tx_out_zarcanum&>(out) = *original;
+            outputs.emplace_back(out);
+          }
+        }
+        FIELD_N("vout", outputs)
+        if constexpr(!W)
+        {
+          vout.clear();
+          for(const auto& item : outputs)
+            vout.emplace_back(static_cast<const tx_out_zarcanum&>(boost::get<pow_output_hf6>(item)));
+        }
+      }
+      if(version >= TRANSACTION_VERSION_POST_HF5)
+      {
+        FIELD(hardfork_id)
+        if(version == TRANSACTION_VERSION_POST_HF5 ? hardfork_id != 5 :
+            (hardfork_id != 6 && hardfork_id != 7)) return false;
+      }
     END_SERIALIZE()
   };
 
@@ -1302,6 +1361,8 @@ SET_VARIANT_TAGS(currency::asset_operation_ownership_proof_eth, 52, "asset_opera
 SET_VARIANT_TAGS(crypto::eth_public_key, 60, "eth_public_key");
 //SET_VARIANT_TAGS(crypto::eth_signature, 61, "eth_signature");
 SET_VARIANT_TAGS(currency::dummy, 62, "dummy");
+SET_VARIANT_TAGS(currency::pow_output_hf6, 63, "tx_out_zarcanum_hf6");
+SET_VARIANT_TAGS(currency::etc_coinbase_block_cumulative_size, 78, "etc_coinbase_block_cumulative_size");
 
 
 

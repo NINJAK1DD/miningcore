@@ -219,7 +219,7 @@ only these approved blockchain-specific fields:
 | Kaspa | `minimumConfirmations`, `versionEnablingMaxFee`, `maxFee` |
 | Warthog | `maximumTransactionFees`, `keepTransactionFees`, `minimumConfirmations`, `maxDegreeOfParallelPayouts` |
 | Xelis | `minimumConfirmations`, `maximumDestinationPerTransfer`, `keepTransactionFees` |
-| Zano | `minimumPaymentToPaymentId`, `revealPoolAddress`, `hideMinerAddress`, `maximumDestinationPerTransfer`, `keepTransactionFees`, `maxFee` |
+| [Zano SOLO](zano-solo.md#supported-destinations) | `minimumPaymentToPaymentId` (integrated only), `revealPoolAddress`, `hideMinerAddress`, `maximumDestinationPerTransfer`, `keepTransactionFees`, `maxFee` |
 
 Approved keys retain the spelling supplied by the configuration and remain nested under `extra`.
 Approved scalar values retain their configured JSON type and value, including coercible legacy
@@ -341,6 +341,14 @@ manager-owned uncertain event covers every initially selected balance; handler-o
 conclusive-failure events can cover only the payable subset after below-precision balances are
 omitted.
 
+For Zano, a `failure` event after a conclusive partial payout covers the selected
+batch. Check `acceptedCount`, `failedCount`, `uncertainCount` and `notAttemptedCount`;
+do not treat all selected miners as unpaid. Successful Zano events report the gross
+ledger debit in `amount`, the destination total in `submittedAmount`, the requested
+wallet fee in `txFee` and its payer in `feePaidByMiners` (false means pool-funded).
+This fee comes from the transfer request, not an independent on-chain measurement. A miner-funded
+fee reduces the destination total, not the gross debit. It is not a precision adjustment.
+
 The payout manager is the sole notification owner for uncertain outcomes across supported coin
 families. Paged and per-recipient handlers preserve recipients already persisted as `accepted`,
 explicit wallet rejections as `failed`, the wallet call in progress as `uncertain`, and untouched
@@ -350,7 +358,7 @@ shutdown without a payout-failure event.
 
 All outcome aggregate amount fields (`acceptedAmount`, `failedAmount`, `uncertainAmount` and
 `notAttemptedAmount`) represent original amounts owed. `submittedAmount` is the sum requested from
-the wallet for attempted recipients whose submitted amount is known. `precisionAdjustment` is the
+the wallet for attempted recipients whose submitted amount is known. When provided, `precisionAdjustment` is the
 sum of each attempted recipient's `SubmittedAmount - Amount`; it excludes every `NotAttempted`
 balance, including cancellation-skipped and below-precision recipients.
 

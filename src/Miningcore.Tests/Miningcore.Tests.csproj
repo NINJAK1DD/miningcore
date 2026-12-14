@@ -40,6 +40,8 @@
     <PackageReference Include="NLog" Version="6.2.2" />
     <PackageReference Include="Npgsql" Version="11.0.0" />
     <PackageReference Include="NSubstitute" Version="4.4.0" />
+    <!-- Match Miningcore: only the current Ed25519 implementation is a compile asset. -->
+    <PackageReference Include="Portable.BouncyCastle" Version="1.9.0" IncludeAssets="runtime" />
     <!-- ConfigurationContractTests requires the public
          XunitException(message, innerException) constructor added in xUnit 2.4.2. -->
     <!-- When upgrading xUnit or its runner, verify cross-collection DisableParallelization

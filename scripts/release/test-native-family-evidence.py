@@ -22,6 +22,8 @@ LOGIN_SNAPSHOT = "FirstJob_ReadyBeforeTemplateSnapshot_FailureRevokesReadiness"
 ZANO_LOGIN_ONLY = "ZanoV1_LoginAcknowledgesWithoutTakingTemplateSnapshot"
 TEMPLATE_BINDING = "NativeAssignmentPinsTemplateThroughRetarget"
 WIRE_SUBMIT = "NativeWireSubmissionCreditsOnlyOnce"
+ZANO_SUBMIT = "ZanoWireRejectsMalformedAndCreditsOnceAcrossReissues"
+ZANO_INVALID = "ZanoInvalidNativeHeaderNeverRegistersWork"
 KASPA_VALIDATORS = ("KaspaJob", "AstrixJob", "KarlsencoinJob", "SpectreJob", "WagLaylaJob", "PyrinJob")
 ERGO_FACTS = (
     "FullWidthProofAndStrictCandidateBoundaryUseExactDifficulty",
@@ -29,8 +31,19 @@ ERGO_FACTS = (
     "CandidateCreditUsesExactCachedTargetEvenAfterTemplateMutationAndRetarget",
     "ErgoExactNetworkDifficultyPersistsReplaysAndScoresPartialPplnsWindows",
 )
-ASSIGNMENT_FACTS = ("AlephiumAssignmentPinsTemplateThroughRetarget", "AlephiumWireSubmissionCreditsOnlyOnce")
+ASSIGNMENT_FACTS = ("AlephiumAssignmentPinsTemplateThroughRetarget", "AlephiumWireSubmissionCreditsOnlyOnce",
+                    "ZanoReceiptPinsCreditAcrossRetargetsAndEviction", "ZanoRacingCandidatesHaveOneSubmissionOwner",
+                    "ZanoWireRejectsReplayAcrossWorkersAndProtocols", "ZanoReorgWithdrawsInvalidWorkAndRecovers",
+                    "ZanoTcpRetargetActivatesOnlyAfterQueueAdmission", "ZanoLostDaemonReplyKeepsOriginalReservedProof",
+                    "ZanoCandidateSurvivesDisconnectAndShutdown", "ZanoReservationFailureCannotReachDaemon",
+                    "ZanoWithdrawnWorkCannotBanMiner", "ZanoWithdrawalRecoversWithoutExternalNotification",
+                    "ZanoActiveWorkRefreshesWithoutNotifications", "ZanoStartupRefusesUnpayableTermsEvenIfAlertFails",
+                    "ZanoCandidateDifficultyUsesExactIntegerBoundary", "ZanoWithdrawnHeaderAfterRepeatedPollsDoesNotBanMiner",
+                    "ZanoRepeatedSlowPollsRemainBounded", "ZanoReplacementWithdrawsWorkWhileGenesisIsPending",
+                    "ZanoEpochTransitionMatchesUpstreamProofs", "ZanoThrowingCandidateNotificationsPreserveWireAckAndCredit")
 REQUIRED_FACTS = ERGO_FACTS + ASSIGNMENT_FACTS + (
+    "ZanoSolo_RealWalletRequestMatchesBoundDebit",
+    "ZanoSolo_UncreditedRewardsCannotFundFees",
     "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
     "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart",
     "SettlementAudit_DetectsSpecialAndInvalidLegacyRowsWithoutChangingData",
@@ -65,6 +78,8 @@ EXPECTED |= {(FRACTIONAL_PROOF, family, hint) for family in ("Conceal", "Crypton
              for hint in ("1.5", "1.99", "2.5")}
 EXPECTED |= {(FIXED_PROOF, family, nicehash) for family in ("Conceal", "Cryptonote") for nicehash in ("False", "True")}
 EXPECTED |= {(WIRE_SUBMIT, family, None) for family in ("Conceal", "Cryptonote")}
+EXPECTED |= {(ZANO_SUBMIT, None, method) for method in ("login", "eth_submitLogin", "mining.authorize")}
+EXPECTED |= {(ZANO_INVALID, None, blob) for blob in ("00", "ff")}
 EXPECTED |= {(method, None, None) for method in REQUIRED_FACTS}
 EXPECTED |= {(KASPA_CREDIT, validator, proof) for validator in KASPA_VALIDATORS for proof in ("2.0", "2000.0")}
 EXPECTED |= {(KASPA_PRECISION, validator, None) for validator in KASPA_VALIDATORS}
@@ -79,13 +94,16 @@ def validate(root):
     for result in root.iter(f"{{{NAMESPACE}}}UnitTestResult"):
         name = result.get("testName", "")
         method = name.split("(", 1)[0]
-        if method not in (CONTENTION, CANCELLATION, REQUEST, PROOF, HINT, WAIT, FRACTIONAL, FRACTIONAL_PROOF, FIXED_PROOF, KASPA_CREDIT, KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, TEMPLATE_BINDING, WIRE_SUBMIT, *REQUIRED_FACTS):
+        if method not in (CONTENTION, CANCELLATION, REQUEST, PROOF, HINT, WAIT, FRACTIONAL, FRACTIONAL_PROOF, FIXED_PROOF, KASPA_CREDIT, KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, TEMPLATE_BINDING, WIRE_SUBMIT, ZANO_SUBMIT, ZANO_INVALID, *REQUIRED_FACTS):
             continue
         family = re.search(r'\bfamily:\s*"([^"\r\n]+)"', name)
         ordering = re.search(r"\binvalid:\s*([0-9.]+)\b", name) if method in (REQUEST, PROOF) else \
             re.search(r"\bidleOwnsGate:\s*(True|False)\b", name)
         value = ordering.group(1) if ordering else None
-        if method in (LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, TEMPLATE_BINDING):
+        if method == ZANO_INVALID:
+            blob = re.search(r'\bblob:\s*"([^"\r\n]+)"', name)
+            value = blob.group(1) if blob else None
+        if method in (LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, TEMPLATE_BINDING, ZANO_SUBMIT):
             protocol = re.search(r'\bmethod:\s*"([^"\r\n]+)"', name)
             value = protocol.group(1) if protocol else None
         if method in (KASPA_CREDIT, KASPA_PRECISION):
@@ -144,7 +162,10 @@ def fixture():
             ET.SubElement(root, f"{{{NAMESPACE}}}UnitTestResult",
                           testName=f"{method}(protocol: {protocol}, getJob: {get_job})", outcome="Passed")
             continue
-        if method in (LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, TEMPLATE_BINDING):
+        if method == ZANO_INVALID:
+            ET.SubElement(root, f"{{{NAMESPACE}}}UnitTestResult", testName=f'{method}(blob: "{ordering}")', outcome="Passed")
+            continue
+        if method in (LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY, TEMPLATE_BINDING, ZANO_SUBMIT):
             args = f'family: "{family}", ' if family else ""
             ET.SubElement(root, f"{{{NAMESPACE}}}UnitTestResult",
                           testName=f'{method}({args}method: "{ordering}")', outcome="Passed")
@@ -191,7 +212,7 @@ def self_test():
     invalid.append(root)
     invalid.append(ET.Element("TestRun"))
     for marker in ("PyrinJob", KASPA_PRECISION, ZANO_PUBLICATION, LOGIN_SNAPSHOT, ZANO_LOGIN_ONLY,
-                   TEMPLATE_BINDING, WIRE_SUBMIT, *ASSIGNMENT_FACTS, *ERGO_FACTS):
+                   TEMPLATE_BINDING, WIRE_SUBMIT, ZANO_SUBMIT, ZANO_INVALID, *ASSIGNMENT_FACTS, *ERGO_FACTS):
         for outcome in (None, "NotExecuted", "Failed"):
             root = fixture()
             result = next(item for item in root if marker in item.get("testName"))

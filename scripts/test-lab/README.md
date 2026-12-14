@@ -233,7 +233,11 @@ For a full native run, check the TRX with
 `python3 scripts/release/test-native-family-evidence.py build/test-lab/ubuntu-test-lab.trx`.
 This requires all six template-binding cases (#319): Alephium, CryptoNote, Conceal,
 both Zano V1 login methods and Zano V2. They exercise TCP responses with controlled
-template changes, not live upstream networks. A filtered run is not full evidence.
+template changes, not live upstream networks. Also require the submission cases:
+CryptoNote/Conceal generate native proofs, Alephium injects a deterministic hash,
+and Zano uses controlled ProgPoW outputs, real native rejection of malformed
+templates and loopback candidate RPC. No funds or external wallets are involved.
+A filtered run is not full evidence.
 
 The runner also invokes `test-recovery-socket-copy.py`: two private
 PostgreSQL instances at the same port exercise interrupted journal recovery with a
@@ -411,6 +415,117 @@ python3 scripts/test-lab/with-wallets.py --root "$wallet_root" -- \
   --filter 'FullyQualifiedName~LiveWalletCompatibility' \
   --logger 'trx;LogFileName=live-wallets.trx' --results-directory build/test-lab
 ```
+
+For [Zano SOLO qualification](../../docs/zano-solo.md), use the same verified
+testnet build and a fresh disposable chain. This separate mode does not
+enable or replace the wallet compatibility matrix:
+
+```bash
+python3 scripts/test-lab/with-wallets.py --root "$wallet_root" --zano-mining-only -- \
+  dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build --no-restore \
+  --filter 'FullyQualifiedName~ZanoTestnetMiner' \
+  --logger 'trx;LogFileName=zano-mining.trx' --results-directory build/test-lab
+```
+
+Require one pass and no skip. The fixture binds loopback only, funds private
+wallets and supplies a private manifest. The test uses a CPU miner with the
+native ProgPoWZ library and a difficulty-one daemon, not a third-party GPU
+miner. It checks V1/V2 TCP submissions, duplicate rejection and separate
+manager lifetimes. Do not supply an external wallet or mainnet endpoint.
+
+For wallet qualification, also run the wallet compatibility matrix above.
+Require both Zano cases. The fixture saves and restarts the funded wallet.
+Before spending, route identity reads to a second, distinct reopened wallet
+through the same proxy. Require configuration refusal and unchanged balances,
+then restore the original wallet, reconfigure and require a positive wallet
+file size on the post-payment save. Record a pending finder using the actual
+block mined 12 heights below the fixture tip. Cap the proxy's reported
+unlocked funds at the page plus fee, verify a deferral after the daemon header
+read, then restore unmodified balance replies. The candidate must remain
+protected during the real transfers. Send to 31 standard recipients using multiple
+mined inputs and room for change, then drop a subsequent transfer reply.
+On this pre-HF4 chain the standard case deliberately uses 30 × 0.1 plus
+0.09 and a 0.01 fee, leaving one 0.9 change output from four coinbases.
+Other amounts can produce multiple change outputs here, unlike the modern
+wallet path. This is not a general pre-HF4 payout qualification.
+Separately pay a classic eight-byte integrated recipient, then cancel while
+waiting for the next reply. Each successful transfer must persist every
+recipient once; each ambiguous transfer must retain its batch for
+reconciliation. Never fund the deterministic test keys outside this
+disposable private network. The CPU miner test alone does not test transfers.
+
+The short chain does not activate the modern forks. Also run the required
+[native PoW vectors](../release/fixtures/native-cpu-vectors.md#zano-pow-coinbases)
+against the exact library being deployed. These complement, not replace,
+live modern-fork qualification under #334.
+
+### Zano fork rehearsal
+
+Only use the pinned, offline TESTNET fixture with disposable lab keys.
+The default tip is 30. To test activation, run from the repository root
+with the wallet root, SDK, native libraries and PostgreSQL configured as
+above. Do not mount production wallets or a production database.
+
+```bash
+set -e
+for tip in 850 1050; do
+  MININGCORE_ZANO_LAB_HEIGHT="$tip" python3 scripts/test-lab/with-wallets.py \
+    --root "$wallet_root" --zano-mining-only -- \
+    dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj --no-build \
+    --filter FullyQualifiedName~ZanoTestnetMiner
+done
+MININGCORE_ZANO_LAB_HEIGHT=1080 python3 scripts/test-lab/with-wallets.py \
+  --root "$wallet_root" --zano-mining-only -- bash -c '
+    export MININGCORE_TEST_WALLET_MANIFEST="$MININGCORE_ZANO_LAB"
+    bash scripts/test-lab/with-postgres.sh dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj \
+      --no-build --filter "FullyQualifiedName~ZanoTestnetMiner|(FullyQualifiedName~LiveWalletCompatibility&DisplayName~zano)"'
+MININGCORE_ZANO_LAB_HEIGHT=1080 MININGCORE_ZANO_LAB_OVERSIZE=1 \
+  python3 scripts/test-lab/with-wallets.py --root "$wallet_root" --zano-mining-only -- true
+```
+
+Require one miner pass per activation run (heights 851/852 and 1051/1052),
+then one miner and both wallet cases on HF6, with no skips. The last,
+independent negative control sends one 33-destination request to a throwaway
+wallet and requires generic `-4`. Check the private run's `zano.log` and
+`zano/wallet-internal.log` for the output-limit failure. It does not expose
+that wallet to subsequent tests. Never infer that a real `-4` means no
+broadcast. The pinned testnet activates HF7 at 500001; these runs do not
+reach it. Record modern-chain, independent miner, wallet restart, fee
+reserve, nonce-memory and database-growth evidence under #334 before
+production. Do not expire proof ownership or prune financial history to
+meet soak targets.
+
+#### Pool-funded reserve qualification (#334)
+
+Use the isolated wallet, PostgreSQL ledger and single payout writer above.
+Keep the starter miner-funded. Use separate disposable pool IDs with fixed
+pool-funded terms for this comparison. First require a passing
+`ZanoSolo_UncreditedRewardsCannotFundFees` (not skipped). It checks that
+even 100 unlocked ZANO cannot override missing or contradictory evidence
+or quarantine, then permits the same payment with a valid pending proof.
+
+For sustained runs vary pending candidates (0, 5, 30, 60), standard pages
+(1, 10, 50) and integrated recipients. Each integrated recipient adds a
+separate transfer. With no early deferral, expect two additional daemon
+calls per pending candidate per transfer: canonical header and genesis.
+Do not cache evidence between pages or disable the final identity checks.
+
+- Record end-to-end payout cycle time, actual pages and integrated sends,
+  pending count per page, and median/p95 header and genesis RPC latency.
+  Separate classification and final admission calls from reserve checks.
+- Time the ledger query separately using `EXPLAIN (ANALYZE, BUFFERS)`
+  on the disposable database. Record row counts, query plan and duration.
+- Compare fully funded runs with rapid wins and change locked after page
+  one. Record unlocked versus total funds, payment delay in blocks, and
+  the delta of `miningcore_zano_fee_reserve_deferrals_total` per pool over
+  attempted pages. Use warnings to distinguish locked funds, shortfalls
+  and missing evidence. Verify no deferred page was debited or sent and
+  each eligible payment committed once after unlock.
+
+Attach aggregate results to #334 without wallet identifiers or RPC payloads.
+A synthetic timing run is not evidence of live HF7 or mainnet capacity.
+
+### Wallet matrix environment
 
 These package names are for the documented Ubuntu 26.04 lab. Build Miningcore first
 with the verified SDK and export the ordinary lab daemon variables, including

@@ -21,6 +21,7 @@ using Miningcore.Blockchain.Kaspa.Configuration;
 using Miningcore.Blockchain.Satoshicash.Configuration;
 using Miningcore.Blockchain.Warthog.Configuration;
 using Miningcore.Blockchain.Xelis.Configuration;
+using Miningcore.Blockchain.Zano;
 using Miningcore.Blockchain.Zano.Configuration;
 using Miningcore.Configuration;
 using Miningcore.Extensions;
@@ -525,6 +526,25 @@ public class ConfigurationContractTests
         // direct result above. This applies live defaults, merged-mining checks,
         // API/Stratum conflict detection and the enabled-pool requirement.
         ValidateNormalStartupWithDiagnostics(config);
+    }
+
+    [Fact]
+    public void ZanoExample_PinsMainnetAndResolvesExplicitTestnet()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "examples", "zano_pool.json");
+        var pool = Program.ReadConfig(path).Pools.Single();
+        Assert.Equal("mainnet", pool.Extra.SafeExtensionDataAs<ZanoPoolConfigExtra>().ZanoNetwork);
+        Assert.Equal(ZanoDeployment.MainGenesis, ZanoDeployment.ExpectedGenesis(pool));
+
+        var document = ParseConfigurationDocument(File.ReadAllText(path));
+        document["pools"][0]["zanoNetwork"] = "testnet";
+        var testnet = WriteTemporaryConfig(document);
+        try
+        {
+            Assert.Equal(ZanoDeployment.TestGenesis, ZanoDeployment.ExpectedGenesis(
+                Program.ReadConfig(testnet).Pools.Single()));
+        }
+        finally { File.Delete(testnet); }
     }
 
     [Theory]

@@ -531,11 +531,17 @@ instead. The regex is now private; override the parser if the protocol needs a d
 
 ## Unreleased (after v0.4.0-rc.3): Miner targets and first work
 
-**Custom pool developers:** the public `PrepareWorkerJob` helpers on
+**Custom pool developers:** the entire assignment procedure below requires
+code compiled into the Miningcore assembly. It is not a public extension API:
+`WorkerContextBase.ApplyPendingDifficultyForJob` and `AlephiumJob.ForWorker`
+are both `internal`.
+
+The public `PrepareWorkerJob` helpers on
 `CryptonoteJobManager`, `ConcealJobManager` and `ZanoJobManager` have been
 removed. Under the worker assignment gate, call `manager.GetJobForStratum()`
 once. If there is no template, defer the assignment without consuming pending
-difficulty. Otherwise use that same source for the ceiling and call
+difficulty. Otherwise call `context.ApplyPendingDifficultyForJob(source)` to
+apply the selected template's ceiling, then prepare work from that same source:
 `source.PrepareWorkerJob(workerJob, out blob, out target)` (CryptoNote and
 Conceal) or `source.PrepareWorkerJob(context.Difficulty)` (Zano).
 Alephium uses `source.ForWorker(...)`. All four pools now retarget through
@@ -544,21 +550,77 @@ Alephium uses `source.ForWorker(...)`. All four pools now retarget through
 port custom retarget logic into a derived pool in the Miningcore assembly;
 an external subclass cannot override it.
 
-**Zano production gate:** keep pooled Zano offline until the separate
-[proof ownership and credit qualification](https://github.com/NINJAK1DD/miningcore/issues/334)
-is complete. Template binding alone does not establish duplicate protection.
+Custom recorders must implement `IBlockCandidateRecorder.ReserveZanoCandidateAsync`
+and return only after a confirmed finder reservation. The public
+`ZanoWorkerJob.Submissions` field is gone; proof ownership belongs to the
+template, not the individual worker job. Rebuild and deploy the matching
+`libzanonote` with `verify_template_export` and `decode_zano_address_export`
+alongside the application. Older libraries cannot verify modern Zano PoW
+miner transactions or compare integrated destinations with the wallet.
+**Update and qualify the native library before every future Zano hard fork.**
+This release recognises through HF7. Unknown fork IDs withdraw work.
+
+**Temporary Zano startup restriction ([#334](https://github.com/NINJAK1DD/miningcore/issues/334)):**
+enabled Zano requires explicit SOLO, local Stratum, PostgreSQL and direct
+daemon templates. No relay or external template stream. This applies even
+with payments paused or disabled. Disable the affected pool, preserve its
+history and [follow the cutover guide](zano-solo.md) before upgrading.
+Keep Zano in its own cluster: an unresolved transfer holds all payouts in
+that cluster. Set `zanoNetwork` to `mainnet` (default) or `testnet`. The
+Zano v3 fingerprint binds the verified genesis; preserve and reconcile
+older preview IDs before using a fresh ID. The starter explicitly deducts
+fees from payouts (`keepTransactionFees: true`, fee 0.01 ZANO). The default
+when omitted is still pool-funded and needs a separately funded reserve.
+Pool-funded transfers now protect pending finder rewards as well as positive
+balances. Unverified rewards or locked change can defer the next page.
+After a partial payout, a wallet-save warning is not a reason to resend.
+See [Zano wallet recovery](zano-solo.md#wallet-outcome-and-reconciliation).
+Delayed shares for the last eight evicted headers are stale, not ban strikes.
+Block candidates use exact integer targets independently of share statistics.
+Never switch an existing pooled ledger to SOLO. New awards require the
+ordinary reward policy migration; unstamped legacy blocks prevent startup.
+The pool ID fixes reward and wallet units even for settled history. Configure
+fees before mining. A daemon minimum above the bound fee blocks startup
+and settlement. Set `maximumDestinationPerTransfer` to 1–31 (default 31)
+to reserve space for change. The old default of 256 is incompatible; do
+not rewrite existing terms. The example pauses reconciliation as well as sends.
+Winning proofs are reserved in PostgreSQL before daemon submission; lost
+replies remain pending for mature canonical verification. Invalid replacement
+templates withdraw work, including during same-height reorganisations.
+Miner disconnects no longer cancel a validated find. The new fingerprint
+includes fee ownership, fee amount, batch size and all address prefixes;
+do not reuse a preview ID with incompatible recorded terms. Only native
+10¹² units, classic standard and eight-byte integrated addresses are
+supported. Integrated IDs must be nonzero and cannot point to the pool
+wallet. Separate payment IDs are refused, not stripped. The minimum
+fee is 0.01 ZANO or the higher daemon minimum. Unfunded fee shares are
+deferred without blocking eligible recipients. Generic wallet errors
+(including `-4`) retain payout ownership for reconciliation, never a split
+retry. Withdrawn jobs are stale, not ban strikes. Direct polling continues
+even with active work and no functioning notification source. See [supported destinations](zano-solo.md#supported-destinations)
+before accepting work or enabling transfers.
 
 **Alephium, CryptoNote, Conceal and Zano** ([#319](https://github.com/NINJAK1DD/miningcore/issues/319)):
 each worker assignment now uses one template for its automatic difficulty
 ceiling, advertised target and retained work. Previously a concurrent template
 change could pair a new job with an older, harder target. Credit caps cannot
 recover proofs a miner never submitted; no production loss was established.
-No configuration or database change is required. Review explicit difficulty
+Template binding itself needs no configuration or database change. The
+separate Zano restriction above still applies. Review explicit difficulty
 and minimum settings against [candidate limits](non-bitcoin-candidate-credit.md):
 an incompatible floor still warns rather than being silently lowered.
 Polling without a template returns a temporary work-unavailable error; retry
-without reconnecting. Zano pooled production qualification still requires
-verification of duplicate detection and same-header retarget credit.
+without reconnecting.
+
+**Zano:** V1 no longer pre-registers a nonce and rejects its own first share.
+Both protocols validate submission fields and register successful proofs once
+per template, across polls, workers and retargets. Same-header work uses
+[the assignment at server receipt](difficulty-assignment-grace.md); a proof
+arriving after a retarget is judged at the new target. Malformed daemon blobs
+are rejected before publication. Before stable qualification, soak V1 and V2
+against a compatible daemon, including retargets, duplicate rates and candidate
+acceptance. In addition to controlled proofs, the optional private testnet
+lab submits native CPU proofs to a real daemon.
 
 On Bitcoin-family, Handshake, Nexa, ProgPoW, Satoshicash, Equihash and Ergo ports using NiceHash autodifficulty,
 check the first usable job in either handshake order: an accepted password

@@ -9,6 +9,7 @@ using Autofac;
 using Autofac.Extensions.DependencyInjection;
 using AutoMapper;
 using Miningcore.Blockchain;
+using Miningcore.Blockchain.Zano;
 using Miningcore.Configuration;
 using Miningcore.Messaging;
 using Miningcore.Mining;
@@ -32,6 +33,160 @@ namespace Miningcore.Tests;
 [Collection(IntegrationDeadlineCollection.Name)]
 public partial class ProgramPoolTemplateTests
 {
+    // Frozen SHA-256 digests of the pre-Zano ordinary-v2 encoding on dev.
+    [Theory]
+    [InlineData("BTC", "79F574C423B1CD367DF0E737112209120E62116F2A12C7A7D05ACEC2E343A7E7")]
+    [InlineData("BCH", "0D568C9F50B28CA9A8C140CE08F3805E9B4975A09564DFA97CA409467C368608")]
+    [InlineData("LTC", "A10101836DD3BC6C1378D0DCCB096102C45B03527E9FB0831F8281CA37FC7403")]
+    [InlineData("DOGE", "41B2D5317BA316555DD145933DC475486D0BF98290D3764A74F3254ED0DC8E64")]
+    public void ZanoPolicyExtension_PreservesExistingCustodialDigests(string symbol, string digest)
+    {
+        var pool = new PoolConfig { Id = "policy", Template = new BitcoinTemplate { Symbol = symbol },
+            PaymentProcessing = new() { Enabled = true, PayoutScheme = PayoutScheme.SOLO } };
+        Assert.Equal("ordinary-v2:SOLO:" + digest, OrdinaryRewardPolicy.Capture(pool));
+    }
+
+    [Fact]
+    public void ZanoWalletFee_SplitsIndivisibleAtomsWithoutOvercharging()
+    {
+        const ulong fee = 10000000000;
+        Assert.Equal(3333333334UL, ZanoPayoutHandler.FeeShare(fee, 3, 0));
+        Assert.Equal(3333333333UL, ZanoPayoutHandler.FeeShare(fee, 3, 1));
+        Assert.Equal(3333333333UL, ZanoPayoutHandler.FeeShare(fee, 3, 2));
+        Assert.Equal(0UL, ZanoPayoutHandler.FeeShare(1, 3, 1));
+    }
+
+    [Fact]
+    public void ZanoMixedFeeEligibilityPaysValidRecipients()
+    {
+        const decimal unit = 1000000000000m;
+        const ulong fee = 10000000000;
+        static Miningcore.Persistence.Model.Balance Row(decimal amount) => new() { Amount = amount };
+        var large = Row(1);
+        Assert.Same(large, Assert.Single(ZanoPayoutHandler.EligibleBalances([large, Row(.0045m), Row(.003m)], unit, fee)));
+        Assert.Empty(ZanoPayoutHandler.EligibleBalances([Row(.005m), Row(.005m)], unit, fee));
+        Assert.Empty(ZanoPayoutHandler.EligibleBalances([Row(.01m)], unit, fee));
+        Assert.Equal(2, ZanoPayoutHandler.EligibleBalances([large, Row(.006m)], unit, fee).Length);
+        Assert.Single(ZanoPayoutHandler.EligibleBalances([Row(.001m), Row(decimal.MaxValue), Row(.0000000000001m)], unit, 0));
+    }
+
+    [Fact]
+    public void ZanoDeployment_BindsUnitsAndRejectsMissingAddressPrefixes()
+    {
+        var coin = new ZanoCoinTemplate { AddressPrefix = 197, AddressPrefixTestnet = 42, AddressPrefixIntegrated = 17,
+            SmallestUnit = 1000000000000m, BlockrewardMultiplier = 1 };
+        var pool = new PoolConfig { Id = "zano", Template = coin, PaymentProcessing = new() { PayoutScheme = PayoutScheme.SOLO } };
+        var policy = OrdinaryRewardPolicy.Capture(pool);
+        pool.Extra = new Dictionary<string, object> { ["zanoNetwork"] = "testnet" };
+        Assert.NotEqual(policy, OrdinaryRewardPolicy.Capture(pool));
+        pool.Extra["zanoNetwork"] = "unknown";
+        Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        pool.Extra["zanoNetwork"] = "mainnet";
+        Assert.Equal(policy, OrdinaryRewardPolicy.Capture(pool));
+        coin.BlockrewardMultiplier = 0.5m;
+        Assert.NotEqual(policy, OrdinaryRewardPolicy.Capture(pool));
+        coin.BlockrewardMultiplier = 1.00m;
+        Assert.Equal(policy, OrdinaryRewardPolicy.Capture(pool));
+        foreach(var value in new[] { -1m, 0m, 1.1m, .0000000000001m, decimal.MaxValue })
+        {
+            coin.BlockrewardMultiplier = value;
+            Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        }
+        coin.BlockrewardMultiplier = 1;
+        pool.PaymentProcessing.Extra = new Dictionary<string, object> { ["keepTransactionFees"] = false,
+            ["maxFee"] = 10000000000UL, ["maximumDestinationPerTransfer"] = 31 };
+        Assert.Equal(policy, OrdinaryRewardPolicy.Capture(pool));
+        foreach(var fee in new[] { 0UL, 1UL, 9999999999UL })
+        {
+            pool.PaymentProcessing.Extra["maxFee"] = fee;
+            Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        }
+        pool.PaymentProcessing.Extra["maxFee"] = 10000000001UL;
+        Assert.NotEqual(policy, OrdinaryRewardPolicy.Capture(pool));
+        foreach(var raw in new[] { "{}", "{minimum_fee:0}", "{minimum_fee:'1'}", "{minimum_fee:10000000002}" })
+            Assert.Throws<PoolStartupException>(() => ZanoDeployment.VerifyNetworkFee(pool,
+                Newtonsoft.Json.Linq.JObject.Parse(raw), 10000000001UL));
+        foreach(var count in new[] { -1, 0, 32, 256, int.MaxValue })
+        {
+            pool.PaymentProcessing.Extra["maximumDestinationPerTransfer"] = count;
+            Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        }
+        pool.PaymentProcessing.Extra["maximumDestinationPerTransfer"] = 1;
+        Assert.Equal(1, ZanoDeployment.WalletTerms(pool).MaximumDestinationPerTransfer);
+        pool.PaymentProcessing.Extra = null;
+        Assert.True(ZanoPayoutHandler.TryReward(1, coin, out var atom));
+        Assert.Equal(0.000000000001m, atom);
+        coin.BlockrewardMultiplier = 0.9999999999999999999999999999m;
+        Assert.False(ZanoPayoutHandler.TryReward(ulong.MaxValue, coin, out _));
+        coin.BlockrewardMultiplier = 1;
+        foreach(var value in new[] { -1m, 0m, 1.1m, 999999999999m, 10000000000000m, decimal.MaxValue })
+        {
+            coin.SmallestUnit = value;
+            Assert.Throws<PoolStartupException>(() => OrdinaryRewardPolicy.Capture(pool));
+        }
+        Assert.Equal(ZanoAddressKind.Invalid, ZanoAddress.Classify(coin, ZanoNetworkType.Main, 0, 0));
+        Assert.Equal(ZanoAddressKind.Invalid, ZanoAddress.Classify(coin, ZanoNetworkType.Test, 197, 0));
+        Assert.Equal(ZanoAddressKind.Invalid, ZanoAddress.Classify(coin, null, 197, 17));
+        Assert.Equal(ZanoAddressKind.Standard, ZanoAddress.Classify(coin, ZanoNetworkType.Test, 42, 0));
+        Assert.Equal(ZanoAddressKind.Integrated, ZanoAddress.Classify(coin, ZanoNetworkType.Main, 0, 17));
+    }
+
+    [Fact]
+    public void ZanoDeployment_UsesResolvedFamilyNotWalletSwitchesOrCoinName()
+    {
+        var pool = new PoolConfig { Id = "custom-z", Coin = "alias", Enabled = true, EnableInternalStratum = true };
+        var cluster = new ClusterConfig { Pools = [pool], Persistence = new() { Postgres = new() } };
+        Program.AssignPoolTemplates(cluster.Pools, new Dictionary<string, CoinTemplate> { ["alias"] = new ZanoCoinTemplate
+            { SmallestUnit = 1_000_000_000_000m, BlockrewardMultiplier = 1m } });
+        void Refused()
+        {
+            var ex = Assert.Throws<PoolStartupException>(() => ZanoDeployment.Validate(cluster));
+            Assert.Contains("#334", ex.Message);
+            Assert.Contains(pool.Id, ex.Message);
+        }
+        Refused();
+        foreach(var scheme in Enum.GetValues<PayoutScheme>().Append((PayoutScheme) 0).Append((PayoutScheme) 999))
+        foreach(var local in new[] { false, true })
+        foreach(var global in new[] { false, true })
+        foreach(var paused in new[] { false, true })
+        {
+            pool.PaymentProcessing = new() { Enabled = local, PayoutScheme = scheme };
+            cluster.PaymentProcessing = new() { Enabled = global, Paused = paused };
+            if(scheme == PayoutScheme.SOLO)
+                ZanoDeployment.Validate(cluster);
+            else
+                Refused();
+            Assert.Equal(scheme, pool.PaymentProcessing.PayoutScheme);
+        }
+        pool.PaymentProcessing.PayoutScheme = PayoutScheme.SOLO;
+        foreach(var separator in new[] { ".", "#" })
+        {
+            pool.RewardRecipients = [new() { Address = "standard" + separator + new string('a', 64), Percentage = 1 }];
+            pool.PaymentProcessing.Enabled = false;
+            Refused();
+        }
+        pool.RewardRecipients = [];
+        pool.EnableInternalStratum = false;
+        Refused();
+        pool.EnableInternalStratum = true;
+        cluster.ShareRelay = new();
+        Refused();
+        cluster.ShareRelay = null;
+        cluster.ShareRelays = [new()];
+        Refused();
+        cluster.ShareRelays = null;
+        pool.Extra = new Dictionary<string, object> { ["btStream"] = new Newtonsoft.Json.Linq.JObject() };
+        Refused();
+        pool.Extra = null;
+        cluster.Persistence = null;
+        Refused();
+        pool.Enabled = false;
+        pool.PaymentProcessing.PayoutScheme = PayoutScheme.PPLNS;
+        cluster.Pools = [pool, new PoolConfig { Enabled = true, Coin = "zano", Template = new BitcoinTemplate(),
+            PaymentProcessing = new() { PayoutScheme = PayoutScheme.PROP } }];
+        ZanoDeployment.Validate(cluster);
+    }
+
     [Fact]
     public async Task RecoveryMode_StopsHostAndSkipsNormalBackgroundServices()
     {

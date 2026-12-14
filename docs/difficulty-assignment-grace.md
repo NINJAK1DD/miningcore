@@ -98,10 +98,29 @@ identifies work using the actual daemon nonce and solution, and commits duplicat
 only after verification and difficulty validation; ignored submitted extranonces
 cannot distinguish the same proof.
 
-CryptoNote, Conceal and Zano retain their unique worker blobs/extranonces. Their
-assignment map is keyed by **template identity plus extranonce**, since a new
-template can restart its extranonce counter. Registry eviction removes those
-entries. Generic snapshot metadata uses weak keys; active job count and eviction
+CryptoNote and Conceal retain unique worker blobs. Their assignment map is
+keyed by **template identity plus extranonce**, since a new template can restart
+its extranonce counter. Registry eviction removes those entries.
+
+**Zano V1 and V2:** the wire ID is a mining header hash. Polling or changing
+difficulty on the same template does not change it. The internal extranonce
+is not part of that hash. For an identical header the server uses the most
+recent issuance in the worker's bounded job window **at transport receipt**.
+Frames already buffered retain their issuance even if dispatch runs after
+another retarget, eviction or expiry. The template must still be current.
+Publication means successful admission of the work notification or poll reply
+to the connection send queue, not preparation or delivery to the miner.
+After a new target is published, a newly received frame for the same header
+cannot claim the old target, even during grace: the wire carries no generation
+identifier. During grace a proof meeting only a retained previous target
+is rejected as stale (code 21), without invalid-share or ban credit.
+This includes proofs still in transit. Neither proof strength nor
+a miner timestamp picks the assignment. All workers on that template share
+one accepted-nonce set; polling cannot reset it. A new template has its own set.
+Managers request fresh coinbase text for replacement work and check its commitment
+before publishing. See the [temporary Zano SOLO boundary](zano-solo.md).
+
+Generic snapshot metadata uses weak keys; active job count and eviction
 still come from each existing worker registry. Difficulty changes do not renew
 job age, clean-job, authorization or reconnect eligibility.
 

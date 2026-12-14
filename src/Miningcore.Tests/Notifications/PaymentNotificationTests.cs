@@ -120,6 +120,50 @@ public class PaymentNotificationTests
         Assert.Null(payload["uncertainCount"]);
         Assert.Null(payload["notAttemptedCount"]);
         Assert.Null(payload["recipientTransactionChains"]);
+        Assert.Null(payload["feePaidByMiners"]);
+    }
+
+    [Fact]
+    public void ZanoWalletFeeIsNotAPrecisionAdjustment()
+    {
+        var payload = SerializePayment(new PaymentNotification("zano", null, 1m, "ZANO", 1, ["txid"], null, .01m)
+        {
+            SubmittedAmount = .99m, FeePaidByMiners = true
+        });
+        Assert.Equal(1m, payload.Value<decimal>("acceptedAmount"));
+        Assert.Equal(.99m, payload.Value<decimal>("submittedAmount"));
+        Assert.Equal(.01m, payload.Value<decimal>("txFee"));
+        Assert.True(payload.Value<bool>("feePaidByMiners"));
+        Assert.Null(payload["precisionAdjustment"]);
+    }
+
+    [Fact]
+    public void ZanoInterruptedPagesExposeOnlyAggregateResults()
+    {
+        var notification = new PaymentNotification("zano", "private failure", 10m, "ZANO", 3, null, null, null)
+        {
+            Reconciliation = new PayoutReconciliation
+            {
+                Accepted = [Entry("private-finder", 4, "private-tx", null)],
+                Failed = [Entry("private-rejected", 2, null, "private-reason")],
+                NotAttempted = [Entry("private-remaining", 4, null, null)]
+            }
+        };
+        var payload = SerializePayment(notification);
+        Assert.Equal("failure", payload.Value<string>("outcome"));
+        Assert.Equal(1, payload.Value<int>("acceptedCount"));
+        Assert.Equal(1, payload.Value<int>("failedCount"));
+        Assert.Equal(1, payload.Value<int>("notAttemptedCount"));
+        Assert.Equal(0, payload.Value<int?>("uncertainCount"));
+        Assert.DoesNotContain("private", payload.ToString());
+        var rendered = NotificationService.FormatPaymentNotification(notification, "ZANO", null);
+        foreach(var body in new[] { rendered.EmailMessage, rendered.PushoverMessage })
+        {
+            Assert.Contains("Failed: 1 recipient(s), 2 ZANO", body);
+            Assert.Contains("Accepted/persisted: 1 recipient(s), 4 ZANO", body);
+            Assert.Contains("Not attempted: 1 recipient(s), 4 ZANO", body);
+            Assert.DoesNotContain("private", body);
+        }
     }
 
     [Fact]

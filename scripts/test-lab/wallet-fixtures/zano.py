@@ -36,13 +36,20 @@ try:
     recipient_port=port()
     recipient_process=start('recipient',common+['--wallet-file',str(run/'recipient.wallet'),'--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(recipient_port),'--unsecure-no-auth'])
     recipient=wait(lambda:rpc(recipient_port,'getaddress'))['address']
+    integrated=rpc(recipient_port,'make_integrated_address',{'payment_id':'0102030405060708'})['integrated_address']
     recipient_process.terminate();recipient_process.wait(timeout=20)
     subprocess.run(common+['--generate-new-wallet',str(run/'pool.wallet'),'address'],stdout=(run/'wallet-create.log').open('w'),stderr=subprocess.STDOUT,timeout=30)
     assert (run/'pool.wallet').exists()
-    start('wallet',common+['--wallet-file',str(run/'pool.wallet'),'--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(wp),'--unsecure-no-auth'])
+    wallet_args=common+['--wallet-file',str(run/'pool.wallet'),'--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(wp),'--unsecure-no-auth']
+    wallet=start('wallet',wallet_args)
     address=wait(lambda:rpc(wp,'getaddress'))['address']
-    base=int(time.time())-86400
-    for height in range(1,31):
+    # Keep the default fast smoke test. Opt in to the pinned upstream
+    # TESTNET activation heights without modifying consensus or the daemon.
+    tip=int(os.environ.get('MININGCORE_ZANO_LAB_HEIGHT','30'))
+    if tip not in (30,850,1050,1080):
+        raise ValueError('unsupported private Zano height')
+    base=int(time.time())-86400-tip*120
+    for height in range(1,tip+1):
         template=rpc(dp,'getblocktemplate',{'wallet_address':address,'extra_text':'issue291-lab','pos_block':False})
         blob=bytearray.fromhex(template['blocktemplate_blob'])
         assert template['height']==height
@@ -57,9 +64,50 @@ try:
             except RuntimeError:continue
             if response.get('status')=='OK':break
         else:raise RuntimeError('Could not mine private block')
+        if height == tip-12:
+            pending_blob=blob.hex()
         print('Zano height',height,'difficulty',template['difficulty'],flush=True)
     assert recipient!=address
-    manifest={'zano':{'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient}}
+    if os.environ.get('MININGCORE_ZANO_LAB_OVERSIZE') == '1':
+        # Negative control on disposable, loopback-only funds. Never give this
+        # wallet to another test after the ambiguous response.
+        if tip != 1080:
+            raise RuntimeError('oversize probe requires the isolated HF6 chain')
+        def funded():
+            if rpc(wp,'getbalance')['unlocked_balance'] < 1_000_000_000_000:
+                raise RuntimeError('waiting for wallet scan')
+            return True
+        wait(funded)
+        try:
+            rpc(wp,'transfer',{'destinations':[{'address':recipient,'amount':10_000_000_000} for _ in range(33)],
+                               'fee':10_000_000_000})
+        except RuntimeError as error:
+            response=error.args[0]
+            if not isinstance(response,dict) or response.get('code') != -4:
+                raise RuntimeError('unexpected wallet refusal') from None
+        else:
+            raise RuntimeError('wallet unexpectedly accepted excess outputs')
+        print('HF6: oversized transfer returned generic -4; no retry',flush=True)
+        manifest={'zano':{'oversizeProbeOnly':True}}
+    else:
+        # Reopen the funded wallet and a distinct file behind the lab RPC
+        # proxy. Only identity reads may be routed to the replacement.
+        if rpc(wp,'store')['wallet_file_size'] <= 0:
+            raise RuntimeError('wallet save not acknowledged')
+        wallet.terminate();wallet.wait(timeout=20)
+        start('wallet-reopened',wallet_args)
+        if wait(lambda:rpc(wp,'getaddress'))['address'] != address:
+            raise RuntimeError('wallet identity changed across restart')
+        replacement_port=port()
+        replacement=common.copy()
+        replacement[replacement.index('--log-file')+1]=str(run/'replacement-internal.log')
+        start('replacement',replacement+['--wallet-file',str(run/'recipient.wallet'),'--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(replacement_port),'--unsecure-no-auth'])
+        if wait(lambda:rpc(replacement_port,'getaddress'))['address'] != recipient:
+            raise RuntimeError('replacement wallet identity mismatch')
+        self_integrated=rpc(wp,'make_integrated_address',{'payment_id':'0102030405060708'})['integrated_address']
+        manifest={'zano':{'height':tip,'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated,'selfIntegrated':self_integrated}}
+        manifest['zano']['replacementWalletPort']=replacement_port
+        manifest['zano']['pendingBlob']=pending_blob
     (run/'manifest.json').write_text(json.dumps(manifest,indent=2));os.chmod(run/'manifest.json',0o600)
     print('MANIFEST',run/'manifest.json',flush=True)
     end=time.monotonic()+14400
