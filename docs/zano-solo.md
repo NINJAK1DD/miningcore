@@ -104,14 +104,29 @@ Fund a separate reserve, never another miner's balance. Investigate
 `Payment deferred` warnings and check sync, maturity and pending batches.
 Do not change fee responsibility on an existing ID.
 
-Before each pool-funded transfer, the unlocked wallet must also cover the
-sum of **all positive balances for this pool ID** plus the requested fee.
-This includes miners below threshold. Negative balances cannot offset
-another miner's liability. If coverage is short, the page is deferred
-without a send or debit and retried on a later payout run. Monitor increases
-in `miningcore_zano_fee_reserve_deferrals_total` by pool. This is a snapshot,
-not a reservation of funds: use one dedicated wallet and one payout writer.
-The check cannot account for external obligations or concurrent external spends.
+Before each pool-funded transfer, unlocked funds must cover **all positive
+balances for this pool ID + pending awards + the requested fee**. The ledger
+snapshot includes miners below threshold and never offsets their balances
+against debts. The wallet can unlock a coinbase before Miningcore's 60-block
+confirmation threshold. That reward is not fee capital. For example, with
+1 ZANO credited and 1 ZANO awaiting credit, 2 unlocked is insufficient:
+the pool needs 2.01 for a 0.01 fee.
+
+The handler checks each pending proof against the canonical header and
+bound reward terms, including immature rewards. Confirmation replaces the
+provisional award with ledger balances in one transaction. Final orphaning
+releases it. Incomplete evidence, a competing tip or a quarantined candidate
+defers pool-funded payment until classification or reconciliation resolves
+it. Never change block status manually to release funds.
+
+Monitor `miningcore_zano_fee_reserve_deferrals_total` by pool and read the
+corresponding warning. Check daemon and wallet sync first. An earlier page
+can temporarily lock change: if total funds suffice, wait for the outputs
+to unlock and let a later cycle retry the unpaid page. Allow headroom for
+change and one fee per transfer. A deferral is not proof of insolvency.
+This is a snapshot, not a reservation of funds: dedicate one wallet to one
+pool ID and one payout writer. External obligations and concurrent external
+spends are outside this check.
 
 An unrepresentable or zero award stays pending. A balance too small to
 cover its fee is retained without debit. The remaining recipients share
@@ -184,7 +199,10 @@ Do not resend the first page. A pre-send check alone does not leave wallet
 ownership on hold.
 
 **Zano wallet save unconfirmed** means `store` did not confirm a positive
-wallet file size or wallet identity could not be verified for the save.
+wallet file size, wallet identity could not be verified for the save, or
+a later interruption prevented the save after an earlier page committed.
+In the last case the handler issues a warning without another wallet RPC.
+Follow the original payment outcome, including any reconciliation hold.
 Check storage, permissions, the active file and transaction history before
 restarting. This alert does not undo a committed debit. Do not resend a
 payment because of a save warning.

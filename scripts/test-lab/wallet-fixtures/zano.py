@@ -64,6 +64,8 @@ try:
             except RuntimeError:continue
             if response.get('status')=='OK':break
         else:raise RuntimeError('Could not mine private block')
+        if height == tip-12:
+            pending_blob=blob.hex()
         print('Zano height',height,'difficulty',template['difficulty'],flush=True)
     assert recipient!=address
     if os.environ.get('MININGCORE_ZANO_LAB_OVERSIZE') == '1':
@@ -105,6 +107,7 @@ try:
         self_integrated=rpc(wp,'make_integrated_address',{'payment_id':'0102030405060708'})['integrated_address']
         manifest={'zano':{'height':tip,'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated,'selfIntegrated':self_integrated}}
         manifest['zano']['replacementWalletPort']=replacement_port
+        manifest['zano']['pendingBlob']=pending_blob
     (run/'manifest.json').write_text(json.dumps(manifest,indent=2));os.chmod(run/'manifest.json',0o600)
     print('MANIFEST',run/'manifest.json',flush=True)
     end=time.monotonic()+14400

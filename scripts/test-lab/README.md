@@ -438,7 +438,11 @@ Require both Zano cases. The fixture saves and restarts the funded wallet.
 Before spending, route identity reads to a second, distinct reopened wallet
 through the same proxy. Require configuration refusal and unchanged balances,
 then restore the original wallet, reconfigure and require a positive wallet
-file size on the post-payment save. Send to 31 standard recipients using multiple
+file size on the post-payment save. Record a pending finder using the actual
+block mined 12 heights below the fixture tip. Cap the proxy's reported
+unlocked funds at the page plus fee, verify a deferral after the daemon header
+read, then restore unmodified balance replies. The candidate must remain
+protected during the real transfers. Send to 31 standard recipients using multiple
 mined inputs and room for change, then drop a subsequent transfer reply.
 On this pre-HF4 chain the standard case deliberately uses 30 × 0.1 plus
 0.09 and a 0.01 fee, leaving one 0.9 change output from four coinbases.

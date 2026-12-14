@@ -571,6 +571,10 @@ Zano v3 fingerprint binds the verified genesis; preserve and reconcile
 older preview IDs before using a fresh ID. The starter explicitly deducts
 fees from payouts (`keepTransactionFees: true`, fee 0.01 ZANO). The default
 when omitted is still pool-funded and needs a separately funded reserve.
+Pool-funded transfers now protect pending finder rewards as well as positive
+balances. Unverified rewards or locked change can defer the next page.
+After a partial payout, a wallet-save warning is not a reason to resend.
+See [Zano wallet recovery](zano-solo.md#wallet-outcome-and-reconciliation).
 Delayed shares for the last eight evicted headers are stale, not ban strikes.
 Block candidates use exact integer targets independently of share statistics.
 Never switch an existing pooled ledger to SOLO. New awards require the

@@ -71,6 +71,8 @@ public partial class WalletPayoutControlIntegrationTests
         var staleXelisHeight = false;
         var replaceWallet = false;
         var savedWallet = false;
+        long unlockedCeiling = 0;
+        var observedPending = false;
         var forwardedSubmission = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var lastSubmission = "";
         async Task Forward(HttpContext context, bool wallet)
@@ -105,6 +107,21 @@ public partial class WalletPayoutControlIntegrationTests
             if(body.Length != 0) outgoing.Content = new StringContent(body, Encoding.UTF8, "application/json");
             using var response = await http.SendAsync(outgoing);
             var returned = await response.Content.ReadAsStringAsync();
+            var ceiling = Interlocked.Read(ref unlockedCeiling);
+            if(coin == "zano" && ceiling != 0)
+            {
+                if(wallet && method == "getbalance")
+                {
+                    // Fault injection: enough to send the page and its fee,
+                    // not enough to back the pending private-chain finder.
+                    var limited = JObject.Parse(returned);
+                    limited["result"]["unlocked_balance"] = Math.Min(ceiling, (long)limited["result"]["unlocked_balance"]);
+                    returned = limited.ToString();
+                }
+                if(!wallet && method == "getblockheaderbyheight" &&
+                    (int?)namedParameters?["height"] == fixture.Value<int>("height") - 12)
+                    Volatile.Write(ref observedPending, true);
+            }
             if(coin == "zano" && wallet && method == "store" && lastSubmission.Length > 0)
                 Volatile.Write(ref savedWallet, JObject.Parse(returned)["result"]?["wallet_file_size"]?.Value<ulong>() > 0);
             if(method is "get_balance" or "get_topoheight" or "is_online" or "z_getbalance" or "getBalance" or "z_getoperationresult")
@@ -186,6 +203,24 @@ public partial class WalletPayoutControlIntegrationTests
         if(coin == "zano")
             config.Extra["zanoNetwork"] = "testnet";
         var cluster = new ClusterConfig { PaymentProcessing = new() { Enabled = true }, Pools = new[] { config } };
+        if(coin == "zano")
+        {
+            OrdinaryRewardPolicy.Install(cluster);
+            var blob = Convert.FromHexString(fixture.Value<string>("pendingBlob"));
+            var nonce = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(blob.AsSpan(1));
+            var header = new byte[32];
+            var block = new byte[32];
+            Miningcore.Native.ZanonoteBindings.GetBlobId(blob, header);
+            Miningcore.Native.ZanonoteBindings.GetBlockId(blob, block);
+            var hash = Convert.ToHexStringLower(block);
+            var proof = $"zano-v1:{Convert.ToHexStringLower(header)}:{nonce:x16}:{hash}";
+            await db.Admin.ExecuteAsync("""
+                INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,transactionconfirmationdata,
+                    miner,hash,created,ordinaryrewardpolicy)
+                VALUES(@id,@height,1,'pending',@proof,@finder,@hash,now(),@policy)
+                """, new { id = config.Id, height = fixture.Value<int>("height") - 12, proof,
+                    finder = fixture.Value<string>("recipient"), hash, policy = config.OrdinaryRewardPolicy });
+        }
         var handler = scope.Resolve<IPayoutHandler>();
         if(coin == "xelis")
         {
@@ -235,6 +270,15 @@ public partial class WalletPayoutControlIntegrationTests
                 await db.Admin.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances"));
             Volatile.Write(ref replaceWallet, false);
             await handler.ConfigureAsync(cluster, config, default);
+            var deferred = ZanoPayoutHandler.ReserveDeferralCount(config.Id);
+            Interlocked.Exchange(ref unlockedCeiling, expectedPayments == 1 ? 20_000_000_000 : 3_100_000_000_000);
+            await manager.PayoutPoolBalancesAsync(pool, config, handler, default);
+            Interlocked.Exchange(ref unlockedCeiling, 0);
+            Assert.True(Volatile.Read(ref observedPending));
+            Assert.Equal(deferred + 1, ZanoPayoutHandler.ReserveDeferralCount(config.Id));
+            Assert.Empty(lastSubmission);
+            Assert.Equal(0, await PaymentCount(db));
+            Assert.Equal(0, (await db.State()).OutstandingBatches);
         }
         if(coin == "xelis")
         {
