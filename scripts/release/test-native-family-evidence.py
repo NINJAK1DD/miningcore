@@ -42,6 +42,7 @@ ASSIGNMENT_FACTS = ("AlephiumAssignmentPinsTemplateThroughRetarget", "AlephiumWi
                     "ZanoRepeatedSlowPollsRemainBounded", "ZanoReplacementWithdrawsWorkWhileGenesisIsPending",
                     "ZanoEpochTransitionMatchesUpstreamProofs")
 REQUIRED_FACTS = ERGO_FACTS + ASSIGNMENT_FACTS + (
+    "ZanoSolo_RealWalletRequestMatchesBoundDebit",
     "MissingFirstProofRetainsBothRoundsUntilOrderedSettlement",
     "KnownNodeOutcomeSurvivesDatabaseOutageAndRestart",
     "SettlementAudit_DetectsSpecialAndInvalidLegacyRowsWithoutChangingData",

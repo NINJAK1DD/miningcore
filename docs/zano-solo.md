@@ -155,7 +155,16 @@ Pause payouts, preserve the batch and wallet history, and follow the
 [reconciliation procedure](emergency-wallet-stop.md#read-only-reconciliation-evidence-report).
 Do not replay a send or release ownership on the basis of an RPC error.
 
-Standard recipients are paid in separate pages. If a later reply is lost,
+Standard recipients are paid in separate pages. Success alerts show the
+actual destination total, gross ledger debit, fee and who paid it. A
+**Payout Processing Interrupted** notice reports conclusive results by
+category, in gross ledger units. For example, if genesis verification fails
+before the second page of 63 recipients, 31 may already have been paid and
+32 not attempted. Verify the daemon and the payment records before resuming.
+Do not resend the first page. A pre-send check alone does not leave wallet
+ownership on hold.
+
+If a later reply is lost,
 earlier committed pages stay paid. Identify the uncertain page and verify
 wallet history against individual payment rows and balances before recovery.
 The destination limit does not bound the number of inputs or transaction
@@ -232,6 +241,10 @@ One template owns accepted nonces across workers, polls and retargets.
 See [receipt-time credit](difficulty-assignment-grace.md). This is not a
 distributed or durable nonce database. During qualification monitor template
 age, nonce count, managed memory, GC pauses and PostgreSQL table/index growth.
+Measure template and genesis RPC latency and compare refresh triggers with
+completed refreshes under load. At 250 ms, polling alone can generate four
+template and four genesis requests per second. Slow refreshes coalesce;
+repeated timeouts warrant checking daemon capacity, not bypassing verification.
 Use the pool-labelled Prometheus series `miningcore_zano_template_issued_seconds`
 (Unix time, zero when withdrawn), `miningcore_zano_template_nonces` (sampled
 on successful template updates) and the counter

@@ -69,7 +69,8 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
         return (string)hash;
     }
 
-    internal async Task<bool> HandleTransferResponseAsync(RpcResponse<JToken> response, params Balance[] balances)
+    internal async Task<bool> HandleTransferResponseAsync(RpcResponse<JToken> response, TransferRequest request,
+        params Balance[] balances)
     {
         // Only the pinned wallet's pre-construction validation errors prove no
         // broadcast. In particular -4 is generic, NOT permission to split/retry.
@@ -84,10 +85,11 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         var txHash = RequireTransferId(response.Response);
         await PersistPaymentsAsync(balances, txHash);
-        var fee = extraConfig.MaxFee.Value / ((ZanoCoinTemplate)poolConfig.Template).SmallestUnit;
-        var delivered = balances.Sum(x => x.Amount) - (extraConfig.KeepTransactionFees ? fee : 0m);
-        PublishPayoutSuccess(poolConfig.Id, balances, [txHash], fee, delivered, null, null,
-            extraConfig.KeepTransactionFees);
+        // Report the wire amounts, not a reconstruction from post-debit balances.
+        var unit = ((ZanoCoinTemplate)poolConfig.Template).SmallestUnit;
+        var delivered = request.Destinations.Sum(x => (decimal)x.Amount) / unit;
+        PublishPayoutSuccess(poolConfig.Id, balances, [txHash], request.Fee / unit, delivered,
+            precisionAdjustment: null, recipientTransactionChains: null, feePaidByMiners: extraConfig.KeepTransactionFees);
         return true;
     }
 
@@ -219,7 +221,7 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ZanoPayoutHandler.PayoutBatch", failure: ex);
             throw new PayoutOutcomeUncertainException("Zano transfer interrupted; reconcile wallet history before retrying", ex);
         }
-        return await HandleTransferResponseAsync(response, balances);
+        return await HandleTransferResponseAsync(response, request, balances);
     }
 
     #region IPayoutHandler

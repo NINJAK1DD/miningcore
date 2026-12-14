@@ -74,9 +74,9 @@ public class SplitTransferResponseTests
         var fixture = CreateZanoFixture();
         foreach(var code in new[] { -1, -3, -4, -500, 999 })
             await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() =>
-                fixture.Handler.HandleTransferResponseAsync(new(null, new JsonRpcError(code, "unknown", null))));
-        await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() => fixture.Handler.HandleTransferResponseAsync(null));
-        await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() => fixture.Handler.HandleTransferResponseAsync(new(null)));
+                fixture.Handler.HandleTransferResponseAsync(new(null, new JsonRpcError(code, "unknown", null)), new()));
+        await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() => fixture.Handler.HandleTransferResponseAsync(null, new()));
+        await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(() => fixture.Handler.HandleTransferResponseAsync(new(null), new()));
 
         await fixture.ConnectionFactory.DidNotReceive().OpenConnectionAsync();
         await fixture.PaymentRepository.DidNotReceiveWithAnyArgs()
@@ -105,7 +105,7 @@ public class SplitTransferResponseTests
         InitializeHandler(fixture.Handler,
             new ZanoCoinTemplate { Symbol = "ZANO", Name = "Zano" });
         foreach(var code in new[] { -2, -5, -6 })
-            Assert.False(await fixture.Handler.HandleTransferResponseAsync(new(null, new JsonRpcError(code, "rejected", null))));
+            Assert.False(await fixture.Handler.HandleTransferResponseAsync(new(null, new JsonRpcError(code, "rejected", null)), new()));
         await fixture.ConnectionFactory.DidNotReceive().OpenConnectionAsync();
     }
 

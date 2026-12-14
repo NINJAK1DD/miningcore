@@ -107,5 +107,6 @@ all seven canonical round trips, parent and generation evidence, mining
 hashes, block IDs and changed-nonce IDs. It also prints the upstream
 testnet genesis and finds deterministic difficulty-256 proofs on either
 side of height 30000 using upstream `check_hash`. Compare those outputs
-with the private CPU miner's epoch assertions. These are test vectors,
+with `ZanoEpochTransitionMatchesUpstreamProofs`, which runs in Linux CI
+without a daemon. These are test vectors,
 not claims about the network difficulty or mined transactions.
