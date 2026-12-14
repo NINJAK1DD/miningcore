@@ -32,11 +32,31 @@ public partial class PoolFamilyAssignmentTests
         }
     }
 
+    // Generated and checked with currency::get_block_longhash and check_hash
+    // from upstream 09c052615e83 (zano-verify-vectors.cpp --epoch-proofs).
+    private static async Task VerifyEpochTransition(ILogger logger)
+    {
+        const string header = "7c2518396795a0874a8bceac66f007e54d69c9cdbf3e1e796439ab70bacaff18";
+        foreach(var (height, nonce, expected) in new[]
+        {
+            (29999, 47UL, "00389783f96d830be3f6f1db39952079e24bf2186f64c6a6507484021c655d44"),
+            (30000, 513UL, "005da5fd8438d7c53922e35d121c0f111d1ade743015b7e19abe2b45df7334f9")
+        })
+        {
+            using var epoch = new Miningcore.Crypto.Hashing.Progpow.ProgpowZ.Cache(height / ZanoConstants.EpochLength);
+            await epoch.GenerateAsync(logger, default);
+            Assert.True(epoch.Compute(logger, height, header.HexToByteArray(), nonce, out _, out var result));
+            Assert.Equal(expected, result.ToHexString());
+            Assert.True(ZanoJob.MeetsNetworkTarget(new System.Numerics.BigInteger(result, true, true), 256));
+        }
+    }
+
     [ZanoTestnetFact]
     public async Task ZanoTestnetMiner_BindsWorkToManagerAndSubmitsNativeCandidates()
     {
         var fixture = JObject.Parse(await File.ReadAllTextAsync(Environment.GetEnvironmentVariable("MININGCORE_ZANO_LAB")))["zano"];
         var logger = LogManager.GetLogger("zano-testnet");
+        await VerifyEpochTransition(logger);
         using var cache = new Miningcore.Crypto.Hashing.Progpow.ProgpowZ.Cache(0);
         await cache.GenerateAsync(logger, CancellationToken.None);
         async Task<ZanoJob> Work(Fixture f)
@@ -55,6 +75,8 @@ public partial class PoolFamilyAssignmentTests
             var rpc = new RpcClient(new DaemonEndpointConfig { Host = "127.0.0.1",
                 Port = (int) fixture["daemonPort"], HttpPath = "json_rpc" }, jsonSerializerSettings, f.ShareBus, f.Pool.Config.Id);
             SetField(f.ZanoManager, "rpc", rpc);
+            await Assert.ThrowsAsync<PoolStartupException>(() =>
+                ZanoDeployment.VerifyChainAsync(new PoolConfig(), rpc, logger, default));
             var response = await f.ZanoManager.GetBlockTemplateAsync(CancellationToken.None);
             Assert.Null(response.Error);
             var template = response.Response;
@@ -171,6 +193,7 @@ public partial class PoolFamilyAssignmentTests
     {
         public byte[] SeedHash { get; set; } = new byte[32];
         internal int Difficulty = 64;
+        internal System.Numerics.BigInteger? ExactHash;
         internal Barrier Rendezvous;
         public bool Compute(ILogger log, int height, byte[] header, ulong nonce, out byte[] mix, out byte[] result)
         {
@@ -178,7 +201,7 @@ public partial class PoolFamilyAssignmentTests
                 throw new TimeoutException();
             mix = new byte[32];
             result = new byte[32];
-            var value = (ZanoConstants.Diff1b / Difficulty).ToByteArray(true, true);
+            var value = (ExactHash ?? ZanoConstants.Diff1b / Difficulty).ToByteArray(true, true);
             value.CopyTo(result, 32 - value.Length);
             return true;
         }
@@ -449,7 +472,7 @@ public partial class PoolFamilyAssignmentTests
     }
 
     [Fact]
-    public void ZanoCandidateDifficultyUsesExactIntegerBoundary()
+    public async Task ZanoCandidateDifficultyUsesExactIntegerBoundary()
     {
         foreach(var difficulty in new long[] { 1, 5, 1000, (1L << 53) + 1, long.MaxValue })
         {
@@ -461,6 +484,25 @@ public partial class PoolFamilyAssignmentTests
         Assert.True(ZanoJob.MeetsNetworkTarget(0, 5));
         Assert.False(ZanoJob.MeetsNetworkTarget(-1, 5));
         Assert.False(ZanoJob.MeetsNetworkTarget(1, 0));
+
+        await using var f = await Fixture.Create(this, "Zano");
+        using var cache = new ZanoProofCache();
+        var job = new ZanoProofJob(cache);
+        f.InstallTemplate(job);
+        await f.Broadcast();
+        await f.Flush();
+        var worker = f.Connection.ContextAs<ZanoWorkerContext>();
+        worker.Miner = "finder";
+        var issued = worker.validJobs.Single();
+        foreach(var delta in new[] { 1, 0, -1 })
+        {
+            cache.ExactHash = ZanoConstants.Diff1b / job.BlockTemplate.Difficulty + delta;
+            var share = await f.ZanoManager.SubmitShareAsync(f.Connection,
+                new ZanoSubmitShareRequest { Nonce = (delta + 2).ToString("x16") }, issued, default);
+            Assert.Equal(delta <= 0, share.IsBlockCandidate);
+            Assert.Equal(delta <= 0, share.BlockRecordEmitted);
+        }
+        Assert.Equal(2, f.DaemonCalls);
     }
 
     [Fact]
@@ -512,6 +554,14 @@ public partial class PoolFamilyAssignmentTests
             f.AssertError(8, StratumError.MinusOne, "invalid jobid");
             Assert.Equal(2, worker.Stats.InvalidShares);
             f.ShareBus.Received(1).SendMessage(Arg.Any<Share>());
+            // Bound the exception to the last distinct evictions, not time or poll count.
+            for(byte i = 0; i < ZanoWorkerContext.RetiredHeaderLimit + 4; i++)
+            {
+                f.InstallTemplate(new ZanoProofJob(cache, (uint)(103 + i)) { HeaderByte = i });
+                await Issue();
+            }
+            await Send(9, old);
+            f.AssertError(9, StratumError.MinusOne, "invalid jobid");
         }
     }
 

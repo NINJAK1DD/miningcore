@@ -26,12 +26,14 @@ internal static class ZanoDeployment
             StringComparison.OrdinalIgnoreCase)).ToArray();
         if(settings is null or { Length: 0 })
             return MainGenesis;
-        return settings.Length == 1 && settings[0].Value is string name ? name switch
+        if(settings.Length != 1 || settings[0].Value is not string name)
+            throw Refuse(pool, "Specify zanoNetwork once as mainnet or testnet.");
+        return name switch
         {
             "mainnet" => MainGenesis,
             "testnet" => TestGenesis,
             _ => throw Refuse(pool, "zanoNetwork must be mainnet or testnet.")
-        } : throw Refuse(pool, "Specify zanoNetwork once as mainnet or testnet.");
+        };
     }
 
     internal static async Task<ZanoNetworkType> VerifyChainAsync(PoolConfig pool, Rpc.RpcClient client,
@@ -41,7 +43,8 @@ internal static class ZanoDeployment
         var test = expected == TestGenesis;
         var reply = await client.ExecuteAsync<JToken>(logger, ZanoCommands.GetBlockHeaderByHeight, ct,
             new DaemonRequests.GetBlockHeaderByHeightRequest { Height = 0 });
-        if(reply.Error != null || reply.Response is not JObject result || (string)result["status"] != "OK" ||
+        if(reply.Error != null || reply.Response is not JObject result ||
+            result["status"]?.Type != JTokenType.String || (string)result["status"] != "OK" ||
             result["block_header"] is not JObject header || header["height"]?.Type != JTokenType.Integer ||
             header["height"].ToString() != "0" || header["hash"]?.Type != JTokenType.String ||
             !string.Equals((string)header["hash"], expected, StringComparison.OrdinalIgnoreCase) ||

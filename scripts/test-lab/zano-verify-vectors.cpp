@@ -3,12 +3,32 @@
 #include "currency_core/currency_format_utils.h"
 #include "currency_core/basic_pow_helpers.h"
 #include "../release/fixtures/zano-pow-vectors.h"
+#include "currency_core/difficulty.h"
 #include <iostream>
 
-int main()
+int main(int argc, char** argv)
 {
     using namespace currency;
     using namespace epee::string_tools;
+    if(argc == 2 && std::string(argv[1]) == "--epoch-proofs")
+    {
+        // Deterministic work inputs around the first ProgPoWZ epoch switch.
+        // Confirm both proof and integer boundary with upstream, not Miningcore.
+        const auto header = crypto::cn_fast_hash("epoch", 5);
+        for(unsigned height : {29999u, 30000u})
+        {
+            uint64_t nonce = 0;
+            crypto::hash hash{};
+            do
+            {
+                if(++nonce > 8192) return 3;
+                hash = get_block_longhash(height, header, nonce);
+            } while(!check_hash(hash, 256));
+            std::cout << "EPOCH " << height << " " << ethash_height_to_epoch(height) << " "
+                      << epee::string_tools::pod_to_hex(header) << " " << nonce << " "
+                      << epee::string_tools::pod_to_hex(hash) << std::endl;
+        }
+    }
     std::cout << "TESTNET genesis " << epee::string_tools::pod_to_hex(get_genesis_hash()) << std::endl;
     for(const auto& v : zano_vectors)
     {

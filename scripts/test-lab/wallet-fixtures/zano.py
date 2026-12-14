@@ -65,8 +65,30 @@ try:
         else:raise RuntimeError('Could not mine private block')
         print('Zano height',height,'difficulty',template['difficulty'],flush=True)
     assert recipient!=address
-    self_integrated=rpc(wp,'make_integrated_address',{'payment_id':'0102030405060708'})['integrated_address']
-    manifest={'zano':{'height':tip,'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated,'selfIntegrated':self_integrated}}
+    if os.environ.get('MININGCORE_ZANO_LAB_OVERSIZE') == '1':
+        # Negative control on disposable, loopback-only funds. Never give this
+        # wallet to another test after the ambiguous response.
+        if tip != 1080:
+            raise RuntimeError('oversize probe requires the isolated HF6 chain')
+        def funded():
+            if rpc(wp,'getbalance')['unlocked_balance'] < 1_000_000_000_000:
+                raise RuntimeError('waiting for wallet scan')
+            return True
+        wait(funded)
+        try:
+            rpc(wp,'transfer',{'destinations':[{'address':recipient,'amount':10_000_000_000} for _ in range(33)],
+                               'fee':10_000_000_000})
+        except RuntimeError as error:
+            response=error.args[0]
+            if not isinstance(response,dict) or response.get('code') != -4:
+                raise RuntimeError('unexpected wallet refusal') from None
+        else:
+            raise RuntimeError('wallet unexpectedly accepted excess outputs')
+        print('HF6: oversized transfer returned generic -4; no retry',flush=True)
+        manifest={'zano':{'oversizeProbeOnly':True}}
+    else:
+        self_integrated=rpc(wp,'make_integrated_address',{'payment_id':'0102030405060708'})['integrated_address']
+        manifest={'zano':{'height':tip,'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated,'selfIntegrated':self_integrated}}
     (run/'manifest.json').write_text(json.dumps(manifest,indent=2));os.chmod(run/'manifest.json',0o600)
     print('MANIFEST',run/'manifest.json',flush=True)
     end=time.monotonic()+14400

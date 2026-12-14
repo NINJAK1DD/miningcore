@@ -135,7 +135,8 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         if(unlockedBalance < requiredAmount)
         {
-            logger.Info(() => $"[{LogCategory}] {FormatAmount(requiredAmount)} unlocked balance required for payment, but only have {FormatAmount(unlockedBalance)} of {FormatAmount(balance)} available yet. Will try again.");
+            logger.Warn(() => $"[{LogCategory}] Payment deferred: {FormatAmount(requiredAmount)} unlocked required; " +
+                $"{FormatAmount(unlockedBalance)} of {FormatAmount(balance)} available. Verify wallet sync and fee reserves.");
             return false;
         }
 
