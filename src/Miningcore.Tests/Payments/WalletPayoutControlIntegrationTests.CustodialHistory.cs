@@ -13,6 +13,7 @@ using Miningcore.Blockchain.Zano;
 using Miningcore.Configuration;
 using Miningcore.Messaging;
 using Miningcore.Mining;
+using Miningcore.Notifications;
 using Miningcore.Notifications.Messages;
 using Miningcore.Payments;
 using Miningcore.Payments.PaymentSchemes;
@@ -270,6 +271,7 @@ public partial class WalletPayoutControlIntegrationTests
         var genesis = ZanoDeployment.MainGenesis;
         var ambiguous = false;
         var loseSecondPage = false;
+        var replaceDaemon = false;
         await using var server = await RpcDiagnosticTests.Server.Start(async context =>
         {
             using var reader = new System.IO.StreamReader(context.Request.Body);
@@ -279,6 +281,8 @@ public partial class WalletPayoutControlIntegrationTests
             if(method == "transfer")
             {
                 transfers.Enqueue((JObject)request["params"]);
+                if(replaceDaemon)
+                    Volatile.Write(ref genesis, ZanoDeployment.TestGenesis);
                 if(loseSecondPage && transfers.Count == 2)
                 {
                     context.Abort();
@@ -306,10 +310,15 @@ public partial class WalletPayoutControlIntegrationTests
                 error = method == "transfer_split" ? new { code = -32601, message = "unsupported" } : null
             });
         });
-        foreach(var (count, loseReply) in new[] { (31, false), (32, false), (62, false), (63, false), (63, true) })
+        static PaymentNotification[] Notices(IMessageBus bus) => bus.ReceivedCalls()
+            .SelectMany(c => c.GetArguments()).OfType<PaymentNotification>().ToArray();
+
+        foreach(var (count, loseReply, switchChain) in new[]
+            { (31, false, false), (32, false, false), (62, false, false), (63, false, false),
+                (63, true, false), (63, false, true) })
         {
             loseSecondPage = loseReply;
-            // The final run loses the second response after a committed first page.
+            replaceDaemon = switchChain;
             var recipients = Enumerable.Range(1, count).Select(i => TestZanoAddress(i)).Order(StringComparer.Ordinal).ToArray();
             await using var pages = await Database.Create();
             await pages.SetPaused(false);
@@ -338,15 +347,45 @@ public partial class WalletPayoutControlIntegrationTests
             await using(var owner = new PostgresPayoutManagerLease(pages.Factory))
             {
                 Assert.True(await owner.TryAcquireAsync(default));
-                var bus = new MessageBus();
+                var bus = Substitute.For<IMessageBus>();
                 var payouts = new PayoutManager(container, pages.Factory, blockRepo, shareRepo, balanceRepo, setup, bus, owner, new ProcessStatus());
                 var zano = new ZanoPayoutHandler(container, pages.Factory, map, shareRepo, blockRepo, balanceRepo,
                     new PaymentRepository(map), new Miningcore.Time.StandardClock(), bus);
                 await zano.ConfigureAsync(setup, config, default);
                 Task Pay() => payouts.PayoutPoolBalancesAsync(miningPool, config, zano, default);
-                if(loseSecondPage)
+                if(switchChain)
+                {
+                    var interrupted = await Assert.ThrowsAsync<PayoutBatchInterruptedException>(Pay);
+                    Assert.IsAssignableFrom<PoolStartupException>(interrupted.InnerException);
+                    Assert.True(owner.CanReleaseOwnership);
+                    Assert.Equal(0, (await pages.State()).OutstandingBatches);
+                    var notice = Assert.Single(Notices(bus));
+                    Assert.Equal(PaymentNotificationOutcome.Failure, notice.Outcome);
+                    Assert.Equal(31, notice.AcceptedCount);
+                    Assert.Equal(3.1m, notice.AcceptedAmount);
+                    Assert.Equal(32, notice.NotAttemptedCount);
+                    Assert.Equal(3.2m, notice.NotAttemptedAmount);
+                    Assert.Equal(0, notice.FailedCount);
+                    Assert.Equal(0, notice.UncertainCount);
+                    Assert.Equal(recipients.Take(31), notice.Reconciliation.Accepted.Select(x => x.Address).Order(StringComparer.Ordinal));
+                    Assert.Single(notice.Reconciliation.Accepted.Select(x => x.TransactionId).Distinct());
+                    var rendered = NotificationService.FormatPaymentNotification(notice, "ZANO", null);
+                    foreach(var body in new[] { rendered.EmailMessage, rendered.PushoverMessage })
+                    {
+                        Assert.Contains("Accepted/persisted: 31 recipient(s), 3.1 ZANO", body);
+                        Assert.Contains("Not attempted: 32 recipient(s), 3.2 ZANO", body);
+                        Assert.Contains("Do not resend", body);
+                        Assert.DoesNotContain("Failed to pay out", body);
+                    }
+                }
+                else if(loseSecondPage)
                 {
                     await Assert.ThrowsAsync<PayoutOutcomeUncertainException>(Pay);
+                    var notice = Assert.Single(Notices(bus));
+                    Assert.Equal(PaymentNotificationOutcome.Uncertain, notice.Outcome);
+                    Assert.Equal(31, notice.AcceptedCount);
+                    Assert.Equal(31, notice.UncertainCount);
+                    Assert.Equal(1, notice.NotAttemptedCount);
                     Assert.False(owner.CanReleaseOwnership);
                     await Assert.ThrowsAsync<InvalidOperationException>(Pay);
                 }
@@ -357,11 +396,11 @@ public partial class WalletPayoutControlIntegrationTests
                 }
             }
             var sent = transfers.Select(t => (JArray)t["destinations"]).ToArray();
-            Assert.Equal(loseSecondPage ? 2 : (count + 30) / 31, sent.Length);
+            Assert.Equal(switchChain ? 1 : loseSecondPage ? 2 : (count + 30) / 31, sent.Length);
             Assert.All(sent, page => Assert.InRange(page.Count, 1, 31));
-            Assert.Equal(recipients.Take(loseSecondPage ? 62 : count),
+            Assert.Equal(recipients.Take(switchChain ? 31 : loseSecondPage ? 62 : count),
                 sent.SelectMany(page => page.Select(dest => (string)dest["address"])));
-            var credited = loseSecondPage ? 31 : count;
+            var credited = loseSecondPage || switchChain ? 31 : count;
             Assert.Equal(recipients.Take(credited), (await pages.Admin.QueryAsync<string>(
                 "SELECT address FROM payments WHERE amount=.1")).Order(StringComparer.Ordinal));
             Assert.Equal(recipients.Skip(credited), (await pages.Admin.QueryAsync<string>(
@@ -372,6 +411,8 @@ public partial class WalletPayoutControlIntegrationTests
             Assert.Equal(loseSecondPage, next.RequiresRecovery);
             transfers.Clear();
             loseSecondPage = false;
+            replaceDaemon = false;
+            Volatile.Write(ref genesis, ZanoDeployment.MainGenesis);
         }
 
         await using var db = await Database.Create();
@@ -488,6 +529,25 @@ public partial class WalletPayoutControlIntegrationTests
             }
             await manager.PayoutPoolBalancesAsync(pool, cfg, handler, default);
             Assert.True(transfers.TryDequeue(out var transfer));
+            if(id is "standard" or "integrated")
+            {
+                var notice = Assert.Single(Notices(alerts).Where(x => x.PoolId == id));
+                Assert.Equal(PaymentNotificationOutcome.Success, notice.Outcome);
+                Assert.Equal(1m, notice.Amount);
+                Assert.Equal(.01m, notice.TxFee);
+                Assert.Equal(deduct, notice.FeePaidByMiners);
+                Assert.Null(notice.PrecisionAdjustment);
+                Assert.Equal(deduct ? .99m : 1m, notice.SubmittedAmount);
+                Assert.Equal((decimal)transfer["destinations"][0]["amount"] / coin.SmallestUnit, notice.SubmittedAmount);
+                var rendered = NotificationService.FormatPaymentNotification(notice, "ZANO", null);
+                foreach(var body in new[] { rendered.EmailMessage, rendered.PushoverMessage })
+                {
+                    Assert.Contains(deduct ? "Paid 0.99 ZANO" : "Paid 1 ZANO", body);
+                    Assert.Contains("gross ledger debit 1 ZANO", body);
+                    Assert.Contains("transaction fee 0.01 ZANO paid by " + (deduct ? "miners" : "pool"), body);
+                    Assert.DoesNotContain("precision adjustment", body);
+                }
+            }
             if(id == "mixed")
             {
                 Assert.True(transfers.TryDequeue(out var single));

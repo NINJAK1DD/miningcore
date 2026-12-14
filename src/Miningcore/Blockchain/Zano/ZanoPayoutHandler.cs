@@ -84,7 +84,10 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
 
         var txHash = RequireTransferId(response.Response);
         await PersistPaymentsAsync(balances, txHash);
-        NotifyPayoutSuccess(poolConfig.Id, balances, [txHash], null);
+        var fee = extraConfig.MaxFee.Value / ((ZanoCoinTemplate)poolConfig.Template).SmallestUnit;
+        var delivered = balances.Sum(x => x.Amount) - (extraConfig.KeepTransactionFees ? fee : 0m);
+        PublishPayoutSuccess(poolConfig.Id, balances, [txHash], fee, delivered, null, null,
+            extraConfig.KeepTransactionFees);
         return true;
     }
 
@@ -379,10 +382,11 @@ public class ZanoPayoutHandler : PayoutHandlerBase,
     {
         Contract.RequiresNonNull(balances);
 
-        await TrackPayoutAsync(balances, () => PayoutTrackedAsync(balances, ct));
-
-        // save wallet
-        await rpcClientWallet.ExecuteAsync<JToken>(logger, ZanoWalletCommands.Store, ct);
+        await TrackPayoutAsync(balances, async () =>
+        {
+            await PayoutTrackedAsync(balances, ct);
+            await rpcClientWallet.ExecuteAsync<JToken>(logger, ZanoWalletCommands.Store, ct);
+        }, reportPartialResults: true);
     }
 
     private async Task PayoutTrackedAsync(Balance[] balances, CancellationToken ct)

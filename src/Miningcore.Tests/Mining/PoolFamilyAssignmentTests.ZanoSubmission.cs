@@ -667,7 +667,7 @@ public partial class PoolFamilyAssignmentTests
                 {
                     await f.Broadcast();
                     await f.Flush();
-                    Assert.Empty(f.Messages);
+                    Assert.Equal("test.assignment.fence", (string)Assert.Single(f.Messages)["method"]);
                 }
                 Assert.Empty(worker.validJobs);
             }
@@ -679,6 +679,8 @@ public partial class PoolFamilyAssignmentTests
             if(v1) await f.ZanoGetJob(); else await f.Broadcast();
             await f.Flush();
             Assert.Single(worker.validJobs);
+            if(!v1)
+                Assert.Single(f.Messages.Where(m => (string)m["method"] == "mining.notify"));
             Assert.Equal(new string('b', 64), manager.GetJobForStratum().PrevHash);
         }
     }

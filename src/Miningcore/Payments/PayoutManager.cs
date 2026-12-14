@@ -1333,6 +1333,7 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             null, null, null)
         {
             FailureDiagnostic = PaymentFailureDiagnostic.Create(ex.InnerException ?? ex),
+            Reconciliation = (ex as PayoutBatchInterruptedException)?.Results,
         });
 
         return Task.CompletedTask;

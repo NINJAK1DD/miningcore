@@ -2,6 +2,13 @@ using Miningcore.Persistence.Model;
 
 namespace Miningcore.Payments;
 
+// Unlike an uncertain outcome, this must not retain wallet ownership.
+internal sealed class PayoutBatchInterruptedException(Exception cause, PayoutReconciliation results)
+    : Exception("Payout processing stopped after conclusive wallet results", cause)
+{
+    internal PayoutReconciliation Results { get; } = results;
+}
+
 internal sealed class PayoutReconciliationTracker
 {
     public PayoutReconciliationTracker(IEnumerable<Balance> balances)
@@ -171,23 +178,33 @@ internal sealed class PayoutReconciliationTracker
                 entry.Detail ??= exception.Message;
             }
 
-            var reconciliation = new PayoutReconciliation
-            {
-                Accepted = Select(PayoutState.Accepted),
-                Failed = Select(PayoutState.Failed),
-                Uncertain = Select(PayoutState.Uncertain),
-                NotAttempted = entries
-                    .Where(x => x.State == PayoutState.None ||
-                        x.State == PayoutState.NotAttempted)
-                    .Select(x => x.ToReconciliationEntry(
-                        "Wallet submission was not started before payout processing stopped"))
-                    .ToArray(),
-            };
-
             return new PayoutOutcomeUncertainException(exception.Message,
-                exception.InnerException ?? exception, reconciliation);
+                exception.InnerException ?? exception, Snapshot());
         }
     }
+
+    public PayoutReconciliation ConclusiveResults()
+    {
+        lock(gate)
+        {
+            if(entries.Any(x => x.State is PayoutState.Attempting or PayoutState.Uncertain) ||
+                !entries.Any(x => x.State is PayoutState.Accepted or PayoutState.Failed))
+                return null;
+            return Snapshot();
+        }
+    }
+
+    private PayoutReconciliation Snapshot() => new()
+    {
+        Accepted = Select(PayoutState.Accepted),
+        Failed = Select(PayoutState.Failed),
+        Uncertain = Select(PayoutState.Uncertain),
+        NotAttempted = entries
+            .Where(x => x.State is PayoutState.None or PayoutState.NotAttempted)
+            .Select(x => x.ToReconciliationEntry(
+                "Wallet submission was not started before payout processing stopped"))
+            .ToArray(),
+    };
 
     private PayoutReconciliationEntry[] Select(PayoutState state) => entries
         .Where(x => x.State == state)
