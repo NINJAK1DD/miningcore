@@ -1277,6 +1277,11 @@
     },
     {
       "class": "Miningcore.Tests.Mining.PoolFamilyAssignmentTests",
+      "method": "ZanoGpuMiner_RecordsCanonicalProofsOncePerFinder",
+      "case": "ZanoGpuMiner_RecordsCanonicalProofsOncePerFinder"
+    },
+    {
+      "class": "Miningcore.Tests.Mining.PoolFamilyAssignmentTests",
       "method": "ZanoTestnetMiner_BindsWorkToManagerAndSubmitsNativeCandidates",
       "case": "ZanoTestnetMiner_BindsWorkToManagerAndSubmitsNativeCandidates"
     },

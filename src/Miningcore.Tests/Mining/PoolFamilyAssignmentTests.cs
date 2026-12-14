@@ -1360,6 +1360,13 @@ public partial class PoolFamilyAssignmentTests : TestBase
             listenerLifetime = ((StratumServer) Pool).RunAsync(stop.Token, reservation);
             return endpoint.IPEndPoint;
         }
+        internal NetworkStream OpenMinerStream()
+        {
+            Connection.SendMessageOverride = null;
+            Connection.Context.IsAuthorized = Connection.Context.IsSubscribed = false;
+            Connection.ContextAs<ZanoWorkerContext>().ProtocolVersion = 0;
+            return client.GetStream();
+        }
         internal void UseWire()
         {
             Connection.SendMessageOverride = null;

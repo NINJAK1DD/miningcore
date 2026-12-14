@@ -38,6 +38,23 @@ try:
     recipient=wait(lambda:rpc(recipient_port,'getaddress'))['address']
     integrated=rpc(recipient_port,'make_integrated_address',{'payment_id':'0102030405060708'})['integrated_address']
     recipient_process.terminate();recipient_process.wait(timeout=20)
+    if os.environ.get('MININGCORE_ZANO_GPU_LAB') == '1':
+        # A second payment ID on the same wallet is not a second finder.
+        second = run/'second.wallet'
+        with (run/'second-create.log').open('w') as log:
+            # Like the recipient above, this build can exit 1 after generation.
+            # Require a fresh file, then reopen it and verify its own RPC identity.
+            result = subprocess.run(common+['--generate-new-wallet',str(second),'address'],
+                                    stdout=log,stderr=subprocess.STDOUT,timeout=30)
+            if result.returncode not in (0,1) or not second.is_file():
+                raise RuntimeError('Second disposable Zano wallet generation failed')
+        second_port = port()
+        second_process = start('second',common+['--wallet-file',str(second),'--rpc-bind-ip','127.0.0.1',
+            '--rpc-bind-port',str(second_port),'--unsecure-no-auth'])
+        second_address = wait(lambda:rpc(second_port,'getaddress'))['address']
+        second_integrated = rpc(second_port,'make_integrated_address',{'payment_id':'0102030405060708'})['integrated_address']
+        second_process.terminate()
+        second_process.wait(timeout=20)
     subprocess.run(common+['--generate-new-wallet',str(run/'pool.wallet'),'address'],stdout=(run/'wallet-create.log').open('w'),stderr=subprocess.STDOUT,timeout=30)
     assert (run/'pool.wallet').exists()
     wallet_args=common+['--wallet-file',str(run/'pool.wallet'),'--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(wp),'--unsecure-no-auth']
@@ -108,6 +125,10 @@ try:
         manifest={'zano':{'height':tip,'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated,'selfIntegrated':self_integrated}}
         manifest['zano']['replacementWalletPort']=replacement_port
         manifest['zano']['pendingBlob']=pending_blob
+        if os.environ.get('MININGCORE_ZANO_GPU_LAB') == '1':
+            if second_address in (recipient,address) or second_integrated == integrated:
+                raise RuntimeError('GPU fixture requires independent finder keys')
+            manifest['zano']['secondIntegrated'] = second_integrated
     (run/'manifest.json').write_text(json.dumps(manifest,indent=2));os.chmod(run/'manifest.json',0o600)
     print('MANIFEST',run/'manifest.json',flush=True)
     end=time.monotonic()+14400

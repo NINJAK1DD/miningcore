@@ -495,6 +495,62 @@ reserve, nonce-memory and database-growth evidence under #334 before
 production. Do not expire proof ownership or prune financial history to
 meet soak targets.
 
+#### Zano NVIDIA GPU rehearsal
+
+Run separately from CPU and wallet tests: each must start at its own
+fresh tip. This is a bounded **offline TESTNET** V1 interoperability check,
+not a mainnet miner launcher. Use the same non-root Ubuntu WSL2 lab and
+pinned TESTNET build as above. It needs one free NVIDIA GPU (device 0,
+tested on RTX 3080 Ti), WSL CUDA passthrough, Python 3.11+, GNU timeout,
+bubblewrap with unprivileged user/network namespaces, and the test build
+with native libraries. Do not run with a production database or keys.
+
+Use only an operator-approved copy of [Rigel 1.23.2 for Linux](https://github.com/rigelminer/rigel/releases/tag/1.23.2).
+It is third-party software with a developer fee. It is not bundled or
+downloaded by this test. Stage the archive as `rigel-1.23.2-linux.tar.gz`
+in an empty private directory at `build/test-lab/334`. From the repository
+root, with `wallet_root` set as above:
+
+```bash
+set -euo pipefail
+umask 077
+(
+  cd build/test-lab/334
+  echo 'eae492ffb64aeb4ab4ba7e66631567984a31d5adb1ef547bda6601aee1793f0d  rigel-1.23.2-linux.tar.gz' | sha256sum -c -
+  tar --no-same-owner --no-same-permissions -xzf rigel-1.23.2-linux.tar.gz rigel-1.23.2-linux/rigel
+)
+results=$(mktemp -d "$PWD/build/test-lab/334/results.XXXXXXXX")
+MININGCORE_ZANO_LAB_HEIGHT=1080 MININGCORE_ZANO_GPU_LAB=1 \
+  python3 scripts/test-lab/with-wallets.py --root "$wallet_root" --zano-mining-only -- \
+  bash scripts/test-lab/with-postgres.sh dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj \
+    --no-build --no-restore --filter FullyQualifiedName~ZanoGpuMiner \
+    --logger 'trx;LogFileName=gpu.trx' --results-directory "$results"
+grep 'GPU submissions=' "$results/gpu.trx"
+sha256sum "$results/gpu.trx"
+```
+
+The bridge checks the mounted executable digest and requires private
+loopback. Only Stratum messages cross the pipes to the test's TCP connection.
+No wallet directories, PostgreSQL credentials, external pool connections,
+host network or overclock options are provided. Stop if namespace creation
+or the binary check fails; do not bypass isolation. Each session is bounded
+to 90 seconds with GPU temperature limits. A skipped case, no match,
+timeout or missing evidence is **not** a pass.
+
+Require one passed `ZanoGpuMiner_RecordsCanonicalProofsOncePerFinder`
+and two result lines, one for each disposable wallet (standard and integrated).
+Each session exercises same-header static targets 33554432 → 67108864 →
+33554432, four independently solved blocks and four deliberate replays.
+The lab checks the returned mix and proof against the final advertised
+target, not just the difficulty-one network. Confirm four canonical pending
+finder rows and four shares at capped credit 1 per session. No payments
+are sent. Record repeated header/nonce pairs divided by all observed GPU
+submissions, separately from injected duplicates and expired work. A GPU
+can find another nonce before the new tip reaches it. Only a previously
+retired header may return `block expired`. These small, fast runs measure
+neither production duplicate rates nor HF7, pooled rewards, V2 GPU
+compatibility or payout readiness.
+
 #### Pool-funded reserve qualification (#334)
 
 Use the isolated wallet, PostgreSQL ledger and single payout writer above.
