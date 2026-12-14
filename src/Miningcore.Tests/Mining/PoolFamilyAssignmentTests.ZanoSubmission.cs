@@ -169,8 +169,14 @@ public partial class PoolFamilyAssignmentTests
             miner.AssertOneSuccess(31);
             miner.ShareBus.Received(1).SendMessage(Arg.Is<Share>(s => s.IsBlockCandidate &&
                 s.TransactionConfirmationData != null && s.Miner == finder));
+            // Until the manager observes the new height the proof is a duplicate.
+            await Submit(32);
+            miner.AssertError(32, StratumError.MinusOne, "duplicate share");
+            var worker = miner.Connection.ContextAs<ZanoWorkerContext>();
+            var strikes = worker.Stats.InvalidShares;
             var after = await miner.ZanoManager.GetBlockTemplateAsync(CancellationToken.None);
             Assert.Equal(current.BlockTemplate.Height + 1, after.Response.Height);
+            Assert.Null(miner.ZanoManager.GetJobForStratum());
             var evidence = new RpcClient(new DaemonEndpointConfig { Host = "127.0.0.1",
                 Port = (int) fixture["daemonPort"], HttpPath = "json_rpc" }, jsonSerializerSettings, miner.ShareBus, miner.Pool.Config.Id);
             var canonical = await evidence.ExecuteAsync<JToken>(logger, ZanoCommands.GetBlockHeaderByHeight,
@@ -184,8 +190,11 @@ public partial class PoolFamilyAssignmentTests
                 OrdinaryRewardPolicy = reserved.OrdinaryRewardPolicy, Status = Miningcore.Persistence.Model.BlockStatus.Pending };
             Assert.True(ZanoPayoutHandler.ClassifyCandidate(miner.Pool.Config, pending, canonical.Response));
             Assert.Equal(Miningcore.Persistence.Model.BlockStatus.Pending, pending.Status);
-            await Submit(32);
-            miner.AssertError(32, StratumError.MinusOne, "duplicate share");
+            // Once the height advances the same proof is stale, not another strike.
+            await Submit(33);
+            miner.AssertError(33, StratumError.JobNotFound, "block expired");
+            Assert.Equal(strikes, worker.Stats.InvalidShares);
+            Assert.Single(miner.Candidates.ReceivedCalls().Where(c => c.GetMethodInfo().Name == "ReserveZanoCandidateAsync"));
             miner.ShareBus.Received(1).SendMessage(Arg.Any<Share>());
         }
     }
