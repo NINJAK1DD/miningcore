@@ -127,18 +127,38 @@ public partial class PoolFamilyAssignmentTests
         }
     }
 
+    private static string DescribeGpuError(JToken error)
+    {
+        if(error is not JObject obj)
+            return $"error type {error.Type}";
+
+        // Keep arbitrary RPC data and messages containing miner input out of the TRX.
+        var code = obj["code"] is JValue { Value: int or long } number ? number.ToString() : "unknown";
+        var message = obj["message"] is JValue { Value: string text } ? text : null;
+        var reason = message switch
+        {
+            "duplicate share" or "block expired" or "invalid jobid" or "malformed nonce" or "bad hash" or
+            "low difficulty share" or "low difficulty or expired assignment" or "stale difficulty assignment" or
+            "missing request id" or "invalid request" or "invalid login" or "missing login" or "unauthorized" or
+            "protocol mismatch" or "work temporarily unavailable" or "Too many difficulty requests; retry later" => message,
+            _ => "unrecognized or missing message"
+        };
+        return $"code {code}: {reason}";
+    }
+
     private static void CheckGpuReply(JObject response, GpuReply expected, JObject request)
     {
         // Only unsolicited work pushes lack a corresponding request.
         if(request != null && (request["id"]?.Type is not (JTokenType.Integer or JTokenType.String) ||
             !JToken.DeepEquals(request["id"], response["id"])))
-            throw new InvalidDataException("Missing or mismatched GPU response ID");
+            throw new InvalidDataException("Missing or mismatched GPU response ID " +
+                $"(request: {request["id"]?.Type.ToString() ?? "missing"}, response: {response["id"]?.Type.ToString() ?? "missing"})");
 
         var error = response["error"];
         if(expected == GpuReply.Success)
         {
             if(error?.Type is not (null or JTokenType.Null))
-                throw new InvalidDataException("Unexpected GPU response error");
+                throw new InvalidDataException($"Unexpected GPU response error ({DescribeGpuError(error)})");
             return;
         }
         var failure = Assert.IsType<JObject>(error);
@@ -157,8 +177,12 @@ public partial class PoolFamilyAssignmentTests
         CheckGpuReply(reply, GpuReply.Success, request);
         reply["error"] = "null";
         Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Success, request));
-        reply["error"] = new JObject { ["message"] = "rejected" };
-        Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Success, request));
+        reply["error"] = JObject.Parse("""{"code":23,"message":"low difficulty share","data":"private"}""");
+        var failure = Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Success, request));
+        Assert.Equal("Unexpected GPU response error (code 23: low difficulty share)", failure.Message);
+        reply["error"]["message"] = "bad nonce private";
+        failure = Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Success, request));
+        Assert.Equal("Unexpected GPU response error (code 23: unrecognized or missing message)", failure.Message);
     }
 
     [Fact]
@@ -166,9 +190,11 @@ public partial class PoolFamilyAssignmentTests
     {
         var replay = new JObject { ["id"] = "42" };
         var reply = JObject.Parse("""{"error":{"code":-1,"message":"duplicate share"}}""");
-        Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Duplicate, replay));
+        var mismatch = Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Duplicate, replay));
+        Assert.Contains("request: String, response: missing", mismatch.Message);
         reply["id"] = 42;
-        Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Duplicate, replay));
+        mismatch = Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Duplicate, replay));
+        Assert.Contains("request: String, response: Integer", mismatch.Message);
         reply["id"] = "41";
         Assert.Throws<InvalidDataException>(() => CheckGpuReply(reply, GpuReply.Duplicate, replay));
         reply["id"] = "42";
