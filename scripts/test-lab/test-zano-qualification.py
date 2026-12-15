@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise qualification gates without a GPU, daemon, wallet or database."""
+import argparse
 import importlib.util
 import json
 from pathlib import Path
@@ -15,6 +16,13 @@ seed = qualify.seed
 
 
 class TestQualification(unittest.TestCase):
+    def test_prefix_budget(self):
+        for hours in (1, 8, 24, 48, 96):
+            self.assertEqual(hours, seed.prepare_hours(str(hours)))
+        for hours in ('-1', '0', '97'):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                seed.prepare_hours(hours)
+
     def test_isolated_chain(self):
         def rpc(method, params):
             if method == 'getinfo':

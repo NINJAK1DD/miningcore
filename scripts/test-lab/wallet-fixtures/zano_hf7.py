@@ -17,6 +17,14 @@ REVISION = '09c052615e8327aca7d8c849f80d97f3342cc3d4'
 GENESIS = '610f3b7d7bd87df12c4c56d7a48c111aa389700a49979d246c6366bf0243e5ed'
 HF7 = 500001
 LAB_TIP = HF7 + 80
+MAX_PREPARE_HOURS = 96
+
+
+def prepare_hours(value):
+    hours = int(value)
+    if not 1 <= hours <= MAX_PREPARE_HOURS:
+        raise argparse.ArgumentTypeError(f'Prefix generation requires 1–{MAX_PREPARE_HOURS} hours')
+    return hours
 
 
 def require(condition, reason):
@@ -222,7 +230,7 @@ def build(root, seed, hours):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
-    parser.add_argument('--hours', type=int, default=8, choices=range(1, 25))
+    parser.add_argument('--hours', type=prepare_hours, default=8, metavar=f'1..{MAX_PREPARE_HOURS}')
     options = parser.parse_args()
     require(os.geteuid() != 0, 'Run as an ordinary lab user')
     os.umask(0o077)

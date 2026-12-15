@@ -513,10 +513,12 @@ python3 -B scripts/test-lab/verify-zano-gpu.py --self-test
 # Rehearse the same assertions cheaply; this does NOT qualify HF7.
 python3 -B scripts/test-lab/qualify-zano.py --root "$wallet_root" --fork 6
 # Build or resume the private prefix, then run one GPU window and the wallet suite.
-python3 -B scripts/test-lab/qualify-zano.py --root "$wallet_root" --fork 7 --prepare-hours 24
+python3 -B scripts/test-lab/qualify-zano.py --root "$wallet_root" --fork 7 --prepare-hours 96
 ```
 
-Budget many hours for initial activation. No consensus or activation changes:
+The 1–96 hour limit applies only to prefix generation. It is fixed at launch;
+the GPU and wallet checks start as soon as the prefix is ready and retain
+their own limits. No consensus or activation changes:
 the offline daemon validates each difficulty-one block. Only the private
 bootstrap uses synthetic historical timestamps. No external peers are needed.
 To pause prefix generation, create `$wallet_root/zano-hf7-seed/STOP`.

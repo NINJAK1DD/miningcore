@@ -141,7 +141,7 @@ if __name__ == '__main__':
     parser.add_argument('--root', required=True, type=Path)
     parser.add_argument('--fork', type=int, choices=(6, 7), default=7)
     parser.add_argument('--windows', type=int, choices=range(1, 11), default=1)
-    parser.add_argument('--prepare-hours', type=int, choices=range(1, 25))
+    parser.add_argument('--prepare-hours', type=seed.prepare_hours, metavar=f'1..{seed.MAX_PREPARE_HOURS}')
     args = parser.parse_args()
     if args.prepare_hours and args.fork != 7:
         parser.error('Only HF7 requires a private chain prefix')
