@@ -327,5 +327,9 @@ capped at one. This does not test the pool's non-candidate difficulty
 enforcement, receipt-time credit or miner adoption of the raised target.
 Neither that sample nor the CPU submissions qualify other miner versions, live HF7, production
 difficulty, long-running memory use or wallet restart/reconciliation.
+Use the [extended private TESTNET run](../scripts/test-lab/README.md#extended-zano-hf7-qualification)
+for actual fork activation, competing-block classification and ambiguous-send
+checks. The miner and wallet tests have separate ledgers: they are not a
+proof-to-payment trace or approval to operate on mainnet.
 Keep those gates open and pooled operation disabled until #334
 has independent review and complete production evidence.

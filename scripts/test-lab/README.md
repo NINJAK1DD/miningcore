@@ -495,6 +495,61 @@ reserve, nonce-memory and database-growth evidence under #334 before
 production. Do not expire proof ownership or prune financial history to
 meet soak targets.
 
+#### Extended Zano HF7 qualification
+
+Use the **non-root, isolated Ubuntu lab** and the prerequisites in the
+[NVIDIA instructions](#zano-nvidia-gpu-rehearsal) below. Stage the verified
+Rigel binary first. Use a clean, dedicated checkout with its matching native
+libraries, Debug test build and offline TESTNET source/build. No production
+endpoints, credentials, wallets or ledgers. Keep the 20 GiB minimum free
+space **in addition to** space for the prefix, one full LMDB copy per window
+and one for the wallet tests. Private runs are retained, not pruned.
+
+```bash
+set -euo pipefail
+umask 077
+python3 -B scripts/test-lab/test-zano-qualification.py
+python3 -B scripts/test-lab/verify-zano-gpu.py --self-test
+# Rehearse the same assertions cheaply; this does NOT qualify HF7.
+python3 -B scripts/test-lab/qualify-zano.py --root "$wallet_root" --fork 6
+# Build or resume the private prefix, then run one GPU window and the wallet suite.
+python3 -B scripts/test-lab/qualify-zano.py --root "$wallet_root" --fork 7 --prepare-hours 24
+```
+
+Budget many hours for initial activation. No consensus or activation changes:
+the offline daemon validates each difficulty-one block. Only the private
+bootstrap uses synthetic historical timestamps. No external peers are needed.
+To pause prefix generation, create `$wallet_root/zano-hf7-seed/STOP`.
+After shutdown, inspect private logs and remove that marker when ready.
+Resume with the same command after a pause or time limit. Do not start a
+second builder, edit the database or create a completion marker by hand.
+The builder rechecks the pinned binaries, genesis and live canonical height.
+At 500001 it shuts down before releasing the seed. Subsequent runs can omit
+`--prepare-hours`; they refuse an unfinished seed. Each fixture copies only
+the cold database under lock, verifies the same canonical hash and HF7
+flags with zero peers, then mines 80 blocks for new disposable keys.
+The wallet must report the daemon tip and funding before and after restart.
+
+Use `--windows N` (1–10) to repeat the two-finder GPU test with a fresh
+chain copy, keys and database each time. The extended run checks eight
+reservations and submits a different block at the first winning height.
+After another 60 blocks, all eight canonical winners must classify as
+confirmed and the alternative as orphaned with zero reward. Independently
+check each GPU TRX with `verify-zano-gpu.py --extended-fork 7 FILE` via
+Python. HF6 ends at 1148; HF7 ends at 500149. A separate chain runs both
+CPU protocols and the standard/integrated wallet cases. Each lost or
+cancelled reply requires two distinct sends visible once each in wallet
+history, no speculative second debit, one unresolved batch and refused
+replacement writer ownership. **Never retry an ambiguous transfer.**
+
+Require a new `summary.json` in the printed evidence directory. Check
+the SHA, build provenance and TRX digests independently. Retain raw files
+privately; publish only redacted counts and identifiers of the build.
+These are bounded samples, **not** continuous capture, a sustained soak,
+or a single ledger trace through settlement. Restarting a lease does not
+rehearse a database crash, operator resolution or the next payment.
+Keep those gates and read-only mainnet compatibility separate under #334.
+
 #### Zano NVIDIA GPU rehearsal
 
 Run separately from CPU and wallet tests: each must start at its own

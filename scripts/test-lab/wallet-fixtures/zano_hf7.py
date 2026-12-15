@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -43,7 +44,8 @@ def binaries(root):
 def header(rpc, height):
     reply = rpc('getblockheaderbyheight', {'height': height})
     block = reply['block_header']
-    require(reply['status'] == 'OK' and block['height'] == height and not block.get('orphan_status'),
+    require(reply['status'] == 'OK' and block['height'] == height and not block.get('orphan_status')
+            and re.fullmatch('[0-9a-f]{64}', block['hash']) and int(block['hash'], 16) != 0,
             'Noncanonical testnet header')
     return block
 
@@ -51,7 +53,9 @@ def header(rpc, height):
 def verify_chain(rpc, tip):
     require(header(rpc, 0)['hash'] == GENESIS, 'Unexpected genesis')
     info = rpc('getinfo', {})
-    require(info['height'] == tip + 1 and info.get('testnet', True) is True, 'Wrong TESTNET height or network')
+    # This upstream getinfo does not supply a network name; genesis is authoritative.
+    require(info['height'] == tip + 1 and ('testnet' not in info or info['testnet'] is True),
+            'Wrong TESTNET height or network')
     require(info.get('incoming_connections_count') == 0 and info.get('outgoing_connections_count') == 0,
             'Expected an isolated TESTNET daemon')
     if tip >= HF7 or tip == 1080:
@@ -209,7 +213,10 @@ def build(root, seed, hours):
                 node.wait()
                 raise
         require(node.returncode == 0, 'Unclean daemon shutdown')
-        (seed / 'complete.json').write_text(json.dumps({'tip': tip_hash, 'binaries': digests}))
+        require(binaries(root) == digests, 'Lab executables changed during prefix generation')
+        marker = seed / 'complete.tmp'
+        marker.write_text(json.dumps({'tip': tip_hash, 'binaries': digests}))
+        marker.rename(seed / 'complete.json')
 
 
 if __name__ == '__main__':

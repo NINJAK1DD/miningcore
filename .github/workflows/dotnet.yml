@@ -107,6 +107,7 @@ jobs:
       run: |
         timeout 30 python3 -B scripts/test-lab/test-zano-rigel.py
         python3 -B scripts/test-lab/verify-zano-gpu.py --self-test
+        python3 -B scripts/test-lab/test-zano-qualification.py
 
     - name: Test Linux native build failure propagation
       shell: bash

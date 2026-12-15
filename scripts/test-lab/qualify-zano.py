@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run bounded independent Zano mining and recovery rehearsals on a private TESTNET."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -146,4 +147,6 @@ if __name__ == '__main__':
         parser.error('Only HF7 requires a private chain prefix')
     seed.require(sys.platform == 'linux' and os.geteuid() != 0, 'Use an ordinary Linux lab account')
     os.umask(0o077)
-    run(args.root.resolve(strict=True), args.fork, args.windows, args.prepare_hours)
+    with (OUT / 'qualification.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run(args.root.resolve(strict=True), args.fork, args.windows, args.prepare_hours)
