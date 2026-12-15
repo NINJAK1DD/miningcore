@@ -131,6 +131,9 @@ public partial class PoolFamilyAssignmentTests
         {
             await using var miner = await Fixture.Create(this, "Zano");
             var current = await Work(miner);
+            Assert.Equal((uint)(firstHeight + (v1 ? 0 : 1)), current.BlockTemplate.Height);
+            if(v1 && firstHeight == 500082)
+                Assert.Equal(fixture.Value<string>("tipHash"), current.BlockTemplate.PreviousBlockhash);
             await using(var other = await Fixture.Create(this, "Zano"))
             {
                 var sibling = await Work(other);
@@ -204,6 +207,8 @@ public partial class PoolFamilyAssignmentTests
             Assert.Single(miner.Candidates.ReceivedCalls().Where(c => c.GetMethodInfo().Name == "ReserveZanoCandidateAsync"));
             miner.ShareBus.Received(1).SendMessage(Arg.Any<Share>());
         }
+        if(Environment.GetEnvironmentVariable("MININGCORE_ZANO_LAB_EXTENDED") == "1")
+            output.WriteLine($"extended: CPU initial tip={firstHeight - 1}, canonical V1/V2=2");
     }
 
     private sealed class ZanoProofCache : IProgpowCache

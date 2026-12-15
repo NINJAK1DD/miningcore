@@ -11,7 +11,7 @@ LINE = re.compile(
     r'canonical=4, injected duplicates refused=4, shutdown=clean')
 
 
-def verify(root):
+def verify(root, fork=None):
     # Reject an empty filter, extra runs, a same-name test elsewhere, and
     # diagnostic text printed by anything except this specific test result.
     summary, = root.findall('{*}ResultSummary')
@@ -32,7 +32,11 @@ def verify(root):
     stdout, = result.findall('{*}Output/{*}StdOut')
     pending = {'recipient', 'secondIntegrated'}
     lines = (stdout.text or '').strip().splitlines()
-    for line in lines:
+    if fork is not None:
+        tip = {6: 1148, 7: 500149}[fork]
+        if not lines or lines[-1] != f'extended: tip={tip}, canonical matured=8, alternative orphaned=1':
+            raise ValueError('Missing maturity or competing block evidence for requested fork')
+    for line in (lines[:-1] if fork else lines):
         match = LINE.fullmatch(line)
         if not match or match[1] not in pending:
             raise ValueError('Missing, duplicate or malformed GPU session')
@@ -55,6 +59,18 @@ secondIntegrated: {line}</StdOut></Output></UnitTestResult></Results>
       <ResultSummary outcome="Completed"><Counters total="1" executed="1" passed="1" failed="0"/></ResultSummary>
       </TestRun>"""
     verify(ET.fromstring(sample))
+    for fork, tip in [(6, 1148), (7, 500149)]:
+        extra = f'extended: tip={tip}, canonical matured=8, alternative orphaned=1'
+        extended = sample.replace('</StdOut>', '\n' + extra + '</StdOut>')
+        verify(ET.fromstring(extended), fork)
+        for data, requested in [(sample, fork), (extended, None), (extended, 13 - fork),
+                                (extended.replace('matured=8', 'matured=7'), fork),
+                                (extended.replace('orphaned=1', 'orphaned=0'), fork)]:
+            try:
+                verify(ET.fromstring(data), requested)
+            except ValueError:
+                continue
+            raise RuntimeError('Invalid extended evidence accepted')
     for before, after in [('Passed', 'NotExecuted'), ('Passed', 'Failed'), ('Completed', 'Aborted'),
                           ('failed="0"', 'failed="1"'), (CLASS, 'Other'), ('executionId="run"', 'executionId="x"'),
                           ('secondIntegrated', 'recipient'), (f'secondIntegrated: {line}', ''),
@@ -71,13 +87,14 @@ secondIntegrated: {line}</StdOut></Output></UnitTestResult></Results>
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--self-test', action='store_true')
+    parser.add_argument('--extended-fork', type=int, choices=(6, 7))
     parser.add_argument('trx', nargs='?')
     args = parser.parse_args()
     if args.self_test:
         self_test()
     if args.trx:
         try:
-            for record in verify(ET.parse(args.trx).getroot()):
+            for record in verify(ET.parse(args.trx).getroot(), args.extended_fork):
                 print(record)
         except (ValueError, OSError, ET.ParseError) as error:
             parser.error(f'Invalid Zano GPU TRX: {error}')

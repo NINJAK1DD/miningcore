@@ -52,10 +52,10 @@ def verify_chain(rpc, tip):
     require(header(rpc, 0)['hash'] == GENESIS, 'Unexpected genesis')
     info = rpc('getinfo', {})
     require(info['height'] == tip + 1 and info.get('testnet', True) is True, 'Wrong TESTNET height or network')
-    if tip >= HF7:
-        require(info.get('is_hardfok_active') == [True] * 8 and
-                info.get('incoming_connections_count') == 0 and info.get('outgoing_connections_count') == 0,
-                'Expected isolated HF7 daemon')
+    require(info.get('incoming_connections_count') == 0 and info.get('outgoing_connections_count') == 0,
+            'Expected an isolated TESTNET daemon')
+    if tip >= HF7 or tip == 1080:
+        require(info.get('is_hardfok_active') == [True] * 7 + [tip >= HF7], 'Wrong TESTNET fork')
     return header(rpc, tip)['hash']
 
 
@@ -68,8 +68,8 @@ def varint(n):
     return b
 
 
-def mine(rpc, address, height, timestamp):
-    template = rpc('getblocktemplate', {'wallet_address': address, 'extra_text': 'issue334-lab', 'pos_block': False})
+def mine(rpc, address, height, timestamp, extra='issue334-lab'):
+    template = rpc('getblocktemplate', {'wallet_address': address, 'extra_text': extra, 'pos_block': False})
     require(template['height'] == height and int(template['difficulty']) == 1, f'Unexpected work at {height}')
     blob = bytearray.fromhex(template['blocktemplate_blob'])
     # TESTNET PoW header: version, nonce, previous hash, minor version, timestamp.

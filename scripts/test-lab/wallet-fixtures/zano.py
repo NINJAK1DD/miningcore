@@ -17,16 +17,12 @@ def rpc(p,method,params=None):
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=30) as r:response=json.load(r)
     if response.get('error'):raise RuntimeError(response['error'])
     return response.get('result')
-def wait(call):
-    end=time.monotonic()+60
+def wait(call,seconds=60):
+    end=time.monotonic()+seconds
     while time.monotonic()<end:
         try:return call()
         except (OSError,RuntimeError):time.sleep(.25)
     raise RuntimeError('readiness timeout')
-def varint(n):
-    b=bytearray()
-    while n>=128:b.append((n&127)|128);n>>=7
-    b.append(n);return b
 try:
     tip=int(os.environ.get('MININGCORE_ZANO_LAB_HEIGHT','30'))
     if tip not in (30,850,1050,1080,hf7.LAB_TIP):
@@ -38,7 +34,7 @@ try:
     start('daemon',[str(bins/'zanod'),'--data-dir',str(data),'--log-dir',str(data),'--offline-mode','--no-console','--no-predownload','--disable-upnp','--disable-ntp','--rpc-ignore-offline','--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(dp),'--p2p-bind-ip','127.0.0.1','--p2p-bind-port',str(port())])
     def daemon(method,params=None):
         return rpc(dp,method,params or {})
-    wait(lambda:daemon('getinfo'))
+    wait(lambda:daemon('getinfo'),180 if modern else 60)
     if modern:
         hf7.require(hf7.verify_chain(daemon,hf7.HF7)==seed_hash, 'Seed tip changed')
     common=[str(bins/'simplewallet'),'--password','Lab-only-strong-password-291','--daemon-address',f'http://127.0.0.1:{dp}','--log-file',str(run/'wallet-internal.log'),'--no-white-list','--disable-tor-relay']
@@ -75,31 +71,21 @@ try:
     # TESTNET activation heights without modifying consensus or the daemon.
     base=int(time.time())-86400-tip*120
     for height in range(hf7.HF7+1 if modern else 1,tip+1):
-        template=rpc(dp,'getblocktemplate',{'wallet_address':address,'extra_text':'issue291-lab','pos_block':False})
-        blob=bytearray.fromhex(template['blocktemplate_blob'])
-        hf7.require(template['height']==height and int(template['difficulty'])==1,'Unexpected testnet work')
-        offset=41
-        while blob[offset]&128:offset+=1
-        offset+=1;end=offset
-        while blob[end]&128:end+=1
-        blob[offset:end+1]=varint(base+height*120)
-        for nonce in range(1000):
-            blob[1:9]=nonce.to_bytes(8,'little')
-            try:response=rpc(dp,'submitblock',[blob.hex()])
-            except RuntimeError:continue
-            if response.get('status')=='OK':break
-        else:raise RuntimeError('Could not mine private block')
+        blob=hf7.mine(daemon,address,height,base+height*120,'issue291-lab')
         if height == tip-12:
-            pending_blob=blob.hex()
-        print('Zano height',height,'difficulty',template['difficulty'],flush=True)
+            pending_blob=blob
+        print('Zano height',height,'difficulty',1,flush=True)
     hf7.require(recipient!=address,'Expected independent recipient')
-    if modern:
+    extended=modern or os.environ.get('MININGCORE_ZANO_LAB_EXTENDED')=='1'
+    if extended:
+        hf7.require(tip in (1080,hf7.LAB_TIP),'Invalid extended fixture height')
         tip_hash=hf7.verify_chain(daemon,tip)
         def synced():
-            if rpc(wp,'getbalance')['unlocked_balance'] < 10_000_000_000_000:
-                raise RuntimeError('Waiting for HF7 funding')
+            if (rpc(wp,'get_wallet_info',{})['current_height'] != tip or
+                    rpc(wp,'getbalance')['unlocked_balance'] < 10_000_000_000_000):
+                raise RuntimeError('Waiting for TESTNET wallet sync and funding')
             return True
-        wait(synced)
+        wait(synced,240)
     if os.environ.get('MININGCORE_ZANO_LAB_OVERSIZE') == '1':
         # Negative control on disposable, loopback-only funds. Never give this
         # wallet to another test after the ambiguous response.
@@ -140,9 +126,9 @@ try:
         manifest={'zano':{'height':tip,'daemonPort':dp,'walletPort':wp,'address':address,'recipient':recipient,'integrated':integrated,'selfIntegrated':self_integrated}}
         manifest['zano']['replacementWalletPort']=replacement_port
         manifest['zano']['pendingBlob']=pending_blob
-        if modern:
-            wait(synced)
-            manifest['zano'].update(hardFork=7,tipHash=tip_hash)
+        if extended:
+            wait(synced,120)
+            manifest['zano'].update(hardFork=7 if modern else 6,tipHash=tip_hash)
         if os.environ.get('MININGCORE_ZANO_GPU_LAB') == '1':
             if second_address in (recipient,address) or second_integrated == integrated:
                 raise RuntimeError('GPU fixture requires independent finder keys')
