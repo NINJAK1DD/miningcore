@@ -521,6 +521,11 @@ the GPU and wallet checks start as soon as the prefix is ready and retain
 their own limits. No consensus or activation changes:
 the offline daemon validates each difficulty-one block. Only the private
 bootstrap uses synthetic historical timestamps. No external peers are needed.
+Only the prefix builder sets `--db-cache-l2 510000` to keep the all-PoW
+history scan from exceeding the default cache. This is an entry limit per
+container, not a memory cap. The builder checks Linux `MemAvailable` at
+startup and every 100 blocks and pauses below 2 GiB. Restore headroom
+before resuming. The qualification copies retain the normal daemon defaults.
 To pause prefix generation, create `$wallet_root/zano-hf7-seed/STOP`.
 After shutdown, inspect private logs and remove that marker when ready.
 Resume with the same command after a pause or time limit. Do not start a

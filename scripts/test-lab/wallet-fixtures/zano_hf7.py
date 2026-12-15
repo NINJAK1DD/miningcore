@@ -18,6 +18,17 @@ GENESIS = '610f3b7d7bd87df12c4c56d7a48c111aa389700a49979d246c6366bf0243e5ed'
 HF7 = 500001
 LAB_TIP = HF7 + 80
 MAX_PREPARE_HOURS = 96
+# Only for the offline all-PoW prefix: sequence-factor scans reach genesis.
+# This is a per-container entry limit, not a byte allocation.
+SEED_L2_ENTRIES = 510_000
+
+
+def memory_headroom():
+    available = re.search(r'^MemAvailable:\s+(\d+) kB$', Path('/proc/meminfo').read_text(), re.MULTILINE)
+    require(available is not None, 'Cannot verify Linux memory headroom')
+    mib = int(available[1]) // 1024
+    require(mib >= 2048, 'Prefix paused: less than 2 GiB available memory')
+    return mib
 
 
 def prepare_hours(value):
@@ -139,9 +150,11 @@ def build(root, seed, hours):
         config.write_text(json.dumps({'base': int(time.time()) - HF7 * 120 - 86400, 'binaries': digests}))
     settings = json.loads(config.read_text())
     require(settings['binaries'] == digests, 'Seed binary identity changed')
+    memory_headroom()
     dp = port()
     with (seed / 'bootstrap.log').open('a') as log:
         node = subprocess.Popen([bins / 'zanod', '--data-dir', data, '--log-dir', data, '--offline-mode',
+            '--db-cache-l2', str(SEED_L2_ENTRIES),
             '--no-console', '--no-predownload', '--disable-upnp', '--disable-ntp', '--rpc-ignore-offline',
             '--rpc-bind-ip', '127.0.0.1', '--rpc-bind-port', str(dp), '--p2p-bind-ip', '127.0.0.1',
             '--p2p-bind-port', str(port())], cwd=seed, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
@@ -165,8 +178,8 @@ def build(root, seed, hours):
                     require(time.monotonic() < deadline and node.poll() is None, 'Seed startup failed')
                     time.sleep(.25)
             first = info['height']
-            verify_chain(rpc, first - 1)
             require(1 <= first <= HF7 + 1, 'Unexpected bootstrap height')
+            previous = verify_chain(rpc, first - 1)
             address_file = seed / 'destination'
             if not address_file.exists():
                 wp = port()
@@ -199,17 +212,21 @@ def build(root, seed, hours):
                     child.wait(timeout=30)
             address = address_file.read_text()
             start = time.monotonic()
-            print(f'Verified TESTNET prefix, starting height {first}', flush=True)
+            print(f'Verified TESTNET prefix, starting height {first}, previous={previous}, '
+                  f'L2={SEED_L2_ENTRIES}', flush=True)
             for height in range(first, HF7 + 1):
                 if (seed / 'STOP').exists() or time.monotonic() - start > hours * 3600:
                     raise TimeoutError('Paused; resume from the private seed directory')
+                if height == first or height % 100 == 0:
+                    available = memory_headroom()
                 if height % 1000 == 1:
                     require(shutil.disk_usage(seed).free > 20 * 1024**3, 'Low disk space')
                 mine(rpc, address, height, settings['base'] + height * 120)
                 if height % 5000 == 0 or height in (1, 100, 1051, 2000, HF7):
                     verify_chain(rpc, height)
                     rate = (height - first + 1) / (time.monotonic() - start)
-                    print(f'Canonical TESTNET height {height}, {rate:.2f} blocks/s', flush=True)
+                    print(f'Canonical TESTNET height {height}, {rate:.2f} blocks/s, '
+                          f'{available} MiB available', flush=True)
             tip_hash = verify_chain(rpc, HF7)
         finally:
             conn.close()

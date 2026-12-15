@@ -16,6 +16,14 @@ seed = qualify.seed
 
 
 class TestQualification(unittest.TestCase):
+    def test_seed_cache_headroom(self):
+        self.assertGreater(seed.SEED_L2_ENTRIES, seed.HF7)
+        with patch.object(Path, 'read_text', return_value='MemAvailable:    2097152 kB\n'):
+            self.assertEqual(2048, seed.memory_headroom())
+        for data in ('MemFree: 4194304 kB', 'MemAvailable: 2097151 kB', 'MemAvailable: unknown'):
+            with patch.object(Path, 'read_text', return_value=data), self.assertRaises(RuntimeError):
+                seed.memory_headroom()
+
     def test_prefix_budget(self):
         for hours in (1, 8, 24, 48, 96):
             self.assertEqual(hours, seed.prepare_hours(str(hours)))
