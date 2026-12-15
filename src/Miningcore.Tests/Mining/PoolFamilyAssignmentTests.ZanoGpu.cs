@@ -19,6 +19,8 @@ using Miningcore.Extensions;
 using Miningcore.Messaging;
 using Miningcore.Mining;
 using Miningcore.Persistence.Postgres.Repositories;
+using Block = Miningcore.Persistence.Model.Block;
+using BlockStatus = Miningcore.Persistence.Model.BlockStatus;
 using Miningcore.Stratum;
 using Newtonsoft.Json.Linq;
 using NLog;
@@ -50,6 +52,7 @@ public partial class PoolFamilyAssignmentTests
         : ZanoJob(template, new byte[4], (ZanoCoinTemplate)pool.Template, pool, cluster, template.PreviousBlockhash, cache)
     {
         public string Header => EncodeBlob(0).ToHexString(true);
+        public byte[] BlockForNonce(ulong nonce) => SerializeSubmittedBlock(nonce);
         public byte[] ReadTarget(JToken result, int difficulty) =>
             ReadAdvertisedTarget(result, Header, "0x" + BlockTemplate.SeedHash.ToLowerInvariant(), BlockTemplate.Height, difficulty);
     }
@@ -347,9 +350,12 @@ public partial class PoolFamilyAssignmentTests
         var ct = limit.Token;
         var manifest = Environment.GetEnvironmentVariable("MININGCORE_ZANO_LAB");
         var fixture = JObject.Parse(await File.ReadAllTextAsync(manifest, ct))["zano"];
-        Assert.Equal(1080, (int)fixture["height"]);
+        var height = fixture.Value<uint>("height");
+        var extended = Environment.GetEnvironmentVariable("MININGCORE_ZANO_LAB_EXTENDED") == "1";
+        Assert.True(height == 1080 || (extended && height == 500081 && fixture.Value<int>("hardFork") == 7));
+        var initialHeight = height;
         var logger = LogManager.GetLogger("zano-gpu");
-        using var cache = new ZanoCache(0);
+        using var cache = new ZanoCache(checked((int)(height + 1)) / ZanoConstants.EpochLength);
         await cache.GenerateAsync(logger, ct);
         await using var db = await Database.Create();
         var mapper = container.Resolve<IMapper>();
@@ -358,7 +364,7 @@ public partial class PoolFamilyAssignmentTests
         var evidence = new List<string>();
         var credits = new List<(string Pool, string Finder, long Height)>();
         var reservations = new List<GpuReservation>();
-        var height = 1080u;
+        Block alternative = null;
         const int rounds = 4;
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while(root != null && !File.Exists(Path.Combine(root.FullName, "Miningcore.Tests.csproj")))
@@ -387,6 +393,8 @@ public partial class PoolFamilyAssignmentTests
                 Assert.Null(response.Error);
                 var template = response.Response;
                 Assert.Equal(++height, template.Height);
+                if(height == initialHeight + 1 && initialHeight == 500081)
+                    Assert.Equal(fixture.Value<string>("tipHash"), template.PreviousBlockhash);
                 Assert.Equal(1, template.Difficulty);
                 var job = new GpuJob(template, cfg, cluster, cache);
                 f.ZanoManager.VerifyWorkDomain(job);
@@ -495,6 +503,28 @@ public partial class PoolFamilyAssignmentTests
                     Assert.Equal(confirmation, row.TransactionConfirmationData);
                     reservations.Add(new GpuReservation(cfg.Id, height, finder, share.BlockHash, confirmation, "pending", policy));
                     Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, row, canonical.Response));
+                    if(extended && alternative == null)
+                    {
+                        // Submit a real different block at the same height on the
+                        // private difficulty-one chain. Never edit a daemon reply.
+                        var otherNonce = proof.Nonce ^ 1UL;
+                        var blob = current.BlockForNonce(otherNonce);
+                        var hashBytes = new byte[32];
+                        Miningcore.Native.ZanonoteBindings.GetBlockId(blob, hashBytes);
+                        var otherHash = hashBytes.ToHexString();
+                        Assert.NotEqual(share.BlockHash, otherHash);
+                        var result = await rpc.ExecuteAsync<SubmitResponse>(logger, ZanoCommands.SubmitBlock,
+                            ct, new[] { blob.ToHexString() });
+                        Assert.Equal(-13, result.Error?.Code); // upstream BLOCK_ADDED_AS_ALTERNATIVE
+                        alternative = new Block
+                        {
+                            PoolId = cfg.Id, BlockHeight = height, Miner = finder, Status = BlockStatus.Pending,
+                            Hash = otherHash, OrdinaryRewardPolicy = policy,
+                            TransactionConfirmationData = $"zano-v1:{proof.Header}:{otherNonce:x16}:{otherHash}"
+                        };
+                        Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, alternative, canonical.Response));
+                        Assert.Equal(BlockStatus.Pending, alternative.Status);
+                    }
                     if(++accepted < rounds)
                     {
                         // A miner can resend while persistence and header checks
@@ -534,6 +564,46 @@ public partial class PoolFamilyAssignmentTests
             FROM blocks ORDER BY blockheight
             """);
         Assert.True(ExactReservations(reservations, persisted), "Final GPU reservation ledger mismatch");
+        if(extended)
+        {
+            await using var mature = await Fixture.Create(this, "Zano");
+            var rpc = ConfigureZanoTestnet(mature, fixture);
+            var cfg = mature.Pool.Config;
+            cfg.Enabled = true;
+            // Always reach release depth, even when running a Debug test binary.
+            for(var i = 0; i < 60; i++)
+            {
+                var next = await mature.ZanoManager.GetBlockTemplateAsync(ct);
+                Assert.Null(next.Error);
+                Assert.Equal(++height, next.Response.Height);
+                Assert.Equal(1, next.Response.Difficulty);
+                var added = await rpc.ExecuteAsync<SubmitResponse>(logger, ZanoCommands.SubmitBlock,
+                    ct, new[] { next.Response.Blob });
+                Assert.Null(added.Error);
+                Assert.Equal("OK", added.Response.Status);
+            }
+            var pending = await blocks.GetPendingBlocksForPoolAsync(db.Admin, cfg.Id);
+            Assert.Equal(proofs.Count, pending.Length);
+            foreach(var candidate in pending.Append(alternative))
+            {
+                var canonical = await rpc.ExecuteAsync<JToken>(logger, ZanoCommands.GetBlockHeaderByHeight, ct,
+                    new GetBlockHeaderByHeightRequest { Height = checked((uint)candidate.BlockHeight) });
+                Assert.Null(canonical.Error);
+                Assert.True((long)canonical.Response["block_header"]["depth"] >= 60);
+                Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, candidate, canonical.Response));
+                if(candidate == alternative)
+                {
+                    Assert.Equal(BlockStatus.Orphaned, candidate.Status);
+                    Assert.Equal(0m, candidate.Reward);
+                }
+                else
+                {
+                    Assert.Equal(BlockStatus.Confirmed, candidate.Status);
+                    Assert.True(candidate.Reward > 0);
+                }
+            }
+            evidence.Add($"extended: tip={height}, canonical matured={pending.Length}, alternative orphaned=1");
+        }
         ct.ThrowIfCancellationRequested();
         foreach(var result in evidence) output.WriteLine(result);
     }

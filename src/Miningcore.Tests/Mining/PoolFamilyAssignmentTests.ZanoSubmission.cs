@@ -72,7 +72,8 @@ public partial class PoolFamilyAssignmentTests
     {
         var fixture = JObject.Parse(await File.ReadAllTextAsync(Environment.GetEnvironmentVariable("MININGCORE_ZANO_LAB")))["zano"];
         var logger = LogManager.GetLogger("zano-testnet");
-        using var cache = new Miningcore.Crypto.Hashing.Progpow.ProgpowZ.Cache(0);
+        var firstHeight = checked(fixture.Value<int>("height") + 1);
+        using var cache = new Miningcore.Crypto.Hashing.Progpow.ProgpowZ.Cache(firstHeight / ZanoConstants.EpochLength);
         await cache.GenerateAsync(logger, CancellationToken.None);
         async Task<ZanoJob> Work(Fixture f)
         {

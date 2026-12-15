@@ -77,6 +77,7 @@ public partial class WalletPayoutControlIntegrationTests
         var observedPending = false;
         var forwardedSubmission = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var lastSubmission = "";
+        var sends = 0;
         async Task Forward(HttpContext context, bool wallet)
         {
             using var reader = new StreamReader(context.Request.Body);
@@ -142,6 +143,7 @@ public partial class WalletPayoutControlIntegrationTests
                 returned = returned.Replace("\"fakechain\"", "\"mainnet\"", StringComparison.Ordinal);
             if(submission)
             {
+                Interlocked.Increment(ref sends);
                 lastSubmission = returned;
                 if(loseResponse)
                 {
@@ -313,6 +315,7 @@ public partial class WalletPayoutControlIntegrationTests
             output.WriteLine($"Zano wallet used {inputs.Count} inputs.");
         }
         output.WriteLine($"{coin}: successful live wallet submission, {expectedPayments} payment receipt(s), exact balance reset and completed admission.");
+        var paidSubmission = lastSubmission;
         await db.Factory.RunTx((connection, tx) => balances.AddAmountAsync(connection, tx, config.Id, recipient, .01m, "response-loss fixture"));
         loseResponse = true;
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(90));
@@ -345,6 +348,40 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.Equal(.01m, await db.Admin.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances"));
         await db.SetPaused(true);
         await Assert.ThrowsAsync<Npgsql.PostgresException>(() => db.SetPaused(false));
+        if(coin == "zano" && Environment.GetEnvironmentVariable("MININGCORE_ZANO_LAB_EXTENDED") == "1")
+        {
+            // Observe the private wallet directly, never through the fault proxy.
+            // An acknowledged transaction is not evidence that the ambiguous
+            // one was absent. Neither attempt may be replayed automatically.
+            var hashes = new[] { paidSubmission, lastSubmission }
+                .Select(x => (string)JObject.Parse(x)["result"]?["tx_hash"]).ToArray();
+            Assert.True(hashes.All(x => Miningcore.Stratum.ProofHex.IsExact(x, 64) && x.Any(c => c != '0')));
+            Assert.True(hashes.Distinct(StringComparer.OrdinalIgnoreCase).Count() == 2);
+            await lease.DisposeAsync();
+            await using var replacement = new PostgresPayoutManagerLease(db.Factory);
+            Assert.False(await replacement.TryAcquireAsync(default));
+            Assert.True(replacement.RequiresRecovery);
+            Assert.Equal(2, Volatile.Read(ref sends));
+            Assert.Equal(1, (await db.State()).OutstandingBatches);
+            Assert.Equal(expectedPayments, await PaymentCount(db));
+            Assert.Equal(.01m, await db.Admin.ExecuteScalarAsync<decimal>("SELECT sum(amount) FROM balances"));
+            using var direct = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+                { Timeout = TimeSpan.FromSeconds(15) };
+            const string historyRequest = """
+                {"jsonrpc":"2.0","id":"lab","method":"get_recent_txs_and_info3",
+                 "params":{"offset":0,"count":100,"exclude_mining_txs":true,"exclude_unconfirmed":false,"order":"FROM_END_TO_BEGIN"}}
+                """;
+            using var content = new StringContent(historyRequest, Encoding.UTF8, "application/json");
+            using var history = await direct.PostAsync($"http://127.0.0.1:{fixture.Value<int>("walletPort")}/json_rpc", content);
+            history.EnsureSuccessStatusCode();
+            var envelope = JObject.Parse(await history.Content.ReadAsStringAsync());
+            Assert.True(envelope["error"]?.Type is null or JTokenType.Null);
+            var transfers = Assert.IsType<JArray>(envelope["result"]?["transfers"]);
+            foreach(var hash in hashes)
+                Assert.True(transfers.Count(x => string.Equals((string)x["tx_hash"], hash, StringComparison.OrdinalIgnoreCase)) == 1,
+                    "Expected exactly one wallet history entry per submitted Zano transaction");
+            output.WriteLine($"extended: receipts={expectedPayments}, wallet matches=2, sends=2, outstanding=1, takeover refused");
+        }
         output.WriteLine($"{coin}: live spending request accepted, response {(cancel ? "cancelled" : "dropped")}; no automatic retry/reset, outstanding admission and ownership retained, resume rejected.");
     }
 }
