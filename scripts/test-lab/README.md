@@ -521,11 +521,14 @@ the GPU and wallet checks start as soon as the prefix is ready and retain
 their own limits. No consensus or activation changes:
 the offline daemon validates each difficulty-one block. Only the private
 bootstrap uses synthetic historical timestamps. No external peers are needed.
-Only the prefix builder sets `--db-cache-l2 510000` to keep the all-PoW
+The prefix builder and both disposable HF7 fixtures set
+`--db-cache-l2 510000` to keep the all-PoW
 history scan from exceeding the default cache. This is an entry limit per
 container, not a memory cap. The builder checks Linux `MemAvailable` at
 startup and every 100 blocks and pauses below 2 GiB. Restore headroom
-before resuming. The qualification copies retain the normal daemon defaults.
+before resuming. Each HF7 copy requires at least 8 GiB available before
+daemon launch for the cold history scan, wallets and test host; it rechecks
+the 2 GiB floor after each funding block. Earlier forks retain daemon defaults.
 To pause prefix generation, create `$wallet_root/zano-hf7-seed/STOP`.
 After shutdown, inspect private logs and remove that marker when ready.
 Resume with the same command after a pause or time limit. Do not start a
@@ -539,7 +542,11 @@ The wallet must report the daemon tip and funding before and after restart.
 
 Use `--windows N` (1–10) to repeat the two-finder GPU test with a fresh
 chain copy, keys and database each time. The extended run checks eight
-reservations and submits a different block at the first winning height.
+reservations and submits a different block at the last winning height
+after both miners shut down cleanly. This keeps the daemon's alternative-chain
+scan out of the live work loop while checking the competing proof at depth zero.
+HF7 allows six minutes for the GPU test including maturity, without changing
+the 90-second limit per miner, ten-minute wallet setup or production RPC limits.
 After another 60 blocks, all eight canonical winners must classify as
 confirmed and the alternative as orphaned with zero reward. Independently
 check each GPU TRX with `verify-zano-gpu.py --extended-fork 7 FILE` via

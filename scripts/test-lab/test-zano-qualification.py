@@ -16,6 +16,16 @@ seed = qualify.seed
 
 
 class TestQualification(unittest.TestCase):
+    def test_only_hf7_clones_need_history_cache(self):
+        with patch.object(Path, 'read_text', return_value='MemAvailable: 8388607 kB'):
+            for tip in (30, 850, 1050, 1080):
+                self.assertEqual([], seed.cache_args(tip))
+            with self.assertRaises(RuntimeError):
+                seed.cache_args(seed.LAB_TIP)
+        with patch.object(Path, 'read_text', return_value='MemAvailable: 8388608 kB'):
+            self.assertEqual(['--db-cache-l2', str(seed.SEED_L2_ENTRIES)], seed.cache_args(seed.LAB_TIP))
+            self.assertGreater(seed.SEED_L2_ENTRIES, seed.LAB_TIP + 68)
+
     def test_seed_cache_headroom(self):
         self.assertGreater(seed.SEED_L2_ENTRIES, seed.HF7)
         with patch.object(Path, 'read_text', return_value='MemAvailable:    2097152 kB\n'):

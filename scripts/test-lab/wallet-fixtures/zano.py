@@ -31,7 +31,10 @@ try:
     data=run/'chain';data.mkdir()
     if modern:
         seed_hash=hf7.clone_seed(root,data)
-    start('daemon',[str(bins/'zanod'),'--data-dir',str(data),'--log-dir',str(data),'--offline-mode','--no-console','--no-predownload','--disable-upnp','--disable-ntp','--rpc-ignore-offline','--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(dp),'--p2p-bind-ip','127.0.0.1','--p2p-bind-port',str(port())])
+    start('daemon',[str(bins/'zanod'),'--data-dir',str(data),'--log-dir',str(data),'--offline-mode',
+                    *hf7.cache_args(tip),'--no-console','--no-predownload','--disable-upnp','--disable-ntp',
+                    '--rpc-ignore-offline','--rpc-bind-ip','127.0.0.1','--rpc-bind-port',str(dp),
+                    '--p2p-bind-ip','127.0.0.1','--p2p-bind-port',str(port())])
     def daemon(method,params=None):
         return rpc(dp,method,params or {})
     wait(lambda:daemon('getinfo'),180 if modern else 60)
@@ -72,6 +75,8 @@ try:
     base=int(time.time())-86400-tip*120
     for height in range(hf7.HF7+1 if modern else 1,tip+1):
         blob=hf7.mine(daemon,address,height,base+height*120,'issue291-lab')
+        if modern:
+            hf7.memory_headroom()
         if height == tip-12:
             pending_blob=blob
         print('Zano height',height,'difficulty',1,flush=True)

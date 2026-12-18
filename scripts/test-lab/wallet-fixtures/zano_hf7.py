@@ -18,17 +18,26 @@ GENESIS = '610f3b7d7bd87df12c4c56d7a48c111aa389700a49979d246c6366bf0243e5ed'
 HF7 = 500001
 LAB_TIP = HF7 + 80
 MAX_PREPARE_HOURS = 96
-# Only for the offline all-PoW prefix: sequence-factor scans reach genesis.
+# Offline all-PoW prefix and its private clones: sequence-factor scans reach genesis.
 # This is a per-container entry limit, not a byte allocation.
 SEED_L2_ENTRIES = 510_000
 
 
-def memory_headroom():
+def memory_headroom(minimum=2048):
     available = re.search(r'^MemAvailable:\s+(\d+) kB$', Path('/proc/meminfo').read_text(), re.MULTILINE)
     require(available is not None, 'Cannot verify Linux memory headroom')
     mib = int(available[1]) // 1024
-    require(mib >= 2048, 'Prefix paused: less than 2 GiB available memory')
+    require(mib >= minimum, f'Private TESTNET requires at least {minimum} MiB available memory')
     return mib
+
+
+def cache_args(tip):
+    if tip < HF7:
+        return []
+    # A cold 500k clone pulls the entire history into cache on its first
+    # funding block. Allow room for that burst plus wallets and the test host.
+    memory_headroom(8192)
+    return ['--db-cache-l2', str(SEED_L2_ENTRIES)]
 
 
 def prepare_hours(value):

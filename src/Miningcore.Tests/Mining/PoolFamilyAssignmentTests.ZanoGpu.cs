@@ -353,6 +353,10 @@ public partial class PoolFamilyAssignmentTests
         var height = fixture.Value<uint>("height");
         var extended = Environment.GetEnvironmentVariable("MININGCORE_ZANO_LAB_EXTENDED") == "1";
         Assert.True(height == 1080 || (extended && height == 500081 && fixture.Value<int>("hardFork") == 7));
+        // Two bounded 90s miner sessions plus the HF7 alternative and 60
+        // history scans for maturity. Do not extend the miner or RPC deadlines.
+        if(height == 500081)
+            limit.CancelAfter(TimeSpan.FromMinutes(6));
         var initialHeight = height;
         var logger = LogManager.GetLogger("zano-gpu");
         using var cache = new ZanoCache(checked((int)(height + 1)) / ZanoConstants.EpochLength);
@@ -365,6 +369,7 @@ public partial class PoolFamilyAssignmentTests
         var credits = new List<(string Pool, string Finder, long Height)>();
         var reservations = new List<GpuReservation>();
         Block alternative = null;
+        string alternativeBlob = null;
         const int rounds = 4;
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while(root != null && !File.Exists(Path.Combine(root.FullName, "Miningcore.Tests.csproj")))
@@ -503,27 +508,23 @@ public partial class PoolFamilyAssignmentTests
                     Assert.Equal(confirmation, row.TransactionConfirmationData);
                     reservations.Add(new GpuReservation(cfg.Id, height, finder, share.BlockHash, confirmation, "pending", policy));
                     Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, row, canonical.Response));
-                    if(extended && alternative == null)
+                    if(extended && height == initialHeight + 2 * rounds)
                     {
-                        // Submit a real different block at the same height on the
-                        // private difficulty-one chain. Never edit a daemon reply.
+                        // Capture a competing tip proof, but don't block
+                        // live Stratum work on a synthetic fork validation RPC.
                         var otherNonce = proof.Nonce ^ 1UL;
                         var blob = current.BlockForNonce(otherNonce);
                         var hashBytes = new byte[32];
                         Miningcore.Native.ZanonoteBindings.GetBlockId(blob, hashBytes);
                         var otherHash = hashBytes.ToHexString();
                         Assert.NotEqual(share.BlockHash, otherHash);
-                        var result = await rpc.ExecuteAsync<SubmitResponse>(logger, ZanoCommands.SubmitBlock,
-                            ct, new[] { blob.ToHexString() });
-                        Assert.Equal(-13, result.Error?.Code); // upstream BLOCK_ADDED_AS_ALTERNATIVE
+                        alternativeBlob = blob.ToHexString();
                         alternative = new Block
                         {
                             PoolId = cfg.Id, BlockHeight = height, Miner = finder, Status = BlockStatus.Pending,
                             Hash = otherHash, OrdinaryRewardPolicy = policy,
                             TransactionConfirmationData = $"zano-v1:{proof.Header}:{otherNonce:x16}:{otherHash}"
                         };
-                        Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, alternative, canonical.Response));
-                        Assert.Equal(BlockStatus.Pending, alternative.Status);
                     }
                     if(++accepted < rounds)
                     {
@@ -570,6 +571,20 @@ public partial class PoolFamilyAssignmentTests
             var rpc = ConfigureZanoTestnet(mature, fixture);
             var cfg = mature.Pool.Config;
             cfg.Enabled = true;
+            // Both bridges have exited cleanly. The real daemon must accept
+            // the alternative without displacing the last canonical winner.
+            Assert.NotNull(alternative);
+            Assert.Equal((ulong)height, alternative.BlockHeight);
+            Assert.NotNull(alternativeBlob);
+            var result = await rpc.ExecuteAsync<SubmitResponse>(logger, ZanoCommands.SubmitBlock,
+                ct, new[] { alternativeBlob });
+            Assert.Equal(-13, result.Error?.Code); // upstream BLOCK_ADDED_AS_ALTERNATIVE
+            var winner = await rpc.ExecuteAsync<JToken>(logger, ZanoCommands.GetBlockHeaderByHeight,
+                ct, new GetBlockHeaderByHeightRequest { Height = height });
+            Assert.Null(winner.Error);
+            Assert.Equal(reservations[^1].Hash, (string)winner.Response["block_header"]["hash"]);
+            Assert.True(ZanoPayoutHandler.ClassifyCandidate(cfg, alternative, winner.Response));
+            Assert.Equal(BlockStatus.Pending, alternative.Status);
             // Always reach release depth, even when running a Debug test binary.
             for(var i = 0; i < 60; i++)
             {
