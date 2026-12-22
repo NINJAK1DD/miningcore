@@ -98,6 +98,8 @@
         <PackageReference Include="Newtonsoft.Json.Schema" Version="4.0.2" />
         <PackageReference Include="Npgsql" Version="11.0.0" />
         <PackageReference Include="NSwag.AspNetCore" Version="14.8.0" />
+        <!-- Pin the patched version until NSwag's dependency graph resolves it (GHSA-r5w3-c3gf-w53h). -->
+        <PackageReference Include="YamlDotNet" Version="18.1.2" />
         <PackageReference Include="NSwag.CodeGeneration.CSharp" Version="14.8.0" />
         <PackageReference Include="NSwag.MSBuild" Version="14.8.0">
             <PrivateAssets>all</PrivateAssets>
