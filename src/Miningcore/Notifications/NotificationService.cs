@@ -200,6 +200,8 @@ public class NotificationService : StartupGatedBackgroundService,
                     : PaymentNotificationOutcome.Success,
                 RecipientsCount = notification.RecipientsCount,
                 SubmittedAmount = notification.SubmittedAmount,
+                TxFee = notification.TxFee,
+                FeePaidByMiners = notification.FeePaidByMiners,
                 PrecisionAdjustment = notification.PrecisionAdjustment,
                 SummaryOnly = true,
                 SummaryTotals = SummarizeReconciliation(notification.Reconciliation),
@@ -337,6 +339,21 @@ public class NotificationService : StartupGatedBackgroundService,
         if(outcome == PaymentNotificationOutcome.Success && IsFinancialIncident(notification))
             outcome = PaymentNotificationOutcome.Failure;
 
+        if(outcome == PaymentNotificationOutcome.Failure &&
+            (notification.SummaryTotals ?? SummarizeReconciliation(notification.Reconciliation)) is { } results)
+        {
+            const string guidance = "Payment processing stopped. Do not resend committed payments. " +
+                "Check operation diagnostics before resuming unpaid recipients.";
+            string Interrupted(bool html)
+            {
+                var pool = html ? HtmlEncode(notification.PoolId) : notification.PoolId;
+                var detail = notification.FailureDiagnostic?.Summary;
+                return $"Pool {pool}: {guidance} " + FormatCompactTotals(results, symbol, html) +
+                    (html ? HtmlEncode(detail ?? string.Empty) : detail);
+            }
+            return ("Payout Processing Interrupted", Interrupted(true), Interrupted(false), false);
+        }
+
         if(notification.SummaryOnly)
         {
             var subject = outcome switch
@@ -356,12 +373,14 @@ public class NotificationService : StartupGatedBackgroundService,
                 : outcome == PaymentNotificationOutcome.Failure
                     ? "Check operation diagnostics before retrying."
                     : string.Empty;
-            var emailMessage = $"Payout batch {FormatExactHtmlAmount(notification.Amount, symbol)} " +
+            var emailMessage = (FormatFeePayment(notification, symbol, true) ??
+                $"Payout batch {FormatExactHtmlAmount(notification.Amount, symbol)}") + " " +
                 $"from pool {HtmlEncode(notification.PoolId)} {state}. " +
                 "Per-recipient detail was omitted from this alert because the notification payload was large. " +
                 FormatCompactTotals(notification.SummaryTotals, symbol, true) +
                 "Consult retained private payout evidence and wallet history. " + guidance;
-            var pushoverMessage = $"Payout batch {FormatExactAmount(notification.Amount, symbol)} " +
+            var pushoverMessage = (FormatFeePayment(notification, symbol, false) ??
+                $"Payout batch {FormatExactAmount(notification.Amount, symbol)}") + " " +
                 $"from pool {notification.PoolId} {state}. " +
                 "Per-recipient detail was omitted from this alert because the notification payload was large. " +
                 FormatCompactTotals(notification.SummaryTotals, symbol, false) +
@@ -377,8 +396,8 @@ public class NotificationService : StartupGatedBackgroundService,
                 ? Array.Empty<string>()
                 : txIds.Select(txHash => string.Format(explorerTxLink, txHash)).ToArray();
             const string subject = "Payout Success Notification";
-            var emailAmount = FormatHtmlSuccessfulAmount(notification, symbol);
-            var pushoverAmount = FormatSuccessfulAmount(notification, symbol);
+            var emailAmount = FormatFeePayment(notification, symbol, true) ?? FormatHtmlSuccessfulAmount(notification, symbol);
+            var pushoverAmount = FormatFeePayment(notification, symbol, false) ?? FormatSuccessfulAmount(notification, symbol);
             var emailMessage = emailAmount + " " +
                 $"from pool {HtmlEncode(notification.PoolId)} to " +
                 $"{notification.RecipientsCount} recipients in transaction(s) " +
@@ -559,6 +578,18 @@ public class NotificationService : StartupGatedBackgroundService,
 
         sections.Add($"Wallet request total across attempted recipients: {amount}; " +
             $"precision adjustment: {formattedAdjustment}.");
+    }
+
+    private static string FormatFeePayment(PaymentNotification notification, string symbol, bool html)
+    {
+        if(notification.Outcome != PaymentNotificationOutcome.Success ||
+            notification.FeePaidByMiners is not { } miners ||
+            notification.TxFee is not { } fee || notification.SubmittedAmount is not { } delivered)
+            return null;
+
+        string Format(decimal amount) => html ? FormatExactHtmlAmount(amount, symbol) : FormatExactAmount(amount, symbol);
+        return $"Paid {Format(delivered)} (gross ledger debit {Format(notification.Amount)}; " +
+            $"requested transaction fee {Format(fee)} paid by {(miners ? "miners" : "pool")})";
     }
 
     private static string FormatHtmlSuccessfulAmount(PaymentNotification notification,

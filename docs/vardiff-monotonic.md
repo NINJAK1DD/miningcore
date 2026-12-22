@@ -231,7 +231,7 @@ native cancellation, nine sub-unit request, six accepted-proof credit, twenty TC
 five blocked-gate, twelve fractional-hint and six fractional-proof cases (67 timing cases) must
 be present exactly once and pass. The [issued-difficulty policy](difficulty-assignment-grace.md)
 adds fixed-increase native proofs, daemon/credit cases and ten concrete Kaspa-family
-credit vectors to that guard (90 total).
+credit vectors to that guard.
 Negative fixtures
 verify the guard rejects skipped, failed, absent, duplicated and unrecognized cases.
 

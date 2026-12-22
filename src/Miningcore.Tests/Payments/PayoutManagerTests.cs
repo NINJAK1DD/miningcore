@@ -979,7 +979,7 @@ public class PayoutManagerTests
                     .ParseTransferSplitSuccess(null))
             : Assert.Throws<PayoutOutcomeUncertainException>(() =>
                 global::Miningcore.Blockchain.Zano.ZanoPayoutHandler
-                    .ParseTransferSplitSuccess(null));
+                    .RequireTransferId(null));
 
         handler.PayoutAsync(fixture.MiningPool, Arg.Any<Balance[]>(),
                 Arg.Any<CancellationToken>())

@@ -18,7 +18,7 @@ public class ZanoPoolPaymentProcessingConfigExtra
 
     /// <summary>
     /// Maximum of simultaneous destination address in a single transaction
-    /// Default: 256
+    /// Default and maximum: 31 (reserve the 32nd output for change)
     /// </summary>
     public int? MaximumDestinationPerTransfer { get; set; }
 

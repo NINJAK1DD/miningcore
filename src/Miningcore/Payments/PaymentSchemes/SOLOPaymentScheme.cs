@@ -53,7 +53,9 @@ public class SOLOPaymentScheme : IPayoutScheme
         }
 
         // delete discarded shares
-        if(shareCutOffDate.HasValue && !block.DeferSoloCleanup)
+        // Legacy Zano shares carry no original scheme. Retain them for
+        // reconciliation rather than deleting them on a new SOLO win (#334).
+        if(shareCutOffDate.HasValue && !block.DeferSoloCleanup && poolConfig.Template is not Miningcore.Configuration.ZanoCoinTemplate)
         {
             if(poolConfig.Template is Miningcore.Configuration.BeamCoinTemplate)
             {

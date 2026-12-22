@@ -372,7 +372,7 @@ public class AlephiumJobManager : JobManagerBase<AlephiumJob>
                             BlockchainStats.BlockHeight = job.BlockTemplate.Height - 1;
                         }
 
-                        currentJob = job;
+                        Volatile.Write(ref currentJob, job);
                     }
 
                     else
@@ -839,11 +839,7 @@ public class AlephiumJobManager : JobManagerBase<AlephiumJob>
         return job?.GetJobParams();
     }
 
-    public override AlephiumJob GetJobForStratum()
-    {
-        var job = currentJob;
-        return job;
-    }
+    public override AlephiumJob GetJobForStratum() => Volatile.Read(ref currentJob);
 
     #endregion // Overrides
 }

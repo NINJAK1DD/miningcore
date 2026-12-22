@@ -52,6 +52,10 @@ public record PaymentNotification
 
     public string PoolId { get; set; }
     public decimal? TxFee { get; set; }
+    // When specified, SubmittedAmount is the actual destination total, not
+    // the gross ledger debit. Network fees are not precision adjustments.
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public bool? FeePaidByMiners { get; init; }
     public string[] TxIds { get; set; }
     public string[] TxExplorerLinks { get; set; }
     // Optional success-only mapping for handlers whose logical recipient payout spans

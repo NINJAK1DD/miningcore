@@ -151,7 +151,7 @@ compatibility can change independently of a Miningcore release.
 | Verus Coin | [`veruscoin_pool.json`](veruscoin_pool.json) |
 | Warthog | [`warthog_pool.json`](warthog_pool.json) |
 | Xelis | [`xelis_pool.json`](xelis_pool.json) |
-| Zano | [`zano_pool.json`](zano_pool.json) |
+| Zano (temporary [SOLO-only restriction](../docs/zano-solo.md)) | [`zano_pool.json`](zano_pool.json) |
 | Zcash | [`zcash_pool.json`](zcash_pool.json) |
 | Zephyr | [`zephyr_pool.json`](zephyr_pool.json) |
 

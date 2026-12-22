@@ -46,7 +46,7 @@ public partial class MergedMiningPayoutRegtestTests
         var ltcAddress = (await litecoin.RpcAsync("getnewaddress", true, "pause", "legacy")).Value<string>();
         var dogeAddress = (await dogecoin.RpcAsync("getnewaddress", true)).Value<string>();
         var schema = $"miningcore_pause_{Guid.NewGuid():N}";
-        await using var control = await WalletPayoutControlIntegrationTests.Database.Create();
+        await using var control = await Miningcore.Tests.Util.Postgres.WalletControlTestDatabase.Create();
         var connection = control.Admin;
         var directory = Path.Combine(Path.GetTempPath(), schema);
         Directory.CreateDirectory(directory);

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using Miningcore.Blockchain.Zano.DaemonResponses;
 using Miningcore.Configuration;
@@ -51,7 +52,11 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
     private int ReservedOffset;
     private byte[] blobTemplate;
     private byte[] instanceId;
-    private int extraNonce;
+    private long extraNonce;
+
+    // The native mining header does not include our bookkeeping extranonce.
+    // One header/nonce proof has exactly one owner across polls and connections.
+    internal readonly ConcurrentDictionary<ulong, byte> AcceptedNonces = new();
     private readonly int blobType;
 
     protected virtual void PrepareBlobTemplate(byte[] instanceId)
@@ -60,13 +65,50 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
         blobTemplate = BlockTemplate.Blob.HexToByteArray();
     }
 
+    private byte[] miningHeader;
+
+    internal static void ValidateMetadata(GetBlockTemplateResponse template)
+    {
+        if(template?.Status != "OK" || template.Difficulty <= 0 || template.Height is 0 or > int.MaxValue ||
+            !ProofHex.IsExact(template.PreviousBlockhash, 64) || !ProofHex.IsExact(template.SeedHash, 64) ||
+            !ProofHex.IsHex(template.Blob) || template.Blob.Length % 2 != 0)
+            throw new InvalidDataException("Invalid Zano template metadata");
+    }
+
+    internal void ValidateWorkDomain(ReadOnlySpan<byte> domain)
+    {
+        ValidateMetadata(BlockTemplate);
+        if(!string.Equals(PrevHash, BlockTemplate.PreviousBlockhash, StringComparison.OrdinalIgnoreCase) ||
+            !Convert.FromHexString(BlockTemplate.SeedHash).AsSpan().SequenceEqual(progpowHasher.SeedHash) ||
+            !ZanonoteBindings.VerifyTemplate(blobTemplate, Convert.FromHexString(PrevHash), BlockTemplate.Height))
+            throw new InvalidDataException("Inconsistent Zano template, parent, generation height or ProgPoWZ seed (#334)");
+
+        var offset = blobTemplate.AsSpan().IndexOf(domain);
+        if(domain.IsEmpty || offset < 0 || blobTemplate.AsSpan(offset + 1).IndexOf(domain) >= 0)
+            throw new InvalidDataException("Zano template must contain the requested extra_text exactly once (#334)");
+
+        // A byte string appended outside the native mining commitment would
+        // give a false sense of isolation. Probe a copy, never the issued work.
+        var header = EncodeBlob(0);
+        var probe = (byte[]) blobTemplate.Clone();
+        probe[offset + domain.Length - 1] ^= 1;
+        Span<byte> changed = stackalloc byte[ZanoConstants.EncodeBlobSize];
+        ZanonoteBindings.GetBlobId(probe, changed);
+        if(changed.SequenceEqual(header))
+            throw new InvalidDataException("Zano mining header does not commit to extra_text (#334)");
+    }
+
     protected virtual byte[] EncodeBlob(uint workerExtraNonce)
     {
-        byte[] blobHash = new byte[ZanoConstants.EncodeBlobSize];
-        // hash it
-        ZanonoteBindings.GetBlobId(blobTemplate, blobHash);
-
-        return blobHash;
+        // The daemon commitment is immutable. Do not expose the cached bytes
+        // to the native verifier (or a caller) for modification.
+        var header = LazyInitializer.EnsureInitialized(ref miningHeader, () =>
+        {
+            var bytes = new byte[ZanoConstants.EncodeBlobSize];
+            ZanonoteBindings.GetBlobId(blobTemplate, bytes);
+            return bytes;
+        });
+        return (byte[]) header.Clone();
     }
 
     protected virtual string EncodeTarget(double difficulty, int size = 32)
@@ -111,10 +153,7 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
     public virtual ZanoWorkerJob PrepareWorkerJob(double difficulty)
     {
         Cryptonote.CryptonoteDifficulty.Validate(difficulty, Cryptonote.CryptonoteDifficulty.FullTargetMaximum);
-        var workerExtraNonce = (uint) Interlocked.Increment(ref extraNonce);
-
-        if(extraNonce < 0)
-            extraNonce = 0;
+        var workerExtraNonce = checked((uint) Interlocked.Increment(ref extraNonce));
 
         var workerJob = new ZanoWorkerJob(EncodeBlob(workerExtraNonce).ToHexString(true), difficulty);
         workerJob.DifficultyTemplate = this;
@@ -125,6 +164,11 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
 
         return workerJob;
     }
+
+    // Zano check_hash: the full unsigned 256-bit product must not overflow.
+    // Avoid rounding an adjacent non-winning hash onto the network target.
+    internal static bool MeetsNetworkTarget(System.Numerics.BigInteger hash, long difficulty) =>
+        difficulty > 0 && hash.Sign >= 0 && hash * difficulty <= ZanoConstants.Diff1b;
 
     public virtual (Share Share, string BlobHex) ProcessShare(ILogger logger, string nonce, uint workerExtraNonce, StratumConnection worker)
     {
@@ -140,21 +184,19 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
         if(!ulong.TryParse(nonce, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var fullNonce))
             throw new StratumException(StratumError.MinusOne, "bad nonce " + nonce);
 
-        var blobBytes = SerializeSubmittedBlock(fullNonce);
-
         // compute
         if(!progpowHasher.Compute(logger, (int) BlockTemplate.Height, EncodeBlob(workerExtraNonce), fullNonce, out var _, out var resultBytes))
             throw new StratumException(StratumError.MinusOne, "bad hash");
 
         resultBytes.ReverseInPlace();
-        //throw new StratumException(StratumError.LowDifficultyShare, $"nonce: {nonce} ||| Height: {(int) BlockTemplate.Height} ||| blobBytes: {blobBytes.ToHexString()} ||| resultBytes: {resultBytes.ToHexString()} ||| headerValue: {resultBytes.AsSpan().ToBigInteger()} ||| shareDiff: {(double) new BigRational(ZanoConstants.Diff1b, resultBytes.AsSpan().ToBigInteger()) * shareMultiplier} [isBlockCandidate: {(((double) new BigRational(ZanoConstants.Diff1b, resultBytes.AsSpan().ToBigInteger()) * shareMultiplier) >= BlockTemplate.Difficulty)} - isStratumCandidate: {(((double) new BigRational(ZanoConstants.Diff1b, resultBytes.AsSpan().ToBigInteger()) * shareMultiplier) >= context.Difficulty)} - stratum: {context.Difficulty} - blockTemplate: {BlockTemplate.Difficulty}]");
 
         // check difficulty
         var headerValue = resultBytes.AsSpan().ToBigInteger();
-        var shareDiff = (double) new BigRational(ZanoConstants.Diff1b, headerValue) * shareMultiplier;
-        var isBlockCandidate = shareDiff >= BlockTemplate.Difficulty;
+        var isBlockCandidate = MeetsNetworkTarget(headerValue, BlockTemplate.Difficulty);
+        var shareDiff = headerValue.IsZero ? double.MaxValue :
+            (double) new BigRational(ZanoConstants.Diff1b, headerValue) * shareMultiplier;
 
-        var stratumDifficulty = context.ValidateShareDifficulty(shareDiff, isBlockCandidate, ((object) this, workerExtraNonce));
+        var stratumDifficulty = context.ValidateHeaderDifficulty(this, workerExtraNonce, shareDiff, isBlockCandidate);
 
         var result = new Share
         {
@@ -164,6 +206,9 @@ public class ZanoJob : Miningcore.Mining.ICandidateCreditJob
 
         if(isBlockCandidate)
         {
+            var blobBytes = SerializeSubmittedBlock(fullNonce);
+            if(blobBytes == null || blobBytes.Length == 0)
+                throw new InvalidDataException("Native Zano block serialization failed");
             byte[] blockHash = new byte[32];
             // compute blob hash
             ComputeBlockId(blobBytes, blockHash);

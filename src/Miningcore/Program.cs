@@ -31,6 +31,7 @@ using Miningcore.Api.Responses;
 using Miningcore.Blockchain.Bitcoin;
 using Miningcore.Blockchain.Bitcoin.Configuration;
 using Miningcore.Blockchain.Bitcoin.MergedMining;
+using Miningcore.Blockchain.Zano;
 using Miningcore.Configuration;
 using Miningcore.Rpc;
 using Miningcore.Rest;
@@ -667,6 +668,7 @@ public class Program : ProcessStatusBackgroundService
             // template-dependent PPS family contract here, after production has assigned the
             // templates but before any Stratum listener is reserved or pool is started.
             // PpsTemplateFamily_IsCheckedAfterProductionAssignment pins this ordering.
+            ZanoDeployment.Validate(clusterConfig);
             ValidatePpsDeployment(clusterConfig, requireAssignedTemplates: true);
             ValidateMergedMiningDeployment(clusterConfig, requireAssignedTemplates: true);
             ValidateBitcoinConfirmationDeployment(clusterConfig);
@@ -2382,6 +2384,15 @@ public class Program : ProcessStatusBackgroundService
 
     private static async Task PreFlightChecks(IServiceProvider services)
     {
+        // Resolve once, before schema checks or any hosted writer. A disabled
+        // local wallet does not exempt an enabled pool from intake policy.
+        if(!isShareRecoveryMode)
+        {
+            liveTemplates = LoadCoinTemplates(services.GetRequiredService<IComponentContext>());
+            AssignPoolTemplates(clusterConfig.Pools.Where(x=>x.Enabled),liveTemplates);
+            ZanoDeployment.Validate(clusterConfig);
+        }
+
         if(UsesLocalShareRecoveryPath(isShareRecoveryMode, clusterConfig))
             services.GetRequiredService<IShareRecoveryPathOwnership>().Acquire();
 
@@ -2406,10 +2417,6 @@ public class Program : ProcessStatusBackgroundService
         if(isShareRecoveryMode)
             return;
 
-        // Hosted writers can start before ExecuteAsync. Pin the same templates
-        // here and at listener startup; never reload a different policy in between.
-        liveTemplates = LoadCoinTemplates(services.GetRequiredService<IComponentContext>());
-        AssignPoolTemplates(clusterConfig.Pools.Where(x=>x.Enabled),liveTemplates);
         ValidateMergedMiningDeployment(clusterConfig, requireAssignedTemplates: true);
         OrdinaryRewardPolicy.Install(clusterConfig);
         ShareRelaySecurity.Validate(clusterConfig);
@@ -2418,6 +2425,9 @@ public class Program : ProcessStatusBackgroundService
             if(pool.OrdinaryRewardPolicy!=null && clusterConfig.Persistence?.Postgres!=null)
                 await services.GetRequiredService<IConnectionFactory>().Run(con=>
                     OrdinaryRewardPolicy.VerifyAsync(con,pool.Id,pool.OrdinaryRewardPolicy,CancellationToken.None,pool.MergedRewardPolicies));
+            if(ZanoDeployment.IsZano(pool))
+                await services.GetRequiredService<IConnectionFactory>().Run(con =>
+                    ZanoDeployment.VerifyHistoryAsync(con, pool, CancellationToken.None));
         }
 
         if(RequiresSynchronousBlockCandidatePersistence(clusterConfig))

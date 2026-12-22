@@ -64,11 +64,56 @@ remaining bytes. The block's field order comes from `currency_basic.h`.
 
 The block ID independently matches Zano's `currency::gdefault_genesis` constant in
 [currency_basic.h at 9a188e1531648a743e1b8633c24fa1e31be3f5e8](https://github.com/hyle-team/zano/blob/9a188e1531648a743e1b8633c24fa1e31be3f5e8/src/currency_core/currency_basic.h#L66).
-This is an explicit consensus genesis reference, not the same hex string's reuse
-as an unrelated example asset ID or key image in upstream documentation/tests.
 
-The two IDs differ intentionally: the mining hash zeros the nonce before hashing;
-the block-ID operation hashes the serialized hashing-blob object. These positive
-cases exercise parsing, transaction/tree hashing and serialization in all four
-exports. Malformed truncated-varint checks remain separate. This does not claim
-exhaustive coverage of all transaction versions or consensus paths.
+The mining hash zeros the nonce before hashing; the block-ID operation
+hashes the serialized hashing-blob object.
+
+## Zano PoW coinbases
+
+`zano-pow-vectors.h` contains independent binary fixtures from the pinned
+[Zano daemon](https://github.com/hyle-team/zano/tree/09c052615e8327aca7d8c849f80d97f3342cc3d4)
+TESTNET build. Heights 31, 851, 852, 1051 and 500001 exercise transaction
+versions 1, 2, 3 and 4 (HF6 and HF7). Heights 1052 and 500002 add two
+and three synthetic transaction hashes (three and four tree leaves), and
+a size field of 32769 to exercise multibyte encoding. These are constructed coinbases, not
+claims of mined mainnet history. No daemon is needed at CI runtime.
+
+The committed vectors predate the generator's label correction. Their
+ordinary transaction hashes use the exact three ASCII bytes of `tx0`, `x01`
+(1052) and `tx0`, `x01`, `012` (500002), with no terminator. The upstream-only
+reader checks these inputs as well as the block hashes. Newly generated
+comparisons use `tx0`, `tx1` and, for the third transaction, `tx2`. Do not
+mix these inputs or their derived hashes with the committed coinbases.
+
+To generate comparison vectors, first build the testnet daemon as described
+in the [lab guide](../../test-lab/README.md). Set `repo` to the absolute
+Miningcore checkout and run in the daemon build's `src` directory, using
+only your own verified CMake build outputs:
+
+```bash
+g++-12 -std=gnu++17 -O1 -DNDEBUG -fpermissive \
+  $(sed -n 's/^CXX_\(DEFINES\|INCLUDES\) = //p' CMakeFiles/currency_core.dir/flags.make) \
+  -c "$repo/scripts/test-lab/zano-template-vectors.cpp" -o vectors.o
+g++-12 -flto=2 -fuse-ld=bfd -pthread vectors.o -o vectors \
+  $(sed 's/^.* -o zanod  *//' CMakeFiles/daemon.dir/link.txt)
+./vectors
+```
+
+Each `ZVECTOR` line gives height, fork, transaction version, canonical
+block, mining hash, block ID and block ID with nonce 0x0102030405060708.
+Coinbase keys and proofs are randomized: keep each blob with its own
+upstream hashes. The fixture's fork offset points at the explicit fork byte
+for the negative mutation test (zero for older formats). The parent is
+the upstream fast hash of the six ASCII bytes `parent`. Never derive the
+expected hashes using the library under test.
+For an independent check of the committed bytes, repeat the two compiler
+commands above with `zano-verify-vectors.cpp` instead of
+`zano-template-vectors.cpp`, then run `./vectors --epoch-proofs`. The
+reader must link only to pinned upstream libraries, not Miningcore. Require
+all seven canonical round trips, parent and generation evidence, mining
+hashes, block IDs and changed-nonce IDs. It also prints the upstream
+testnet genesis and finds deterministic difficulty-256 proofs on either
+side of height 30000 using upstream `check_hash`. Compare those outputs
+with `ZanoEpochTransitionMatchesUpstreamProofs`, which runs in Linux CI
+without a daemon. These are test vectors,
+not claims about the network difficulty or mined transactions.

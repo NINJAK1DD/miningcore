@@ -686,7 +686,7 @@ passed. The earlier 12 November measurements above remain historical evidence.
 | --- | --- | --- |
 | CryptoNote | Monero 0.18.5.4 | Successful payment; accepted submission followed by response loss and cancellation retains uncertainty |
 | Conceal | 6.7.6 | Successful payment with the default anonymity policy; both ambiguous-outcome cases preserve liability/ownership |
-| Zano | 2.2.3.608 upstream testnet build | Unsupported split-transfer fallback and actual payment to a separate wallet; both ambiguous-outcome cases pass |
+| Zano | 2.2.3.608 upstream testnet build | Standard and eight-byte integrated transfers to a separate wallet; lost and cancelled replies retain ownership. No split retry on generic errors. |
 | Equihash | Zcash 6.20.0 Sapling regtest | Unsupported `sendcurrency` fallback, shielding and conventional-fee payment; both ambiguous-outcome cases pass |
 | Xelis | 1.25.0 (`b149b57a`) devnet | Actual offline/online activation defers one cycle, injected stale scan height defers spending, normal height allows payment; both ambiguous-outcome cases pass |
 

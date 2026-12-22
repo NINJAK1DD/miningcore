@@ -330,7 +330,13 @@ public abstract class PayoutHandlerBase
     protected virtual void NotifyPayoutSuccess(string poolId, Balance[] balances,
         string[] txHashes, decimal? txFee, decimal? submittedAmount = null,
         decimal? precisionAdjustment = null,
-        PaymentRecipientTransactionChain[] recipientTransactionChains = null)
+        PaymentRecipientTransactionChain[] recipientTransactionChains = null) =>
+        PublishPayoutSuccess(poolId, balances, txHashes, txFee, submittedAmount, precisionAdjustment,
+            recipientTransactionChains, null);
+
+    private protected void PublishPayoutSuccess(string poolId, Balance[] balances,
+        string[] txHashes, decimal? txFee, decimal? submittedAmount, decimal? precisionAdjustment,
+        PaymentRecipientTransactionChain[] recipientTransactionChains, bool? feePaidByMiners)
     {
         var coin = poolConfig.Template.As<CoinTemplate>();
 
@@ -346,6 +352,7 @@ public abstract class PayoutHandlerBase
             SubmittedAmount = submittedAmount,
             PrecisionAdjustment = precisionAdjustment,
             RecipientTransactionChains = recipientTransactionChains,
+            FeePaidByMiners = feePaidByMiners,
         });
     }
 
@@ -355,7 +362,10 @@ public abstract class PayoutHandlerBase
     /// in-flight and untouched recipients are attached to the exception for the manager-owned
     /// uncertainty notification.
     /// </summary>
-    protected async Task TrackPayoutAsync(Balance[] balances, Func<Task> action)
+    protected Task TrackPayoutAsync(Balance[] balances, Func<Task> action) =>
+        TrackPayoutAsync(balances, action, reportPartialResults: false);
+
+    private protected async Task TrackPayoutAsync(Balance[] balances, Func<Task> action, bool reportPartialResults)
     {
         Contract.RequiresNonNull(balances);
         Contract.RequiresNonNull(action);
@@ -405,11 +415,24 @@ public abstract class PayoutHandlerBase
             throw;
         }
 
+        catch(Exception ex) when(reportPartialResults)
+        {
+            if(tracker.HasInFlight)
+                throw tracker.AttachReconciliation(new PayoutOutcomeUncertainException(
+                    "Payout interrupted during wallet submission", ex));
+            // Replace queued subset notices with one authoritative batch summary.
+            if(tracker.ConclusiveResults() is { } results)
+                throw new PayoutBatchInterruptedException(ex, results);
+            throw;
+        }
+
         finally
         {
             activePayout.Value = previous;
         }
     }
+
+    private protected bool HasCommittedPayments => activePayout.Value?.HasAccepted == true;
 
     /// <summary>
     /// Marks balances immediately before invoking a wallet submission RPC. An interrupted or

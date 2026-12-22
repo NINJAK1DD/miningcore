@@ -216,7 +216,7 @@ public class AlephiumPool : PoolBase
                     logger.Info(() => $"[{connection.ConnectionId}] Setting static difficulty of {staticDiff.Value}");
                 }
 
-                var minerJobParams = CreateWorkerJob(connection);
+                var minerJobParams = CreateWorkerJob(connection) ?? throw new InvalidOperationException("No job available for login");
 
                 // send intial update
                 await SendJob(connection, context, minerJobParams);
@@ -250,11 +250,18 @@ public class AlephiumPool : PoolBase
 
     private AlephiumJobParams CreateWorkerJob(StratumConnection connection)
     {
+        var source = manager.GetJobForStratum();
+        if(source == null)
+            return null;
+        connection.Context.ApplyPendingDifficultyForJob(source);
+        return PrepareWorkerJob(connection, source);
+    }
+
+    private AlephiumJobParams PrepareWorkerJob(StratumConnection connection, AlephiumJob source)
+    {
         var context = connection.ContextAs<AlephiumWorkerContext>();
-        context.ApplyPendingDifficulty();
-        WarnAboveCandidateTarget(connection);
         var maxActiveJobs = extraPoolConfig?.MaxActiveJobs ?? 8;
-        var job = (AlephiumJob) manager.GetJobForStratum().ForWorker(context, () => manager.NextWorkerJobId("X"));
+        var job = source.ForWorker(context, () => manager.NextWorkerJobId("X"));
 
         // update context
         lock(context)
@@ -345,6 +352,8 @@ public class AlephiumPool : PoolBase
 
     protected virtual async Task OnNewJobAsync(AlephiumJobParams jobParams)
     {
+        if(jobParams == null)
+            return;
         logger.Info(() => $"Broadcasting job {jobParams.JobId}");
 
         await Guard(() => ForEachMinerAssignmentAsync(async (connection, ct) =>
@@ -352,7 +361,8 @@ public class AlephiumPool : PoolBase
             var context = connection.ContextAs<AlephiumWorkerContext>();
             var minerJobParams = CreateWorkerJob(connection);
 
-            await SendJob(connection, context, minerJobParams);
+            if(minerJobParams != null)
+                await SendJob(connection, context, minerJobParams);
         }));
     }
 
@@ -545,18 +555,11 @@ public class AlephiumPool : PoolBase
         return result;
     }
 
-    protected override async Task OnVarDiffUpdateAsync(StratumConnection connection, double newDiff, CancellationToken ct)
+    private protected override async Task RetargetWorkerAsync(StratumConnection connection, bool idle, CancellationToken ct)
     {
-        await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
-
-        var context = connection.ContextAs<AlephiumWorkerContext>();
-
-        if(context.ApplyPendingDifficulty())
-        {
-            var minerJobParams = CreateWorkerJob(connection);
-
-            await SendJob(connection, context, minerJobParams);
-        }
+        var source = manager.GetJobForStratum();
+        if(TryRetargetForJob(connection, source, idle, ct))
+            await SendJob(connection, connection.ContextAs<AlephiumWorkerContext>(), PrepareWorkerJob(connection, source));
     }
     
     private string EncodeTarget(double difficulty)

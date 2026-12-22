@@ -8,20 +8,45 @@ namespace Miningcore.Native;
 public static unsafe class ZanonoteBindings
 {
     [DllImport("libzanonote", EntryPoint = "convert_blob_export", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool convert_blob(byte* input, int inputSize, byte* output, ref int outputSize);
 
     [DllImport("libzanonote", EntryPoint = "convert_block_export", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool convert_block(byte* input, int inputSize, byte* output, ref int outputSize, ulong nonce);
 
     [DllImport("libzanonote", EntryPoint = "get_blob_id_export", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool get_blob_id(byte* input, int inputSize, byte* output);
 
     [DllImport("libzanonote", EntryPoint = "get_block_id_export", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
     private static extern bool get_block_id(byte* input, int inputSize, byte* output);
+
+    [DllImport("libzanonote", EntryPoint = "verify_template_export", CallingConvention = CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    private static extern bool verify_template(byte* input, int inputSize, byte* parent, uint height);
+
+    [DllImport("libzanonote", EntryPoint = "decode_zano_address_export", CallingConvention = CallingConvention.Cdecl)]
+    private static extern ulong decode_address(byte* input, int length, byte* payload, int capacity, out int size);
+
+    internal static ulong DecodeAddress(string address, Span<byte> payload, out int size)
+    {
+        Span<byte> bytes = stackalloc byte[119];
+        var length = Encoding.ASCII.GetBytes(address, bytes);
+        fixed(byte* input = bytes, output = payload)
+            return decode_address(input, length, output, payload.Length, out size);
+    }
+
+    internal static bool VerifyTemplate(ReadOnlySpan<byte> blob, ReadOnlySpan<byte> parent, uint height)
+    {
+        fixed(byte* input = blob, expected = parent)
+            return parent.Length == 32 && verify_template(input, blob.Length, expected, height);
+    }
 
     public static byte[] ConvertBlob(ReadOnlySpan<byte> data, int size)
     {
-        Contract.Requires<ArgumentException>(data.Length > 0);
+        Contract.Requires<ArgumentException>(size > 0 && size <= data.Length);
 
         fixed (byte* input = data)
         {
@@ -73,7 +98,7 @@ public static unsafe class ZanonoteBindings
 
     public static byte[] ConvertBlock(ReadOnlySpan<byte> data, int size, ulong nonce)
     {
-        Contract.Requires<ArgumentException>(data.Length > 0);
+        Contract.Requires<ArgumentException>(size > 0 && size <= data.Length);
 
         fixed (byte* input = data)
         {
@@ -131,7 +156,8 @@ public static unsafe class ZanonoteBindings
         {
             fixed (byte* output = result)
             {
-                get_blob_id(input, data.Length, output);
+                if(data.IsEmpty || !get_blob_id(input, data.Length, output))
+                    throw new InvalidDataException("Native Zano blob ID calculation failed");
             }
         }
     }
@@ -144,7 +170,8 @@ public static unsafe class ZanonoteBindings
         {
             fixed (byte* output = result)
             {
-                get_block_id(input, data.Length, output);
+                if(data.IsEmpty || !get_block_id(input, data.Length, output))
+                    throw new InvalidDataException("Native Zano block ID calculation failed");
             }
         }
     }

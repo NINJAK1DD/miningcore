@@ -33,6 +33,8 @@ using Prometheus;
 using Xunit;
 using Node = Miningcore.Tests.Blockchain.Bitcoin.BitcoinPayoutHandlerRegtestTests.BitcoinCoreRegtestNode;
 
+using Database = Miningcore.Tests.Util.Postgres.WalletControlTestDatabase;
+
 namespace Miningcore.Tests.Payments;
 
 public partial class WalletPayoutControlIntegrationTests

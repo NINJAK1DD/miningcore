@@ -443,6 +443,38 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         }
     }
 
+    // The pending row is the write-ahead record. A lost commit acknowledgement
+    // must stop submission, not cause a second insert or a blind daemon retry.
+    public async Task<Block> ReserveZanoCandidateAsync(Share share, CancellationToken ct)
+    {
+        var pool = clusterConfig.Pools.Single(p => p.Enabled && p.Id == share.PoolId);
+        if(pool.Template is not ZanoCoinTemplate || !share.IsBlockCandidate || share.BlockRecordEmitted ||
+            string.IsNullOrWhiteSpace(share.Miner) || !Payments.OrdinaryRewardPolicy.MatchesLiveCandidate(pool, share) ||
+            share.OrdinaryRewardPolicy != Payments.OrdinaryRewardPolicy.Capture(pool))
+            throw new InvalidDataException("Invalid Zano candidate or original reward terms");
+
+        var row = mapper.Map<Block>(share);
+        row.Status = BlockStatus.Pending;
+        if(!Blockchain.Zano.ZanoJobManager.TryReadProof(row, out _))
+            throw new InvalidDataException("Invalid Zano candidate evidence");
+
+        try
+        {
+            await cf.RunTx(async (con, tx) =>
+            {
+                await PinIntakeAsync(con, tx, ct);
+                if(!await blockRepo.InsertAsync(con, tx, row, ct))
+                    throw new InvalidDataException("Zano candidate already recorded; refusing resubmission");
+            }, ct: ct, classifyCommitOutcome: true, resourceCleanupTimeout: TimeSpan.FromSeconds(2));
+        }
+        catch(TransactionCommittedCleanupException cleanup)
+        {
+            // Only cleanup failed. RunTx received the commit acknowledgement.
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "ShareRecorder.ZanoCommittedCleanup", failure: cleanup);
+        }
+        return row;
+    }
+
     public Task PersistBlockCandidateAsync(Share share)
     {
         ArgumentNullException.ThrowIfNull(share);

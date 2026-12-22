@@ -9,6 +9,8 @@ using Miningcore.Tests.Util.Postgres;
 using Npgsql;
 using Xunit;
 
+using Database = Miningcore.Tests.Util.Postgres.WalletControlTestDatabase;
+
 namespace Miningcore.Tests.Payments;
 
 public partial class WalletPayoutControlIntegrationTests

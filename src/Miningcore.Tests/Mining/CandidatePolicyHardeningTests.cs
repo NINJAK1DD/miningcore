@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
 using Miningcore.Blockchain.Bitcoin;
+using Miningcore.Blockchain.Zano;
 using Miningcore.Configuration;
 using Miningcore.Mining;
 using Miningcore.Tests.Util;
@@ -172,7 +173,12 @@ public class CandidatePolicyHardeningTests
                     MethodBase called;
                     try { called = method.Module.ResolveMethod(BitConverter.ToInt32(il, i), type.GetGenericArguments(), method.GetGenericArguments()); }
                     catch(ArgumentException) { called = null; }
-                    if(called?.DeclaringType == typeof(WorkerContextBase) && called.Name is "ValidateShareDifficulty" or "TryValidateShareDifficulty")
+                    // Track both sides of Zano's receipt-window adapter. It must not
+                    // hide a new job validator from the candidate-policy inventory.
+                    if((called?.DeclaringType == typeof(WorkerContextBase) &&
+                        called.Name is "ValidateShareDifficulty" or "TryValidateShareDifficulty" or "ValidateReceivedDifficulty") ||
+                        (called?.DeclaringType == typeof(ZanoWorkerContext) &&
+                         called.Name == nameof(ZanoWorkerContext.ValidateHeaderDifficulty)))
                     {
                         var owner = type;
                         while(owner.IsNested) owner = owner.DeclaringType;
@@ -191,6 +197,8 @@ public class CandidatePolicyHardeningTests
                 };
             }
         }
+        Assert.True(callers.Remove(typeof(ZanoWorkerContext)), "Missing Zano receipt validator");
+        Assert.Contains(typeof(ZanoJob), callers);
         Assert.True(callers.Count >= 27);
         foreach(var caller in callers)
             Assert.True(typeof(ICandidateCreditJob).IsAssignableFrom(caller) || caller == typeof(BitcoinJob) ||
