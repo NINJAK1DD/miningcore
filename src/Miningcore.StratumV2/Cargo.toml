@@ -1,0 +1,23 @@
+[package]
+name = "miningcore-sv2"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[workspace]
+members = ["server-identity"]
+default-members = [".", "server-identity"]
+resolver = "2"
+
+[dependencies]
+noise_sv2 = { git = "https://github.com/stratum-mining/stratum", rev = "8228904217e51d8a1d06e2640f98cba5c71c22e9" }
+sv2-server-identity = { path = "server-identity" }
+
+[dev-dependencies]
+secp256k1 = { version = "=0.28.2", features = ["rand-std"] }
+tempfile = "=3.27.0"
+
+[[bin]]
+name = "miningcore-sv2-transport"
+path = "src/worker.rs"
