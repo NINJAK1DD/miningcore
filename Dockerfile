@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/dotnet/sdk:10.0.405-resolute@sha256:a291396c6f8008e53f2feae3c2b1a5f6e7413207ca56b21e72536e41a6215ac1 AS build-dependencies
+FROM mcr.microsoft.com/dotnet/sdk:10.0.405-resolute@sha256:2f692499d06717e99ff5015fa81fb7b62850abcff58bb3934f453d1c3c300995 AS build-dependencies
 ARG MININGCORE_CONTAINER_APT_TIMEOUT_SECONDS=1800
 WORKDIR /app
 ENV DOTNET_CLI_UI_LANGUAGE=en \
@@ -31,7 +31,7 @@ RUN python3 scripts/release/publish-container-probes.py /app /app/build /contain
 FROM scratch AS runtime-probes
 COPY --from=runtime-probes-build /container-runtime-probes/ /
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.16-resolute@sha256:624589046f9171f87f3976dedc1467a3d1ae34898cf3fbe7056e7164b86271eb AS runtime-dependencies
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16-resolute@sha256:71f8a18b46c3ef17d1b9b5eb1dcaa99a81c67e3f3c9a450e617d7e2781127a27 AS runtime-dependencies
 ARG MININGCORE_CONTAINER_APT_TIMEOUT_SECONDS=1800
 WORKDIR /app
 # ZeroMQ.dll imports the unversioned libzmq name. Keep libzmq3-dev because it
