@@ -1,5 +1,8 @@
 # Persistent Ubuntu test lab
 
+For the pinned Bitcoin Stratum V2 reference test, including the authenticated setup fixture,
+external CPU miner and regtest coinbase assertions, see the [SV2 design and lab commands](../../docs/stratum-v2-design.md).
+
 Keep these reproducibility tools in source control and source archives, not in production
 binary packages or runtime images. Release CI runs
 `scripts/release/verify-production-contents.py` against both Ubuntu archives and every
