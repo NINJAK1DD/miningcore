@@ -13,6 +13,7 @@ export MININGCORE_TEST_BCHN="$work/bchn/bin/bitcoind"
 export MININGCORE_TEST_BLAKE2B_BITCOIND="$HOME/miningcore-test-lab/knots/bin/bitcoind"
 bash scripts/test-lab/run-tests.sh
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario prefix
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario lost-reply
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario cutover
 sha256sum build/test-lab/ubuntu-test-lab.trx
@@ -26,7 +27,9 @@ with a disposable database, synthetic wallets, no P2P listener and loopback
 RPC and SV1 ports. It solves the fee-bearing job, compares outputs, restarts
 in custodial mode and checks wallet balances and zero ledger payments.
 Keep `BCH_LAB_HARDWARE_PORT` unset for all software tests. Each runs the
-direct migration twice. The lost-reply scenario withholds a real BCHN reply,
+direct migration twice. The prefix scenario tests the same synthetic destination
+with and without its network prefix across the custodial/direct transition.
+The lost-reply scenario withholds a real BCHN reply,
 checks the prepared payload byte for byte, kills only the disposable pool,
 checks for a dead owner and no wallet batches, and exercises audited release
 and replay. The cutover scenario settles both kinds of block under one pool

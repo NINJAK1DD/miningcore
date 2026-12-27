@@ -362,6 +362,33 @@ def run(work, scenario):
                            timeout=30, stdout=subprocess.DEVNULL)
             assert sql("-c", "SELECT owner_id IS NULL FROM payout_manager_ownership") == "t"
 
+        if scenario == "prefix":
+            short = miner.split(":", 1)[1]
+            with restart(False, rpc_port) as server:
+                with wait(connect, server) as client:
+                    connection, _, _, _, _ = authorized_job(client, short)
+                    connection.close()
+            with restart(True, rpc_port) as server:
+                with wait(connect, server) as client, client.makefile("rwb", buffering=0) as connection:
+                    request(connection, 1, "mining.subscribe", ["BCH-lab/1"])
+                    connection.write(json.dumps(dict(id=2, method="mining.authorize",
+                                                      params=[short + ".finder", "x"])).encode() + b"\n")
+                    while True:
+                        line = connection.readline(65536)
+                        if not line:
+                            break
+                        reply = json.loads(line)
+                        assert reply.get("method") != "mining.notify"
+                        if reply.get("id") == 2:
+                            assert not reply.get("result") and reply["error"]["code"] == 24
+                            break
+                with connect() as client:
+                    connection, _, _, _, _ = authorized_job(client, miner)
+                    connection.close()
+                assert database() == ""
+                print("Prefixless accepted for custodial only; full CashAddr accepted for direct; no blocks")
+            return
+
         if scenario == "cutover":
             old = rpc("getnewaddress", wallet="finder")
 
@@ -468,7 +495,7 @@ def run(work, scenario):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--scenario", choices=("normal", "lost-reply", "cutover"), default="normal")
+    parser.add_argument("--scenario", choices=("normal", "prefix", "lost-reply", "cutover"), default="normal")
     options = parser.parse_args()
     if options.scenario != "normal" and os.environ.get("BCH_LAB_HARDWARE_PORT"):
         parser.error("software scenarios require BCH_LAB_HARDWARE_PORT unset")
