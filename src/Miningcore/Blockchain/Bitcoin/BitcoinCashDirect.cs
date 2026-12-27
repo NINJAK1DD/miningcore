@@ -98,10 +98,13 @@ internal static class BitcoinCashDirect
 
     // The full canonical CashAddr is already committed as the finder. Do not
     // infer the original chain from a mutable pool flag or a bare P2PKH script.
+    internal static bool IsCashFinder(string miner) =>
+        miner?.StartsWith("bitcoincash:", StringComparison.Ordinal) == true ||
+        miner?.StartsWith("bchreg:", StringComparison.Ordinal) == true;
+
     internal static void VerifyBinding(PoolConfig pool, Persistence.Model.Block block)
     {
-        var cash = block.Miner?.StartsWith("bitcoincash:", StringComparison.Ordinal) == true ||
-            block.Miner?.StartsWith("bchreg:", StringComparison.Ordinal) == true;
+        var cash = IsCashFinder(block.Miner);
         if(cash != (pool?.Coin == "bitcoin-cash") ||
             cash && (pool.Id != block.PoolId || NetworkFor(pool.Address) != NetworkFor(block.Miner)))
             throw new InvalidOperationException("Direct settlement chain or pool differs from its original finder");
@@ -110,8 +113,7 @@ internal static class BitcoinCashDirect
     internal static void ValidateEvidence(string miner, string script, long? amount, string recipients,
         string hex, long? gross)
     {
-        if(miner?.StartsWith("bitcoincash:", StringComparison.Ordinal) != true &&
-            miner?.StartsWith("bchreg:", StringComparison.Ordinal) != true)
+        if(!IsCashFinder(miner))
             return;
 
         try

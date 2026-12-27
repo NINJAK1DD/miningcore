@@ -171,6 +171,18 @@ public partial class BitcoinDirectSoloRegtestTests
         var handler = await CreateHandlerAsync(poolConfig, clock);
 
         BitcoinDirectSubmission.ValidatePersistedBlock(block);
+        BitcoinPayoutHandler.VerifyDirectCoinbaseTransaction(block, accepted);
+        var alteredBlock = (JObject) accepted.DeepClone();
+        alteredBlock["height"] = block.BlockHeight + 1;
+        Assert.Throws<BitcoinDirectSettlementMismatchException>(() =>
+            BitcoinPayoutHandler.VerifyDirectCoinbaseTransaction(block, alteredBlock));
+        alteredBlock.Remove("height");
+        Assert.Throws<System.IO.InvalidDataException>(() =>
+            BitcoinPayoutHandler.VerifyDirectCoinbaseTransaction(block, alteredBlock));
+        alteredBlock = (JObject) accepted.DeepClone();
+        alteredBlock["tx"][0]["vout"] = new JArray(outputs.Reverse());
+        Assert.Throws<BitcoinDirectSettlementMismatchException>(() =>
+            BitcoinPayoutHandler.VerifyDirectCoinbaseTransaction(block, alteredBlock));
         block.Miner = fee;
         Assert.Throws<System.IO.InvalidDataException>(() => BitcoinDirectSubmission.ValidatePersistedBlock(block));
         block.Miner = miner;
@@ -182,7 +194,12 @@ public partial class BitcoinDirectSoloRegtestTests
         Assert.True(pending.ConfirmationProgress > 0);
 
         Assert.Equal(0m, await node.NamedBalanceAsync("finder"));
-        await node.GenerateAsync(101, CancellationToken.None);
+        poolConfig.Extra = new System.Collections.Generic.Dictionary<string, object> { ["minimumConfirmations"] = 1 };
+        handler = await CreateHandlerAsync(poolConfig, clock);
+        await node.GenerateAsync(99, CancellationToken.None);
+        Assert.True(await handler.ClassifyDirectCoinbaseBlockAsync(block, CancellationToken.None));
+        Assert.Equal(BlockStatus.Pending, block.Status);
+        await node.GenerateAsync(2, CancellationToken.None);
         Assert.Equal((gross - feeAmount) / 100_000_000m, await node.NamedBalanceAsync("finder"));
         Assert.Equal(feeAmount / 100_000_000m, await node.NamedBalanceAsync("recipient"));
         handler = await CreateHandlerAsync(poolConfig, clock);

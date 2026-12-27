@@ -72,8 +72,9 @@ stop admission rather than switching networks or paying a fallback address.
    AxeOS may show BTC, no address, 0% or a reward warning for BCH scripts;
    these labels and missing BIP54 are not proof of who receives the reward.
 4. Monitor each block's `settlementMode`, finder, gross satoshis and outputs.
-   Check the canonical block and coinbase with BCHN. Allow the 100-block
-   coinbase maturity period and monitor reorgs. Old custodial blocks and
+   Check the canonical block and coinbase with BCHN. Direct BCH confirmation
+   requires at least 101 confirmations (100 blocks after the find), or the
+   configured minimum if higher. Monitor reorgs. Old custodial blocks and
    unpaid balances still require their original wallet path. New
    `coinbase-direct` outputs must not create ordinary credits, debits,
    payment records or wallet sends. Never send a compensating payment

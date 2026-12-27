@@ -987,15 +987,19 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
         block.DirectSettlementLastChecked = clock.Now;
         block.Reward = block.GrossRewardSatoshis.Value /
             BitcoinConstants.SatoshisPerBitcoin;
+        // A BCH coinbase is spendable after 100 subsequent blocks. Preserve
+        // longer operator delays without changing old custodial liabilities.
+        var requiredDepth = poolConfig?.Coin == "bitcoin-cash"
+            ? Math.Max(101, minConfirmations) : minConfirmations;
         block.ConfirmationProgress = Math.Min(1d,
-            (double) confirmations / minConfirmations);
-        block.Status = confirmations >= minConfirmations
+            (double) confirmations / requiredDepth);
+        block.Status = confirmations >= requiredDepth
             ? BlockStatus.Confirmed
             : BlockStatus.Pending;
         block.NotifyBlockConfirmationProgressOnUpdate =
             block.Status == BlockStatus.Pending;
 
-        if(confirmations >= minConfirmations)
+        if(confirmations >= requiredDepth)
         {
             block.ConfirmationProgress = 1;
             block.NotifyBlockUnlockedOnUpdate =
@@ -1069,6 +1073,14 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
         JObject document)
     {
         ValidatePersistedDirectSettlement(block);
+        var cash = BitcoinCashDirect.IsCashFinder(block.Miner);
+        if(cash)
+        {
+            if(document["height"]?.Type != JTokenType.Integer)
+                throw new InvalidDataException("BCHN did not supply a block height");
+            if(document.Value<ulong>("height") != block.BlockHeight)
+                throw new BitcoinDirectSettlementMismatchException("BCHN height differs from the reserved candidate");
+        }
 
         var coinbase = (document["tx"] as JArray)?.FirstOrDefault() as
             JObject ?? throw new InvalidDataException(
@@ -1100,6 +1112,16 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 throw new InvalidDataException(
                     $"Direct SOLO block {block.BlockHeight} contains a malformed output script");
             actual.Add((script, amount));
+        }
+
+        // BCH jobs serialize only the finder and the ordered recipients.
+        // BTC may also contain a zero-valued witness commitment.
+        if(cash)
+        {
+            if(coinbase["vout"] is not JArray outputs || outputs.Count != expected.Count ||
+                !actual.SequenceEqual(expected))
+                throw new BitcoinDirectSettlementMismatchException("BCHN outputs differ from the ordered direct settlement");
+            return;
         }
 
         var orderedExpected = expected.OrderBy(x => x.Script,
