@@ -50,7 +50,8 @@ internal static class BitcoinDirectSubmission
                 "A new direct submission outbox entry must be in the canonical prepared state");
 
         ValidatePayload(share.DirectSubmissionBlock, share.BlockHash,
-            share.TransactionConfirmationData);
+            share.TransactionConfirmationData, BitcoinCashDirect.IsCashFinder(share.Miner)
+                ? (ulong) Math.Max(0, share.BlockHeight) : null);
         BitcoinCashDirect.ValidateEvidence(share.Miner, share.DirectMinerScriptPubKey,
             share.DirectMinerRewardSatoshis, share.DirectRecipientOutputs,
             share.DirectSubmissionBlock, share.GrossRewardSatoshis);
@@ -70,7 +71,7 @@ internal static class BitcoinDirectSubmission
         else if(!string.Equals(block.DirectSubmissionState, LegacyObserved,
                     StringComparison.Ordinal))
             ValidatePayload(block.DirectSubmissionBlock, block.Hash,
-                block.TransactionConfirmationData);
+                block.TransactionConfirmationData, BitcoinCashDirect.IsCashFinder(block.Miner) ? block.BlockHeight : null);
         if(block.DirectSubmissionState != Quarantined)
             BitcoinCashDirect.ValidateEvidence(block.Miner, block.DirectMinerScriptPubKey,
                 block.DirectMinerRewardSatoshis, block.DirectRecipientOutputs,
@@ -89,7 +90,7 @@ internal static class BitcoinDirectSubmission
            (RequiresReplay(block.DirectSubmissionState) ||
             !string.IsNullOrEmpty(block.DirectSubmissionBlock)))
             ValidatePayload(block.DirectSubmissionBlock, block.Hash,
-                block.TransactionConfirmationData);
+                block.TransactionConfirmationData, BitcoinCashDirect.IsCashFinder(block.Miner) ? block.BlockHeight : null);
     }
 
     private static void ValidatePersistedMetadata(PersistedBlock block)
@@ -163,7 +164,7 @@ internal static class BitcoinDirectSubmission
     }
 
     internal static void ValidatePayload(string blockHex, string expectedHash,
-        string expectedCoinbaseTxId)
+        string expectedCoinbaseTxId, ulong? cashHeight = null)
     {
         ValidatePayloadEnvelope(blockHex);
 
@@ -190,7 +191,10 @@ internal static class BitcoinDirectSubmission
                    expectedCoinbaseTxId, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException(
                     "Direct submission payload coinbase differs from its settlement identity");
-            ValidateWitnessCommitment(block);
+            if(cashHeight.HasValue)
+                BitcoinCashDirect.ValidateReplay(block, cashHeight.Value);
+            else
+                ValidateWitnessCommitment(block);
         }
         catch(InvalidDataException)
         {

@@ -674,6 +674,8 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         try
         {
             BitcoinDirectSubmission.ValidatePersistedBlock(block);
+            if(pools.TryGetValue(poolId, out var owner) && owner.Coin == "bitcoin-cash")
+                BitcoinCashDirect.VerifyBinding(owner, block);
             return block;
         }
         catch(InvalidDataException)
@@ -3334,6 +3336,9 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                     throw new InvalidDataException("A Beam candidate requires the original Beam pool template for receipt-safe recovery; no records imported");
                 try
                 {
+                    if(share.BlockType == BitcoinDirectCoinbaseSettlement.BlockType ||
+                        share.SettlementMode == BitcoinDirectCoinbaseSettlement.Mode)
+                        BitcoinCashDirect.VerifyJournalBinding(pools[share.PoolId], share.Miner);
                     ShareAccounting.ValidateReplayHorizon(share,
                         clock.Now, clusterConfig.PaymentProcessing?
                             .ShareAccountingRetentionDays ?? 30);

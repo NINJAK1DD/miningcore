@@ -107,6 +107,13 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
     protected virtual async Task<RpcResponse<BlockTemplate>> GetBlockTemplateAsync(
         CancellationToken ct)
     {
+        if(IsCashDirect)
+        {
+            var raw = await rpc.ExecuteAsync<JToken>(logger, BitcoinCommands.GetBlockTemplate, ct, GetBlockTemplateParams());
+            return new RpcResponse<BlockTemplate>(raw.Error == null && raw.Response != null
+                ? BitcoinCashDirect.ReadTemplate(raw.Response) : null, raw.Error);
+        }
+
         var result = await rpc.ExecuteAsync<BlockTemplate>(logger,
             BitcoinCommands.GetBlockTemplate, ct, extraPoolConfig?.GBTArgs ?? (object) GetBlockTemplateParams());
 
@@ -199,6 +206,8 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
             // may happen if daemon is currently not connected to peers
             if(response.Error != null || response.Response == null)
             {
+                if(IsCashDirect)
+                    Volatile.Write(ref currentJob, null);
                 RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn, "BitcoinJobManager.UpdateJob", code: response.Error?.Code);
                 return (false, PreserveForceForVerifiedJob(forceUpdate, ct));
             }
@@ -275,7 +284,8 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
 
         catch(OperationCanceledException)
         {
-            // ignored
+            if(IsCashDirect)
+                Volatile.Write(ref currentJob, null);
         }
 
         catch(PoolStartupException)
@@ -351,6 +361,8 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
                 try
                 {
                     BitcoinDirectSubmission.ValidatePersistedBlock(block);
+                    if(IsCashDirect)
+                        BitcoinCashDirect.VerifyBinding(poolConfig, block);
                 }
                 catch(InvalidDataException ex)
                 {
@@ -360,12 +372,21 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
                        !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(quarantined) ||
                        !BitcoinDirectSubmission.RequiresReplay(quarantined.DirectSubmissionState))
                     {
+                        if(IsCashDirect && quarantined?.Status == Persistence.Model.BlockStatus.Quarantined)
+                            SendDirectSubmissionNotification("BCH direct replay quarantined",
+                                $"Pool {poolConfig.Id}, block ID {block.Id}: verify the original block and " +
+                                "coinbase against independent BCHN evidence before any intervention.");
                         RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BitcoinJobManager.ReplayPreparedDirectSubmissionsAsync", failure: ex);
                         continue;
                     }
 
                     // A repair won the row lock. Replay only the newly verified payload.
-                    try { BitcoinDirectSubmission.ValidatePersistedBlock(quarantined); }
+                    try
+                    {
+                        BitcoinDirectSubmission.ValidatePersistedBlock(quarantined);
+                        if(IsCashDirect)
+                            BitcoinCashDirect.VerifyBinding(poolConfig, quarantined);
+                    }
                     catch(InvalidDataException invalidRepair)
                     {
                         RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BitcoinJobManager.ReplayPreparedDirectSubmissionsAsync", failure: invalidRepair);
@@ -636,7 +657,7 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
 
         var job = context.GetJob(jobId);
 
-        if(job == null)
+        if(job == null || IsCashDirect && Volatile.Read(ref currentJob) == null)
             throw new StratumException(StratumError.JobNotFound, "job not found");
 
         // validate & process

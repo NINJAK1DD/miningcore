@@ -111,6 +111,20 @@ public class BitcoinDirectSoloConfigurationTests
             error.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void CashDirect_OfflineImportRequiresOriginalChainRegardlessOfNewJobMode()
+    {
+        var pool = CashConfig().Pools[0];
+        var finder = pool.Address;
+        pool.RecoveryRewardTerms = new JObject { ["address"] = pool.Address };
+        pool.Address = null;
+        pool.Extra.Clear();
+        BitcoinCashDirect.VerifyJournalBinding(pool, finder);
+        Assert.Throws<InvalidDataException>(() => BitcoinCashDirect.VerifyJournalBinding(pool, finder.Split(':')[1]));
+        pool.Coin = "bitcoin";
+        Assert.Throws<InvalidDataException>(() => BitcoinCashDirect.VerifyJournalBinding(pool, finder));
+    }
+
     [Theory]
     [InlineData("litecoin", PayoutScheme.SOLO)]
     [InlineData("bitcoin", PayoutScheme.PPS)]
@@ -479,13 +493,55 @@ public class BitcoinDirectSoloConfigurationTests
         Assert.Throws<InvalidDataException>(() => BitcoinCashDirect.ValidateEvidence(address, "00", 1, "[]", null, 1));
     }
 
+    [Theory]
+    [InlineData("soloCoinbasePayuot")]
+    [InlineData("solo_coinbase_payout")]
+    [InlineData("soloCoinBasePayout")]
+    [InlineData("soloCoinbasePayouts")]
+    public void CashDirect_RejectsMisspelledOptionEvenAlongsideCanonical(string option)
+    {
+        var pool = new JObject { ["coin"] = "bitcoin-cash", [option] = true };
+        var config = new JObject { ["pools"] = new JArray(pool) };
+        Assert.Throws<JsonSerializationException>(() => Program.ValidateBitcoinDirectSoloSyntax(config));
+        pool["soloCoinbasePayout"] = false;
+        Assert.Throws<JsonSerializationException>(() => Program.ValidateBitcoinDirectSoloSyntax(config));
+    }
+
+    [Fact]
+    public void CashDirect_RequiresLocalWriterAndOneCompleteEndpoint()
+    {
+        foreach(var mutate in new Action<ClusterConfig>[]
+        {
+            c => c.Persistence.Postgres.Database = "",
+            c => c.Persistence.Postgres.Host = " ",
+            c => c.Persistence.Postgres.Port = 0,
+            c => c.Persistence.Postgres.User = null,
+            c => c.PaymentProcessing.Enabled = false,
+            c => c.Pools[0].Daemons[0].Port = 65536,
+            c => c.Pools[0].Daemons = [null],
+            c => c.Pools[0].Daemons = [c.Pools[0].Daemons[0], new DaemonEndpointConfig()],
+            c => c.Pools[0].EnableInternalStratum = false,
+            c => c.Pools[0].PaymentProcessing.PayoutScheme = PayoutScheme.PPLNS,
+            c => c.Pools[0].Template.Source = "other.json",
+            c => c.Pools[0].RewardRecipients = [new RewardRecipient
+                { Address = c.Pools[0].Address, Percentage = 0.000000001m }],
+        })
+        {
+            var config = CashConfig();
+            mutate(config);
+            var error = Assert.Throws<PoolStartupException>(() => Program.ValidateBitcoinDirectSoloDeployment(config, true));
+            Assert.Contains(config.Pools[0].Id, error.Message);
+        }
+    }
+
     private static ClusterConfig CashConfig()
     {
         var config = CreateConfig();
         var pool = config.Pools[0];
         pool.Coin = "bitcoin-cash";
         pool.Address = "bitcoincash:qpxz0c6fvest6g7ka6fnl7zzyakw0zq86cdndq7wlh";
-        pool.Daemons = [new DaemonEndpointConfig()];
+        config.Persistence.Postgres = new PostgresConfig { Host = "localhost", Port = 5432, Database = "lab", User = "pool" };
+        pool.Daemons = [new DaemonEndpointConfig { Host = "localhost", Port = 8332 }];
         pool.Extra["addressType"] = "BCash";
         pool.Template = new BitcoinTemplate
         {

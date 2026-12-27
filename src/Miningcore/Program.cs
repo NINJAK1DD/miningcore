@@ -1837,6 +1837,22 @@ public class Program : ProcessStatusBackgroundService
         foreach(var pool in document?.GetValue("pools", StringComparison.OrdinalIgnoreCase)?.Children<JObject>() ??
                     Enumerable.Empty<JObject>())
         {
+            // Extension data otherwise silently swallows misspellings and selects
+            // custodial settlement. Reserve the SOLO coinbase namespace on BCH.
+            if(pool.GetValue("coin", StringComparison.OrdinalIgnoreCase)?.ToString() == "bitcoin-cash")
+            {
+                foreach(var option in pool.Properties())
+                {
+                    var key = string.Concat(option.Name.Where(char.IsLetterOrDigit));
+                    if(option.Name != "soloCoinbasePayout" &&
+                        (key.StartsWith("soloCoinbase", StringComparison.OrdinalIgnoreCase) ||
+                         key.EndsWith("coinbasePayout", StringComparison.OrdinalIgnoreCase)))
+                        throw new JsonSerializationException(
+                            "BCH requires the exact pool property 'soloCoinbasePayout' (JSON Boolean)." +
+                            GetJsonLocationSuffix(option, option.Path));
+                }
+            }
+
             var property = pool.Properties().FirstOrDefault(candidate =>
                 candidate.Name.Equals("soloCoinbasePayout",
                     StringComparison.OrdinalIgnoreCase));
@@ -2837,6 +2853,16 @@ public class Program : ProcessStatusBackgroundService
               "was omitted; set soloCoinbasePayout to false on those " +
               "pools to retain custodial settlement."
             : string.Empty;
+
+        foreach(var item in directPools.Where(item => item.Pool.Coin == "bitcoin-cash"))
+        {
+            var db = config.Persistence?.Postgres;
+            if(db == null || string.IsNullOrWhiteSpace(db.Host) || db.Port is < 1 or > 65535 ||
+                string.IsNullOrWhiteSpace(db.Database) || string.IsNullOrWhiteSpace(db.User) ||
+                config.PaymentProcessing?.Enabled != true || config.ShareRelay != null || config.ShareRelays?.Length > 0)
+                throw new PoolStartupException($"Pool '{item.Pool.Id}' direct BCH SOLO requires PostgreSQL " +
+                    "host, port, database and user, enabled cluster payment processing and no share relay", item.Pool.Id);
+        }
 
         if(config.Persistence?.Postgres == null)
             throw new PoolStartupException(

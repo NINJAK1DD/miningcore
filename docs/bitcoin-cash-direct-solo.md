@@ -31,11 +31,18 @@ keep the daemon, database, admin and recovery files private. Use:
   that support receiving and spending mined outputs; do not assume exchange
   deposit addresses do. Confirm control and backup of each destination.
 
+CashAddr permits omitting the network prefix for display. Existing custodial
+logins are unchanged. Before opting in, configure each miner with the full
+prefixed address and check that its firmware preserves the colon and prefix.
+A prefixless direct login is refused; Miningcore does not guess the network
+or substitute another script.
+
 Remove the example 2% recipient for a fee-free pool. Up to 64 positive fee or
-donation entries are paid in configuration order after the finder. Each gets
+donation entries are sorted by script hex after the finder. Each gets
 `floor(coinbasevalue × percentage / 100)` satoshis; the finder gets the
 entire remainder, including rounding dust. Percentages must be nonnegative
-and total less than 100. Zero entries are ignored. Active scripts must be
+with at most eight decimal places and total less than 100. Zero entries are
+ignored. Active scripts must be
 distinct, including the finder; each output must be at least one satoshi.
 A fee equal to the miner's script is a login error, not a redirect.
 
@@ -62,6 +69,12 @@ stop admission rather than switching networks or paying a fallback address.
    with the candidate's `add_bitcoin_direct_solo.sql`. No new BCH tables.
    Test startup with listeners isolated and wallet sends paused. Do not grant
    superuser or schema ownership to work around a failed preflight.
+   For [audited owner recovery](database.md#recover-payout-manager-ownership-safely)
+   with wallet control installed, also verify the dedicated recovery login
+   has USAGE on `miningcore_payout_control` and SELECT on its `state` and
+   `batches` tables. Missing read access blocks recovery. Do not delete the
+   owner marker. Confirm the old process and backend are gone and reconcile
+   every open wallet batch first.
 3. Preserve the pool ID, chain, ledger, historical wallet access and payout
    terms. Never reuse an ID on another network. Rehearse on a disposable
    copy first. Verify a decoded SV1 job using the subscription extranonce,
@@ -81,7 +94,10 @@ stop admission rather than switching networks or paying a fallback address.
    merely because a miner's wallet shows an immature or missing output.
 5. For a rollback, stop intake and all writers again. Account for every
    durable candidate, journal and wallet outcome; preserve exact bytes and
-   resolve any quarantine before resuming affected payouts. Set the flag
+   resolve any quarantine before resuming affected payouts. Missing BCHN
+   evidence is retried; a contradictory height, coinbase ID or ordered output
+   set requires independent comparison against the original block and ledger.
+   Set the flag
    to false **only for future work** on a BCH-direct-aware binary. Verify
    both modes across restart. Do not rewrite history or downgrade to a
    binary unable to understand the direct records. An empty database queue

@@ -183,7 +183,8 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     if(classified)
                         result.Add(directBlock);
                 }
-                catch(Exception ex) when(IsCorruptPersistedDirectEvidence(ex))
+                catch(Exception ex) when(IsCorruptPersistedDirectEvidence(ex) ||
+                    poolConfig?.Coin == "bitcoin-cash" && ex is BitcoinDirectSettlementMismatchException)
                 {
                     ClearDirectSettlementMismatchGrace(directBlock);
                     directBlock.Status = BlockStatus.Quarantined;
@@ -196,6 +197,8 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     directBlock.NotifyBlockFoundOnUpdate = false;
                     directBlock.NotifyBlockConfirmationProgressOnUpdate = false;
                     directBlock.NotifyBlockUnlockedOnUpdate = false;
+                    if(poolConfig?.Coin == "bitcoin-cash")
+                        NotifyCashQuarantine(directBlock);
                     result.Add(directBlock);
                     RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BitcoinPayoutHandler.ClassifyBlocksAsync", failure: ex);
                 }
@@ -795,7 +798,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     VerifyDirectCoinbaseTransaction(block,
                         (JObject) response.Response);
                 }
-                catch(BitcoinDirectSettlementMismatchException ex)
+                catch(BitcoinDirectSettlementMismatchException ex) when(poolConfig?.Coin != "bitcoin-cash")
                 {
                     block.DirectSubmissionAttempts = checked(
                         block.DirectSubmissionAttempts.GetValueOrDefault() + 1);
@@ -918,6 +921,8 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             document = response.Response as JObject ??
                 throw new InvalidDataException(
                     $"Direct SOLO block {block.BlockHeight} returned a malformed getblock response");
+            if(poolConfig?.Coin == "bitcoin-cash" && document["confirmations"]?.Type != JTokenType.Integer)
+                throw new InvalidDataException("BCHN did not supply an integer confirmation count");
             var returnedHash = document.Value<string>("hash");
             if(!string.Equals(returnedHash, block.Hash,
                    StringComparison.OrdinalIgnoreCase))
@@ -953,7 +958,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
         {
             VerifyDirectCoinbaseTransaction(block, document);
         }
-        catch(BitcoinDirectSettlementMismatchException ex)
+        catch(BitcoinDirectSettlementMismatchException ex) when(poolConfig?.Coin != "bitcoin-cash")
         {
             NotifyDirectSettlementMismatchGrace(block, ex.Message);
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn, "BitcoinPayoutHandler.ClassifyDirectCoinbaseBlockAsync", failure: ex);
@@ -1085,6 +1090,10 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
         var coinbase = (document["tx"] as JArray)?.FirstOrDefault() as
             JObject ?? throw new InvalidDataException(
                 $"Direct SOLO block {block.BlockHeight} has no decoded coinbase transaction");
+        if(cash && (coinbase["txid"]?.Type != JTokenType.String ||
+            coinbase.Value<string>("txid") is not { Length: 64 } id || !IsCanonicalLowerHex(id) ||
+            coinbase["vout"] is not JArray { Count: > 0 }))
+            throw new InvalidDataException("BCHN did not supply a complete coinbase");
         if(!string.Equals(coinbase.Value<string>("txid"),
                block.TransactionConfirmationData,
                StringComparison.OrdinalIgnoreCase))
@@ -1095,6 +1104,9 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
         var actual = new List<(string Script, long Amount)>();
         foreach(var output in coinbase["vout"] as JArray ?? new JArray())
         {
+            if(cash && (output is not JObject || output["value"]?.Type is not (JTokenType.Integer or JTokenType.Float) ||
+                output["scriptPubKey"] is not JObject scriptObject || scriptObject["hex"]?.Type != JTokenType.String))
+                throw new InvalidDataException("BCHN did not supply a decoded output");
             var value = output.Value<decimal?>("value") ??
                 throw new InvalidDataException(
                     $"Direct SOLO block {block.BlockHeight} contains an output without a value");
@@ -1319,6 +1331,22 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             : BlockActivity.Unavailable;
     }
 
+    private void NotifyCashQuarantine(Block block)
+    {
+        try
+        {
+            messageBus.SendMessage(new AdminNotification("BCH direct settlement requires reconciliation",
+                $"Pool {poolConfig.Id}, block ID {block.Id}: settlement evidence failed verification. " +
+                "Withhold settlement; compare the stored block, height and ordered coinbase outputs " +
+                "against an independent BCHN node. Do not send a replacement wallet payment.",
+                AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id));
+        }
+        catch(Exception ex)
+        {
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BitcoinPayoutHandler.NotifyCashQuarantine", failure: ex);
+        }
+    }
+
     private static bool SupportsActiveBlockGrace(Block block)
     {
         return !string.IsNullOrEmpty(block.Hash);
@@ -1533,6 +1561,8 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             // send command
             tryTransfer:
             ct.ThrowIfCancellationRequested();
+            if(poolConfig.Coin == "bitcoin-cash" && extraPoolConfig?.SoloCoinbasePayout == true)
+                await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, ct);
             var result = await SendManyAsync(args, ct);
 
             if(result.Error == null)
@@ -1681,6 +1711,8 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     await Guard(async () =>
                     {
                         _ct.ThrowIfCancellationRequested();
+                        if(poolConfig.Coin == "bitcoin-cash" && extraPoolConfig?.SoloCoinbasePayout == true)
+                            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, _ct);
                         walletSubmissionStarted = true;
                         attemptedAddresses.TryAdd(address, 0);
                         Interlocked.Increment(ref startedSubmissions);
