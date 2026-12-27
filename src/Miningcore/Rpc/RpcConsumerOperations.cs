@@ -75,6 +75,7 @@ internal static class RpcConsumerOperations
         "BitcoinJobManagerBase.UpdateNetworkStatsLegacyAsync",
         "BitcoinPayoutHandler.ClassifyBlocksAsync",
         "BitcoinPayoutHandler.ClassifyDirectCoinbaseBlockAsync",
+        "BitcoinPayoutHandler.NotifyCashQuarantine",
         "BitcoinPayoutHandler.NotifyDirectSettlementMismatchGrace",
         "BitcoinPayoutHandler.DeferCustodialEvidence",
         "BitcoinPayoutHandler.PayoutAsync",
