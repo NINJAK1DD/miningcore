@@ -255,7 +255,9 @@ public class BitcoinPool : PoolBase
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
         // assumes that minerName is an address
-        var valid = await ValidateWorkerAsync(context, minerName, password, ct);
+        var valid = (!manager.DirectCoinbasePayoutEnabled || poolConfig.Coin != "bitcoin-cash" ||
+                BitcoinCashDirect.ValidLogin(workerValue)) &&
+            await ValidateWorkerAsync(context, minerName, password, ct);
         ct.ThrowIfCancellationRequested();
         if(!CanCompleteAuthorization(connection))
             return;

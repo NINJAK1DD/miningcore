@@ -759,6 +759,15 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
     internal async Task<bool> ClassifyDirectCoinbaseBlockAsync(Block block,
         CancellationToken ct)
     {
+        BitcoinCashDirect.VerifyBinding(poolConfig, block);
+        if(poolConfig?.Coin == "bitcoin-cash")
+        {
+            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, ct);
+            BitcoinCashDirect.ValidateEvidence(block.Miner, block.DirectMinerScriptPubKey,
+                block.DirectMinerRewardSatoshis, block.DirectRecipientOutputs,
+                block.DirectSubmissionBlock, block.GrossRewardSatoshis);
+        }
+
         ValidatePersistedDirectSettlement(block);
         ValidatePersistedDirectRecipientEvidence(block);
         var originalStatus = block.Status;

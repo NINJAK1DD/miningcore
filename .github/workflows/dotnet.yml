@@ -251,6 +251,11 @@ jobs:
         test -x "$install_root/bin/bitcoind"
         echo "MININGCORE_TEST_BLAKE2B_BITCOIND=$install_root/bin/bitcoind" >> "$GITHUB_ENV"
 
+    - name: Install checksum-pinned Bitcoin Cash Node for isolated regtest
+      run: |
+        bash scripts/test-lab/install-bchn-regtest.sh "$RUNNER_TEMP/bchn-regtest"
+        echo "MININGCORE_TEST_BCHN=$RUNNER_TEMP/bchn-regtest/bin/bitcoind" >> "$GITHUB_ENV"
+
     - name: Cache checksum-pinned Knots source
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -464,6 +469,13 @@ jobs:
           --results-directory "$GITHUB_WORKSPACE/build/ci-tests" --no-build --verbosity normal \
           --filter "$filter" src
         python3 scripts/release/test-native-family-evidence.py --self-test "$GITHUB_WORKSPACE/build/ci-tests/linux-full.trx"
+        python3 - "$GITHUB_WORKSPACE/build/ci-tests/linux-full.trx" <<'PY'
+        import sys, xml.etree.ElementTree as ET
+        matches = [r.get("outcome") for r in ET.parse(sys.argv[1]).iterfind(".//{*}UnitTestResult")
+                   if r.get("testName", "") == "CashDirect_FeeBearingBlockAndReorg"]
+        if matches != ["Passed"]:
+            raise SystemExit(f"Required live BCHN regtest evidence: {matches}")
+        PY
 
     - name: Report captured floating-point diagnostics
       if: ${{ always() && steps.linux_full_suite.outcome != 'skipped' }}

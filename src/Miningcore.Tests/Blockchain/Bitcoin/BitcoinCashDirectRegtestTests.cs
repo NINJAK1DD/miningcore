@@ -1,0 +1,216 @@
+using System;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Autofac;
+using Miningcore.Blockchain;
+using Miningcore.Blockchain.Bitcoin;
+using Miningcore.Blockchain.Bitcoin.DaemonResponses;
+using Miningcore.Blockchain.Bitcoin.Configuration;
+using Miningcore.Configuration;
+using Miningcore.Extensions;
+using Miningcore.Messaging;
+using Miningcore.Mining;
+using Miningcore.Payments;
+using Miningcore.Persistence;
+using Miningcore.Persistence.Model;
+using Miningcore.Persistence.Repositories;
+using Miningcore.Time;
+using Newtonsoft.Json.Linq;
+using NBitcoin;
+using NSubstitute;
+using Xunit;
+
+namespace Miningcore.Tests.Blockchain.Bitcoin;
+
+internal sealed class BitcoinCashIntegrationFactAttribute : FactAttribute
+{
+    internal const string Variable = "MININGCORE_TEST_BCHN";
+
+    public BitcoinCashIntegrationFactAttribute()
+    {
+        if(string.IsNullOrEmpty(Environment.GetEnvironmentVariable(Variable)))
+            Skip = $"Set {Variable} to the pinned BCHN regtest binary";
+    }
+}
+
+public partial class BitcoinDirectSoloRegtestTests
+{
+    [BitcoinCashIntegrationFact]
+    public async Task CashDirect_FeeBearingBlockAndReorg()
+    {
+        await using var node = await BitcoinPayoutHandlerRegtestTests.BitcoinCoreRegtestNode.StartAsync(
+            true, Environment.GetEnvironmentVariable(BitcoinCashIntegrationFactAttribute.Variable), bitcoinCash: true);
+        var poolAddress = await node.GetNewAddressAsync();
+        var poolConfig = new PoolConfig
+        {
+            Id = "cash-lab",
+            Coin = "bitcoin-cash",
+            Address = poolAddress,
+            Template = ModuleInitializer.CoinTemplates["bitcoin-cash"],
+            Daemons = [node.WalletEndpoint],
+            PaymentProcessing = new PoolPaymentProcessingConfig { Enabled = true, PayoutScheme = PayoutScheme.SOLO },
+        };
+        if(!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MININGCORE_TEST_BITCOIND")))
+        {
+            await using var core = await BitcoinPayoutHandlerRegtestTests.BitcoinCoreRegtestNode.StartAsync(
+                true, initialBlocks: 0);
+            poolConfig.Daemons = [core.WalletEndpoint];
+            var wrong = await CreateHandlerAsync(poolConfig, Substitute.For<IMasterClock>());
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                wrong.ClassifyDirectCoinbaseBlockAsync(new Miningcore.Persistence.Model.Block
+                {
+                    Miner = poolAddress,
+                    PoolId = poolConfig.Id,
+                }, CancellationToken.None));
+            poolConfig.Daemons = [node.WalletEndpoint];
+        }
+        var coin = Assert.IsType<BitcoinTemplate>(poolConfig.Template);
+        var clock = Substitute.For<IMasterClock>();
+        clock.Now.Returns(DateTime.UtcNow);
+        // New addresses in a separate wallet, never the funding wallet.
+        await node.RootRpcAsync("createwallet", "finder");
+        var miner = await node.NamedAddressAsync("finder");
+        await node.RootRpcAsync("createwallet", "recipient");
+        var fee = await node.NamedAddressAsync("recipient");
+        var destination = BitcoinCashDirect.Destination(miner, Network.RegTest);
+        var recipients = BitcoinDirectCoinbase.ValidateRecipients(
+            [new RewardRecipient { Address = fee, Percentage = 2m }],
+            value => BitcoinCashDirect.Destination(value, Network.RegTest));
+        await node.WalletRpcAsync("sendtoaddress", poolAddress, 1m);
+        var raw = await node.RootRpcAsync("getblocktemplate", new JObject { ["rules"] = new JArray("segwit") });
+        var blockTemplate = raw.ToObject<BlockTemplate>();
+        Assert.NotEmpty(blockTemplate.Transactions);
+        Assert.True(blockTemplate.CoinbaseValue > 5_000_000_000L);
+        var changed = raw.ToObject<BlockTemplate>();
+        changed.Transactions[0].TxId = new string('0', 64);
+        Assert.Throws<System.IO.InvalidDataException>(() =>
+            BitcoinCashDirect.ValidateTemplate(changed, Network.RegTest));
+        changed = raw.ToObject<BlockTemplate>();
+        changed.DefaultWitnessCommitment = "00";
+        Assert.Throws<System.IO.InvalidDataException>(() =>
+            BitcoinCashDirect.ValidateTemplate(changed, Network.RegTest));
+        var job = new BitcoinJob();
+        job.InitDirect(blockTemplate, "direct-cash", poolConfig,
+            new BitcoinPoolConfigExtra { SoloCoinbasePayout = true, AddressType = BitcoinAddressType.BCash },
+            new ClusterConfig(), clock, BitcoinCashDirect.Destination(poolAddress, Network.RegTest),
+            Network.RegTest, false, coin.ShareMultiplier, coin.CoinbaseHasherValue, coin.HeaderHasherValue,
+            coin.BlockHasherValue, new BitcoinDirectCoinbaseTemplate
+            {
+                MinerAddress = miner,
+                MinerDestination = destination,
+                MinerScriptPubKey = destination.ScriptPubKey.ToHex(),
+                Recipients = recipients,
+            });
+        var worker = CreateWorker(clock, miner);
+        (Miningcore.Blockchain.Share Share, string BlockHex) candidate = default;
+        for(uint nonce = 0; nonce < 1_000_000; nonce++)
+        {
+            candidate = job.ProcessShare(worker, "00000000000000",
+                blockTemplate.CurTime.ToStringHex8(), nonce.ToStringHex8());
+            if(candidate.Share.IsBlockCandidate)
+                break;
+        }
+
+        Assert.True(candidate.Share?.IsBlockCandidate == true,
+            "Miningcore did not produce a regtest block candidate");
+        Assert.False(string.IsNullOrEmpty(candidate.BlockHex));
+        Assert.Equal(BitcoinDirectCoinbaseSettlement.Mode,
+            candidate.Share.SettlementMode);
+
+        var submitResult = await node.RootRpcAsync("submitblock",
+            candidate.BlockHex);
+        Assert.Equal(JTokenType.Null, submitResult.Type);
+
+        var accepted = Assert.IsType<JObject>(await node.RootRpcAsync(
+            "getblock", candidate.Share.BlockHash, 2));
+        var coinbase = Assert.IsType<JObject>(
+            Assert.IsType<JArray>(accepted["tx"])[0]);
+        Assert.Equal(coinbase.Value<string>("txid"),
+            candidate.Share.TransactionConfirmationData);
+        Assert.Equal(0, coinbase.Value<int>("locktime"));
+        Assert.Null(job.DirectBlockWeight);
+        var outputs = Assert.IsType<JArray>(coinbase["vout"]);
+        Assert.Equal(2, outputs.Count);
+        var gross = blockTemplate.CoinbaseValue;
+        var feeAmount = gross / 50;
+        foreach(var (index, address, amount) in new[] { (0, miner, gross - feeAmount), (1, fee, feeAmount) })
+        {
+            var validate = await node.RootRpcAsync("validateaddress", address);
+            Assert.Equal(validate.Value<string>("scriptPubKey"), outputs[index]["scriptPubKey"]["hex"].Value<string>());
+            Assert.Equal(amount, outputs[index].Value<decimal>("value") * 100_000_000m);
+        }
+
+        var block = new Miningcore.Persistence.Model.Block
+        {
+            PoolId = poolConfig.Id,
+            Miner = miner,
+            BlockHeight = blockTemplate.Height,
+            Hash = candidate.Share.BlockHash,
+            TransactionConfirmationData = coinbase.Value<string>("txid"),
+            Status = BlockStatus.Pending,
+            Type = BitcoinDirectCoinbaseSettlement.BlockType,
+            SettlementMode = candidate.Share.SettlementMode,
+            GrossRewardSatoshis = candidate.Share.GrossRewardSatoshis,
+            DirectMinerRewardSatoshis =
+                candidate.Share.DirectMinerRewardSatoshis,
+            DirectMinerScriptPubKey =
+                candidate.Share.DirectMinerScriptPubKey,
+            DirectRecipientOutputs =
+                candidate.Share.DirectRecipientOutputs,
+            DirectSubmissionState =
+                BitcoinDirectSubmission.ObservedActive,
+            DirectSubmissionBlock = candidate.BlockHex,
+            DirectSubmissionAttempts = 1,
+            DirectSubmissionDefinitiveMisses = 0,
+            DirectSubmissionLastAttempt = DateTime.UtcNow,
+            Created = DateTime.UtcNow,
+        };
+        var miningPool = Substitute.For<Miningcore.Mining.IMiningPool>();
+        miningPool.Config.Returns(poolConfig);
+        var handler = await CreateHandlerAsync(poolConfig, clock);
+
+        BitcoinDirectSubmission.ValidatePersistedBlock(block);
+        block.Miner = fee;
+        Assert.Throws<System.IO.InvalidDataException>(() => BitcoinDirectSubmission.ValidatePersistedBlock(block));
+        block.Miner = miner;
+        Assert.Throws<InvalidOperationException>(() =>
+            BitcoinCashDirect.VerifyBinding(new PoolConfig { Coin = "bitcoin" }, block));
+        var pending = Assert.Single(await handler.ClassifyBlocksAsync(
+            miningPool, new[] { block }, CancellationToken.None));
+        Assert.Equal(BlockStatus.Pending, pending.Status);
+        Assert.True(pending.ConfirmationProgress > 0);
+
+        Assert.Equal(0m, await node.NamedBalanceAsync("finder"));
+        await node.GenerateAsync(101, CancellationToken.None);
+        Assert.Equal((gross - feeAmount) / 100_000_000m, await node.NamedBalanceAsync("finder"));
+        Assert.Equal(feeAmount / 100_000_000m, await node.NamedBalanceAsync("recipient"));
+        handler = await CreateHandlerAsync(poolConfig, clock);
+
+        var classified = Assert.Single(await handler.ClassifyBlocksAsync(
+            miningPool, new[] { block }, CancellationToken.None));
+
+        Assert.Equal(BlockStatus.Confirmed, classified.Status);
+        Assert.Equal(gross / 100_000_000m, classified.Reward);
+        Assert.Equal(1d, classified.ConfirmationProgress);
+
+        await node.RootRpcAsync("invalidateblock",
+            candidate.Share.BlockHash);
+        handler = await CreateHandlerAsync(poolConfig, clock);
+        var orphaned = Assert.Single(await handler.ClassifyBlocksAsync(
+            miningPool, new[] { block }, CancellationToken.None));
+        Assert.Equal(BlockStatus.Orphaned, orphaned.Status);
+        Assert.Equal(0, orphaned.Reward);
+
+        await node.GenerateAsync(1, CancellationToken.None);
+        Assert.NotEqual(candidate.Share.BlockHash, (await node.RootRpcAsync("getbestblockhash")).Value<string>());
+        await node.RootRpcAsync("reconsiderblock",
+            candidate.Share.BlockHash);
+        handler = await CreateHandlerAsync(poolConfig, clock);
+        var reactivated = Assert.Single(await handler.ClassifyBlocksAsync(
+            miningPool, new[] { block }, CancellationToken.None));
+        Assert.Equal(BlockStatus.Confirmed, reactivated.Status);
+        Assert.Equal(gross / 100_000_000m, reactivated.Reward);
+        Assert.Equal(1d, reactivated.ConfirmationProgress);
+    }
+}

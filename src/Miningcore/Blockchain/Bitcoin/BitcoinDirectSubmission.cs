@@ -51,6 +51,9 @@ internal static class BitcoinDirectSubmission
 
         ValidatePayload(share.DirectSubmissionBlock, share.BlockHash,
             share.TransactionConfirmationData);
+        BitcoinCashDirect.ValidateEvidence(share.Miner, share.DirectMinerScriptPubKey,
+            share.DirectMinerRewardSatoshis, share.DirectRecipientOutputs,
+            share.DirectSubmissionBlock, share.GrossRewardSatoshis);
     }
 
     internal static void ValidatePersistedBlock(PersistedBlock block)
@@ -68,6 +71,10 @@ internal static class BitcoinDirectSubmission
                     StringComparison.Ordinal))
             ValidatePayload(block.DirectSubmissionBlock, block.Hash,
                 block.TransactionConfirmationData);
+        if(block.DirectSubmissionState != Quarantined)
+            BitcoinCashDirect.ValidateEvidence(block.Miner, block.DirectMinerScriptPubKey,
+                block.DirectMinerRewardSatoshis, block.DirectRecipientOutputs,
+                block.DirectSubmissionBlock, block.GrossRewardSatoshis);
     }
 
     internal static void ValidatePersistedProjection(PersistedBlock block)
@@ -162,10 +169,8 @@ internal static class BitcoinDirectSubmission
 
         try
         {
-            // Direct settlement is restricted to canonical Bitcoin mainnet,
-            // testnet and regtest. Their wire block format and NBitcoin
-            // consensus factory are identical; Network.Main selects that
-            // factory here and does not perform address or chain validation.
+            // The supported BCH and BTC blocks share this wire format.
+            // Network.Main selects a serializer, not a chain identity.
             var block = NBitcoin.Block.Parse(blockHex, Network.Main);
             if(!block.CheckMerkleRoot())
                 throw new InvalidDataException("Direct submission transactions differ from the committed Merkle root");

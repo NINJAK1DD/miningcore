@@ -24,7 +24,7 @@ using Xunit;
 namespace Miningcore.Tests.Blockchain.Bitcoin;
 
 [Collection(BitcoinCorePayoutIntegrationCollection.Name)]
-public class BitcoinDirectSoloRegtestTests : TestBase
+public partial class BitcoinDirectSoloRegtestTests : TestBase
 {
     [BitcoinCoreIntegrationFact]
     public async Task CustodialJob_SubmitsBip54CoinbaseToPreActivationNode()

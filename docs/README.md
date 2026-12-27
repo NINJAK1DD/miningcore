@@ -51,6 +51,7 @@ wallet balances or recovery files.
 | Enforce client bans without automatically banning shared proxies | [Stratum ban attribution](stratum-ban-attribution.md) |
 | Deploy distributed Stratum/recorder roles | [Share relays](share-relays.md) |
 | Pay canonical Bitcoin SOLO miners directly in the coinbase | [Bitcoin direct-coinbase SOLO](bitcoin-direct-solo.md) |
+| Opt in to direct finder outputs on standalone Bitcoin Cash SOLO | [BCH cutover, verification and rollback](bitcoin-cash-direct-solo.md) |
 | Verify custodial coinbase confirmation thresholds and settlement evidence | [Custodial confirmation policy](custodial-confirmation-policy.md) |
 | Inspect custodial handler routing, upstream repositories and compatibility evidence | [Custodial source compatibility](custodial-source-compatibility.md) |
 | Configure and operate Bitcoin-family PPS | [PPS](pps.md) |

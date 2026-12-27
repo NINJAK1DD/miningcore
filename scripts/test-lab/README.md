@@ -1,5 +1,42 @@
 # Persistent Ubuntu test lab
 
+## Bitcoin Cash direct SOLO
+
+Use the ordinary lab account on Linux x86-64 with the dependencies below,
+including the pinned Core and Knots binaries. From the repository root:
+
+```bash
+source /opt/miningcore-test-lab/dotnet-env.sh
+work=$(mktemp -d)
+bash scripts/test-lab/install-bchn-regtest.sh "$work/bchn"
+export MININGCORE_TEST_BCHN="$work/bchn/bin/bitcoind"
+export MININGCORE_TEST_BLAKE2B_BITCOIND="$HOME/miningcore-test-lab/knots/bin/bitcoind"
+bash scripts/test-lab/run-tests.sh
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py
+sha256sum build/test-lab/ubuntu-test-lab.trx
+```
+
+The installer checks the BCHN 29.2.0 tarball against the pinned SHA-256
+before extracting only the CLI and daemon. Keep Core and BCHN on distinct
+paths. Require a passed (not skipped) `CashDirect_FeeBearingBlockAndReorg`
+with both daemons configured. The wire test separately runs the Debug build
+with a disposable database, synthetic wallets, no P2P listener and loopback
+RPC and SV1 ports. It solves the fee-bearing job, compares outputs, restarts
+in custodial mode and checks wallet balances and zero ledger payments.
+Keep sanitized IDs and totals. Fixtures stop the processes and remove their
+temporary data; after reviewing results discard only the private installer
+directory created above. Never substitute production credentials or data.
+
+For a separate physical run set `BCH_LAB_HARDWARE_PORT` to an unused
+loopback port for the wire command. On an isolated lab network forward
+**only** that SV1 port from the spare ASIC's address using a time-limited
+bridge and firewall rule. Use the printed regtest login in an unused slot,
+password `x`, SV1, difficulty 1024. Preserve and restore the original
+selection and remove the bridge, rule and test slot even on failure. Require
+two accepted sessions and matching decoded outputs. Record firmware and
+measure VarDiff separately: the bridge test alone uses fixed difficulty.
+Never publish RPC, PostgreSQL, admin endpoints or private configuration.
+
 Keep these reproducibility tools in source control and source archives, not in production
 binary packages or runtime images. Release CI runs
 `scripts/release/verify-production-contents.py` against both Ubuntu archives and every

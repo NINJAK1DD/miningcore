@@ -1,7 +1,7 @@
 {
   // Starter configuration: replace every CHANGE_ME value and review it before use.
   // See README.md and ../config.example.json for topology and field guidance.
-  // Direct Bitcoin Cash SOLO pool using Bitcoin Cash Node and CashAddr wallets.
+  // Custodial Bitcoin Cash SOLO. The pool wallet receives the block reward.
   "clusterName": "bitcoin-cash-example",
   "logging": {
     "level": "info",

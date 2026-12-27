@@ -1,0 +1,90 @@
+# Bitcoin Cash direct-coinbase SOLO
+
+This is an opt-in change for **new BCH work**, not a change to the default
+custodial BCH pool. Do not enable production hashing until the independent
+financial and consensus review, hardware exercise and release checks in
+[issue #343](https://github.com/NINJAK1DD/miningcore/issues/343) are complete.
+A miner still trusts the operator to build honest jobs and submit a solution
+promptly. Direct distribution removes custody of the finder reward, not that trust.
+
+## Contract
+
+Copy the [direct example](../examples/bitcoin_cash_direct_solo_pool.json)
+outside the checkout. Replace every placeholder, restrict listener access and
+keep the daemon, database, admin and recovery files private. Use:
+
+- Bundled `bitcoin-cash`, `addressType: "BCash"`, internal SHA-256d Stratum V1,
+  PostgreSQL and both levels of payment processing enabled. Require SOLO and
+  the literal JSON Boolean `soloCoinbasePayout: true`. False or absent means
+  custodial BCH. Do not duplicate or alias the flag. No merged mining, relay,
+  remote recorder, custom template stream or BTC BIP54 option.
+- One trusted, synchronized **Bitcoin Cash Node 29.2.0** endpoint on mainnet
+  or isolated regtest. Use the original wallet endpoint for old liabilities.
+  Verification includes the daemon subversion, chain, mainnet fork block 478559
+  (regtest uses its genesis), and local versus RPC CashAddr script. Genesis
+  alone does not distinguish BTC. Never load-balance different nodes behind
+  this endpoint. RPC checks cannot authenticate a malicious node.
+- Use the full lowercase `bitcoincash:q…` P2PKH CashAddr for each mainnet
+  destination (`bchreg:q…` on regtest). Log in as the address, optionally
+  followed by a single dot and a nonempty worker name. No spaces, legacy
+  Base58, BTC, testnet, token-aware, P2SH or prefixless addresses. Use wallets
+  that support receiving and spending mined outputs; do not assume exchange
+  deposit addresses do. Confirm control and backup of each destination.
+
+Remove the example 2% recipient for a fee-free pool. Up to 64 positive fee or
+donation entries are paid in configuration order after the finder. Each gets
+`floor(coinbasevalue × percentage / 100)` satoshis; the finder gets the
+entire remainder, including rounding dust. Percentages must be nonnegative
+and total less than 100. Zero entries are ignored. Active scripts must be
+distinct, including the finder; each output must be at least one satoshi.
+A fee equal to the miner's script is a login error, not a redirect.
+
+BCHN supplies the transaction order, height and reward (subsidy plus fees).
+The durable outbox limits the **serialized block to 4,000,000 bytes** even
+when BCH consensus allows more. Set BCHN `-blockmaxsize` conservatively
+below this ceiling with headroom for all outputs (for example 3900000);
+do not also set `-percentblockmaxsize`. This may forgo fees. Do not substitute
+Bitcoin weight limits, witness commitments or a BIP54 tag. If templates fail,
+check node identity, synchronization, sizes, fee amounts and script length;
+stop admission rather than switching networks or paying a fallback address.
+
+## Cutover and rollback
+
+1. Stop new jobs and all writers, including remote payout and recovery
+   processes. Back up configuration, database, wallet, keys and every journal,
+   archive and recovery manifest. Prove a restore in isolation. Inventory
+   pending and disputed blocks, balances, payments, open sends, unimported
+   receipts and operator holds. Reconcile any uncertain outcome before resuming.
+2. Follow the [database procedure](database.md) with the actual application
+   role, including schema privilege checks. A clean install uses the current
+   schema; for an upgrade follow the existing
+   [direct migration and startup preflight](bitcoin-direct-solo.md#database-migration)
+   with the candidate's `add_bitcoin_direct_solo.sql`. No new BCH tables.
+   Test startup with listeners isolated and wallet sends paused. Do not grant
+   superuser or schema ownership to work around a failed preflight.
+3. Preserve the pool ID, chain, ledger, historical wallet access and payout
+   terms. Never reuse an ID on another network. Rehearse on a disposable
+   copy first. Verify a decoded SV1 job using the subscription extranonce,
+   miner extranonce and both coinbase fragments. Compare every script with
+   BCHN `validateaddress`, each amount with the template and the Merkle root
+   with the submitted header. Check two miners and reconnect before opening
+   the listener. A Bitaxe Gamma needs firmware that preserves the full login.
+   AxeOS may show BTC, no address, 0% or a reward warning for BCH scripts;
+   these labels and missing BIP54 are not proof of who receives the reward.
+4. Monitor each block's `settlementMode`, finder, gross satoshis and outputs.
+   Check the canonical block and coinbase with BCHN. Allow the 100-block
+   coinbase maturity period and monitor reorgs. Old custodial blocks and
+   unpaid balances still require their original wallet path. New
+   `coinbase-direct` outputs must not create ordinary credits, debits,
+   payment records or wallet sends. Never send a compensating payment
+   merely because a miner's wallet shows an immature or missing output.
+5. For a rollback, stop intake and all writers again. Account for every
+   durable candidate, journal and wallet outcome; preserve exact bytes and
+   resolve any quarantine before resuming affected payouts. Set the flag
+   to false **only for future work** on a BCH-direct-aware binary. Verify
+   both modes across restart. Do not rewrite history or downgrade to a
+   binary unable to understand the direct records. An empty database queue
+   is not proof that all external journals and outstanding sends are clear.
+
+See the [isolated lab instructions](../scripts/test-lab/README.md#bitcoin-cash-direct-solo)
+for the independent wallet, wrong-daemon, restart and chain tests.

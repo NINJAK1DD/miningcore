@@ -802,6 +802,11 @@ public class ConfigurationContractTests
                         configuredPool, configuredPool.Extra
                             .SafeExtensionDataAs<BitcoinPoolConfigExtra>()));
             }
+            else if(fileName == "bitcoin_cash_direct_solo_pool.json")
+            {
+                Assert.Equal("bitcoin-cash", coin);
+                Assert.True(pool["soloCoinbasePayout"]?.Value<bool>());
+            }
             else
                 Assert.Null(pool["soloCoinbasePayout"]);
 
@@ -861,7 +866,7 @@ public class ConfigurationContractTests
                 Assert.True(isPlaceholder || isApprovedDonation,
                     $"{fileName}: pool '{poolId}' has an unexpected reward " +
                     $"recipient address '{recipientAddress}'");
-                if(fileName == "bitcoin_direct_solo_pool.json")
+                if(fileName is "bitcoin_direct_solo_pool.json" or "bitcoin_cash_direct_solo_pool.json")
                 {
                     Assert.True(isPlaceholder,
                         $"{fileName}: the direct fee must remain an " +

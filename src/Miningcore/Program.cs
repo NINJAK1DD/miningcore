@@ -1834,7 +1834,7 @@ public class Program : ProcessStatusBackgroundService
 
     internal static void ValidateBitcoinDirectSoloSyntax(JObject document)
     {
-        foreach(var pool in document?["pools"]?.Children<JObject>() ??
+        foreach(var pool in document?.GetValue("pools", StringComparison.OrdinalIgnoreCase)?.Children<JObject>() ??
                     Enumerable.Empty<JObject>())
         {
             var property = pool.Properties().FirstOrDefault(candidate =>
@@ -2852,7 +2852,7 @@ public class Program : ProcessStatusBackgroundService
             throw new PoolStartupException(
                 "Bitcoin direct SOLO coinbase payout does not support " +
                 "share-relay sender, receiver or recorder topologies in its " +
-                "initial BTC-only contract." +
+                "direct-settlement contract." +
                 implicitDefaultHint);
 
         foreach(var directPool in directPools)
@@ -2866,11 +2866,12 @@ public class Program : ProcessStatusBackgroundService
                   "settlement."
                 : string.Empty;
 
-            if(!string.Equals(pool.Coin, "bitcoin",
+            var cash = pool.Coin == "bitcoin-cash";
+            if(!cash && !string.Equals(pool.Coin, "bitcoin",
                    StringComparison.Ordinal))
                 throw new PoolStartupException(
                     $"Pool '{pool.Id}' enables direct SOLO coinbase payout, " +
-                    "which is supported only by the canonical 'bitcoin' template" +
+                    "which requires the canonical 'bitcoin' template or explicitly supported 'bitcoin-cash'" +
                     implicitPoolHint,
                     pool.Id);
             if(pool.EnableInternalStratum != true)
@@ -2901,6 +2902,8 @@ public class Program : ProcessStatusBackgroundService
                         implicitPoolHint,
                         pool.Id);
             }
+            else if(cash)
+                BitcoinCashDirect.ValidateConfiguration(pool);
             else if(pool.Template.Family != CoinFamily.Bitcoin ||
                     !string.Equals(pool.Template.Symbol, "BTC",
                         StringComparison.Ordinal) ||

@@ -2,6 +2,13 @@
 
 ## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
 
+Bitcoin Cash SOLO remains custodial by default. An explicit `soloCoinbasePayout: true`
+on the bundled `bitcoin-cash` template now pays the finder and configured recipients
+in the coinbase. This requires BCHN 29.2.0, prefixed P2PKH CashAddr, the direct
+settlement schema and a compatible recovery path. Read the
+[BCH cutover and rollback guide](bitcoin-cash-direct-solo.md) before changing any pool.
+Do not enable on production until independent review and hardware qualification are complete.
+
 Merged LTC/DOGE settlement now checks the round's original commissioned route
 before allocating rewards. A stale SOLO worker cannot bypass a pooled commission.
 Before rollout reconcile old rounds and unversioned refused relay receipts;

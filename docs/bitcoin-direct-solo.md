@@ -1,5 +1,8 @@
 # Bitcoin direct-coinbase SOLO
 
+For Bitcoin Cash use the separate [opt-in BCH procedure](bitcoin-cash-direct-solo.md).
+The BTC defaults and Bitcoin-specific consensus rules below do not apply to BCH.
+
 Bitcoin direct-coinbase SOLO is the default for canonical Bitcoin SOLO pools from `v0.3.0`. It pays
 the block-finding miner in the accepted block's coinbase transaction. Positive pool fee or donation
 recipients are separate coinbase outputs. The miner reward never becomes a Miningcore balance and
