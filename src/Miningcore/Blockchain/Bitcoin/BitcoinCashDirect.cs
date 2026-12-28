@@ -1,9 +1,12 @@
+using System.Runtime.CompilerServices;
 using Miningcore.Blockchain.Bitcoin.Configuration;
 using BlockTemplate = Miningcore.Blockchain.Bitcoin.DaemonResponses.BlockTemplate;
 using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.JsonRpc;
+using Miningcore.Messaging;
 using Miningcore.Mining;
+using Miningcore.Notifications.Messages;
 using Miningcore.Rpc;
 using NBitcoin;
 using Newtonsoft.Json.Linq;
@@ -83,8 +86,14 @@ internal static class BitcoinCashDirect
         }
     }
 
+    // The miner and short-lived payout handlers share a pool configuration.
+    // Do not retain retired pools, or let a delayed success clear a newer outage.
+    private sealed class RpcHealth { internal object Outage; }
+    private static readonly ConditionalWeakTable<PoolConfig, RpcHealth> Health = new();
+    internal sealed class RpcDisabledException() : TimeoutException("BCHN RPC disabled");
+
     internal static async Task VerifyNodeAsync(PoolConfig pool, RpcClient rpc, ILogger logger,
-        CancellationToken ct, bool forMining = true)
+        IMessageBus messageBus, CancellationToken ct, bool forMining = true)
     {
         var network = NetworkFor(pool.Address);
         var main = network == Network.Main;
@@ -97,6 +106,8 @@ internal static class BitcoinCashDirect
         };
         if(forMining)
             requests.Add(new RpcRequest("getmininginfo"));
+        var health = Health.GetOrCreateValue(pool);
+        var previous = Volatile.Read(ref health.Outage);
         var results = await rpc.ExecuteBatchAsync(logger, ct, requests.ToArray());
         ct.ThrowIfCancellationRequested();
 
@@ -104,8 +115,23 @@ internal static class BitcoinCashDirect
         // contradictory chain identity. In-flight valid proofs remain owned.
         if(results?.Any(x => x.Error?.Code == -100) == true)
         {
-            logger.Error("BCHN RPC expired or disabled (-100); withdraw BCH work and upgrade to a qualified release");
-            throw new TimeoutException("BCHN RPC disabled");
+            if(Interlocked.CompareExchange(ref health.Outage, new object(), null) == null)
+            {
+                const string reason = "BCHN RPC expired or disabled (-100)";
+                var guidance = $"Pool {pool.Id}: {reason}. Check daemon expiry and restore a qualified BCHN " +
+                    "endpoint on the original chain before resuming direct work and reconciliation.";
+                logger.Error(guidance);
+                try
+                {
+                    messageBus.SendMessage(new AdminNotification(reason, guidance,
+                        AdminNotificationImportance.FinancialOrSecurity, pool.Id));
+                }
+                catch(Exception ex)
+                {
+                    RpcConsumerDiagnostics.Write(logger, LogLevel.Error, "BitcoinCashDirect.NotifyRpcDisabled", failure: ex);
+                }
+            }
+            throw new RpcDisabledException();
         }
         if(results == null || results.Any(x => x.Error?.Code is -500 or -28))
             throw new TimeoutException("BCHN identity temporarily unavailable");
@@ -124,6 +150,8 @@ internal static class BitcoinCashDirect
             logger.Error("Direct BCH requires BCHN -blockmaxsize=3900000 or lower; check getmininginfo.miningblocksizelimit");
             throw new InvalidOperationException($"Pool '{pool.Id}' requires BCHN -blockmaxsize=3900000 or lower for durable direct submission");
         }
+        if(previous != null)
+            Interlocked.CompareExchange(ref health.Outage, null, previous);
     }
 
     // The full canonical CashAddr is already committed as the finder. Do not

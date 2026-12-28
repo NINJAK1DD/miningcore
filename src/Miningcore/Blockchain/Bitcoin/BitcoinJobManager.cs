@@ -193,15 +193,16 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
             {
                 try
                 {
-                    await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpc, logger, ct);
+                    await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpc, logger, messageBus, ct);
                 }
                 catch(TimeoutException ex) when(!ct.IsCancellationRequested)
                 {
                     Volatile.Write(ref cashWorkAvailable, 0);
                     // A missing answer is not proof of a different chain. Stop
                     // announcing new work, but retain already issued jobs.
-                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn,
-                        "BitcoinJobManager.UpdateJob", failure: ex);
+                    if(ex is not BitcoinCashDirect.RpcDisabledException)
+                        RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn,
+                            "BitcoinJobManager.UpdateJob", failure: ex);
                     return (false, false);
                 }
                 catch(Exception ex) when(!ct.IsCancellationRequested)
@@ -344,7 +345,7 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
     protected override async Task PostStartInitAsync(CancellationToken ct)
     {
         if(IsCashDirect)
-            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpc, logger, ct);
+            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpc, logger, messageBus, ct);
 
         await base.PostStartInitAsync(ct);
 

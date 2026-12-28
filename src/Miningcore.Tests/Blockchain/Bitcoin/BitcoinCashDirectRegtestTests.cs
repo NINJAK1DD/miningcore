@@ -3,6 +3,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Autofac;
+using Microsoft.AspNetCore.Http;
 using Miningcore.Blockchain;
 using Miningcore.Blockchain.Bitcoin;
 using Miningcore.Blockchain.Bitcoin.DaemonResponses;
@@ -11,6 +12,7 @@ using Miningcore.Configuration;
 using Miningcore.Extensions;
 using Miningcore.Messaging;
 using Miningcore.Mining;
+using Miningcore.Notifications.Messages;
 using Miningcore.Payments;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Model;
@@ -18,6 +20,7 @@ using Miningcore.Persistence.Repositories;
 using Miningcore.Rpc;
 using Miningcore.JsonRpc;
 using Miningcore.Time;
+using Miningcore.Tests.Rpc;
 using Newtonsoft.Json.Linq;
 using NBitcoin;
 using NSubstitute;
@@ -38,6 +41,89 @@ internal sealed class BitcoinCashIntegrationFactAttribute : FactAttribute
 
 public partial class BitcoinDirectSoloRegtestTests
 {
+    [Fact]
+    public async Task CashDirect_RpcExpiryAlertsOncePerPoolUntilVerifiedRecovery()
+    {
+        const string address = "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a";
+        var script = BitcoinCashDirect.Destination(address, Network.Main).ScriptPubKey.ToHex();
+        var pool = new PoolConfig { Id = "cash", Address = address };
+        var bus = Substitute.For<IMessageBus>();
+        using var logs = new RpcDiagnosticTests.CapturedLogs(NLog.LogLevel.Warn);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var code = -100;
+        await using var server = await RpcDiagnosticTests.Server.Start(async context =>
+        {
+            using var reader = new System.IO.StreamReader(context.Request.Body);
+            var requests = JArray.Parse(await reader.ReadToEndAsync(deadline.Token));
+            var error = Volatile.Read(ref code);
+            var replies = new JArray(requests.Select(request => new JObject
+            {
+                ["id"] = request["id"],
+                ["error"] = error == 0 ? null : new JObject { ["code"] = error, ["message"] = "private daemon detail" },
+                ["result"] = error != 0 ? null : request.Value<string>("method") switch
+                {
+                    "getnetworkinfo" => new JObject { ["subversion"] = "/Bitcoin Cash Node:29.2.0/" },
+                    "getblockchaininfo" => new JObject { ["chain"] = "main" },
+                    "getblockhash" => new JValue(BitcoinCashDirect.ForkHash),
+                    "validateaddress" => new JObject { ["isvalid"] = true, ["scriptPubKey"] = script },
+                    "getmininginfo" => new JObject { ["miningblocksizelimit"] = 3_900_000 },
+                    _ => throw new InvalidOperationException(),
+                },
+            }));
+            await context.Response.WriteAsync(replies.ToString(), deadline.Token);
+        });
+        var rpc = new RpcClient(server.Endpoint(), new Newtonsoft.Json.JsonSerializerSettings(), bus, pool.Id);
+        Task Verify(PoolConfig config, bool mining = true) =>
+            BitcoinCashDirect.VerifyNodeAsync(config, rpc, logs.Logger, bus, deadline.Token, mining);
+        Task Disabled(PoolConfig config, bool mining = true) =>
+            Assert.ThrowsAsync<BitcoinCashDirect.RpcDisabledException>(() => Verify(config, mining));
+
+        await Task.WhenAll(Enumerable.Range(0, 12).Select(i => Disabled(pool, i % 2 == 0)));
+        Volatile.Write(ref code, -28);
+        await Assert.ThrowsAsync<TimeoutException>(() => Verify(pool));
+        Volatile.Write(ref code, -100);
+        await Disabled(pool);
+        bus.Received(1).SendMessage(Arg.Is<AdminNotification>(n => n.PoolId == pool.Id &&
+            n.Importance == AdminNotificationImportance.FinancialOrSecurity && n.Message.Contains("-100") &&
+            !n.Message.Contains("private daemon detail")), Arg.Any<string>());
+        await Disabled(new PoolConfig { Id = "other", Address = address });
+        Volatile.Write(ref code, 0);
+        await Verify(pool);
+        Volatile.Write(ref code, -100);
+        bus.When(x => x.SendMessage(Arg.Any<AdminNotification>(), Arg.Any<string>()))
+            .Do(_ => throw new InvalidOperationException("private notification detail"));
+        await Disabled(pool, false);
+        await Disabled(pool);
+        bus.Received(3).SendMessage(Arg.Any<AdminNotification>(), Arg.Any<string>());
+        Assert.Equal(3, logs.Messages.Count(line => line.Contains("BCHN RPC expired or disabled")));
+        Assert.DoesNotContain(logs.Messages, line => line.Contains("private "));
+    }
+
+    [Fact]
+    public async Task CashDirect_ReplayRequiresPinnedMissingBodyErrorAndStopsAtManualHold()
+    {
+        var now = DateTime.UtcNow;
+        var block = new Miningcore.Persistence.Model.Block
+        {
+            Status = BlockStatus.Pending, DirectSubmissionState = BitcoinDirectSubmission.SubmittedUncertain,
+            DirectSubmissionAttempts = 2, Created = now.AddMinutes(-30),
+        };
+        var sends = 0;
+        Task<(bool Changed, int? ActiveDepth)> Resolve(string message) =>
+            BitcoinPayoutHandler.ResolveCashAsync(block,
+                () => Task.FromResult(new RpcResponse<JToken>(null, new JsonRpcError(-1, message, null))),
+                () => { sends++; return Task.FromResult(new RpcResponse<JToken>(null)); }, now);
+        Assert.False((await Resolve("Block not found on disk (unexpected)")).Changed);
+        Assert.Equal(0, sends);
+        Assert.True((await Resolve("Block not found on disk")).Changed);
+        Assert.Equal(BlockStatus.Pending, block.Status);
+        Assert.Equal(3, block.DirectSubmissionAttempts);
+        Assert.True((await Resolve("Block not found on disk")).Changed);
+        Assert.Equal(BlockStatus.Quarantined, block.Status);
+        Assert.Equal(BitcoinDirectSubmission.Quarantined, block.DirectSubmissionState);
+        Assert.Equal(1, sends);
+    }
+
     [Fact]
     public void CashDirect_HeaderVersionsRespectTheSelectedChain()
     {

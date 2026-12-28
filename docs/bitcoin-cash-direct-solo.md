@@ -32,7 +32,12 @@ keep the daemon, database, admin and recovery files private. Use:
   Existing direct rows can still be reconciled on the same verified chain
   when the mining version changes, but new work remains paused until it is
   qualified. During operation, RPC disabled/expired (`-100`) pauses BCH work
-  and reconciliation, not other pools. Starting without verified RPC still
+  and reconciliation, not other pools. The first disabled-RPC response during
+  node verification logs an error and sends a financial/security admin alert.
+  Mining and settlement share this alert per pool in each process. A successful
+  node verification re-arms it; warm-up and transport failures do not.
+  Check daemon expiry, restore a qualified endpoint on the original chain and
+  confirm fresh work and reconciliation. Starting without verified RPC still
   fails startup. A contradictory identity can stop the entire process;
   isolate pools that must remain available independently.
 - Use the full lowercase `bitcoincash:q…` P2PKH CashAddr for each mainnet
@@ -79,10 +84,19 @@ authorization switches the finder and invalidates the old generation.
 
 Startup and settlement look up reserved blocks before replay. A verified
 inactive block stays under reorg monitoring without resubmission. An unknown
-hash or BCHN's specific missing-body reply can justify retrying the original
-bytes. Other incomplete replies do not establish rejection. If the body is
+hash (`-5`) or BCHN's exact missing-body reply (`-1`, `Block not found on disk`)
+can justify retrying the original bytes of a prepared or uncertain candidate.
+Other `-1` replies and incomplete data do not establish rejection. Before
+qualifying a successor, run the header-only regtest to check the error contract
+and both lost-reply scenarios to exclude repeat submissions of known blocks.
+If the body is
 still missing after at least three attempts and 30 minutes, automatic replay
-stops for manual reconciliation. Do not send a replacement wallet payment.
+stops for manual reconciliation without an extra submission. A quarantined
+candidate is not proof of rejection. Preserve the original ledger, payload
+and journal. Check the hash, height, chain membership and ordered coinbase
+outputs on an independent, synchronised BCHN node with full block data. Keep
+the case on hold if evidence is missing or contradictory; do not reset the
+attempt counter, blindly resubmit, or send a replacement wallet payment.
 Missing terminal evidence rotates the scan without changing settlement.
 
 ## Cutover and rollback

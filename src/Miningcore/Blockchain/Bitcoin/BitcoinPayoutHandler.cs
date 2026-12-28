@@ -183,13 +183,14 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     if(classified)
                         result.Add(directBlock);
                 }
-                catch(TimeoutException) when(poolConfig?.Coin == "bitcoin-cash")
+                catch(TimeoutException ex) when(poolConfig?.Coin == "bitcoin-cash")
                 {
                     if(RotateCashScan(directBlock, clock.Now))
                         result.Add(directBlock);
                     // A warming-up or temporarily unreachable BCHN cannot
                     // establish a contradictory settlement fact for this row.
-                    logger.Warn(() => $"[{LogCategory}] BCH settlement lookup temporarily unavailable; retaining block {directBlock.BlockHeight} for retry");
+                    if(ex is not BitcoinCashDirect.RpcDisabledException)
+                        logger.Warn(() => $"[{LogCategory}] BCH settlement lookup temporarily unavailable; retaining block {directBlock.BlockHeight} for retry");
                 }
                 catch(Exception ex) when(IsCorruptPersistedDirectEvidence(ex) ||
                     poolConfig?.Coin == "bitcoin-cash" && ex is BitcoinDirectSettlementMismatchException)
@@ -877,7 +878,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
         BitcoinCashDirect.VerifyBinding(poolConfig, block);
         if(poolConfig?.Coin == "bitcoin-cash")
         {
-            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, ct, forMining: false);
+            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, messageBus, ct, forMining: false);
             BitcoinCashDirect.ValidateEvidence(block.Miner, block.DirectMinerScriptPubKey,
                 block.DirectMinerRewardSatoshis, block.DirectRecipientOutputs,
                 block.DirectSubmissionBlock, block.GrossRewardSatoshis);
@@ -1701,7 +1702,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             tryTransfer:
             ct.ThrowIfCancellationRequested();
             if(poolConfig.Coin == "bitcoin-cash" && extraPoolConfig?.SoloCoinbasePayout == true)
-                await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, ct, forMining: false);
+                await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, messageBus, ct, forMining: false);
             var result = await SendManyAsync(args, ct);
 
             if(result.Error == null)
@@ -1851,7 +1852,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     {
                         _ct.ThrowIfCancellationRequested();
                         if(poolConfig.Coin == "bitcoin-cash" && extraPoolConfig?.SoloCoinbasePayout == true)
-                            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, _ct, forMining: false);
+                            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, messageBus, _ct, forMining: false);
                         walletSubmissionStarted = true;
                         attemptedAddresses.TryAdd(address, 0);
                         Interlocked.Increment(ref startedSubmissions);

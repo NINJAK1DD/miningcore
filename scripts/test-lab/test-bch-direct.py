@@ -147,7 +147,7 @@ def lost_reply(node_port):
 def temporary_rpc_outage(node_port):
     # Keep submitblock connected while one identity or template RPC is
     # unavailable. An already issued proof must survive either outage.
-    state = {"method": None, "submits": 0}
+    state = {"method": None, "submits": 0, "disabled": 0}
     failed = threading.Event()
 
     class Relay(http.server.BaseHTTPRequestHandler):
@@ -174,6 +174,8 @@ def temporary_rpc_outage(node_port):
                 self.send_header("Content-Length", str(len(encoded)))
                 self.end_headers()
                 self.wfile.write(encoded)
+                if state.get("code") == -100:
+                    state["disabled"] += 1
                 failed.set()
                 return
             upstream = http.client.HTTPConnection("127.0.0.1", node_port, timeout=15)
@@ -654,6 +656,8 @@ def run(work, scenario):
                         outage["code"] = -100 if method == "getnetworkinfo" else -28
                         outage["method"] = method
                         assert failed.wait(10), f"pool did not try {method} during outage"
+                        if outage["code"] == -100:
+                            wait(lambda: outage["disabled"] >= 4, server)
                         time.sleep(0.5)  # let the consumer observe the injected response
                         assert server.poll() is None
                         refused_new_work()
@@ -689,6 +693,7 @@ def run(work, scenario):
                     assert output["value"] * 100_000_000 == award and output["scriptPubKey"]["hex"] == script
                     assert sql("-c", f"SELECT miner,directminerscriptpubkey,directminerrewardsatoshis FROM blocks WHERE hash='{found}'") == f"{finder}|{script}|{int(award)}"
                 no_ordinary_effects()
+                assert (work / "pool.log").read_text().count("BCHN RPC expired or disabled (-100)") == 1
                 print(f"VarDiff outage: original finder {block}, authorized replacement {second}; no wallet accounting")
             return
 
