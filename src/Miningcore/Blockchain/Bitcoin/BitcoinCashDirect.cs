@@ -88,12 +88,26 @@ internal static class BitcoinCashDirect
 
     // The miner and short-lived payout handlers share a pool configuration.
     // Do not retain retired pools, or let a delayed success clear a newer outage.
-    private sealed class RpcHealth { internal object Outage; }
+    private sealed class RpcHealth { internal RpcOutage Outage; }
+    private sealed class RpcOutage(long started)
+    {
+        private long lastLog = started;
+
+        // Keep the outage instance stable: a reminder must not invalidate an
+        // in-flight recovery check. Never catch up missed hours in a burst.
+        internal bool TryClaimReminder(TimeProvider clock, long now)
+        {
+            var last = Interlocked.Read(ref lastLog);
+            return clock.GetElapsedTime(last, now) >= TimeSpan.FromHours(1) &&
+                Interlocked.CompareExchange(ref lastLog, now, last) == last;
+        }
+    }
+
     private static readonly ConditionalWeakTable<PoolConfig, RpcHealth> Health = new();
     internal sealed class RpcDisabledException() : TimeoutException("BCHN RPC disabled");
 
     internal static async Task VerifyNodeAsync(PoolConfig pool, RpcClient rpc, ILogger logger,
-        IMessageBus messageBus, CancellationToken ct, bool forMining = true)
+        IMessageBus messageBus, CancellationToken ct, bool forMining = true, TimeProvider timeProvider = null)
     {
         var network = NetworkFor(pool.Address);
         var main = network == Network.Main;
@@ -115,7 +129,10 @@ internal static class BitcoinCashDirect
         // contradictory chain identity. In-flight valid proofs remain owned.
         if(results?.Any(x => x.Error?.Code == -100) == true)
         {
-            if(Interlocked.CompareExchange(ref health.Outage, new object(), null) == null)
+            var clock = timeProvider ?? TimeProvider.System;
+            var now = clock.GetTimestamp();
+            var outage = Interlocked.CompareExchange(ref health.Outage, new RpcOutage(now), null);
+            if(outage == null)
             {
                 const string reason = "BCHN RPC expired or disabled (-100)";
                 var guidance = $"Pool {pool.Id}: {reason}. Check daemon expiry and restore a qualified BCHN " +
@@ -131,6 +148,9 @@ internal static class BitcoinCashDirect
                     RpcConsumerDiagnostics.Write(logger, LogLevel.Error, "BitcoinCashDirect.NotifyRpcDisabled", failure: ex);
                 }
             }
+            else if(outage.TryClaimReminder(clock, now) && Volatile.Read(ref health.Outage) == outage)
+                logger.Warn($"Pool {pool.Id}: BCHN RPC still disabled (-100). Check daemon expiry and restore " +
+                    "a qualified endpoint on the original chain.");
             throw new RpcDisabledException();
         }
         if(results == null || results.Any(x => x.Error?.Code is -500 or -28))

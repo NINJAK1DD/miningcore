@@ -73,8 +73,9 @@ public partial class BitcoinDirectSoloRegtestTests
             await context.Response.WriteAsync(replies.ToString(), deadline.Token);
         });
         var rpc = new RpcClient(server.Endpoint(), new Newtonsoft.Json.JsonSerializerSettings(), bus, pool.Id);
+        var time = new ManualTimeProvider();
         Task Verify(PoolConfig config, bool mining = true) =>
-            BitcoinCashDirect.VerifyNodeAsync(config, rpc, logs.Logger, bus, deadline.Token, mining);
+            BitcoinCashDirect.VerifyNodeAsync(config, rpc, logs.Logger, bus, deadline.Token, mining, time);
         Task Disabled(PoolConfig config, bool mining = true) =>
             Assert.ThrowsAsync<BitcoinCashDirect.RpcDisabledException>(() => Verify(config, mining));
 
@@ -82,18 +83,36 @@ public partial class BitcoinDirectSoloRegtestTests
         Volatile.Write(ref code, -28);
         await Assert.ThrowsAsync<TimeoutException>(() => Verify(pool));
         Volatile.Write(ref code, -100);
+        const string reminder = "Pool cash: BCHN RPC still disabled (-100)";
+        int Reminders() => logs.Messages.Count(line => line.Contains(reminder));
+        time.MoveWallClock(TimeSpan.FromDays(2));
+        time.AdvanceMonotonic(TimeSpan.FromHours(1) - TimeSpan.FromTicks(1));
         await Disabled(pool);
+        Assert.Equal(0, Reminders());
+        time.AdvanceMonotonic(TimeSpan.FromTicks(1));
+        await Task.WhenAll(Enumerable.Range(0, 12).Select(i => Disabled(pool, i % 2 == 0)));
+        Assert.Equal(1, Reminders());
+        time.AdvanceMonotonic(TimeSpan.FromHours(3));
+        await Disabled(pool, false);
+        await Disabled(pool);
+        Assert.Equal(2, Reminders());
         bus.Received(1).SendMessage(Arg.Is<AdminNotification>(n => n.PoolId == pool.Id &&
             n.Importance == AdminNotificationImportance.FinancialOrSecurity && n.Message.Contains("-100") &&
             !n.Message.Contains("private daemon detail")), Arg.Any<string>());
         await Disabled(new PoolConfig { Id = "other", Address = address });
+        time.AdvanceMonotonic(TimeSpan.FromMinutes(59));
         Volatile.Write(ref code, 0);
         await Verify(pool);
         Volatile.Write(ref code, -100);
         bus.When(x => x.SendMessage(Arg.Any<AdminNotification>(), Arg.Any<string>()))
             .Do(_ => throw new InvalidOperationException("private notification detail"));
         await Disabled(pool, false);
+        time.AdvanceMonotonic(TimeSpan.FromMinutes(1));
         await Disabled(pool);
+        Assert.Equal(2, Reminders());
+        time.AdvanceMonotonic(TimeSpan.FromMinutes(59));
+        await Disabled(pool);
+        Assert.Equal(3, Reminders());
         bus.Received(3).SendMessage(Arg.Any<AdminNotification>(), Arg.Any<string>());
         Assert.Equal(3, logs.Messages.Count(line => line.Contains("BCHN RPC expired or disabled")));
         Assert.Contains(logs.Messages, line => line.Contains("BitcoinCashDirect.NotifyRpcDisabled"));

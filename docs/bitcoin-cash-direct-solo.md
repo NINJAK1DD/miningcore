@@ -33,8 +33,11 @@ keep the daemon, database, admin and recovery files private. Use:
   when the mining version changes, but new work remains paused until it is
   qualified. During operation, RPC disabled/expired (`-100`) pauses BCH work
   and reconciliation, not other pools. The first disabled-RPC response during
-  node verification logs an error and sends a financial/security admin alert.
-  Mining and settlement share this alert per pool in each process. A successful
+  node verification logs an error and attempts one financial/security admin
+  alert. If disabled replies continue, the first such reply at least an hour
+  after the last log emits a warning (`BCHN RPC still disabled (-100)`), even
+  without admin notifications configured. It does not resend the alert.
+  Mining and settlement share this interval per pool in each process. A successful
   node verification re-arms it; warm-up and transport failures do not.
   Check daemon expiry, restore a qualified endpoint on the original chain and
   confirm fresh work and reconciliation. Starting without verified RPC still
