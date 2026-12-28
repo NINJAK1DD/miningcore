@@ -454,6 +454,12 @@ jobs:
       timeout-minutes: 5
       run: bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --large-block
 
+    - name: Reconcile historical BCH payouts per payee across cutover and rollback
+      timeout-minutes: 5
+      run: |
+        bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario cutover
+        bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario cutover --large-block
+
     - name: Verify SMTP TLS fail-closed transport
       shell: bash
       run: >-

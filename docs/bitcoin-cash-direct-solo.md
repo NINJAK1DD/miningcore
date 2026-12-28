@@ -159,7 +159,12 @@ Missing terminal evidence rotates the scan without changing settlement.
    Check the canonical block and coinbase with BCHN. Direct BCH confirmation
    requires at least 101 confirmations (100 blocks after the find), or the
    configured minimum if higher. Monitor reorgs. Old custodial blocks and
-   unpaid balances still require their original wallet path. New
+   unpaid balances still require their original wallet path. For each
+   historical payee match the pre-send liability to the destination script,
+   wallet output, ledger debit and remaining balance, including any fractional
+   remainder. Account for the original fee policy and any intervening credits.
+   Repeat after restart. A matching batch total can hide a misallocation;
+   an active fee recipient can have a debit without a public payment row. New
    `coinbase-direct` outputs must not create ordinary credits, debits,
    payment records or wallet sends. Never send a compensating payment
    merely because a miner's wallet shows an immature or missing output.

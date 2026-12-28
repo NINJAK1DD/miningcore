@@ -15,8 +15,17 @@ outage; a changed network identity still stops new work. Recovery retains a
 committed journal if its direct block evidence is missing or changed. The
 same-hash immutable-evidence conflict check also applies to BTC direct SOLO:
 conflicting records are held for reconciliation, never silently skipped.
-The BCHN 29.x RPC expiry at the May 2027 upgrade requires qualification of a
-successor before that date; do not silently widen the mining version pin.
+Before 15 May 2027 at 12:00 UTC, qualify and deploy a Miningcore build
+and BCHN successor together. BCHN 29.x RPC expiry can stop mining and
+settlement; do not silently widen the mining version pin.
+
+**Large solved blocks (including existing pools):** the shared hex encoder
+no longer allocates stack space proportional to block size. Earlier builds,
+including v0.4.0-rc.3, can exit before a winning block is recorded or sent.
+The fix also covers custodial Bitcoin-family and merged parent jobs; it
+does not require enabling BCH direct SOLO. Qualify an updated build with
+realistic transaction counts as well as block sizes, monitoring CPU, memory
+and submission latency. A stack-size workaround does not replace the fix.
 
 Merged LTC/DOGE settlement now checks the round's original commissioned route
 before allocating rewards. A stale SOLO worker cannot bypass a pooled commission.

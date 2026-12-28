@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -820,9 +820,30 @@ def run(work, scenario, large_block=False):
             def state():
                 return sql("-c", "SELECT status,coalesce(settlementmode,'ordinary') FROM blocks ORDER BY blockheight")
 
-            def ledger():
-                return (Decimal(sql("-c", "SELECT coalesce(sum(amount),0) FROM balances")),
-                        sql("-c", "SELECT count(*) FROM payments"), sql("-c", "SELECT count(*) FROM payment_batches"))
+            def verify_ledger(credits, paid, txid=None):
+                # Compare complete row sets, not just totals: a transfer of
+                # liability between the two historical payees must fail.
+                def rows(query):
+                    return [line.split("|") for line in sql("-c", query).splitlines()]
+
+                def entries(query):
+                    return sorted((pid, address, Decimal(amount)) for pid, address, amount in rows(query))
+
+                expected = sorted(("cash", a, value - paid.get(a, 0)) for a, value in credits.items())
+                balances = entries("SELECT poolid,address,amount FROM balances")
+                assert balances == expected, "payee residual"
+                changes = [("cash", a, value) for a, value in credits.items()]
+                changes.extend(("cash", a, -value) for a, value in paid.items())
+                assert entries("SELECT poolid,address,amount FROM balance_changes") == sorted(changes), "payee history"
+
+                # Active fee recipients have a debit and wallet output, but
+                # only the historical finder gets a public payment record.
+                payments = rows("SELECT poolid,address,amount,transactionconfirmationdata FROM payments")
+                assert [(p, a, Decimal(v), t) for p, a, v, t in payments] == (
+                    [("cash", old, paid[old], txid)] if paid else []), "finder payment"
+                assert rows("SELECT poolid,transactionconfirmationdata FROM payment_batches") == (
+                    [["cash", txid]] if paid else []), "wallet batch"
+                return {address: value for _, address, value in balances}
 
             with restart(False, rpc_port) as server:
                 with wait(connect, server) as sock:
@@ -845,37 +866,48 @@ def run(work, scenario, large_block=False):
                 wait(lambda: state() == "pending|ordinary\npending|coinbase-direct", server)
                 rpc("generatetoaddress", "101", pool)
                 wait(lambda: state() == "confirmed|ordinary\nconfirmed|coinbase-direct", server)
-                assert ledger() == (award, "0", "0")
-                assert sql("-c", f"SELECT count(*) FROM balances WHERE address='{miner}'") == "0"
+                # Custodial credits preserve fractions of a satoshi on the
+                # 12-place ledger. Direct coinbase flooring does not apply.
+                expected_credits = {old: award * Decimal("0.98"), fee: award * Decimal("0.02")}
+                credits = verify_ledger(expected_credits, {})
 
             # Only the disposable cluster, after confirming the historical
             # liability and both immutable modes. No real wallets or funds.
             assert sql("-c", "SELECT miningcore_payout_control.set_paused(false,1,'disposable BCH regtest only')") == "2"
             with restart(True, rpc_port) as server:
-                wait(lambda: ledger()[1] == "1", server)
-                residual, count, batches = ledger()
-                assert count == batches == "1" and 0 <= residual < Decimal("0.0002")
-                txid = sql("-c", f"SELECT transactionconfirmationdata FROM payments WHERE address='{old}'")
+                txid = wait(lambda: sql("-c", "SELECT transactionconfirmationdata FROM payments"), server)
+                assert len(txid) == 64 and len(bytes.fromhex(txid)) == 32
                 sent_tx = rpc("gettransaction", txid, wallet="pool")
-                outputs = rpc("decoderawtransaction", sent_tx["hex"])["vout"]
-                sent = Decimal(0)
-                for address in (old, fee, miner):
-                    script = rpc("validateaddress", address)["scriptPubKey"]
-                    matches = [o["value"] for o in outputs if o["scriptPubKey"]["hex"] == script]
+                decoded = rpc("decoderawtransaction", sent_tx["hex"])
+                assert decoded["txid"] == txid
+                scripts = {a: rpc("validateaddress", a)["scriptPubKey"] for a in (old, fee, miner)}
+                assert len(set(scripts.values())) == 3
+                paid = {}
+                for address, script in scripts.items():
+                    matches = [o["value"] for o in decoded["vout"] if o["scriptPubKey"]["hex"] == script]
                     if address == miner:
-                        assert not matches
-                    else:
-                        assert len(matches) == 1
-                        sent += matches[0]
-                assert sent + residual == award
+                        assert not matches, "direct finder received a wallet payment"
+                        continue
+                    # The bundled BCH wallet path truncates each payout to four places.
+                    expected = credits[address].quantize(Decimal("0.0001"), rounding=ROUND_DOWN)
+                    assert expected > 0 and matches == [expected], "wrong historical payout"
+                    paid[address] = matches[0]
+                residuals = verify_ledger(credits, paid, txid)
                 rpc("generatetoaddress", "1", pool)
 
             with restart(False, rpc_port) as server:
                 with wait(connect, server):
                     pass
                 time.sleep(11)  # two payout intervals
-                assert server.poll() is None and ledger() == (residual, "1", "1")
+                assert server.poll() is None
+                assert verify_ledger(credits, paid, txid) == residuals
                 assert state() == "confirmed|ordinary\nconfirmed|coinbase-direct"
+                for label, address in (("finder", old), ("fee", fee)):
+                    print(f"Historical {label} BCH: credit={credits[address]:.12f} paid={paid[address]:.12f} "
+                          f"residual={residuals[address]:.12f}")
+                sent = sum(paid.values())
+                residual = sum(residuals.values())
+                assert sent + residual == award
                 print(f"Cutover and rollback: historical txid={txid} sent={sent} residual={residual} direct payments=0")
             return
 

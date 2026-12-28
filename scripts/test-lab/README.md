@@ -47,8 +47,14 @@ across VarDiff and rebroadcast intervals. Verify refused reauthorization keeps
 the first finder, accept its proof during the outage, then authorize the new
 finder and verify both on-chain outputs against the original reservations. The
 cutover scenario settles both kinds of block under one pool
-ID and enables the disposable wallet only for historical liabilities. It
-checks the wallet transaction, residual balance and payment count on restart.
+ID and enables the disposable wallet only for historical liabilities. Both
+cutover sizes run in CI. For each historical payee compare the 12-place
+credit with the decoded output, debit and residual after rollback. In this
+fixture the wallet truncates each payment to four decimal places; unlike
+direct coinbase outputs, historical credits can include fractions of a
+satoshi. Require one transaction and batch, a public payment record only
+for the historical finder, and no wallet payment to the direct finder.
+Record amounts by role, not wallet addresses.
 
 Run the large-block cases with normal thread stack limits. They spend mature
 regtest outputs in 40 signed transactions and require BCHN to accept a
@@ -57,7 +63,7 @@ evidence: compare the accepted coinbase, fees and serialized block with
 the direct reservation. Repeat with a missing body, a lost reply across
 restart and a failed reservation recovered from the journal. In the cutover
 case the **custodial** block is the large one; verify its historical wallet
-payment separately from the next direct block. CI runs the normal large solve.
+payment separately from the next direct block. CI also runs the normal large solve.
 
 The recovery scenario needs the matching PostgreSQL client tools including
 `pg_dump` and `pg_restore`. It keeps payments paused, mines one pending block
