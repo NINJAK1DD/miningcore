@@ -467,7 +467,7 @@ def race_import(work, command, pg, env, sql, target, block, raw):
                f"WHERE hash='{block}'") == "prepared|" + raw
 
 
-def fill_large_template(rpc):
+def fill_large_template(rpc, daemon):
     # Forty independent, standard-size transactions, each spending a mature
     # regtest coinbase. Keep fixture outputs out of the three measured wallets.
     rpc("createwallet", "padding")
@@ -478,6 +478,7 @@ def fill_large_template(rpc):
     coins = rpc("listunspent", "100", wallet="pool")
     assert len(coins) >= 40
     count, dust, fee = 2820, 600, 110_000
+    expected = set()
     for coin in coins[:40]:
         amount = int(coin["amount"] * 100_000_000)
         outpoint = bytes.fromhex(coin["txid"])[::-1] + coin["vout"].to_bytes(4, "little")
@@ -487,8 +488,12 @@ def fill_large_template(rpc):
                + (amount - count * dust - fee).to_bytes(8, "little").hex() + "19" + script + "00000000")
         signed = rpc("signrawtransactionwithwallet", wallet="pool", stdin=raw)
         assert signed["complete"]
-        rpc("sendrawtransaction", stdin=signed["hex"])
-    return 40 * fee
+        expected.add(rpc("sendrawtransaction", stdin=signed["hex"]))
+    assert len(expected) == 40
+    # BCHN may still serve the cached template from the first solve. Do not
+    # start the pool until it can issue work containing every fixture tx.
+    wait(lambda: {tx["txid"] for tx in rpc("getblocktemplate")["transactions"]} == expected, daemon)
+    return len(expected) * fee
 
 
 def run(work, scenario, large_block=False):
@@ -542,7 +547,7 @@ def run(work, scenario, large_block=False):
         # Stay below the first regtest halving even with a second solve.
         rpc("generatetoaddress", "145" if large_block else "110", pool)
         if large_block and scenario != "recovery":
-            large_fees = fill_large_template(rpc)
+            large_fees = fill_large_template(rpc, daemon)
         else:
             rpc("sendtoaddress", pool, "1", wallet="pool")
         user, rpc_password = (work / "regtest/.cookie").read_text().strip().split(":", 1)
@@ -749,7 +754,7 @@ def run(work, scenario, large_block=False):
                     first, _, _ = solve(sock, peer, miner, rpc, fee)
                 wait(lambda: sql("-c", "SELECT directsubmissionstate FROM blocks") == "observed-active", server)
             if large_block:
-                large_fees = fill_large_template(rpc)
+                large_fees = fill_large_template(rpc, daemon)
             else:
                 extra = rpc("sendtoaddress", pool, "1", wallet="pool")
                 wait(lambda: any(t["txid"] == extra for t in rpc("getblocktemplate")["transactions"]), daemon)
