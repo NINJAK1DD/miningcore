@@ -159,6 +159,13 @@ public class BitcoinPool : PoolBase
             return;
         var context = connection.ContextAs<BitcoinWorkerContext>();
         var userAgent = preparedSubscription.UserAgent;
+        if(manager.DirectCoinbasePayoutEnabled && poolConfig.Coin == "bitcoin-cash" &&
+           context.IsAuthorized && manager.GetJobForStratum() == null)
+        {
+            await connection.RespondErrorAsync(StratumError.Other,
+                "work temporarily unavailable", request.Id, false);
+            return;
+        }
 
         // A recoverable login denial can precede this subscription. Do not commit
         // or publish the revoked identity's eager password override as the baseline.
@@ -264,6 +271,13 @@ public class BitcoinPool : PoolBase
 
         if(valid)
         {
+            if(manager.DirectCoinbasePayoutEnabled && poolConfig.Coin == "bitcoin-cash" &&
+               manager.GetJobForStratum() == null)
+            {
+                await connection.RespondErrorAsync(StratumError.Other,
+                    "work temporarily unavailable", request.Id, false);
+                return;
+            }
             // Nicehash's stupid validator insists on "error" property present
             // in successful responses which is a violation of the JSON-RPC spec
             // [Respect the goddamn standards Nicehack :(]

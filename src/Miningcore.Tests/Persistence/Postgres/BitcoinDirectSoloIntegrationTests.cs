@@ -8,6 +8,7 @@ using Dapper;
 using Miningcore.Blockchain.Bitcoin;
 using Miningcore.Configuration;
 using Miningcore.Messaging;
+using Miningcore.Mining;
 using Miningcore.Payments;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Model;
@@ -24,6 +25,80 @@ namespace Miningcore.Tests.Persistence.Postgres;
 
 public class BitcoinDirectSoloIntegrationTests
 {
+    [PostgresIntegrationFact]
+    public async Task CommittedCashJournal_RequiresOriginalBlockEvidenceBeforeRetirement()
+    {
+        var schema = $"miningcore_cash_retirement_{Guid.NewGuid():N}";
+        await using var connection = new NpgsqlConnection(
+            Environment.GetEnvironmentVariable("MININGCORE_TEST_POSTGRES"));
+        await connection.OpenAsync();
+        try
+        {
+            await connection.ExecuteAsync($@"
+                CREATE SCHEMA {schema};
+                SET search_path TO {schema}, public;
+                CREATE TABLE blocks(
+                    poolid text, hash text, type text, blockheight bigint,
+                    settlementmode text, miner text, transactionconfirmationdata text,
+                    grossrewardsatoshis bigint, directminerrewardsatoshis bigint,
+                    directminerscriptpubkey text, directrecipientoutputs jsonb,
+                    directsubmissionblock text);");
+            var source = new Miningcore.Blockchain.Share
+            {
+                PoolId = "cash-direct", BlockHash = new string('a',64),
+                BlockType = BitcoinDirectCoinbaseSettlement.BlockType,
+                BlockHeight = 101, SettlementMode = BitcoinDirectCoinbaseSettlement.Mode,
+                Miner = "finder", TransactionConfirmationData = new string('b',64),
+                GrossRewardSatoshis = 5_000_000_000,
+                DirectMinerRewardSatoshis = 4_900_000_000,
+                DirectMinerScriptPubKey = "76a91400",
+                DirectRecipientOutputs = " [ ] ", DirectSubmissionBlock = "00",
+            };
+            await connection.ExecuteAsync(@"INSERT INTO blocks VALUES(
+                @PoolId,@BlockHash,@BlockType,@BlockHeight,@SettlementMode,@Miner,
+                @TransactionConfirmationData,@GrossRewardSatoshis,
+                @DirectMinerRewardSatoshis,@DirectMinerScriptPubKey,
+                CAST(@DirectRecipientOutputs AS jsonb),@DirectSubmissionBlock)", source);
+            using(var tx = connection.BeginTransaction())
+            {
+                // PostgreSQL canonicalizes JSONB; whitespace in the journal
+                // must not make an otherwise identical committed row disappear.
+                Assert.True(await ShareRecorder.CommittedDirectEvidenceMatchesAsync(
+                    connection, tx, source));
+                foreach(var (column, altered) in new[]
+                {
+                    ("miner", "other"), ("transactionconfirmationdata", "other"),
+                    ("directminerrewardsatoshis", "1"),
+                    ("directrecipientoutputs", "[{\"amount\":1}]"),
+                    ("directsubmissionblock", "01"),
+                })
+                {
+                    await connection.ExecuteAsync($"UPDATE blocks SET {column} = @altered" +
+                        (column == "directrecipientoutputs" ? "::jsonb" :
+                            column == "directminerrewardsatoshis" ? "::bigint" :
+                            string.Empty),
+                        new { altered }, tx);
+                    Assert.False(await ShareRecorder.CommittedDirectEvidenceMatchesAsync(
+                        connection, tx, source));
+                    await connection.ExecuteAsync(@"DELETE FROM blocks", transaction: tx);
+                    Assert.False(await ShareRecorder.CommittedDirectEvidenceMatchesAsync(
+                        connection, tx, source));
+                    await connection.ExecuteAsync(@"INSERT INTO blocks VALUES(
+                        @PoolId,@BlockHash,@BlockType,@BlockHeight,@SettlementMode,@Miner,
+                        @TransactionConfirmationData,@GrossRewardSatoshis,
+                        @DirectMinerRewardSatoshis,@DirectMinerScriptPubKey,
+                        CAST(@DirectRecipientOutputs AS jsonb),@DirectSubmissionBlock)", source, tx);
+                }
+                tx.Rollback();
+            }
+        }
+        finally
+        {
+            await connection.ExecuteAsync("SET search_path TO public");
+            await connection.ExecuteAsync($"DROP SCHEMA IF EXISTS {schema} CASCADE");
+        }
+    }
+
     [Fact]
     public async Task FreshAndMigrationDirectConstraintsRemainIdentical()
     {

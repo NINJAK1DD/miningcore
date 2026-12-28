@@ -35,6 +35,11 @@ internal static class BitcoinCashDirect
 
         try
         {
+            if(extra.MaxActiveJobs is <= 0 or > 64 ||
+               pool.BlockRefreshInterval is < 0 or > 60_000 ||
+               pool.JobRebroadcastTimeout is < 0 or > 60 ||
+               pool.BlockRefreshInterval == 0 && pool.JobRebroadcastTimeout == 0)
+                throw new PoolStartupException($"Pool '{pool.Id}' direct BCH requires 1–64 active jobs and a positive periodic block refresh (milliseconds) or job rebroadcast (seconds), each at most 60 seconds", pool.Id);
             var network = NetworkFor(pool.Address);
             Destination(pool.Address, network);
             if(pool.RewardRecipients?.Any(r => r != null && decimal.Round(r.Percentage, 8) != r.Percentage) == true)
@@ -78,25 +83,39 @@ internal static class BitcoinCashDirect
         }
     }
 
-    internal static async Task VerifyNodeAsync(PoolConfig pool, RpcClient rpc, ILogger logger, CancellationToken ct)
+    internal static async Task VerifyNodeAsync(PoolConfig pool, RpcClient rpc, ILogger logger,
+        CancellationToken ct, bool forMining = true)
     {
         var network = NetworkFor(pool.Address);
         var main = network == Network.Main;
-        var results = await rpc.ExecuteBatchAsync(logger, ct,
+        var requests = new List<RpcRequest>
+        {
             new RpcRequest("getnetworkinfo"),
             new RpcRequest("getblockchaininfo"),
             new RpcRequest("getblockhash", new object[] { main ? 478559 : 0 }),
-            new RpcRequest("validateaddress", new[] { pool.Address }));
+            new RpcRequest("validateaddress", new[] { pool.Address }),
+        };
+        if(forMining)
+            requests.Add(new RpcRequest("getmininginfo"));
+        var results = await rpc.ExecuteBatchAsync(logger, ct, requests.ToArray());
         ct.ThrowIfCancellationRequested();
 
-        if(results.Length != 4 || results.Any(x => x.Error != null || x.Response == null) ||
-            results[0].Response["subversion"]?.Value<string>() != "/Bitcoin Cash Node:29.2.0/" ||
+        // A transport failure or daemon warm-up must not be interpreted as a
+        // contradictory chain identity. In-flight valid proofs remain owned.
+        if(results == null || results.Any(x => x.Error?.Code is -500 or -28))
+            throw new TimeoutException("BCHN identity temporarily unavailable");
+
+        if(results.Length != requests.Count || results.Any(x => x.Error != null || x.Response == null) ||
+            forMining && results[0].Response["subversion"]?.Value<string>() != "/Bitcoin Cash Node:29.2.0/" ||
             results[1].Response["chain"]?.Value<string>() != (main ? "main" : "regtest") ||
             results[2].Response.Value<string>() != (main ? ForkHash : Network.RegTest.GetGenesis().GetHash().ToString()) ||
             results[3].Response["isvalid"]?.Type != JTokenType.Boolean ||
             !results[3].Response.Value<bool>("isvalid") ||
             results[3].Response.Value<string>("scriptPubKey") != Destination(pool.Address, network).ScriptPubKey.ToHex())
-            throw new InvalidOperationException($"Pool '{pool.Id}' cannot verify BCHN 29.2.0, chain and pool script");
+            throw new InvalidOperationException($"Pool '{pool.Id}' cannot verify BCHN chain, pool script or qualified mining version");
+        if(forMining && (results[4].Response["miningblocksizelimit"]?.Type != JTokenType.Integer ||
+            results[4].Response.Value<long>("miningblocksizelimit") is <= 0 or > 3_900_000))
+            throw new InvalidOperationException($"Pool '{pool.Id}' requires BCHN -blockmaxsize=3900000 or lower for durable direct submission");
     }
 
     // The full canonical CashAddr is already committed as the finder. Do not
@@ -128,25 +147,33 @@ internal static class BitcoinCashDirect
         var cash = IsCashFinder(block.Miner);
         if(cash != (pool?.Coin == "bitcoin-cash") ||
             cash && (pool.Id != block.PoolId || NetworkFor(pool.Address) != NetworkFor(block.Miner)))
-            throw new InvalidOperationException("Direct settlement chain or pool differs from its original finder");
+            throw new InvalidDataException("Direct settlement chain or pool differs from its original finder");
     }
 
-    internal static void ValidateReplay(Block block, ulong height)
+    internal static void ValidateReplay(Block block, ulong height, Network network)
     {
         if(height is 0 or > uint.MaxValue || !block.Header.CheckProofOfWork())
             throw new InvalidDataException("Invalid direct BCH candidate height or proof");
 
         var coinbase = block.Transactions[0];
-        if(!coinbase.IsCoinBase || coinbase.HasWitness || coinbase.GetSerializedSize() < 100 ||
+        if(!coinbase.IsCoinBase || coinbase.HasWitness || coinbase.Version is not (1 or 2) ||
+            coinbase.GetSerializedSize() is < 100 or > 1_000_000 ||
             coinbase.Inputs[0].ScriptSig.Length is < 2 or > 100 ||
             !coinbase.Inputs[0].ScriptSig.ToBytes().AsSpan().StartsWith(new Script(Op.GetPushOp((long) height)).ToBytes()))
             throw new InvalidDataException("BCH coinbase does not commit the reserved height");
 
+        var maximumTarget = network == Network.Main ? new Target(0x1d00ffff) :
+            network == Network.RegTest ? new Target(0x207fffff) :
+            throw new InvalidDataException("Unsupported BCH replay network");
+        if(block.Header.Bits.ToUInt256() > maximumTarget.ToUInt256())
+            throw new InvalidDataException("BCH replay target exceeds network ceiling");
         string previous = null;
         foreach(var tx in block.Transactions.Skip(1))
         {
             var id = tx.GetHash().ToString();
-            if(tx.HasWitness || tx.IsCoinBase || string.CompareOrdinal(previous, id) >= 0)
+            if(tx.HasWitness || tx.IsCoinBase || tx.Version is not (1 or 2) ||
+                tx.GetSerializedSize() is < 65 or > 1_000_000 ||
+                string.CompareOrdinal(previous, id) >= 0)
                 throw new InvalidDataException("Invalid BCH replay transaction or canonical ordering");
             previous = id;
         }
@@ -204,12 +231,22 @@ internal static class BitcoinCashDirect
             aux.Value<string>("flags") != "" || raw["transactions"] is not JArray transactions ||
             transactions.Any(tx => tx is not JObject item || item["data"]?.Type != JTokenType.String ||
                 item["txid"]?.Type != JTokenType.String || item["hash"]?.Type != JTokenType.String ||
-                item.Properties().Any(p => p.Name is not ("data" or "txid" or "hash" or "fee" or "sigops"))))
+                item.Properties().Any(p => p.Name is not ("data" or "txid" or "hash" or "fee" or "sigops")) ||
+                item["sigops"]?.Type != JTokenType.Integer || item.Value<long>("sigops") < 0))
             throw new InvalidDataException("Unsupported BCHN template or coinbase requirements");
 
         foreach(var name in new[] { "version", "height", "coinbasevalue", "curtime", "mintime", "sizelimit", "sigoplimit" })
             if(raw[name]?.Type != JTokenType.Integer || raw.Value<long>(name) <= 0)
                 throw new InvalidDataException($"Missing or invalid BCHN {name}");
+
+        var remainingSigOps = raw.Value<long>("sigoplimit");
+        foreach(var entry in transactions.Cast<JObject>())
+        {
+            var sigOps = entry.Value<long>("sigops");
+            if(sigOps > remainingSigOps)
+                throw new InvalidDataException("BCHN transaction sigops exceed the block limit");
+            remainingSigOps -= sigOps;
+        }
 
         if(raw["previousblockhash"]?.Type != JTokenType.String ||
             raw.Value<string>("previousblockhash") is not { Length: 64 } parent || !parent.All(Uri.IsHexDigit) ||
@@ -219,7 +256,9 @@ internal static class BitcoinCashDirect
             raw["target"]?.Type != JTokenType.String || new Target(compact).ToUInt256().ToString() != raw.Value<string>("target") ||
             raw.Value<string>("noncerange") != "00000000ffffffff" ||
             raw.Value<long>("curtime") < raw.Value<long>("mintime") ||
-            raw.Value<long>("coinbasevalue") > 21_000_000L * 100_000_000)
+            raw.Value<long>("coinbasevalue") > 21_000_000L * 100_000_000 ||
+            new Target(compact).ToUInt256() > new Target(0x207fffff).ToUInt256() ||
+            raw.Value<long>("version") is < 1 or > 0x7fffffff)
             throw new InvalidDataException("Invalid BCHN parent, target, time or block reward");
 
         return raw.ToObject<BlockTemplate>();
@@ -241,17 +280,23 @@ internal static class BitcoinCashDirect
                 "mutable" or "sigoplimit" or "sizelimit")))
             throw new InvalidDataException("Unsupported BCHN coinbase or template limits");
 
+        var maximumTarget = network == Network.Main ? new Target(0x1d00ffff) : new Target(0x207fffff);
+        if(template.Version is < 1 or > 0x7fffffff ||
+            !uint.TryParse(template.Bits, System.Globalization.NumberStyles.AllowHexSpecifier, null, out var bits) ||
+            new Target(bits).ToUInt256() > maximumTarget.ToUInt256())
+            throw new InvalidDataException("BCH template target exceeds network ceiling or version is invalid");
         long bytes = 0;
         string previous = null;
         foreach(var entry in template.Transactions)
         {
-            if(string.IsNullOrEmpty(entry?.Data) || entry.Data.Length > MaximumBytes * 2 ||
+            if(string.IsNullOrEmpty(entry?.Data) || entry.Data.Length is < 130 or > 2_000_000 ||
                 (bytes += entry.Data.Length / 2) > MaximumBytes)
                 throw new InvalidDataException("BCH template exceeds the durable outbox byte budget");
 
             var tx = Transaction.Parse(entry.Data, network);
             var id = tx.GetHash().ToString();
-            if(tx.HasWitness || tx.IsCoinBase || tx.ToHex() != entry.Data ||
+            if(tx.HasWitness || tx.IsCoinBase || tx.Version is not (1 or 2) ||
+                tx.GetSerializedSize() is < 65 or > 1_000_000 || tx.ToHex() != entry.Data ||
                 entry.TxId != id || entry.Hash != id ||
                 string.CompareOrdinal(previous, id) >= 0)
                 throw new InvalidDataException("Invalid BCH transaction serialization, id or canonical ordering");

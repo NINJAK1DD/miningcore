@@ -498,6 +498,9 @@ public class BitcoinDirectSoloConfigurationTests
     [InlineData("solo_coinbase_payout")]
     [InlineData("soloCoinBasePayout")]
     [InlineData("soloCoinbasePayouts")]
+    [InlineData("soloCoinbsaePayout")]
+    [InlineData("soloCoinasePayout")]
+    [InlineData("soloCoinbasePayou")]
     public void CashDirect_RejectsMisspelledOptionEvenAlongsideCanonical(string option)
     {
         var pool = new JObject { ["coin"] = "bitcoin-cash", [option] = true };
@@ -505,6 +508,60 @@ public class BitcoinDirectSoloConfigurationTests
         Assert.Throws<JsonSerializationException>(() => Program.ValidateBitcoinDirectSoloSyntax(config));
         pool["soloCoinbasePayout"] = false;
         Assert.Throws<JsonSerializationException>(() => Program.ValidateBitcoinDirectSoloSyntax(config));
+    }
+
+    [Fact]
+    public void CashDirect_RejectsMisplacedOptIn()
+    {
+        var document = JObject.Parse("""{"pools":[{"id":"cash-lab","coin":"bitcoin-cash","paymentProcessing":{"soloCoinbasePayout":true}}]}""");
+        Assert.Contains("cash-lab", Assert.Throws<JsonSerializationException>(() =>
+            Program.ValidateBitcoinDirectSoloSyntax(document)).Message);
+    }
+
+    [Fact]
+    public void CashDirect_RejectsEverySingleEditOfProtectedOptIn()
+    {
+        const string key = "soloCoinbasePayout";
+        var alternatives = new System.Collections.Generic.HashSet<string>();
+        for(var i = 0; i < key.Length; i++)
+        {
+            alternatives.Add(key.Remove(i, 1));
+            alternatives.Add(key[..i] + 'x' + key[(i + 1)..]);
+            alternatives.Add(key[..i] + 'x' + key[i..]);
+            if(i + 1 < key.Length && key[i] != key[i + 1])
+                alternatives.Add(key[..i] + key[i + 1] + key[i] + key[(i + 2)..]);
+        }
+        alternatives.Add(key + 'x');
+        alternatives.Remove(key);
+        foreach(var alternative in alternatives)
+        {
+            var pool = new JObject { ["id"] = "cash-lab", ["coin"] = "bitcoin-cash",
+                [alternative] = true };
+            Assert.Contains("cash-lab", Assert.Throws<JsonSerializationException>(() =>
+                Program.ValidateBitcoinDirectSoloSyntax(new JObject
+                    { ["pools"] = new JArray(pool) })).Message);
+            pool["soloCoinbasePayout"] = false;
+            Assert.Throws<JsonSerializationException>(() =>
+                Program.ValidateBitcoinDirectSoloSyntax(new JObject
+                    { ["pools"] = new JArray(pool) }));
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 0, null)]
+    [InlineData(0, 0, 0)]
+    [InlineData(1000, 0, -1)]
+    [InlineData(1000, 0, 65)]
+    [InlineData(60001, 0, 4)]
+    public void CashDirect_RejectsUnusableRefreshOrJobWindow(int refresh, int rebroadcast, int? jobs)
+    {
+        var config = CashConfig();
+        config.Pools[0].BlockRefreshInterval = refresh;
+        config.Pools[0].JobRebroadcastTimeout = rebroadcast;
+        if(jobs.HasValue)
+            config.Pools[0].Extra["maxActiveJobs"] = jobs.Value;
+        Assert.Throws<PoolStartupException>(() =>
+            Program.ValidateBitcoinDirectSoloDeployment(config, true));
     }
 
     [Fact]
@@ -542,6 +599,7 @@ public class BitcoinDirectSoloConfigurationTests
         pool.Address = "bitcoincash:qpxz0c6fvest6g7ka6fnl7zzyakw0zq86cdndq7wlh";
         config.Persistence.Postgres = new PostgresConfig { Host = "localhost", Port = 5432, Database = "lab", User = "pool" };
         pool.Daemons = [new DaemonEndpointConfig { Host = "localhost", Port = 8332 }];
+        pool.BlockRefreshInterval = 1000;
         pool.Extra["addressType"] = "BCash";
         pool.Template = new BitcoinTemplate
         {

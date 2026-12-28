@@ -37,6 +37,9 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
     private readonly IBlockCandidateRecorder blockCandidateRecorder;
     private bool bip54CoinbaseEnabled;
     private bool directCoinbasePayoutEnabled;
+    // Keep an issued job for proof validation across an RPC outage, without
+    // handing its stale template to a new miner until BCHN answers again.
+    private int cashWorkAvailable;
     private BitcoinDirectCoinbaseRecipient[] directCoinbaseRecipients =
         Array.Empty<BitcoinDirectCoinbaseRecipient>();
     internal bool? CachedBip54CoinbasePolicy => poolConfig != null &&
@@ -192,8 +195,18 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
                 {
                     await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpc, logger, ct);
                 }
+                catch(TimeoutException ex) when(!ct.IsCancellationRequested)
+                {
+                    Volatile.Write(ref cashWorkAvailable, 0);
+                    // A missing answer is not proof of a different chain. Stop
+                    // announcing new work, but retain already issued jobs.
+                    RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn,
+                        "BitcoinJobManager.UpdateJob", failure: ex);
+                    return (false, PreserveForceForVerifiedJob(forceUpdate, ct));
+                }
                 catch(Exception ex) when(!ct.IsCancellationRequested)
                 {
+                    Volatile.Write(ref cashWorkAvailable, 0);
                     Volatile.Write(ref currentJob, null);
                     throw new PoolStartupException($"Pool '{poolConfig.Id}' lost verified BCHN identity", poolConfig.Id, ex);
                 }
@@ -207,7 +220,7 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
             if(response.Error != null || response.Response == null)
             {
                 if(IsCashDirect)
-                    Volatile.Write(ref currentJob, null);
+                    Volatile.Write(ref cashWorkAvailable, 0);
                 RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn, "BitcoinJobManager.UpdateJob", code: response.Error?.Code);
                 return (false, PreserveForceForVerifiedJob(forceUpdate, ct));
             }
@@ -279,26 +292,29 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
                 Volatile.Write(ref currentJob, job);
             }
 
+            if(IsCashDirect && Volatile.Read(ref currentJob) != null)
+                Volatile.Write(ref cashWorkAvailable, 1);
             return (isNew, forceUpdate);
         }
 
         catch(OperationCanceledException)
         {
-            if(IsCashDirect)
-                Volatile.Write(ref currentJob, null);
         }
 
         catch(PoolStartupException)
         {
             if(IsCashDirect)
+            {
+                Volatile.Write(ref cashWorkAvailable, 0);
                 Volatile.Write(ref currentJob, null);
+            }
             throw;
         }
 
         catch(Exception ex)
         {
             if(IsCashDirect)
-                Volatile.Write(ref currentJob, null);
+                Volatile.Write(ref cashWorkAvailable, 0);
             RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BitcoinJobManager.UpdateJob", failure: ex);
         }
 
@@ -307,11 +323,13 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
 
     protected override object GetJobParamsForStratum(bool isNew)
     {
-        var job = currentJob;
+        var job = GetJobForStratum();
         return job?.GetJobParams(isNew);
     }
 
-    public override BitcoinJob GetJobForStratum() => Volatile.Read(ref currentJob);
+    public override BitcoinJob GetJobForStratum() =>
+        IsCashDirect && Volatile.Read(ref cashWorkAvailable) == 0 ? null :
+        Volatile.Read(ref currentJob);
 
     // Read the current template directly, without constructing worker work or
     // using height-only stats (the aux target can change within a parent block).
@@ -532,7 +550,7 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
 
     public BitcoinJob GetDirectJobForStratum(string minerAddress,
         IDestination minerDestination, long authorizationGeneration) =>
-        GetDirectJobForStratum(Volatile.Read(ref currentJob), minerAddress, minerDestination, authorizationGeneration);
+        GetDirectJobForStratum(GetJobForStratum(), minerAddress, minerDestination, authorizationGeneration);
 
     internal BitcoinJob GetDirectJobForStratum(BitcoinJob source, string minerAddress,
         IDestination minerDestination, long authorizationGeneration)
@@ -540,6 +558,8 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
         if(!DirectCoinbasePayoutEnabled)
             throw new InvalidOperationException(
                 "Direct SOLO coinbase payout is not enabled");
+        if(IsCashDirect && Volatile.Read(ref cashWorkAvailable) == 0)
+            throw new InvalidOperationException("BCH work temporarily unavailable");
         ArgumentException.ThrowIfNullOrWhiteSpace(minerAddress);
         ArgumentNullException.ThrowIfNull(minerDestination);
 
@@ -657,7 +677,7 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
 
         var job = context.GetJob(jobId);
 
-        if(job == null || IsCashDirect && Volatile.Read(ref currentJob) == null)
+        if(job == null)
             throw new StratumException(StratumError.JobNotFound, "job not found");
 
         // validate & process

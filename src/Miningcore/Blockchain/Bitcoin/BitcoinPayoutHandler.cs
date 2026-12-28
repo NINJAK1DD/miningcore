@@ -183,6 +183,12 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     if(classified)
                         result.Add(directBlock);
                 }
+                catch(TimeoutException) when(poolConfig?.Coin == "bitcoin-cash")
+                {
+                    // A warming-up or temporarily unreachable BCHN cannot
+                    // establish a contradictory settlement fact for this row.
+                    logger.Warn(() => $"[{LogCategory}] BCH settlement lookup temporarily unavailable; retaining block {directBlock.BlockHeight} for retry");
+                }
                 catch(Exception ex) when(IsCorruptPersistedDirectEvidence(ex) ||
                     poolConfig?.Coin == "bitcoin-cash" && ex is BitcoinDirectSettlementMismatchException)
                 {
@@ -765,7 +771,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
         BitcoinCashDirect.VerifyBinding(poolConfig, block);
         if(poolConfig?.Coin == "bitcoin-cash")
         {
-            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, ct);
+            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, ct, forMining: false);
             BitcoinCashDirect.ValidateEvidence(block.Miner, block.DirectMinerScriptPubKey,
                 block.DirectMinerRewardSatoshis, block.DirectRecipientOutputs,
                 block.DirectSubmissionBlock, block.GrossRewardSatoshis);
@@ -783,11 +789,74 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
         if(BitcoinDirectSubmission.RequiresReplay(
                block.DirectSubmissionState))
         {
-            var submit = await SubmitDirectSettlementBlockAsync(
-                block.DirectSubmissionBlock, ct);
-            response = await GetDirectSettlementBlockAsync(block.Hash, ct);
+            RpcResponse<JToken> submit = null;
+            // A lost submit acknowledgement can already have put the block on
+            // a side chain. Look it up before any retry; a verified inactive
+            // candidate must never be resubmitted on every payout pass.
+            if(poolConfig?.Coin == "bitcoin-cash")
+            {
+                response = await GetDirectSettlementBlockAsync(block.Hash, ct);
+                if(response?.Error == null)
+                {
+                    if(response?.Response is not JObject known)
+                        return false;
+                    int depth;
+                    try { depth = ReadCashConfirmationDepth(block, known); }
+                    catch(Exception ex) when(IsMalformedDirectDaemonData(ex)) { return false; }
+                    if(depth == -1)
+                    {
+                        VerifyDirectCoinbaseTransaction(block, known);
+                        block.DirectSubmissionAttempts = Math.Max(1, block.DirectSubmissionAttempts.GetValueOrDefault());
+                        block.DirectSubmissionLastAttempt ??= clock.Now;
+                        block.DirectSubmissionState = BitcoinDirectSubmission.ObservedActive;
+                        block.DirectSettlementLastChecked = clock.Now;
+                        block.Status = BlockStatus.Orphaned;
+                        block.ConfirmationProgress = 0;
+                        block.Reward = 0;
+                        block.NotifyBlockUnlockedOnUpdate = originalStatus != BlockStatus.Orphaned;
+                        return true;
+                    }
+                    if(depth == 0)
+                        return false;
+                }
+                else if(response?.Error?.Code != -5)
+                    return false;
+            }
+            else
+                response = null;
+            if(response == null || response.Error?.Code == -5)
+            {
+                submit = await SubmitDirectSettlementBlockAsync(block.DirectSubmissionBlock, ct);
+                response = await GetDirectSettlementBlockAsync(block.Hash, ct);
+            }
+            if(poolConfig?.Coin == "bitcoin-cash" && response?.Error == null)
+            {
+                if(response?.Response is not JObject returned)
+                    return false;
+                int depth;
+                try { depth = ReadCashConfirmationDepth(block, returned); }
+                catch(Exception ex) when(IsMalformedDirectDaemonData(ex)) { return false; }
+                if(depth == -1)
+                {
+                    VerifyDirectCoinbaseTransaction(block, returned);
+                    block.DirectSubmissionAttempts = checked(block.DirectSubmissionAttempts.GetValueOrDefault() + 1);
+                    block.DirectSubmissionLastAttempt = clock.Now;
+                    block.DirectSubmissionState = BitcoinDirectSubmission.ObservedActive;
+                    block.DirectSettlementLastChecked = clock.Now;
+                    block.Status = BlockStatus.Orphaned;
+                    block.ConfirmationProgress = 0;
+                    block.Reward = 0;
+                    block.NotifyBlockUnlockedOnUpdate = originalStatus != BlockStatus.Orphaned;
+                    return true;
+                }
+                if(depth == 0)
+                    return false;
+            }
+            if(response == null)
+                return false;
 
-            if(IsActiveDirectSettlementResponse(response, block.Hash))
+            if(IsActiveDirectSettlementResponse(response, block.Hash,
+                   poolConfig?.Coin == "bitcoin-cash"))
             {
                 // Validate while the persisted replay projection still has its
                 // canonical prepared/uncertain counters. Mutating a prepared
@@ -833,16 +902,30 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 block.DirectSubmissionAttempts = checked(
                     block.DirectSubmissionAttempts.GetValueOrDefault() + 1);
                 block.DirectSubmissionLastAttempt = clock.Now;
-                var submitError = submit.Error?.Message ??
-                    submit.Error?.Code.ToString(CultureInfo.InvariantCulture) ??
-                    submit.Response?.ToString();
+                var submitError = submit?.Error?.Message ??
+                    submit?.Error?.Code.ToString(CultureInfo.InvariantCulture) ??
+                    submit?.Response?.ToString();
                 var definitiveMiss = response.Error?.Code == -5 &&
                     !string.IsNullOrWhiteSpace(submitError) &&
-                    submit.Error?.Code != -500 &&
+                    submit?.Error?.Code != -500 &&
                     !BitcoinJobManagerBase<BitcoinJob>
                         .IsDuplicateBlockSubmissionResponse(submitError) &&
                     !BitcoinJobManagerBase<BitcoinJob>
                         .IsInconclusiveBlockSubmissionResponse(submitError);
+
+                if(poolConfig?.Coin == "bitcoin-cash" && response.Error?.Code == -5 &&
+                   BitcoinJobManagerBase<BitcoinJob>.IsDuplicateBlockSubmissionResponse(submitError) &&
+                   block.DirectSubmissionAttempts >= BitcoinDirectSubmission.MinimumDefinitiveMisses &&
+                   clock.Now - block.Created >= BitcoinDirectSubmission.UncertainLifetime)
+                {
+                    // Duplicate alone never proves rejection. Stop automatic
+                    // replay after a bounded window and keep the original
+                    // finder/payload for manual chain and ledger reconciliation.
+                    block.DirectSubmissionState = BitcoinDirectSubmission.Quarantined;
+                    block.Status = BlockStatus.Quarantined;
+                    NotifyCashQuarantine(block);
+                    return true;
+                }
 
                 if(response.Error?.Code == -5)
                     ClearDirectSettlementMismatchGrace(block);
@@ -891,6 +974,10 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
         {
             if(response.Error.Code == -5)
             {
+                // A missing index entry on a replacement BCHN instance is not
+                // evidence of an orphan or a rejected finder payment.
+                if(poolConfig?.Coin == "bitcoin-cash")
+                    return false;
                 ClearDirectSettlementMismatchGrace(block);
                 block.DirectSettlementLastChecked = clock.Now;
                 block.Status = BlockStatus.Orphaned;
@@ -923,9 +1010,10 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     $"Direct SOLO block {block.BlockHeight} returned a malformed getblock response");
             if(poolConfig?.Coin == "bitcoin-cash" && document["confirmations"]?.Type != JTokenType.Integer)
                 throw new InvalidDataException("BCHN did not supply an integer confirmation count");
-            var returnedHash = document.Value<string>("hash");
-            if(!string.Equals(returnedHash, block.Hash,
-                   StringComparison.OrdinalIgnoreCase))
+            if(poolConfig?.Coin == "bitcoin-cash")
+                _ = ReadCashConfirmationDepth(block, document);
+            else if(!string.Equals(document.Value<string>("hash"), block.Hash,
+                        StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException(
                     $"Direct SOLO block {block.BlockHeight} getblock hash does not match its persisted candidate");
 
@@ -942,8 +1030,12 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             block.DirectSettlementLastChecked = clock.Now;
             return true;
         }
+        if(poolConfig?.Coin == "bitcoin-cash" && confirmations == 0)
+            return false;
         if(confirmations < 0)
         {
+            if(poolConfig?.Coin == "bitcoin-cash")
+                VerifyDirectCoinbaseTransaction(block, document);
             ClearDirectSettlementMismatchGrace(block);
             block.DirectSettlementLastChecked = clock.Now;
             block.Status = BlockStatus.Orphaned;
@@ -1045,7 +1137,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
     }
 
     private static bool IsActiveDirectSettlementResponse(
-        RpcResponse<JToken> response, string expectedHash)
+        RpcResponse<JToken> response, string expectedHash, bool cash)
     {
         try
         {
@@ -1053,12 +1145,28 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 response.Response is JObject document &&
                 string.Equals(document.Value<string>("hash"), expectedHash,
                     StringComparison.OrdinalIgnoreCase) &&
-                document.Value<int?>("confirmations") is >= 0;
+                (cash ? document["confirmations"]?.Type == JTokenType.Integer &&
+                        document.Value<int?>("confirmations") is > 0 :
+                    document.Value<int?>("confirmations") is >= 0);
         }
         catch(Exception ex) when(IsMalformedDirectDaemonData(ex))
         {
             return false;
         }
+    }
+
+    internal static int ReadCashConfirmationDepth(Block block, JObject document)
+    {
+        if(document["hash"]?.Type != JTokenType.String ||
+           document.Value<string>("hash") is not { Length: 64 } hash ||
+           !hash.All(Uri.IsHexDigit))
+            throw new InvalidDataException("BCHN did not supply a valid candidate hash");
+        if(!string.Equals(hash, block.Hash, StringComparison.OrdinalIgnoreCase))
+            throw new BitcoinDirectSettlementMismatchException("BCHN returned a different candidate hash");
+        if(document["confirmations"]?.Type != JTokenType.Integer ||
+           document.Value<long>("confirmations") is < -1 or > int.MaxValue)
+            throw new InvalidDataException("BCHN did not supply a valid integer confirmation count");
+        return document.Value<int>("confirmations");
     }
 
     // Keep distinct names at the two decision boundaries: malformed daemon
@@ -1562,7 +1670,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             tryTransfer:
             ct.ThrowIfCancellationRequested();
             if(poolConfig.Coin == "bitcoin-cash" && extraPoolConfig?.SoloCoinbasePayout == true)
-                await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, ct);
+                await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, ct, forMining: false);
             var result = await SendManyAsync(args, ct);
 
             if(result.Error == null)
@@ -1712,7 +1820,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     {
                         _ct.ThrowIfCancellationRequested();
                         if(poolConfig.Coin == "bitcoin-cash" && extraPoolConfig?.SoloCoinbasePayout == true)
-                            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, _ct);
+                            await BitcoinCashDirect.VerifyNodeAsync(poolConfig, rpcClient, logger, _ct, forMining: false);
                         walletSubmissionStarted = true;
                         attemptedAddresses.TryAdd(address, 0);
                         Interlocked.Increment(ref startedSubmissions);

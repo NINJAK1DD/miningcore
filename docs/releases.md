@@ -8,6 +8,15 @@ in the coinbase. This requires BCHN 29.2.0, prefixed P2PKH CashAddr, the direct
 settlement schema and a compatible recovery path. Read the
 [BCH cutover and rollback guide](bitcoin-cash-direct-solo.md) before changing any pool.
 Do not enable on production until independent review and hardware qualification are complete.
+Direct BCH now requires a bounded BCHN mining block size and periodic work
+refresh. A mistyped or misplaced direct opt-in is rejected before listeners
+start. Previously issued work remains eligible during a transient BCHN RPC
+outage; a changed network identity still stops new work. Recovery retains a
+committed journal if its direct block evidence is missing or changed. The
+same-hash immutable-evidence conflict check also applies to BTC direct SOLO:
+conflicting records are held for reconciliation, never silently skipped.
+The BCHN 29.x RPC expiry at the May 2027 upgrade requires qualification of a
+successor before that date; do not silently widen the mining version pin.
 
 Merged LTC/DOGE settlement now checks the round's original commissioned route
 before allocating rewards. A stale SOLO worker cannot bypass a pooled commission.

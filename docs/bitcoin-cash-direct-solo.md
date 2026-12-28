@@ -24,6 +24,14 @@ keep the daemon, database, admin and recovery files private. Use:
   (regtest uses its genesis), and local versus RPC CashAddr script. Genesis
   alone does not distinguish BTC. Never load-balance different nodes behind
   this endpoint. RPC checks cannot authenticate a malicious node.
+  The mining version is deliberately pinned to the release qualified by this
+  procedure; a newer BCHN version needs its own consensus and regtest review
+  before adding it to the accepted list. BCHN 29.x is scheduled to disable
+  RPC at 12:00 UTC on 15 May 2027. Qualify and deploy its successor well before
+  that deadline; do not rely on disabling BCHN's expiry as a production plan.
+  Existing direct rows can still be reconciled on the same verified chain
+  when the mining version changes, but new work remains paused until it is
+  qualified. Monitor RPC availability and do not leave this pin unattended.
 - Use the full lowercase `bitcoincash:q…` P2PKH CashAddr for each mainnet
   destination (`bchreg:q…` on regtest). Log in as the address, optionally
   followed by a single dot and a nonempty worker name. No spaces, legacy
@@ -48,12 +56,21 @@ A fee equal to the miner's script is a login error, not a redirect.
 
 BCHN supplies the transaction order, height and reward (subsidy plus fees).
 The durable outbox limits the **serialized block to 4,000,000 bytes** even
-when BCH consensus allows more. Set BCHN `-blockmaxsize` conservatively
-below this ceiling with headroom for all outputs (for example 3900000);
+when BCH consensus allows more. Start BCHN with `-blockmaxsize=3900000` or
+lower; Miningcore checks the effective `miningblocksizelimit` and refuses
+direct mining if it is higher. The 100,000-byte margin covers the coinbase,
+fees and output overhead. BCHN's default is not acceptable here;
 do not also set `-percentblockmaxsize`. This may forgo fees. Do not substitute
 Bitcoin weight limits, witness commitments or a BIP54 tag. If templates fail,
 check node identity, synchronization, sizes, fee amounts and script length;
 stop admission rather than switching networks or paying a fallback address.
+For direct BCH, configure `maxActiveJobs` in the range 1–64 and at least one
+periodic refresh (`blockRefreshInterval` in milliseconds or
+`jobRebroadcastTimeout` in seconds), at most 60 seconds. A missing template
+does not invalidate a previously issued job or turn an honest proof into a
+ban. New BCH direct logins receive `work temporarily unavailable` until a
+fresh node/template check succeeds; they are not authorized against the
+retained job. A conflicting chain identity still stops new work.
 
 ## Cutover and rollback
 
@@ -73,6 +90,10 @@ stop admission rather than switching networks or paying a fallback address.
    a successful replay. Keep the source, marker and original ledger intact;
    stop competing writers, reconcile the discrepancy and retry only on the
    verified destination. Never edit a journal to make a check pass.
+   A committed import marker alone is not permission to archive a journal:
+   before retirement the original direct block rows and immutable finder,
+   recipient and payload evidence must still match. If a partial restore
+   removed or altered a row, preserve the journal for explicit reconciliation.
 2. Follow the [database procedure](database.md) with the actual application
    role, including schema privilege checks. A clean install uses the current
    schema; for an upgrade follow the existing

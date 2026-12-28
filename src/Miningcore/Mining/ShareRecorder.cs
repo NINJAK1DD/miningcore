@@ -3194,6 +3194,22 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         var validatedTail = await ValidateCommittedRecoveryFileAsync(retained,
             retainedFilename, marker, configuredSource, anchorMustRemain,
             s=>{ obligations.Observe(s); mergedApprovalRequired |= RequiresMergedApproval(s,true); });
+        // A manifest proves the import transaction committed, not that a later
+        // repair/restore preserved every direct-coinbase candidate. Keep the
+        // journal if its immutable finder or transaction evidence vanished.
+        retained.Seek(0, SeekOrigin.Begin);
+        using(var evidenceReader = new StreamReader(retained, new UTF8Encoding(false),
+                  true, 1024, leaveOpen: true))
+            await ProcessRecoveryRecordsAsync(evidenceReader, async shares =>
+            {
+                foreach(var share in shares.Where(s => s.BlockType ==
+                            BitcoinDirectCoinbaseSettlement.BlockType))
+                {
+                    if(!await CommittedDirectEvidenceMatchesAsync(manifestConnection,
+                           retirementTx, share))
+                        throw new InvalidDataException("Committed direct BCH block evidence differs from its recovery source; preserve the journal and reconcile the block row");
+                }
+            }, requireConfiguredPool: false);
         if(mergedApprovalRequired && cf is Persistence.Postgres.PgConnectionFactory { RequiresWalletBinding:false })
             await WalletLedger.PinMergedApprovalAsync(manifestConnection,retirementTx,clusterConfig.Persistence?.Postgres?.MergedMiningLedger,
                 MergedRecoveryScope(obligations),default);
@@ -3275,6 +3291,25 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             importState.RemoveAfterRetirement();
         }
         return marker.ArchiveFilename;
+    }
+
+    internal static async Task<bool> CommittedDirectEvidenceMatchesAsync(
+        IDbConnection connection, IDbTransaction tx, Share share)
+    {
+        // JSONB is normalized by PostgreSQL; textual comparison would reject
+        // an intact import. Hold the row lock until journal retirement ends.
+        const string match = @"SELECT 1 FROM blocks
+            WHERE poolid = @PoolId AND hash = @BlockHash AND type = @BlockType
+              AND blockheight = @BlockHeight AND settlementmode = @SettlementMode
+              AND miner IS NOT DISTINCT FROM @Miner
+              AND transactionconfirmationdata IS NOT DISTINCT FROM @TransactionConfirmationData
+              AND grossrewardsatoshis = @GrossRewardSatoshis
+              AND directminerrewardsatoshis = @DirectMinerRewardSatoshis
+              AND directminerscriptpubkey = @DirectMinerScriptPubKey
+              AND directrecipientoutputs = CAST(@DirectRecipientOutputs AS jsonb)
+              AND directsubmissionblock IS NOT DISTINCT FROM @DirectSubmissionBlock
+            FOR UPDATE";
+        return await connection.QuerySingleOrDefaultAsync<int>(match,share,tx) == 1;
     }
 
     private async Task<int> ProcessRecoveryRecordsAsync(StreamReader reader,

@@ -438,6 +438,8 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
                 $"-walletbroadcast={(walletBroadcast ? 1 : 0)}",
             })
                 startInfo.ArgumentList.Add(argument);
+            if(bitcoinCash)
+                startInfo.ArgumentList.Add("-blockmaxsize=3900000");
 
             foreach(var argument in extraArguments ?? Array.Empty<string>())
                 startInfo.ArgumentList.Add(argument);

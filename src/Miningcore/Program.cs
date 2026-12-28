@@ -1846,11 +1846,19 @@ public class Program : ProcessStatusBackgroundService
                     var key = string.Concat(option.Name.Where(char.IsLetterOrDigit));
                     if(option.Name != "soloCoinbasePayout" &&
                         (key.StartsWith("soloCoinbase", StringComparison.OrdinalIgnoreCase) ||
-                         key.EndsWith("coinbasePayout", StringComparison.OrdinalIgnoreCase)))
+                         key.EndsWith("coinbasePayout", StringComparison.OrdinalIgnoreCase) ||
+                         EditDistanceWithinTwo(key, "soloCoinbasePayout")))
                         throw new JsonSerializationException(
-                            "BCH requires the exact pool property 'soloCoinbasePayout' (JSON Boolean)." +
+                            $"Pool '{pool.Value<string>("id")}' requires the exact pool property 'soloCoinbasePayout' (JSON Boolean)." +
                             GetJsonLocationSuffix(option, option.Path));
                 }
+                foreach(var option in pool["paymentProcessing"]?.Children<JProperty>() ??
+                             Enumerable.Empty<JProperty>())
+                    if(EditDistanceWithinTwo(string.Concat(option.Name.Where(char.IsLetterOrDigit)),
+                           "soloCoinbasePayout"))
+                        throw new JsonSerializationException(
+                            $"Pool '{pool.Value<string>("id")}' must place 'soloCoinbasePayout' (JSON Boolean) on the pool, not paymentProcessing." +
+                            GetJsonLocationSuffix(option, option.Path));
             }
 
             var property = pool.Properties().FirstOrDefault(candidate =>
@@ -1871,6 +1879,24 @@ public class Program : ProcessStatusBackgroundService
                     GetJsonLocationSuffix(property.Value as IJsonLineInfo,
                         property.Path));
         }
+    }
+
+    private static bool EditDistanceWithinTwo(string candidate, string expected)
+    {
+        if(Math.Abs(candidate.Length - expected.Length) > 2)
+            return false;
+        var previous = Enumerable.Range(0, expected.Length + 1).ToArray();
+        var current = new int[previous.Length];
+        foreach(var c in candidate)
+        {
+            current[0] = previous[0] + 1;
+            for(var i = 1; i < current.Length; i++)
+                current[i] = Math.Min(Math.Min(current[i - 1] + 1,
+                    previous[i] + 1), previous[i - 1] +
+                    (char.ToUpperInvariant(c) == char.ToUpperInvariant(expected[i - 1]) ? 0 : 1));
+            (previous, current) = (current, previous);
+        }
+        return previous[^1] <= 2;
     }
 
     internal static void ValidateBitcoinBip54CoinbaseSyntax(JObject document)

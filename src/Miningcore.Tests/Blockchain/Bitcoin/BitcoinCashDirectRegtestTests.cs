@@ -36,6 +36,29 @@ internal sealed class BitcoinCashIntegrationFactAttribute : FactAttribute
 
 public partial class BitcoinDirectSoloRegtestTests
 {
+    [Fact]
+    public void CashDirect_RejectsContradictoryOrCoercedBlockDepth()
+    {
+        var row = new Miningcore.Persistence.Model.Block { Hash = new string('a', 64) };
+        var reply = new JObject { ["hash"] = row.Hash, ["confirmations"] = 1 };
+        Assert.Equal(1, BitcoinPayoutHandler.ReadCashConfirmationDepth(row, reply));
+        reply["confirmations"] = -1;
+        Assert.Equal(-1, BitcoinPayoutHandler.ReadCashConfirmationDepth(row, reply));
+        foreach(var value in new JToken[] { "1", 1.5m, -2, (long) int.MaxValue + 1 })
+        {
+            reply["confirmations"] = value;
+            Assert.Throws<System.IO.InvalidDataException>(() =>
+                BitcoinPayoutHandler.ReadCashConfirmationDepth(row, reply));
+        }
+        reply["confirmations"] = 1;
+        reply["hash"] = new string('b', 64);
+        Assert.Throws<BitcoinDirectSettlementMismatchException>(() =>
+            BitcoinPayoutHandler.ReadCashConfirmationDepth(row, reply));
+        reply.Remove("hash");
+        Assert.Throws<System.IO.InvalidDataException>(() =>
+            BitcoinPayoutHandler.ReadCashConfirmationDepth(row, reply));
+    }
+
     [BitcoinCashIntegrationFact]
     public async Task CashDirect_FeeBearingBlockAndReorg()
     {
@@ -94,6 +117,26 @@ public partial class BitcoinDirectSoloRegtestTests
         }
         Assert.NotEmpty(blockTemplate.Transactions);
         Assert.True(blockTemplate.CoinbaseValue > 5_000_000_000L);
+        foreach(var sigOps in new JToken[] { JValue.CreateNull(), -1, "1",
+                     raw.Value<long>("sigoplimit") + 1 })
+        {
+            var invalid = (JObject) raw.DeepClone();
+            invalid["transactions"][0]["sigops"] = sigOps;
+            Assert.Throws<System.IO.InvalidDataException>(() => BitcoinCashDirect.ReadTemplate(invalid));
+        }
+        Assert.Throws<System.IO.InvalidDataException>(() =>
+            BitcoinCashDirect.ValidateTemplate(raw.ToObject<BlockTemplate>(), Network.Main));
+        var unsupportedVersion = raw.ToObject<BlockTemplate>();
+        unsupportedVersion.Transactions[0].Data = "03000000" + unsupportedVersion.Transactions[0].Data[8..];
+        Assert.Throws<System.IO.InvalidDataException>(() =>
+            BitcoinCashDirect.ValidateTemplate(unsupportedVersion, Network.RegTest));
+        foreach(var bytes in new[] { 64, 1_000_001 })
+        {
+            var invalidSize = raw.ToObject<BlockTemplate>();
+            invalidSize.Transactions[0].Data = new string('0', bytes * 2);
+            Assert.Throws<System.IO.InvalidDataException>(() =>
+                BitcoinCashDirect.ValidateTemplate(invalidSize, Network.RegTest));
+        }
         var changed = raw.ToObject<BlockTemplate>();
         changed.Transactions[0].TxId = new string('0', 64);
         Assert.Throws<System.IO.InvalidDataException>(() =>
@@ -208,7 +251,7 @@ public partial class BitcoinDirectSoloRegtestTests
         block.Miner = fee;
         Assert.Throws<System.IO.InvalidDataException>(() => BitcoinDirectSubmission.ValidatePersistedBlock(block));
         block.Miner = miner;
-        Assert.Throws<InvalidOperationException>(() =>
+        Assert.Throws<System.IO.InvalidDataException>(() =>
             BitcoinCashDirect.VerifyBinding(new PoolConfig { Coin = "bitcoin" }, block));
         // Terminal SQL projections omit the payload. A complete canonical
         // reply contradicting one row must not prevent the next progressing.
@@ -231,13 +274,35 @@ public partial class BitcoinDirectSoloRegtestTests
         Assert.Equal(BlockStatus.Pending, pending.Status);
         Assert.True(pending.ConfirmationProgress > 0);
 
+        // A record from the other BCH network is isolated under its own row;
+        // it must not prevent the neighbouring, valid candidate from progressing.
+        contradictory.BlockHeight = block.BlockHeight;
+        contradictory.Miner = "bitcoincash:" + miner["bchreg:".Length..];
+        foreach(var wrongFirst in new[] { true, false })
+        {
+            contradictory.Status = BlockStatus.Pending;
+            contradictory.DirectSubmissionState = BitcoinDirectSubmission.ObservedActive;
+            var mixed = wrongFirst ? new[] { contradictory, block } : new[] { block, contradictory };
+            results = await handler.ClassifyBlocksAsync(miningPool, mixed, CancellationToken.None);
+            Assert.Equal(2, results.Length);
+            Assert.Equal(BlockStatus.Quarantined, contradictory.Status);
+            Assert.Equal(BitcoinDirectSubmission.Quarantined, contradictory.DirectSubmissionState);
+            Assert.Equal(BlockStatus.Pending, block.Status);
+            Assert.True(block.ConfirmationProgress > 0);
+        }
+
         Assert.Equal(0m, await node.NamedBalanceAsync("finder"));
         poolConfig.Extra = new System.Collections.Generic.Dictionary<string, object> { ["minimumConfirmations"] = 1 };
         handler = await CreateHandlerAsync(poolConfig, clock);
         await node.GenerateAsync(99, CancellationToken.None);
         Assert.True(await handler.ClassifyDirectCoinbaseBlockAsync(block, CancellationToken.None));
         Assert.Equal(BlockStatus.Pending, block.Status);
-        await node.GenerateAsync(2, CancellationToken.None);
+        await node.GenerateAsync(1, CancellationToken.None);
+        var exactMaturity = Assert.Single(await handler.ClassifyBlocksAsync(
+            miningPool, new[] { block }, CancellationToken.None));
+        Assert.Equal(BlockStatus.Confirmed, exactMaturity.Status);
+        Assert.Equal(gross / 100_000_000m, exactMaturity.Reward);
+        await node.GenerateAsync(1, CancellationToken.None);
         Assert.Equal((gross - feeAmount) / 100_000_000m, await node.NamedBalanceAsync("finder"));
         Assert.Equal(feeAmount / 100_000_000m, await node.NamedBalanceAsync("recipient"));
         handler = await CreateHandlerAsync(poolConfig, clock);
@@ -251,6 +316,29 @@ public partial class BitcoinDirectSoloRegtestTests
 
         await node.RootRpcAsync("invalidateblock",
             candidate.Share.BlockHash);
+        var lostReplyOnSideChain = new Miningcore.Persistence.Model.Block
+        {
+            PoolId = block.PoolId, Miner = block.Miner, BlockHeight = block.BlockHeight,
+            Hash = block.Hash, TransactionConfirmationData = block.TransactionConfirmationData,
+            Status = BlockStatus.Pending, Type = block.Type, SettlementMode = block.SettlementMode,
+            GrossRewardSatoshis = block.GrossRewardSatoshis,
+            DirectMinerRewardSatoshis = block.DirectMinerRewardSatoshis,
+            DirectMinerScriptPubKey = block.DirectMinerScriptPubKey,
+            DirectRecipientOutputs = block.DirectRecipientOutputs,
+            DirectSubmissionBlock = block.DirectSubmissionBlock,
+            DirectSubmissionState = BitcoinDirectSubmission.SubmittedUncertain,
+            DirectSubmissionAttempts = 1, DirectSubmissionDefinitiveMisses = 0,
+            DirectSubmissionLastAttempt = DateTime.UtcNow, Created = block.Created,
+        };
+        handler = await CreateHandlerAsync(poolConfig, clock);
+        Assert.True(await handler.ClassifyDirectCoinbaseBlockAsync(lostReplyOnSideChain,
+            CancellationToken.None));
+        Assert.Equal(BlockStatus.Orphaned, lostReplyOnSideChain.Status);
+        Assert.Equal(BitcoinDirectSubmission.ObservedActive, lostReplyOnSideChain.DirectSubmissionState);
+        Assert.Equal(1, lostReplyOnSideChain.DirectSubmissionAttempts);
+        Assert.True(await handler.ClassifyDirectCoinbaseBlockAsync(lostReplyOnSideChain,
+            CancellationToken.None));
+        Assert.Equal(1, lostReplyOnSideChain.DirectSubmissionAttempts);
         handler = await CreateHandlerAsync(poolConfig, clock);
         var orphaned = Assert.Single(await handler.ClassifyBlocksAsync(
             miningPool, new[] { block }, CancellationToken.None));

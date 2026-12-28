@@ -51,7 +51,8 @@ internal static class BitcoinDirectSubmission
 
         ValidatePayload(share.DirectSubmissionBlock, share.BlockHash,
             share.TransactionConfirmationData, BitcoinCashDirect.IsCashFinder(share.Miner)
-                ? (ulong) Math.Max(0, share.BlockHeight) : null);
+                ? (ulong) Math.Max(0, share.BlockHeight) : null,
+            BitcoinCashDirect.IsCashFinder(share.Miner) ? BitcoinCashDirect.NetworkFor(share.Miner) : null);
         BitcoinCashDirect.ValidateEvidence(share.Miner, share.DirectMinerScriptPubKey,
             share.DirectMinerRewardSatoshis, share.DirectRecipientOutputs,
             share.DirectSubmissionBlock, share.GrossRewardSatoshis);
@@ -71,7 +72,8 @@ internal static class BitcoinDirectSubmission
         else if(!string.Equals(block.DirectSubmissionState, LegacyObserved,
                     StringComparison.Ordinal))
             ValidatePayload(block.DirectSubmissionBlock, block.Hash,
-                block.TransactionConfirmationData, BitcoinCashDirect.IsCashFinder(block.Miner) ? block.BlockHeight : null);
+                block.TransactionConfirmationData, BitcoinCashDirect.IsCashFinder(block.Miner) ? block.BlockHeight : null,
+                BitcoinCashDirect.IsCashFinder(block.Miner) ? BitcoinCashDirect.NetworkFor(block.Miner) : null);
         if(block.DirectSubmissionState != Quarantined)
             BitcoinCashDirect.ValidateEvidence(block.Miner, block.DirectMinerScriptPubKey,
                 block.DirectMinerRewardSatoshis, block.DirectRecipientOutputs,
@@ -90,7 +92,8 @@ internal static class BitcoinDirectSubmission
            (RequiresReplay(block.DirectSubmissionState) ||
             !string.IsNullOrEmpty(block.DirectSubmissionBlock)))
             ValidatePayload(block.DirectSubmissionBlock, block.Hash,
-                block.TransactionConfirmationData, BitcoinCashDirect.IsCashFinder(block.Miner) ? block.BlockHeight : null);
+                block.TransactionConfirmationData, BitcoinCashDirect.IsCashFinder(block.Miner) ? block.BlockHeight : null,
+                BitcoinCashDirect.IsCashFinder(block.Miner) ? BitcoinCashDirect.NetworkFor(block.Miner) : null);
     }
 
     private static void ValidatePersistedMetadata(PersistedBlock block)
@@ -164,7 +167,7 @@ internal static class BitcoinDirectSubmission
     }
 
     internal static void ValidatePayload(string blockHex, string expectedHash,
-        string expectedCoinbaseTxId, ulong? cashHeight = null)
+        string expectedCoinbaseTxId, ulong? cashHeight = null, Network cashNetwork = null)
     {
         ValidatePayloadEnvelope(blockHex);
 
@@ -192,7 +195,7 @@ internal static class BitcoinDirectSubmission
                 throw new InvalidDataException(
                     "Direct submission payload coinbase differs from its settlement identity");
             if(cashHeight.HasValue)
-                BitcoinCashDirect.ValidateReplay(block, cashHeight.Value);
+                BitcoinCashDirect.ValidateReplay(block, cashHeight.Value, cashNetwork);
             else
                 ValidateWitnessCommitment(block);
         }
