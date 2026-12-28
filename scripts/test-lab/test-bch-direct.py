@@ -916,12 +916,15 @@ def run(work, scenario, large_block=False):
                 with wait(connect, server) as sock, connect() as peer:
                     block, tx, amounts = solve(sock, peer, miner, rpc, fee, disconnect=True)
                     assert accepted.wait(15), "no submitblock at the relay"
+                    # Crash at acceptance, while the relay still holds the reply.
+                    # Reading a multi-MB block first gives periodic reconciliation
+                    # time to observe it, bypassing the prepared-row restart case.
+                    server.kill()
+                    server.wait(10)
                 txid = digest(bytes.fromhex(tx))[::-1].hex()
                 assert rpc("getblock", block, "1")["tx"][0] == txid
                 raw = rpc("getblock", block, "0")
                 assert sql("-c", "SELECT directsubmissionstate,directsubmissionblock FROM blocks") == "prepared|" + raw
-                server.kill()
-                server.wait(10)
             recover_owner(server)
             side = scenario == "lost-side"
             if side:
