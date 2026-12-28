@@ -398,12 +398,37 @@ public class BitcoinDirectSoloIntegrationTests
                 connection.ExecuteAsync(@"
                     UPDATE blocks SET status = 'confirmed'
                     WHERE poolid = 'btc-direct'"));
+            // Hold the winning transition open until a competing reconciler is
+            // demonstrably waiting on the row. Its stale miss must not overwrite
+            // the active outcome, increment attempts or publish a second result.
+            await using var rival = new NpgsqlConnection(connectionString);
+            await rival.OpenAsync();
+            await rival.ExecuteAsync($"SET search_path TO {schema}, public");
+            await using var winner = await connection.BeginTransactionAsync();
             var observed = await repository
-                .RecordBitcoinDirectSubmissionAttemptAsync(connection, null,
+                .RecordBitcoinDirectSubmissionAttemptAsync(connection, winner,
                     direct.PoolId, direct.Hash,
                     BitcoinDirectSubmissionOutcome.ObservedActive,
                     DateTime.UtcNow, 3, DateTime.UtcNow.AddMinutes(-30));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var competing = repository.RecordBitcoinDirectSubmissionAttemptAsync(rival, null,
+                direct.PoolId, direct.Hash, BitcoinDirectSubmissionOutcome.DefinitiveMiss,
+                DateTime.UtcNow, 1, DateTime.UtcNow.AddMinutes(1), timeout.Token);
+            while(!await connection.ExecuteScalarAsync<bool>(
+                      "SELECT pg_backend_pid() = ANY(pg_blocking_pids(@pid))",
+                      new { pid = rival.ProcessID }, winner))
+                await Task.Delay(20, timeout.Token);
+            await winner.CommitAsync();
+            Assert.Null(await competing);
             Assert.NotNull(observed);
+            Assert.Equal(1, observed.DirectSubmissionAttempts);
+
+            // Replay compares immutable fields, not mutable lifecycle metadata.
+            Assert.False(await repository.InsertAsync(connection, null, direct));
+            direct.Miner = "different-finder";
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                repository.InsertAsync(connection, null, direct));
+            direct.Miner = "miner";
             Assert.Empty(await repository
                 .GetBitcoinDirectSubmissionsForReplayAsync(connection,
                     direct.PoolId, 0, 16, CancellationToken.None));

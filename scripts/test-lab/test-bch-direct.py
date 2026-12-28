@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import secrets
 import selectors
+import shutil
 import signal
 import socket
 import subprocess
@@ -245,6 +246,151 @@ def relay_session(device, pool, miner, fee, rpc, sql, session):
     raise TimeoutError("no accepted hardware proof")
 
 
+def restore_snapshot(work, pg, env, sql, rpc, wallets, block):
+    # All Miningcore writers are stopped; BCHN remains online solely for wallet RPC.
+    source = env["PGDATABASE"]
+    target = source + "_restore"
+    backup = work / "backup"
+    backup.mkdir(mode=0o700)
+    inventory = """
+        SELECT (SELECT count(*) FROM blocks), (SELECT count(*) FROM balances),
+               (SELECT count(*) FROM payments), (SELECT count(*) FROM payment_batches),
+               (SELECT count(*) FROM miningcore_payout_control.batches),
+               (SELECT count(*) FROM share_recovery_imports),
+               (SELECT owner_id IS NULL FROM payout_manager_ownership),
+               (SELECT paused FROM miningcore_payout_control.state)"""
+    assert sql("-c", inventory) == "1|0|0|0|0|0|t|t"
+    assert sql("-c", "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
+               "AND pid<>pg_backend_pid() AND backend_type='client backend'") == "0"
+    dump = backup / "ledger.dump"
+    subprocess.run([pg / "pg_dump", "-Fc", "-f", dump], check=True, env=env, timeout=60)
+    subprocess.run([pg / "createdb", target], check=True, env=env)
+    subprocess.run([pg / "pg_restore", "-1", "-d", target, dump], env=env, check=True, timeout=60)
+    assert sql("-d", target, "-c", inventory) == sql("-c", inventory)
+    persisted = "SELECT row_to_json(b) FROM blocks b"
+    assert sql("-d", target, "-c", persisted) == sql("-c", persisted)
+    assert sql("-d", target, "-c", "SELECT status,settlementmode FROM blocks") == "pending|coinbase-direct"
+
+    # A logical restore assigns new relation OIDs. Recreate the current audit
+    # endpoint as the administrator; the historical one must not authorize release.
+    scripts = ROOT / "src/Miningcore/Persistence/Postgres/Scripts"
+    identity = "SELECT 'miningcore_audit_' || 'public.payout_manager_ownership'::regclass::oid::text"
+    old = sql("-c", identity)
+    current = sql("-d", target, "-c", identity)
+    assert old != current
+    for _ in range(2):
+        sql("-d", target, "-c", f"SET ROLE {source}", "-f", scripts / "add_bitcoin_direct_solo.sql")
+        sql("-d", target, "-f", scripts / "add_payout_recovery_audit.sql")
+    for schema, allowed in ((old, "f"), (current, "t")):
+        function = f"{schema}.record_payout_recovery(uuid,uuid,bigint,text,integer,timestamptz,timestamptz,text,integer,text)"
+        assert sql("-d", target, "-c", f"SELECT has_function_privilege('{source}', '{function}', 'EXECUTE')") == allowed
+    assert sql("-d", target, "-c", persisted) == sql("-c", persisted)
+    assert sql("-d", target, "-c", inventory) == sql("-c", inventory)
+
+    for name, address in wallets.items():
+        saved = backup / f"{name}.dat"
+        before = rpc("getwalletinfo", wallet=name)
+        rpc("backupwallet", str(saved), wallet=name)
+        rpc("unloadwallet", name)
+        restored = work / "regtest/wallets" / f"restored-{name}"
+        restored.mkdir()
+        shutil.copyfile(saved, restored / "wallet.dat")
+        rpc("loadwallet", restored.name)
+        assert rpc("getaddressinfo", address, wallet=restored.name)["ismine"]
+        after = rpc("getwalletinfo", wallet=restored.name)
+        for key in ("balance", "unconfirmed_balance", "immature_balance", "txcount"):
+            assert before[key] == after[key]
+        if name != "pool":
+            txid = rpc("getblock", block, "2")["tx"][0]["txid"]
+            assert rpc("gettransaction", txid, wallet=restored.name)["blockhash"] == block
+        rpc("unloadwallet", restored.name)
+        rpc("loadwallet", name)
+
+    # Restore the config and terminal witness at their original path; they are not portable.
+    state = work / "state"
+    files = [work / "config.json", work / "shares.txt", *(f for f in state.rglob("*") if f.is_file())]
+    assert any(f.suffix == ".tail" for f in files)
+    for path in files:
+        archived = backup / path.relative_to(work)
+        archived.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, archived)
+        original = path.rename(path.with_suffix(path.suffix + ".original"))
+        shutil.copyfile(archived, path)
+        assert path.read_bytes() == original.read_bytes()
+    return target
+
+
+def race_import(work, command, pg, env, sql, target, block, raw):
+    journal = work / "shares.txt"
+    original = journal.read_bytes()
+    config = work / "config.json"
+    recover = [*command, "-rs", journal]
+
+    def refused(reason):
+        r = subprocess.run(recover, cwd=work, capture_output=True, timeout=30, text=True)
+        assert r.returncode == 1 and reason in r.stdout + r.stderr, reason
+        assert journal.read_bytes() == original
+
+    settings = json.loads(config.read_text())
+    # Offline-only mainnet test vector; never used for work or a wallet send.
+    settings["pools"][0]["address"] = "bitcoincash:qpxz0c6fvest6g7ka6fnl7zzyakw0zq86cdndq7wlh"
+    config.write_text(json.dumps(settings))
+    refused("verify the original chain")
+    settings = json.loads((work / "backup/config.json").read_text())
+    settings["pools"][0]["coin"] = "bitcoin"
+    config.write_text(json.dumps(settings))
+    refused("verify the original chain")
+    settings = json.loads((work / "backup/config.json").read_text())
+    settings["persistence"]["postgres"]["database"] = target
+    config.write_text(json.dumps(settings))
+    refused("payout ledger")
+    assert sql("-d", target, "-c", "SELECT count(*) FROM share_recovery_imports") == "0"
+    assert sql("-d", target, "-c", "SELECT count(*) FROM blocks") == "1"
+    shutil.copyfile(work / "backup/config.json", config)
+    assert sql("-c", "SELECT count(*) FROM share_recovery_imports") == "0"
+
+    # Recreate an inconsistent same-hash restore inside the import transaction.
+    # A conflict must roll back both the synthetic row and the import manifest.
+    sql("-c", """CREATE FUNCTION conflict_on_restore() RETURNS trigger LANGUAGE plpgsql AS
+        $$ DECLARE damaged blocks%ROWTYPE;
+        BEGIN
+            IF pg_trigger_depth() = 1 THEN
+                damaged := NEW;
+                damaged.id := nextval(pg_get_serial_sequence('blocks', 'id'));
+                damaged.directsubmissionblock := repeat('00', 81);
+                INSERT INTO blocks SELECT damaged.*;
+            END IF;
+            RETURN NEW;
+        END $$;
+        CREATE TRIGGER conflict_on_restore BEFORE INSERT ON blocks
+        FOR EACH ROW EXECUTE FUNCTION conflict_on_restore()""")
+    refused("Direct coinbase evidence invalid or conflicting")
+    assert sql("-c", "SELECT count(*) FROM share_recovery_imports") == "0"
+    assert sql("-c", "SELECT count(*) FROM blocks") == "1"
+    sql("-c", "DROP TRIGGER conflict_on_restore ON blocks; DROP FUNCTION conflict_on_restore()")
+
+    # Wait until a real importer holds the path and is blocked on PostgreSQL, not a sleep.
+    with subprocess.Popen([pg / "psql", "-XAtq", "-v", "ON_ERROR_STOP=1"], env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as gate:
+        gate.stdin.write("BEGIN; LOCK TABLE blocks IN SHARE MODE; SELECT pg_backend_pid();\n")
+        gate.stdin.flush()
+        pid = int(gate.stdout.readline())
+        with service(work, recover, "import.log") as first:
+            try:
+                wait(lambda: sql("-c", f"SELECT EXISTS(SELECT FROM pg_stat_activity WHERE "
+                                 f"datname=current_database() AND {pid}=ANY(pg_blocking_pids(pid)))") == "t", first)
+                refused("exclusive recovery journal ownership")
+            finally:
+                gate.communicate("ROLLBACK;\n", timeout=10)
+            assert gate.returncode == 0 and first.wait(30) == 0
+    archives = list(work.glob("shares.txt.imported-*"))
+    assert not journal.exists() and len(archives) == 1 and archives[0].read_bytes() == original
+    assert sql("-c", "SELECT count(*) FROM share_recovery_imports") == "1"
+    assert sql("-c", "SELECT count(*) FROM blocks") == "2"
+    assert sql("-c", f"SELECT directsubmissionstate,directsubmissionblock FROM blocks "
+               f"WHERE hash='{block}'") == "prepared|" + raw
+
+
 def run(work, scenario):
     cs = dict(p.split("=", 1) for p in os.environ["MININGCORE_TEST_POSTGRES"].split(";") if p)
     if cs["Host"] != "127.0.0.1" or cs["Database"] != "miningcore_tests" or not __debug__:
@@ -299,7 +445,7 @@ def run(work, scenario):
             "persistence": {"postgres": {"host": cs["Host"], "port": int(cs["Port"]), "database": db,
                                          "user": db, "password": password}},
             "paymentProcessing": {"enabled": True, "interval": 5},
-            "shareRecoveryFile": str(work / "shares.txt"),
+            "shareRecoveryFile": str(work / "shares.txt"), "shareRecoveryStateDirectory": str(work / "state"),
             "pools": [{"enabled": True, "coin": "bitcoin-cash", "addressType": "BCash", "address": pool,
                        "id": "cash", "soloCoinbasePayout": True, "enableInternalStratum": True,
                        "blockRefreshInterval": 1000, "jobRebroadcastTimeout": 10, "allowPeerlessRegtest": True,
@@ -361,6 +507,40 @@ def run(work, scenario):
             subprocess.run(["dotnet", probe, "payout-release-probe", owner_config], cwd=work, check=True,
                            timeout=30, stdout=subprocess.DEVNULL)
             assert sql("-c", "SELECT owner_id IS NULL FROM payout_manager_ownership") == "t"
+
+        if scenario == "recovery":
+            with restart(True, rpc_port) as server:
+                with wait(connect, server) as sock, connect() as peer:
+                    first, _, _ = solve(sock, peer, miner, rpc, fee)
+                wait(lambda: sql("-c", "SELECT directsubmissionstate FROM blocks") == "observed-active", server)
+            extra = rpc("sendtoaddress", pool, "1", wallet="pool")
+            wait(lambda: any(t["txid"] == extra for t in rpc("getblocktemplate")["transactions"]), daemon)
+            journal = work / "shares.txt"
+            with restart(True, rpc_port) as server:
+                with wait(connect, server) as sock, connect() as peer:
+                    sql("-c", """CREATE FUNCTION fail_reservation() RETURNS trigger LANGUAGE plpgsql AS
+                        $$ BEGIN RAISE EXCEPTION 'lab reservation outage' USING ERRCODE='40001'; END $$;
+                        CREATE TRIGGER fail_reservation BEFORE INSERT ON blocks
+                        FOR EACH ROW EXECUTE FUNCTION fail_reservation()""")
+                    block, tx, amounts = solve(sock, peer, miner, rpc, fee, disconnect=True)
+                    wait(lambda: rpc("getbestblockhash") == block, server)
+            sql("-c", "DROP TRIGGER fail_reservation ON blocks; DROP FUNCTION fail_reservation()")
+            raw = rpc("getblock", block, "0")
+            assert block not in database() and raw in journal.read_text()
+            target = restore_snapshot(work, pg, env, sql, rpc, dict(pool=pool, finder=miner, fee=fee), block)
+            race_import(work, command, pg, env, sql, target, block, raw)
+            for direct in (True, False):
+                with restart(direct, rpc_port) as server:
+                    with wait(connect, server):
+                        pass
+                    wait(lambda: sql("-c", "SELECT count(*) FROM blocks WHERE settlementmode='coinbase-direct' "
+                                     "AND directsubmissionstate='observed-active'") == "2", server)
+            assert sql("-c", "SELECT hash FROM blocks ORDER BY blockheight").splitlines() == [first, block]
+            assert sql("-c", "SELECT (SELECT count(*) FROM balances)+(SELECT count(*) FROM payments)"
+                       "+(SELECT count(*) FROM payment_batches)") == "0"
+            print(f"Restored backups; refused wrong ledger, chain and concurrent import; "
+                  f"recovered {block} txid={digest(bytes.fromhex(tx))[::-1].hex()} outputs={list(map(int, amounts))}")
+            return
 
         if scenario == "prefix":
             short = miner.split(":", 1)[1]
@@ -495,7 +675,7 @@ def run(work, scenario):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--scenario", choices=("normal", "prefix", "lost-reply", "cutover"), default="normal")
+    parser.add_argument("--scenario", choices=("normal", "prefix", "lost-reply", "cutover", "recovery"), default="normal")
     options = parser.parse_args()
     if options.scenario != "normal" and os.environ.get("BCH_LAB_HARDWARE_PORT"):
         parser.error("software scenarios require BCH_LAB_HARDWARE_PORT unset")

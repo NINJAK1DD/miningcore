@@ -62,6 +62,17 @@ stop admission rather than switching networks or paying a fallback address.
    archive and recovery manifest. Prove a restore in isolation. Inventory
    pending and disputed blocks, balances, payments, open sends, unimported
    receipts and operator holds. Reconcile any uncertain outcome before resuming.
+   Include the separate `shareRecoveryStateDirectory` and its terminal
+   anchors. Restore configuration and journal at their original paths in
+   isolation, inspect the restored wallet's ownership and transaction history,
+   and compare exact block bytes, outputs and ledger totals to the inventory.
+   A successful logical restore does not authorize journal import on a new
+   ledger. Follow the [logical restore procedure](database.md#payout-recovery-after-a-logical-restore)
+   and [journal import safeguards](database.md#inspect-and-import-a-recovery-journal).
+   A matching block hash with different direct evidence is a conflict, not
+   a successful replay. Keep the source, marker and original ledger intact;
+   stop competing writers, reconcile the discrepancy and retry only on the
+   verified destination. Never edit a journal to make a check pass.
 2. Follow the [database procedure](database.md) with the actual application
    role, including schema privilege checks. A clean install uses the current
    schema; for an upgrade follow the existing

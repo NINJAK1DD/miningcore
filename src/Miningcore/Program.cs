@@ -2410,7 +2410,18 @@ public class Program : ProcessStatusBackgroundService
         }
 
         if(UsesLocalShareRecoveryPath(isShareRecoveryMode, clusterConfig))
-            services.GetRequiredService<IShareRecoveryPathOwnership>().Acquire();
+        {
+            try
+            {
+                services.GetRequiredService<IShareRecoveryPathOwnership>().Acquire();
+            }
+            catch(IOException) when(isShareRecoveryMode)
+            {
+                // Raw IO failures are suppressed at startup. Never expose the configured path.
+                throw new PoolStartupException("Cannot acquire exclusive recovery journal ownership. " +
+                    "Stop competing writers and verify recovery directory permissions before retrying.");
+            }
+        }
 
         if(ShouldValidateShareRecoveryState(isShareRecoveryMode, clusterConfig))
             services.GetRequiredService<IShareRecoveryFatalState>()

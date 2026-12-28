@@ -15,6 +15,7 @@ bash scripts/test-lab/run-tests.sh
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario prefix
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario lost-reply
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario recovery
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario cutover
 sha256sum build/test-lab/ubuntu-test-lab.trx
 ```
@@ -35,6 +36,21 @@ checks for a dead owner and no wallet batches, and exercises audited release
 and replay. The cutover scenario settles both kinds of block under one pool
 ID and enables the disposable wallet only for historical liabilities. It
 checks the wallet transaction, residual balance and payment count on restart.
+
+The recovery scenario needs the matching PostgreSQL client tools including
+`pg_dump` and `pg_restore`. It keeps payments paused, mines one pending block
+and forces the next reservation into the real journal. With writers stopped,
+it restores a logical dump to a separate database in the disposable cluster,
+reloads backups of all three synthetic wallets and restores configuration,
+journal and terminal witness at their original paths. It checks inventory,
+ownership and wallet transactions, not just file hashes. The copy must refuse
+the original journal. This is **not** approval to rebind a replacement ledger.
+Wrong-chain and conflicting imports must also fail without consuming the
+source. A PostgreSQL lock holds one importer until a second process is
+refused. Verify one manifest, one archive, the exact block and zero ordinary
+payments across direct and custodial restarts. The PostgreSQL integration
+suite separately races active and stale outcomes on the same row.
+
 Keep sanitized IDs and totals. Fixtures stop the processes and remove their
 temporary data; after reviewing results discard only the private installer
 directory created above. Never substitute production credentials or data.

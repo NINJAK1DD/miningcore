@@ -6340,6 +6340,44 @@ public class ShareRecorderTests
     }
 
     [Fact]
+    public async Task RecordDirectSubmissionAttempt_ReplacedCashReservationRollsBackBeforeNotification()
+    {
+        var factory = Substitute.For<IConnectionFactory>();
+        var connection = Substitute.For<IDbConnection>();
+        var transaction = Substitute.For<IDbTransaction>();
+        var repository = Substitute.For<IBlockRepository>();
+        var bus = Substitute.For<IMessageBus>();
+        var pool = new PoolConfig { Id = "cash", Coin = "bitcoin-cash" };
+        var share = new Share
+        {
+            PoolId = pool.Id, BlockHash = new string('a', 64), BlockHeight = 111,
+            Miner = "bchreg:original", DirectSubmissionBlock = "aa",
+        };
+        factory.OpenConnectionAsync().Returns(connection);
+        connection.BeginTransaction(Arg.Any<IsolationLevel>()).Returns(transaction);
+        repository.RecordBitcoinDirectSubmissionAttemptAsync(connection, transaction,
+                pool.Id, share.BlockHash, BitcoinDirectSubmissionOutcome.ObservedActive,
+                Arg.Any<DateTime>(), Arg.Any<int>(), Arg.Any<DateTime>(), Arg.Any<CancellationToken>())
+            .Returns(new Block
+            {
+                PoolId = pool.Id, Hash = share.BlockHash, BlockHeight = 111,
+                Miner = share.Miner, DirectSubmissionBlock = "bb",
+                DirectSubmissionState = BitcoinDirectSubmission.ObservedActive,
+            });
+        var recorder = new ShareRecorder(factory, AutoMapperFactory.CreateMapper(),
+            new JsonSerializerSettings(), Substitute.For<IShareRepository>(), repository,
+            new ClusterConfig { Pools = new[] { pool } }, bus);
+
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            recorder.RecordDirectBlockSubmissionAttemptAsync(share,
+                BitcoinDirectSubmissionOutcome.ObservedActive, DateTime.UtcNow));
+        Assert.Contains("reservation changed", error.Message);
+        transaction.DidNotReceive().Commit();
+        transaction.Received().Rollback();
+        bus.DidNotReceive().SendMessage(Arg.Any<BlockFoundNotification>(), Arg.Any<string>());
+    }
+
+    [Fact]
     public async Task RecordDirectSubmissionAttempt_EmitsObservedNotificationOnlyAfterCommit()
     {
         var connectionFactory = Substitute.For<IConnectionFactory>();

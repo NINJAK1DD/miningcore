@@ -631,10 +631,24 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         var updated = await cf.RunTx(async (con, tx) =>
         {
             await PinIntakeAsync(con, tx, default);
-            return await blockRepo.RecordBitcoinDirectSubmissionAttemptAsync(con, tx,
+            var row = await blockRepo.RecordBitcoinDirectSubmissionAttemptAsync(con, tx,
                 share.PoolId, share.BlockHash, outcome, attemptedAt,
                 BitcoinDirectSubmission.MinimumDefinitiveMisses,
                 attemptedAt - BitcoinDirectSubmission.UncertainLifetime);
+
+            // The daemon call runs outside the transaction. If a repair replaced
+            // the reservation meanwhile, roll back the attempt and never notify
+            // a finder based solely on a matching pool id and block hash.
+            if(row != null && (BitcoinCashDirect.IsCashFinder(share.Miner) ||
+                BitcoinCashDirect.IsCashFinder(row.Miner)))
+            {
+                if(row.Miner != share.Miner || row.DirectSubmissionBlock != share.DirectSubmissionBlock ||
+                    row.BlockHeight != checked((ulong) share.BlockHeight))
+                    throw new InvalidDataException("BCH direct reservation changed during submission");
+                BitcoinDirectSubmission.ValidatePersistedBlock(row);
+            }
+
+            return row;
         });
 
         if(updated != null && string.Equals(updated.DirectSubmissionState,
@@ -1028,7 +1042,16 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
             blockEntity.Status = BlockStatus.Pending;
             blockEntity.MergedSoloEntitlement=IsPlainMergedOutcome(share) &&
                 (allowMissingPpsConfiguration ? share.SoloMergedOutcome : soloPairs.Contains(share.PoolId));
-            var inserted = await Insert(blockEntity);
+            bool inserted;
+            try
+            {
+                inserted = await Insert(blockEntity);
+            }
+            catch(InvalidDataException) when(blockEntity.Type == BitcoinDirectCoinbaseSettlement.BlockType)
+            {
+                logger.Error("Direct coinbase evidence invalid or conflicting; preserve the journal and reconcile the original block before retrying");
+                throw;
+            }
 
             if(!inserted)
                 continue;
@@ -3347,6 +3370,9 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
                 catch(Exception ex) when(ex is InvalidDataException or
                     ArgumentException)
                 {
+                    if(share.BlockType == BitcoinDirectCoinbaseSettlement.BlockType ||
+                        share.SettlementMode == BitcoinDirectCoinbaseSettlement.Mode)
+                        logger.Error("Direct coinbase recovery refused; verify the original chain, finder and block evidence");
                     throw new InvalidDataException(
                         $"Recovery record at line {lineNumber} has invalid or incomplete share-accounting evidence; preserve the journal and correct the deployment before retrying",
                         ex);
