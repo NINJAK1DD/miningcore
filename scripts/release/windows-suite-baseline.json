@@ -1607,6 +1607,11 @@
     },
     {
       "class": "Miningcore.Tests.Persistence.Postgres.BitcoinDirectSoloIntegrationTests",
+      "method": "CommittedCashJournal_RequiresOriginalBlockEvidenceBeforeRetirement",
+      "case": "CommittedCashJournal_RequiresOriginalBlockEvidenceBeforeRetirement"
+    },
+    {
+      "class": "Miningcore.Tests.Persistence.Postgres.BitcoinDirectSoloIntegrationTests",
       "method": "FreshDatabaseScript_SatisfiesDirectSoloPreflight",
       "case": "FreshDatabaseScript_SatisfiesDirectSoloPreflight"
     },
