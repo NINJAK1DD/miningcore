@@ -102,6 +102,11 @@ internal static class BitcoinCashDirect
 
         // A transport failure or daemon warm-up must not be interpreted as a
         // contradictory chain identity. In-flight valid proofs remain owned.
+        if(results?.Any(x => x.Error?.Code == -100) == true)
+        {
+            logger.Error("BCHN RPC expired or disabled (-100); withdraw BCH work and upgrade to a qualified release");
+            throw new TimeoutException("BCHN RPC disabled");
+        }
         if(results == null || results.Any(x => x.Error?.Code is -500 or -28))
             throw new TimeoutException("BCHN identity temporarily unavailable");
 
@@ -115,7 +120,10 @@ internal static class BitcoinCashDirect
             throw new InvalidOperationException($"Pool '{pool.Id}' cannot verify BCHN chain, pool script or qualified mining version");
         if(forMining && (results[4].Response["miningblocksizelimit"]?.Type != JTokenType.Integer ||
             results[4].Response.Value<long>("miningblocksizelimit") is <= 0 or > 3_900_000))
+        {
+            logger.Error("Direct BCH requires BCHN -blockmaxsize=3900000 or lower; check getmininginfo.miningblocksizelimit");
             throw new InvalidOperationException($"Pool '{pool.Id}' requires BCHN -blockmaxsize=3900000 or lower for durable direct submission");
+        }
     }
 
     // The full canonical CashAddr is already committed as the finder. Do not
@@ -150,8 +158,21 @@ internal static class BitcoinCashDirect
             throw new InvalidDataException("Direct settlement chain or pool differs from its original finder");
     }
 
+    // BCHN 29.2.0 chainparams.cpp: buried BIP34/66/65 activation heights.
+    internal static void ValidateHeaderVersion(long version, ulong height, Network network)
+    {
+        var minimum = network == Network.Main
+            ? height >= 388381 ? 4 : height >= 363725 ? 3 : height >= 227931 ? 2 : 1
+            : network == Network.RegTest
+                ? height >= 1351 ? 4 : height >= 1251 ? 3 : 1
+                : throw new InvalidDataException("Unsupported BCH network");
+        if(version < minimum || version > int.MaxValue)
+            throw new InvalidDataException("Invalid BCH block version for the network and height");
+    }
+
     internal static void ValidateReplay(Block block, ulong height, Network network)
     {
+        ValidateHeaderVersion(block.Header.Version, height, network);
         if(height is 0 or > uint.MaxValue || !block.Header.CheckProofOfWork())
             throw new InvalidDataException("Invalid direct BCH candidate height or proof");
 
@@ -243,7 +264,7 @@ internal static class BitcoinCashDirect
         foreach(var entry in transactions.Cast<JObject>())
         {
             var sigOps = entry.Value<long>("sigops");
-            if(sigOps > remainingSigOps)
+            if(sigOps > 3000 || sigOps > remainingSigOps)
                 throw new InvalidDataException("BCHN transaction sigops exceed the block limit");
             remainingSigOps -= sigOps;
         }
@@ -281,8 +302,8 @@ internal static class BitcoinCashDirect
             throw new InvalidDataException("Unsupported BCHN coinbase or template limits");
 
         var maximumTarget = network == Network.Main ? new Target(0x1d00ffff) : new Target(0x207fffff);
-        if(template.Version is < 1 or > 0x7fffffff ||
-            !uint.TryParse(template.Bits, System.Globalization.NumberStyles.AllowHexSpecifier, null, out var bits) ||
+        ValidateHeaderVersion(template.Version, template.Height, network);
+        if(!uint.TryParse(template.Bits, System.Globalization.NumberStyles.AllowHexSpecifier, null, out var bits) ||
             new Target(bits).ToUInt256() > maximumTarget.ToUInt256())
             throw new InvalidDataException("BCH template target exceeds network ceiling or version is invalid");
         long bytes = 0;

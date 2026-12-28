@@ -15,6 +15,8 @@ bash scripts/test-lab/run-tests.sh
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario prefix
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario lost-reply
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario lost-side
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario header-only
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario outage
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario recovery
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario cutover
@@ -34,10 +36,13 @@ with and without its network prefix across the custodial/direct transition.
 The lost-reply scenario withholds a real BCHN reply,
 checks the prepared payload byte for byte, kills only the disposable pool,
 checks for a dead owner and no wallet batches, and exercises audited release
-and replay. The outage scenario makes BCHN identity and template calls temporarily fail while
-keeping `submitblock` reachable. It refuses new worker work without banning
-miners, then confirms that an already issued winning proof still reaches the
-durable outbox and is accepted exactly once after service recovers. The
+and replay. Count submissions across two restarts, including an inactive
+branch and reconsideration in `lost-side`. The `header-only` case drops the
+submission, delivers just the header and requires recovery without restart.
+The outage scenario pauses RPC, simulates expiry, then withholds templates
+across VarDiff and rebroadcast intervals. Verify refused reauthorization keeps
+the first finder, accept its proof during the outage, then authorize the new
+finder and verify both on-chain outputs against the original reservations. The
 cutover scenario settles both kinds of block under one pool
 ID and enables the disposable wallet only for historical liabilities. It
 checks the wallet transaction, residual balance and payment count on restart.

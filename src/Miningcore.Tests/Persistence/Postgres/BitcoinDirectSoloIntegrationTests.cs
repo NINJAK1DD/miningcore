@@ -230,6 +230,23 @@ public class BitcoinDirectSoloIntegrationTests
                     BitcoinDirectSubmission.Quarantined;
                 block.DirectSettlementLastChecked = DateTime.UtcNow;
 
+                // This session repairs the finder after classification, before
+                // the manager's separate connection takes its row lock.
+                async Task RepairFinder(string miner)
+                {
+                    await using var tx = await connection.BeginTransactionAsync();
+                    await connection.ExecuteAsync("SET LOCAL miningcore.direct_settlement_update = 'on'", transaction: tx);
+                    await connection.ExecuteAsync("UPDATE blocks SET miner=@miner WHERE id=@Id",
+                        new { miner, block.Id }, tx);
+                    await tx.CommitAsync();
+                }
+                await RepairFinder("repaired");
+                await manager.RunBlockUpdateTransactionAsync(pool, block,
+                    (_, _) => throw new InvalidOperationException("Stale classification applied"));
+                Assert.Equal(source.Item2.ToString().ToLowerInvariant(),
+                    await connection.ExecuteScalarAsync<string>("SELECT status FROM blocks WHERE id=@Id", new { block.Id }));
+                await RepairFinder(block.Miner);
+
                 await manager.RunBlockUpdateTransactionAsync(pool, block,
                     (con, tx) => repository.UpdateBlockAsync(con, tx, block));
 
@@ -240,6 +257,41 @@ public class BitcoinDirectSoloIntegrationTests
                 Assert.Equal(BitcoinDirectSubmission.Quarantined,
                     (string) stored.directsubmissionstate);
             }
+
+            pool.Id = "cash-scan";
+            for(var i = 0; i < 65; i++)
+            {
+                var row = CreateDirectBlock(BitcoinDirectSubmissionTestData.Create(),
+                    pool.Id, BitcoinDirectSubmission.ObservedActive, BlockStatus.Orphaned, 1, 0);
+                Assert.True(await repository.InsertAsync(connection, null, row, default));
+            }
+            var scan = DateTime.UtcNow;
+            Task<Block[]> ReadPage() => repository.GetBitcoinDirectBlocksForReconciliationAsync(
+                connection, pool.Id, 0, scan.AddHours(-1), 64, default);
+            var page = await ReadPage();
+            Assert.Equal(64, page.Length);
+            foreach(var row in page)
+            {
+                var (changed, depth) = await BitcoinPayoutHandler.ResolveCashAsync(row,
+                    () => Task.FromResult(new Miningcore.Rpc.RpcResponse<Newtonsoft.Json.Linq.JToken>(null,
+                        new Miningcore.JsonRpc.JsonRpcError(-5, "not found", null))),
+                    () => throw new InvalidOperationException("Terminal record resubmitted"), scan);
+                Assert.False(changed);
+                Assert.Null(depth);
+                Assert.True(BitcoinPayoutHandler.RotateCashScan(row, scan));
+                await manager.RunBlockUpdateTransactionAsync(pool, row,
+                    (_, _) => throw new InvalidOperationException("Scan-only result allocated"));
+            }
+            var last = Assert.Single(await ReadPage());
+            Assert.DoesNotContain(page, row => row.Id == last.Id);
+            last.Status = BlockStatus.Confirmed;
+            last.Reward = 50;
+            await manager.RunBlockUpdateTransactionAsync(pool, last,
+                (con, tx) => repository.UpdateBlockAsync(con, tx, last));
+            Assert.Equal(64, await connection.ExecuteScalarAsync<int>(
+                "SELECT count(*) FROM blocks WHERE poolid='cash-scan' AND status='orphaned' AND reward=0"));
+            Assert.Equal("confirmed", await connection.ExecuteScalarAsync<string>(
+                "SELECT status FROM blocks WHERE id=@Id", new { last.Id }));
         }
         finally
         {

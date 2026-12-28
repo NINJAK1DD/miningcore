@@ -659,6 +659,25 @@ public partial class ShareRecorder : StartupGatedBackgroundService, IBlockCandid
         return updated;
     }
 
+    public async Task<bool> CommitCashReplayAsync(Block block, int originalAttempts, CancellationToken ct)
+    {
+        var saved = await cf.RunTx(async (con, tx) =>
+        {
+            await PinIntakeAsync(con, tx, ct);
+            var current = await blockRepo.GetBlockByIdForUpdateAsync(con, tx, block.Id);
+            if(current?.Status != BlockStatus.Pending ||
+               !BitcoinDirectSubmission.RequiresReplay(current.DirectSubmissionState) ||
+               current.DirectSubmissionAttempts != originalAttempts ||
+               !Payments.PayoutManager.SameDirectEvidence(current, block) ||
+               !Payments.PayoutManager.CanApplyDirectSubmissionClassification(current, block))
+                return false;
+            return await blockRepo.UpdateBlockAsync(con, tx, block);
+        }, ct: ct);
+        if(saved && block.NotifyBlockFoundOnUpdate)
+            NotifyPersistedBlocks(new[] { (block.PoolId, block) });
+        return saved;
+    }
+
     public Task<Block[]> GetDirectBlockSubmissionsForReplayAsync(string poolId,
         long afterId, int pageSize, CancellationToken ct) => cf.RunTx(async (con, tx) =>
     {

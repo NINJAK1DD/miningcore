@@ -31,7 +31,10 @@ keep the daemon, database, admin and recovery files private. Use:
   that deadline; do not rely on disabling BCHN's expiry as a production plan.
   Existing direct rows can still be reconciled on the same verified chain
   when the mining version changes, but new work remains paused until it is
-  qualified. Monitor RPC availability and do not leave this pin unattended.
+  qualified. During operation, RPC disabled/expired (`-100`) pauses BCH work
+  and reconciliation, not other pools. Starting without verified RPC still
+  fails startup. A contradictory identity can stop the entire process;
+  isolate pools that must remain available independently.
 - Use the full lowercase `bitcoincash:q…` P2PKH CashAddr for each mainnet
   destination (`bchreg:q…` on regtest). Log in as the address, optionally
   followed by a single dot and a nonempty worker name. No spaces, legacy
@@ -70,7 +73,17 @@ periodic refresh (`blockRefreshInterval` in milliseconds or
 does not invalidate a previously issued job or turn an honest proof into a
 ban. New BCH direct logins receive `work temporarily unavailable` until a
 fresh node/template check succeeds; they are not authorized against the
-retained job. A conflicting chain identity still stops new work.
+retained job. A temporary refusal on an existing session preserves the old
+finder and jobs. VarDiff waits for verified work. Only a successful new
+authorization switches the finder and invalidates the old generation.
+
+Startup and settlement look up reserved blocks before replay. A verified
+inactive block stays under reorg monitoring without resubmission. An unknown
+hash or BCHN's specific missing-body reply can justify retrying the original
+bytes. Other incomplete replies do not establish rejection. If the body is
+still missing after at least three attempts and 30 minutes, automatic replay
+stops for manual reconciliation. Do not send a replacement wallet payment.
+Missing terminal evidence rotates the scan without changing settlement.
 
 ## Cutover and rollback
 

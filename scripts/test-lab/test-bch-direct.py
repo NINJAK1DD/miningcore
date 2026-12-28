@@ -58,21 +58,34 @@ def digest(data):
     return hashlib.sha256(hashlib.sha256(data).digest()).digest()
 
 
+class WorkUnavailable(RuntimeError):
+    pass
+
+
 def request(stream, number, method, params):
     stream.write(json.dumps(dict(id=number, method=method, params=params)).encode() + b"\n")
     while True:
         response = json.loads(stream.readline(65536))
         if response.get("id") == number:
+            if (response.get("error") or {}).get("message") == "work temporarily unavailable":
+                raise WorkUnavailable(method)
             if response.get("error") or not response.get("result"):
                 raise RuntimeError(f"{method} failed")
             return response["result"]
 
 
-def authorized_job(sock, address):
+def authorized_job(sock, address, *, retry_unavailable=False):
     stream = sock.makefile("rwb", buffering=0)
     _, extra, length = request(stream, 1, "mining.subscribe", ["BCH-lab/1"])
     login = address + ".finder"
-    request(stream, 2, "mining.authorize", [login, "x"])
+    for attempt in range(4):
+        try:
+            request(stream, 2, "mining.authorize", [login, "x"])
+            break
+        except WorkUnavailable:
+            if not retry_unavailable or attempt == 3:
+                raise
+            time.sleep(1)
     while True:
         notification = json.loads(stream.readline(65536))
         if notification.get("method") == "mining.notify":
@@ -134,7 +147,7 @@ def lost_reply(node_port):
 def temporary_rpc_outage(node_port):
     # Keep submitblock connected while one identity or template RPC is
     # unavailable. An already issued proof must survive either outage.
-    state = {"method": None}
+    state = {"method": None, "submits": 0}
     failed = threading.Event()
 
     class Relay(http.server.BaseHTTPRequestHandler):
@@ -145,9 +158,16 @@ def temporary_rpc_outage(node_port):
             body = self.rfile.read(int(self.headers["Content-Length"]))
             payload = json.loads(body)
             calls = payload if isinstance(payload, list) else [payload]
-            if state["method"] and any(call["method"] == state["method"] for call in calls):
+            blocks = [call["params"][0] for call in calls if call["method"] == "submitblock" and call.get("params")]
+            if blocks:
+                state["submits"] += len(blocks)
+                if state["method"] == "header":
+                    state["header"] = blocks[0][:160]
+                    failed.set()
+                    return
+            if state["method"] == "*" or any(call["method"] == state["method"] for call in calls):
                 result = [dict(id=call["id"], result=None,
-                               error=dict(code=-28, message="lab daemon warming up")) for call in calls]
+                               error=dict(code=state.get("code", -28), message="lab daemon unavailable")) for call in calls]
                 encoded = json.dumps(result if isinstance(payload, list) else result[0]).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -563,10 +583,36 @@ def run(work, scenario):
                            timeout=30, stdout=subprocess.DEVNULL)
             assert sql("-c", "SELECT owner_id IS NULL FROM payout_manager_ownership") == "t"
 
+        def no_ordinary_effects():
+            for table in ("balances", "balance_changes", "payments", "payment_batches"):
+                assert sql("-c", f"SELECT count(*) FROM {table}") == "0", table
+
+        if scenario == "header-only":
+            with temporary_rpc_outage(rpc_port) as (proxy, state, dropped), restart(True, proxy) as server:
+                with wait(connect, server) as sock, connect() as peer:
+                    state["method"] = "header"
+                    block, tx, _ = solve(sock, peer, miner, rpc, fee)
+                    assert dropped.wait(10)
+                    rpc("submitheader", state["header"])
+                    assert rpc("getblockheader", block)["hash"] == block
+                    before = state["submits"]
+                    state["method"] = None
+                    wait(lambda: rpc("getbestblockhash") == block, server)
+                    wait(lambda: sql("-c", "SELECT directsubmissionstate FROM blocks") == "observed-active", server)
+                    assert state["submits"] == before + 1
+                    no_ordinary_effects()
+                    print(f"Recovered header-only block {block} without restart; txid={digest(bytes.fromhex(tx))[::-1].hex()}")
+            return
+
         if scenario == "outage":
+            settings = cfg["pools"][0]
+            settings["varDiffIdleSweepInterval"] = 1
+            settings["ports"][listener].update(difficulty=4e-10, varDiff=dict(
+                minDiff=1e-10, targetTime=15, retargetTime=5, variancePercent=30))
+            other = rpc("getnewaddress", wallet="finder")
             with temporary_rpc_outage(rpc_port) as (proxy, outage, failed), restart(True, proxy) as server:
                 with wait(connect, server) as sock:
-                    stream, login, extra, extra2, work_job = authorized_job(sock, miner)
+                    stream, login, extra, extra2, work_job = authorized_job(sock, miner, retry_unavailable=True)
                     assert work_job[4], "expected fee-bearing job before RPC outage"
                     coinbase = work_job[2] + extra + extra2 + work_job[3]
                     outputs = rpc("decoderawtransaction", coinbase)["vout"]
@@ -585,30 +631,65 @@ def run(work, scenario):
                                     assert "work temporarily unavailable" in answer["error"]["message"]
                                     return
 
-                    for method in ("getnetworkinfo", "getblocktemplate"):
+                    def check_job(job, address):
+                        raw = job[2] + extra + extra2 + job[3]
+                        decoded = rpc("decoderawtransaction", raw)["vout"]
+                        assert decoded[0]["scriptPubKey"]["hex"] == rpc("validateaddress", address)["scriptPubKey"]
+                        return raw, [o["value"] * 100_000_000 for o in decoded]
+
+                    def switch(number, success):
+                        stream.write(json.dumps(dict(id=number, method="mining.authorize",
+                                                     params=[other + ".second", "x"])).encode() + b"\n")
+                        while True:
+                            answer = json.loads(stream.readline(65536))
+                            if answer.get("method") == "mining.notify":
+                                check_job(answer["params"], miner)
+                            if answer.get("id") == number:
+                                assert (answer.get("result") is True) == success
+                                if not success:
+                                    assert answer["error"]["message"] == "work temporarily unavailable"
+                                return
+
+                    for method in ("*", "getnetworkinfo", "getblocktemplate"):
+                        outage["code"] = -100 if method == "getnetworkinfo" else -28
                         outage["method"] = method
                         assert failed.wait(10), f"pool did not try {method} during outage"
                         time.sleep(0.5)  # let the consumer observe the injected response
                         assert server.poll() is None
                         refused_new_work()
+                        switch(7, False)
+                        if method == "getblocktemplate":
+                            # Longer than both an idle retarget and a forced rebroadcast.
+                            time.sleep(28)
+                            switch(8, False)
+                            block, tx, _ = submit(stream, login, extra2, work_job, coinbase, amounts, rpc)
+                            wait(lambda: rpc("getbestblockhash") == block, server)
                         outage["method"] = None
                         failed.clear()
                         # Recovery must re-admit work without replacing the
                         # first connection's immutable accepted-job history.
-                        time.sleep(2)
-                        with wait(connect, server) as newcomer:
-                            accepted, _, _, _, _ = authorized_job(newcomer, miner)
-                            accepted.close()
-
-                    # The first miner's already issued proof is still valid
-                    # after both independent outages and has one durable row.
-                    block, tx, _ = submit(stream, login, extra2, work_job,
-                                          coinbase, amounts, rpc)
+                        while True:
+                            message = json.loads(stream.readline(65536))
+                            if message.get("method") == "mining.notify":
+                                check_job(message["params"], miner)
+                                break
+                    switch(9, True)
+                    while True:
+                        message = json.loads(stream.readline(65536))
+                        if message.get("method") == "mining.notify":
+                            job = message["params"]
+                            raw, paid = check_job(job, other)
+                            break
+                    second, _, _ = submit(stream, other + ".second", extra2, job, raw, paid, rpc)
                     stream.close()
-                wait(lambda: sql("-c", "SELECT directsubmissionstate FROM blocks") == "observed-active", server)
-                assert sql("-c", "SELECT count(*) FROM balances") == "0"
-                assert sql("-c", "SELECT count(*) FROM payments") == "0"
-                print(f"Temporary BCHN identity and template failures: server survived; original proof {block} accepted once")
+                wait(lambda: sql("-c", "SELECT count(*) FROM blocks WHERE directsubmissionstate='observed-active'") == "2", server)
+                for found, finder, award in ((block, miner, amounts[0]), (second, other, paid[0])):
+                    output = rpc("getblock", found, "2")["tx"][0]["vout"][0]
+                    script = rpc("validateaddress", finder)["scriptPubKey"]
+                    assert output["value"] * 100_000_000 == award and output["scriptPubKey"]["hex"] == script
+                    assert sql("-c", f"SELECT miner,directminerscriptpubkey,directminerrewardsatoshis FROM blocks WHERE hash='{found}'") == f"{finder}|{script}|{int(award)}"
+                no_ordinary_effects()
+                print(f"VarDiff outage: original finder {block}, authorized replacement {second}; no wallet accounting")
             return
 
         if scenario == "recovery":
@@ -735,7 +816,7 @@ def run(work, scenario):
                 print(f"Cutover and rollback: historical txid={txid} sent={sent} residual={residual} direct payments=0")
             return
 
-        if scenario == "lost-reply":
+        if scenario in ("lost-reply", "lost-side"):
             with lost_reply(rpc_port) as (proxy, accepted), restart(True, proxy) as server:
                 with wait(connect, server) as sock, connect() as peer:
                     block, tx, amounts = solve(sock, peer, miner, rpc, fee, disconnect=True)
@@ -747,12 +828,30 @@ def run(work, scenario):
                 server.kill()
                 server.wait(10)
             recover_owner(server)
-            with restart(True, rpc_port) as server:
-                with wait(connect, server):
-                    pass
-                wait(lambda: sql("-c", "SELECT directsubmissionstate FROM blocks") == "observed-active", server)
-                assert sql("-c", "SELECT directsubmissionblock FROM blocks") == raw
-                print(f"Recovered lost reply after process death: {block} txid={txid}")
+            side = scenario == "lost-side"
+            if side:
+                rpc("invalidateblock", block)
+                rival = rpc("generatetoaddress", "2", pool)[0]
+            with temporary_rpc_outage(rpc_port) as (proxy, state, _):
+                for attempt in range(2):
+                    with restart(True, proxy) as server:
+                        with wait(connect, server):
+                            pass
+                        expected_status = "orphaned" if side else "pending"
+                        wait(lambda: sql("-c", "SELECT status,directsubmissionstate FROM blocks") ==
+                             expected_status + "|observed-active", server)
+                        assert sql("-c", "SELECT directsubmissionblock FROM blocks") == raw
+                        if side and attempt == 1:
+                            rpc("reconsiderblock", block)
+                            rpc("invalidateblock", rival)
+                            wait(lambda: rpc("getbestblockhash") == block, server)
+                            sql("-c", "BEGIN; SET LOCAL miningcore.direct_settlement_update='on'; "
+                                "UPDATE blocks SET directsettlementlastchecked=NULL; COMMIT")
+                            wait(lambda: sql("-c", "SELECT status FROM blocks") == "pending", server)
+                        time.sleep(11)
+                        assert state["submits"] == 0
+                        no_ordinary_effects()
+                print(f"Recovered {scenario} after two restarts: {block} txid={txid} resubmissions=0")
         else:
             with service(work, command, "pool.log") as server:
                 if os.environ.get("BCH_LAB_HARDWARE_PORT"):
@@ -778,7 +877,7 @@ def run(work, scenario):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--scenario", choices=("normal", "prefix", "lost-reply", "cutover", "recovery", "outage"), default="normal")
+    parser.add_argument("--scenario", choices=("normal", "prefix", "lost-reply", "lost-side", "header-only", "cutover", "recovery", "outage"), default="normal")
     options = parser.parse_args()
     if options.scenario != "normal" and os.environ.get("BCH_LAB_HARDWARE_PORT"):
         parser.error("software scenarios require BCH_LAB_HARDWARE_PORT unset")

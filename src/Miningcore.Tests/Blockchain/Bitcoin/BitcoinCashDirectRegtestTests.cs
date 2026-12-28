@@ -15,6 +15,8 @@ using Miningcore.Payments;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Model;
 using Miningcore.Persistence.Repositories;
+using Miningcore.Rpc;
+using Miningcore.JsonRpc;
 using Miningcore.Time;
 using Newtonsoft.Json.Linq;
 using NBitcoin;
@@ -36,6 +38,23 @@ internal sealed class BitcoinCashIntegrationFactAttribute : FactAttribute
 
 public partial class BitcoinDirectSoloRegtestTests
 {
+    [Fact]
+    public void CashDirect_HeaderVersionsRespectTheSelectedChain()
+    {
+        foreach(var (network, height, version) in new[]
+        {
+            (Network.Main, 227931UL, 2), (Network.Main, 363725UL, 3),
+            (Network.Main, 388381UL, 4), (Network.RegTest, 1251UL, 3),
+            (Network.RegTest, 1351UL, 4),
+        })
+        {
+            BitcoinCashDirect.ValidateHeaderVersion(version - 1, height - 1, network);
+            BitcoinCashDirect.ValidateHeaderVersion(version, height, network);
+            Assert.Throws<System.IO.InvalidDataException>(() =>
+                BitcoinCashDirect.ValidateHeaderVersion(version - 1, height, network));
+        }
+    }
+
     [Fact]
     public void CashDirect_RejectsContradictoryOrCoercedBlockDepth()
     {
@@ -116,6 +135,18 @@ public partial class BitcoinDirectSoloRegtestTests
             Assert.Throws<System.IO.InvalidDataException>(() => BitcoinCashDirect.ReadTemplate(invalid));
         }
         Assert.NotEmpty(blockTemplate.Transactions);
+        var limits = (JObject) raw.DeepClone();
+        var first = (JObject) limits["transactions"][0];
+        limits["transactions"] = new JArray(first.DeepClone(), first.DeepClone());
+        limits["sigoplimit"] = 6000;
+        limits["transactions"][0]["sigops"] = 3000;
+        limits["transactions"][1]["sigops"] = 3000;
+        BitcoinCashDirect.ReadTemplate(limits);
+        limits["sigoplimit"] = 5999;
+        Assert.Throws<System.IO.InvalidDataException>(() => BitcoinCashDirect.ReadTemplate(limits));
+        limits["sigoplimit"] = 10000;
+        limits["transactions"][0]["sigops"] = 3001;
+        Assert.Throws<System.IO.InvalidDataException>(() => BitcoinCashDirect.ReadTemplate(limits));
         Assert.True(blockTemplate.CoinbaseValue > 5_000_000_000L);
         foreach(var sigOps in new JToken[] { JValue.CreateNull(), -1, "1",
                      raw.Value<long>("sigoplimit") + 1 })
@@ -277,7 +308,8 @@ public partial class BitcoinDirectSoloRegtestTests
         // A record from the other BCH network is isolated under its own row;
         // it must not prevent the neighbouring, valid candidate from progressing.
         contradictory.BlockHeight = block.BlockHeight;
-        contradictory.Miner = "bitcoincash:" + miner["bchreg:".Length..];
+        contradictory.Miner = "bitcoincash:qpxz0c6fvest6g7ka6fnl7zzyakw0zq86cdndq7wlh";
+        Assert.NotNull(BitcoinCashDirect.Destination(contradictory.Miner, Network.Main));
         foreach(var wrongFirst in new[] { true, false })
         {
             contradictory.Status = BlockStatus.Pending;
@@ -331,6 +363,33 @@ public partial class BitcoinDirectSoloRegtestTests
             DirectSubmissionLastAttempt = DateTime.UtcNow, Created = block.Created,
         };
         handler = await CreateHandlerAsync(poolConfig, clock);
+        var inactive = (JObject) accepted.DeepClone();
+        inactive["confirmations"] = -1;
+        foreach(var field in new[] { "height", "tx", "txid", "vout" })
+        foreach(var phase in new[] { "before", "after", "observed" })
+        {
+            var partial = (JObject) inactive.DeepClone();
+            (field is "height" or "tx" ? partial : (JObject) partial["tx"][0]).Remove(field);
+            var probe = Newtonsoft.Json.JsonConvert.DeserializeObject<Miningcore.Persistence.Model.Block>(
+                Newtonsoft.Json.JsonConvert.SerializeObject(lostReplyOnSideChain));
+            if(phase == "observed")
+                probe.DirectSubmissionState = BitcoinDirectSubmission.ObservedActive;
+            var reads = 0;
+            var sends = 0;
+            var (_, depth) = await BitcoinPayoutHandler.ResolveCashAsync(probe,
+                () => Task.FromResult(++reads == 1 && phase == "after"
+                    ? new RpcResponse<JToken>(null, new JsonRpcError(-5, "not found", null))
+                    : new RpcResponse<JToken>(partial)),
+                () => { sends++; return Task.FromResult(new RpcResponse<JToken>(null)); }, clock.Now);
+            Assert.Null(depth);
+            Assert.Equal(phase == "after" ? 1 : 0, sends);
+            Assert.Equal(BlockStatus.Pending, probe.Status);
+            Assert.False(probe.NotifyBlockFoundOnUpdate);
+            await BitcoinPayoutHandler.ResolveCashAsync(probe,
+                () => Task.FromResult(new RpcResponse<JToken>(inactive)),
+                () => throw new InvalidOperationException("known block resubmitted"), clock.Now);
+            Assert.Equal(BlockStatus.Orphaned, probe.Status);
+        }
         Assert.True(await handler.ClassifyDirectCoinbaseBlockAsync(lostReplyOnSideChain,
             CancellationToken.None));
         Assert.Equal(BlockStatus.Orphaned, lostReplyOnSideChain.Status);

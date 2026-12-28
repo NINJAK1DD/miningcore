@@ -608,6 +608,17 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             var persisted = await blockRepo.GetBlockByIdForUpdateAsync(con, tx, block.Id);
             if(persisted == null)
                 return false;
+            if(block.DirectScanOnly)
+            {
+                // Inconclusive evidence rotates the bounded terminal page, never
+                // performs an allocation or emits a settlement notification.
+                if(block.PoolId == poolConfig.Id && persisted.Status == block.Status &&
+                   persisted.Status is BlockStatus.Confirmed or BlockStatus.Orphaned &&
+                   SameDirectEvidence(persisted, block) && block.DirectSettlementLastChecked is {} scan &&
+                   !(persisted.DirectSettlementLastChecked >= scan))
+                    await blockRepo.TouchBitcoinDirectReconciliationAsync(con, tx, block.Id, scan);
+                return false;
+            }
             var ordinary=!persisted.IsMergedReward && !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
             var decision = await OrdinaryRewardPolicy.EvaluateAsync(con, tx, poolConfig, persisted, ordinary, verifyTerms);
             if(decision == OrdinaryRewardPolicy.Allocation.Hold)
