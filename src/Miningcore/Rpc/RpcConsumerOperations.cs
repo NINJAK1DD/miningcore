@@ -61,6 +61,7 @@ internal static class RpcConsumerOperations
         "BitcoinBlake2bPayoutHandler.AttestAsync",
         "BitcoinBlake2bPayoutHandler.NotifyAttestationFailure",
         "BitcoinBlake2bPayoutHandler.NotifyAllocationHold",
+        "BitcoinCashDirect.NotifyRpcDisabled",
         "BitcoinJobManager.EnsureDaemonsSynchedAsync",
         "BitcoinJobManager.PersistAndSubmitDirectCandidateAsync",
         "BitcoinJobManager.RecordDirectSubmissionOutcomeSafelyAsync",

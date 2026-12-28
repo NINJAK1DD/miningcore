@@ -96,6 +96,7 @@ public partial class BitcoinDirectSoloRegtestTests
         await Disabled(pool);
         bus.Received(3).SendMessage(Arg.Any<AdminNotification>(), Arg.Any<string>());
         Assert.Equal(3, logs.Messages.Count(line => line.Contains("BCHN RPC expired or disabled")));
+        Assert.Contains(logs.Messages, line => line.Contains("BitcoinCashDirect.NotifyRpcDisabled"));
         Assert.DoesNotContain(logs.Messages, line => line.Contains("private "));
     }
 
