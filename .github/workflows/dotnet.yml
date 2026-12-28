@@ -450,6 +450,10 @@ jobs:
     - name: Verify journal recovery on physically copied socket-only ledgers
       run: python3 scripts/test-lab/test-recovery-socket-copy.py src/Miningcore/bin/Debug/net10.0/Miningcore.dll
 
+    - name: Solve and settle a near-limit BCHN block over Stratum
+      timeout-minutes: 5
+      run: bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --large-block
+
     - name: Verify SMTP TLS fail-closed transport
       shell: bash
       run: >-

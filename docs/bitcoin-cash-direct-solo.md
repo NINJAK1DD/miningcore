@@ -75,6 +75,15 @@ do not also set `-percentblockmaxsize`. This may forgo fees. Do not substitute
 Bitcoin weight limits, witness commitments or a BIP54 tag. If templates fail,
 check node identity, synchronization, sizes, fee amounts and script length;
 stop admission rather than switching networks or paying a fallback address.
+
+Before enabling direct mining, qualify a near-limit **solved block** using
+the [large-block lab cases](../scripts/test-lab/README.md#bitcoin-cash-direct-solo).
+Older builds, including v0.4.0-rc.3, encode solved blocks using space on the
+thread stack proportional to the block size. The process can exit before
+submission or recovery recording. This shared encoder also affects custodial
+and merged Bitcoin-family jobs. Use a build with the encoder fix; increasing
+the service stack size is not a portable safeguard or a substitute for testing.
+
 For direct BCH, configure `maxActiveJobs` in the range 1–64 and at least one
 periodic refresh (`blockRefreshInterval` in milliseconds or
 `jobRebroadcastTimeout` in seconds), at most 60 seconds. A missing template

@@ -20,6 +20,9 @@ bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario outage
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario recovery
 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario cutover
+for scenario in normal header-only lost-reply recovery cutover; do
+  bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario "$scenario" --large-block || exit 1
+done
 sha256sum build/test-lab/ubuntu-test-lab.trx
 ```
 
@@ -46,6 +49,15 @@ finder and verify both on-chain outputs against the original reservations. The
 cutover scenario settles both kinds of block under one pool
 ID and enables the disposable wallet only for historical liabilities. It
 checks the wallet transaction, residual balance and payment count on restart.
+
+Run the large-block cases with normal thread stack limits. They spend mature
+regtest outputs in 40 signed transactions and require BCHN to accept a
+3,800,000–3,900,000-byte block solved over SV1. A template alone is not
+evidence: compare the accepted coinbase, fees and serialized block with
+the direct reservation. Repeat with a missing body, a lost reply across
+restart and a failed reservation recovered from the journal. In the cutover
+case the **custodial** block is the large one; verify its historical wallet
+payment separately from the next direct block. CI runs the normal large solve.
 
 The recovery scenario needs the matching PostgreSQL client tools including
 `pg_dump` and `pg_restore`. It keeps payments paused, mines one pending block

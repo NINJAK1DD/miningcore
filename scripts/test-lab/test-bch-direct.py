@@ -467,7 +467,31 @@ def race_import(work, command, pg, env, sql, target, block, raw):
                f"WHERE hash='{block}'") == "prepared|" + raw
 
 
-def run(work, scenario):
+def fill_large_template(rpc):
+    # Forty independent, standard-size transactions, each spending a mature
+    # regtest coinbase. Keep fixture outputs out of the three measured wallets.
+    rpc("createwallet", "padding")
+    destination = rpc("getnewaddress", wallet="padding")
+    script = rpc("validateaddress", destination)["scriptPubKey"]
+    rpc("unloadwallet", "padding")
+    assert len(script) == 50
+    coins = rpc("listunspent", "100", wallet="pool")
+    assert len(coins) >= 40
+    count, dust, fee = 2820, 600, 110_000
+    for coin in coins[:40]:
+        amount = int(coin["amount"] * 100_000_000)
+        outpoint = bytes.fromhex(coin["txid"])[::-1] + coin["vout"].to_bytes(4, "little")
+        # Version 2, one unsigned input, CompactSize output count, locktime 0.
+        raw = ("0200000001" + outpoint.hex() + "00fffffffffd" + (count + 1).to_bytes(2, "little").hex()
+               + (dust.to_bytes(8, "little").hex() + "19" + script) * count
+               + (amount - count * dust - fee).to_bytes(8, "little").hex() + "19" + script + "00000000")
+        signed = rpc("signrawtransactionwithwallet", wallet="pool", stdin=raw)
+        assert signed["complete"]
+        rpc("sendrawtransaction", stdin=signed["hex"])
+    return 40 * fee
+
+
+def run(work, scenario, large_block=False):
     cs = dict(p.split("=", 1) for p in os.environ["MININGCORE_TEST_POSTGRES"].split(";") if p)
     if cs["Host"] != "127.0.0.1" or cs["Database"] != "miningcore_tests" or not __debug__:
         raise RuntimeError("requires with-postgres.sh and enabled assertions")
@@ -504,17 +528,23 @@ def run(work, scenario):
     with service(work, [node, *args, "-connect=0", "-listen=0", "-dnsseed=0",
                         "-allowunconnectedmining", "-rpcbind=127.0.0.1",
                         "-blockmaxsize=3900000"], "node.log") as daemon:
-        def rpc(*params, wallet=None):
+        def rpc(*params, wallet=None, stdin=None):
             path = [f"-rpcwallet={wallet}"] if wallet else []
+            if stdin is not None:
+                path.append("-stdin")  # Signed transaction hex exceeds the OS argument limit.
             value = subprocess.check_output([node.with_name("bitcoin-cli"), *args, *path, "-rpcwait", *params],
-                                            timeout=20, text=True).strip()
+                                            input=stdin, timeout=20, text=True).strip()
             return json.loads(value, parse_float=Decimal) if value.startswith(("{", "[")) else value
 
         for name in ("pool", "finder", "fee"):
             rpc("createwallet", name)
         pool, miner, fee = [rpc("getnewaddress", wallet=name) for name in ("pool", "finder", "fee")]
-        rpc("generatetoaddress", "110", pool)
-        rpc("sendtoaddress", pool, "1", wallet="pool")
+        # Stay below the first regtest halving even with a second solve.
+        rpc("generatetoaddress", "145" if large_block else "110", pool)
+        if large_block and scenario != "recovery":
+            large_fees = fill_large_template(rpc)
+        else:
+            rpc("sendtoaddress", pool, "1", wallet="pool")
         user, rpc_password = (work / "regtest/.cookie").read_text().strip().split(":", 1)
         cfg = {
             "api": {"enabled": False},
@@ -589,11 +619,25 @@ def run(work, scenario):
             for table in ("balances", "balance_changes", "payments", "payment_batches"):
                 assert sql("-c", f"SELECT count(*) FROM {table}") == "0", table
 
+        def verify_large(block, tx, amounts, *, direct=True):
+            accepted = rpc("getblock", block, "1")
+            raw = rpc("getblock", block, "0")
+            assert rpc("getbestblockhash") == block
+            assert 3_800_000 <= accepted["size"] == len(raw) // 2 <= 3_900_000
+            assert len(accepted["tx"]) == 41
+            assert accepted["tx"][0] == digest(bytes.fromhex(tx))[::-1].hex()
+            assert sum(amounts) == 5_000_000_000 + large_fees
+            if direct:
+                assert sql("-c", f"SELECT directsubmissionblock FROM blocks WHERE hash='{block}'") == raw
+                no_ordinary_effects()
+            print(f"Large block {block} bytes={accepted['size']} txid={accepted['tx'][0]} "
+                  f"outputs={list(map(int, amounts))}")
+
         if scenario == "header-only":
             with temporary_rpc_outage(rpc_port) as (proxy, state, dropped), restart(True, proxy) as server:
                 with wait(connect, server) as sock, connect() as peer:
                     state["method"] = "header"
-                    block, tx, _ = solve(sock, peer, miner, rpc, fee)
+                    block, tx, amounts = solve(sock, peer, miner, rpc, fee)
                     assert dropped.wait(10)
                     rpc("submitheader", state["header"])
                     assert rpc("getblockheader", block)["hash"] == block
@@ -602,6 +646,8 @@ def run(work, scenario):
                     wait(lambda: rpc("getbestblockhash") == block, server)
                     wait(lambda: sql("-c", "SELECT directsubmissionstate FROM blocks") == "observed-active", server)
                     assert state["submits"] == before + 1
+                    if large_block:
+                        verify_large(block, tx, amounts)
                     no_ordinary_effects()
                     print(f"Recovered header-only block {block} without restart; txid={digest(bytes.fromhex(tx))[::-1].hex()}")
             return
@@ -702,8 +748,11 @@ def run(work, scenario):
                 with wait(connect, server) as sock, connect() as peer:
                     first, _, _ = solve(sock, peer, miner, rpc, fee)
                 wait(lambda: sql("-c", "SELECT directsubmissionstate FROM blocks") == "observed-active", server)
-            extra = rpc("sendtoaddress", pool, "1", wallet="pool")
-            wait(lambda: any(t["txid"] == extra for t in rpc("getblocktemplate")["transactions"]), daemon)
+            if large_block:
+                large_fees = fill_large_template(rpc)
+            else:
+                extra = rpc("sendtoaddress", pool, "1", wallet="pool")
+                wait(lambda: any(t["txid"] == extra for t in rpc("getblocktemplate")["transactions"]), daemon)
             journal = work / "shares.txt"
             with restart(True, rpc_port) as server:
                 with wait(connect, server) as sock, connect() as peer:
@@ -725,6 +774,8 @@ def run(work, scenario):
                     wait(lambda: sql("-c", "SELECT count(*) FROM blocks WHERE settlementmode='coinbase-direct' "
                                      "AND directsubmissionstate='observed-active'") == "2", server)
             assert sql("-c", "SELECT hash FROM blocks ORDER BY blockheight").splitlines() == [first, block]
+            if large_block:
+                verify_large(block, tx, amounts)
             assert sql("-c", "SELECT (SELECT count(*) FROM balances)+(SELECT count(*) FROM payments)"
                        "+(SELECT count(*) FROM payment_batches)") == "0"
             print(f"Restored backups; refused wrong ledger, chain and concurrent import; "
@@ -776,9 +827,11 @@ def run(work, scenario):
                     output, = rpc("decoderawtransaction", coinbase)["vout"]
                     assert output["scriptPubKey"]["hex"] == rpc("validateaddress", pool)["scriptPubKey"]
                     award = output["value"]
-                    submit(stream, login, extra2, work_job, coinbase, [award], rpc)
+                    historical, _, _ = submit(stream, login, extra2, work_job, coinbase, [award], rpc)
                     stream.close()
                 wait(lambda: state() == "pending|ordinary", server)
+                if large_block:
+                    verify_large(historical, coinbase, [award * 100_000_000], direct=False)
 
             rpc("sendtoaddress", pool, "1", wallet="pool")
             with restart(True, rpc_port) as server:
@@ -827,7 +880,7 @@ def run(work, scenario):
                     block, tx, amounts = solve(sock, peer, miner, rpc, fee, disconnect=True)
                     assert accepted.wait(15), "no submitblock at the relay"
                 txid = digest(bytes.fromhex(tx))[::-1].hex()
-                assert rpc("getblock", block, "2")["tx"][0]["txid"] == txid
+                assert rpc("getblock", block, "1")["tx"][0] == txid
                 raw = rpc("getblock", block, "0")
                 assert sql("-c", "SELECT directsubmissionstate,directsubmissionblock FROM blocks") == "prepared|" + raw
                 server.kill()
@@ -865,9 +918,11 @@ def run(work, scenario):
                     return hardware(listener, miner, fee, rpc, sql)
                 with wait(connect, server) as sock, connect() as peer:
                     block, tx, amounts = solve(sock, peer, miner, rpc, fee)
-                assert rpc("getblock", block, "2")["tx"][0]["txid"] == digest(bytes.fromhex(tx))[::-1].hex()
+                assert rpc("getblock", block, "1")["tx"][0] == digest(bytes.fromhex(tx))[::-1].hex()
         expected = f"|coinbase-direct|{miner}|{block}|{int(amounts[0])}"
         assert database() == "pending" + expected
+        if large_block:
+            verify_large(block, tx, amounts)
 
         # A compatible rollback changes only future jobs.
         rpc("generatetoaddress", "101", pool)
@@ -882,9 +937,12 @@ def run(work, scenario):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--large-block", action="store_true", help="solve a 3.8–3.9 MB regtest block")
     parser.add_argument("--scenario", choices=("normal", "prefix", "lost-reply", "lost-side", "header-only", "cutover", "recovery", "outage"), default="normal")
     options = parser.parse_args()
-    if options.scenario != "normal" and os.environ.get("BCH_LAB_HARDWARE_PORT"):
+    if options.large_block and options.scenario not in ("normal", "lost-reply", "header-only", "recovery", "cutover"):
+        parser.error("unsupported large-block scenario")
+    if (options.large_block or options.scenario != "normal") and os.environ.get("BCH_LAB_HARDWARE_PORT"):
         parser.error("software scenarios require BCH_LAB_HARDWARE_PORT unset")
     with tempfile.TemporaryDirectory(prefix="bch-direct-") as directory:
-        run(Path(directory), options.scenario)
+        run(Path(directory), options.scenario, options.large_block)
