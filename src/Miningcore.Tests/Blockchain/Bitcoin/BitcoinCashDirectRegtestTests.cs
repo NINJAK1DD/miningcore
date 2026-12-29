@@ -41,6 +41,28 @@ internal sealed class BitcoinCashIntegrationFactAttribute : FactAttribute
 
 public partial class BitcoinDirectSoloRegtestTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CashDirect_QuarantineLogsActionableGuidanceEvenWhenNotificationFails(bool replay)
+    {
+        using var logs = new RpcDiagnosticTests.CapturedLogs(NLog.LogLevel.Error);
+        var bus = Substitute.For<IMessageBus>();
+        bus.When(x => x.SendMessage(Arg.Any<AdminNotification>(), Arg.Any<string>()))
+            .Do(_ => throw new InvalidOperationException("private notification detail"));
+
+        BitcoinCashDirect.NotifyQuarantine(logs.Logger, bus, "cash", 12345678901L, replay);
+
+        var guidance = Assert.Single(logs.Messages, line => line.Contains("Pool cash, block ID 12345678901:"));
+        Assert.Contains("independent BCHN node", guidance);
+        Assert.Contains("Do not send a replacement wallet payment", guidance);
+        Assert.DoesNotContain(logs.Messages, line => line.Contains("private"));
+        bus.Received(1).SendMessage(Arg.Is<AdminNotification>(n =>
+            n.Importance == AdminNotificationImportance.FinancialOrSecurity && n.PoolId == "cash" &&
+            n.Message == guidance && n.Subject == (replay ? "BCH direct replay quarantined" :
+                "BCH direct settlement requires reconciliation")), Arg.Any<string>());
+    }
+
     [Fact]
     public async Task CashDirect_RpcExpiryAlertsOncePerPoolUntilVerifiedRecovery()
     {
@@ -577,10 +599,15 @@ public partial class BitcoinDirectSoloRegtestTests
         var inactive = (JObject) await node.RootRpcAsync("getblock", block.Hash, 1);
         var inactiveTx = (JObject) await node.RootRpcAsync("getrawtransaction", block.TransactionConfirmationData, true, block.Hash);
         Assert.False(inactiveTx.Value<bool>("in_active_chain"));
-        var logger = NLog.LogManager.CreateNullLogger();
+        Assert.Equal(-1, inactive.Value<int>("confirmations"));
+        Assert.Equal(JTokenType.Integer, inactiveTx["confirmations"].Type);
+        Assert.Equal(0, inactiveTx.Value<int>("confirmations"));
+        using var logs = new RpcDiagnosticTests.CapturedLogs(NLog.LogLevel.Warn);
+        var logger = logs.Logger;
         foreach(var field in new[] { "height", "tx", "txid", "vout", "blockhash", "in_active_chain",
-                     "changed-chain", "other-block", "other-tx" })
-        foreach(var phase in new[] { "before", "after", "observed" })
+                     "changed-chain", "other-block", "other-tx", "confirmations", "null-depth",
+                     "string-depth", "float-depth", "negative-depth", "positive-depth", "overflow-depth" })
+        foreach(var phase in new[] { "before", "after", "observed", "confirmed" })
         {
             var partial = (JObject) inactive.DeepClone();
             var partialTx = (JObject) inactiveTx.DeepClone();
@@ -589,29 +616,60 @@ public partial class BitcoinDirectSoloRegtestTests
                 case "changed-chain": partialTx["in_active_chain"] = true; break;
                 case "other-block": partialTx["blockhash"] = block.TransactionConfirmationData; break;
                 case "other-tx": partialTx["txid"] = block.Hash; break;
+                case "null-depth": partialTx["confirmations"] = JValue.CreateNull(); break;
+                case "string-depth": partialTx["confirmations"] = "0"; break;
+                case "float-depth": partialTx["confirmations"] = 0.0; break;
+                case "negative-depth": partialTx["confirmations"] = -1; break;
+                case "positive-depth": partialTx["confirmations"] = 1; break;
+                case "overflow-depth": partialTx["confirmations"] = 1L << 32; break;
                 default: (field is "height" or "tx" ? partial : partialTx).Remove(field); break;
             }
             var probe = Newtonsoft.Json.JsonConvert.DeserializeObject<Miningcore.Persistence.Model.Block>(
                 Newtonsoft.Json.JsonConvert.SerializeObject(lostReplyOnSideChain));
-            if(phase == "observed")
+            if(phase is "observed" or "confirmed")
                 probe.DirectSubmissionState = BitcoinDirectSubmission.ObservedActive;
+            if(phase == "confirmed")
+            {
+                probe.Status = BlockStatus.Confirmed;
+                probe.Reward = classified.Reward;
+                probe.ConfirmationProgress = 1;
+                probe.DirectSubmissionBlock = null; // Terminal projection
+            }
+            else if(phase == "observed")
+            {
+                probe.Reward = classified.Reward;
+                probe.ConfirmationProgress = 0.5;
+            }
+            var original = (probe.Status, probe.Reward, probe.ConfirmationProgress, probe.DirectSubmissionState);
+            var warnings = logs.Messages.Length;
             var reads = 0;
             var sends = 0;
-            var (_, depth) = await BitcoinPayoutHandler.ResolveCashAsync(probe,
+            var (changedEvidence, depth) = await BitcoinPayoutHandler.ResolveCashAsync(probe,
                 () => Task.FromResult(++reads == 1 && phase == "after"
                     ? new RpcResponse<JToken>(null, new JsonRpcError(-5, "not found", null))
                     : new RpcResponse<JToken>(partial)),
                 _ => Task.FromResult(new RpcResponse<JToken>(partialTx)),
                 () => { sends++; return Task.FromResult(new RpcResponse<JToken>(null)); }, clock.Now, logger, default);
             Assert.Null(depth);
+            Assert.Equal(phase == "after", changedEvidence);
+            Assert.Equal(warnings + 1, logs.Messages.Length);
+            Assert.Contains("BitcoinPayoutHandler.ResolveCashAsync", logs.Messages.Last());
             Assert.Equal(phase == "after" ? 1 : 0, sends);
-            Assert.Equal(BlockStatus.Pending, probe.Status);
+            Assert.Equal(1 + sends, probe.DirectSubmissionAttempts);
+            Assert.Equal(0, probe.DirectSubmissionDefinitiveMisses);
+            Assert.Equal(original, (probe.Status, probe.Reward, probe.ConfirmationProgress, probe.DirectSubmissionState));
             Assert.False(probe.NotifyBlockFoundOnUpdate);
+            Assert.False(probe.NotifyBlockUnlockedOnUpdate);
+            Assert.False(probe.NotifyBlockConfirmationProgressOnUpdate);
             await BitcoinPayoutHandler.ResolveCashAsync(probe,
                 () => Task.FromResult(new RpcResponse<JToken>(inactive)),
                 _ => Task.FromResult(new RpcResponse<JToken>(inactiveTx)),
                 () => throw new InvalidOperationException("known block resubmitted"), clock.Now, logger, default);
             Assert.Equal(BlockStatus.Orphaned, probe.Status);
+            Assert.True(probe.NotifyBlockUnlockedOnUpdate);
+            Assert.Equal(0m, probe.Reward);
+            Assert.Equal(0d, probe.ConfirmationProgress);
+            Assert.Equal(warnings + 1, logs.Messages.Length);
         }
         Assert.True(await handler.ClassifyDirectCoinbaseBlockAsync(lostReplyOnSideChain,
             CancellationToken.None));

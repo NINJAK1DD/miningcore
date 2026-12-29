@@ -20,6 +20,25 @@ internal static class BitcoinCashDirect
     internal const string ForkHash = "000000000000000000651ef99cb9fcbe0dadde1d424bd9f15ff20136191a5eec";
     internal const int MaximumBytes = BitcoinDirectSubmission.MaximumSerializedBlockHexLength / 2;
 
+    internal static void NotifyQuarantine(ILogger logger, IMessageBus messageBus, string poolId, long blockId,
+        bool replay = false)
+    {
+        var subject = replay ? "BCH direct replay quarantined" : "BCH direct settlement requires reconciliation";
+        var guidance = $"Pool {poolId}, block ID {blockId}: BCH direct evidence requires reconciliation. " +
+            "Withhold settlement; compare the stored block, height and ordered coinbase outputs " +
+            "against an independent BCHN node. Do not send a replacement wallet payment.";
+        logger.Error(guidance);
+        try
+        {
+            messageBus.SendMessage(new AdminNotification(subject, guidance,
+                AdminNotificationImportance.FinancialOrSecurity, poolId));
+        }
+        catch(Exception ex)
+        {
+            RpcConsumerDiagnostics.Write(logger, LogLevel.Error, "BitcoinCashDirect.NotifyQuarantine", failure: ex);
+        }
+    }
+
     internal static void ValidateConfiguration(PoolConfig pool)
     {
         var extra = pool.Extra.SafeExtensionDataAs<BitcoinPoolConfigExtra>();

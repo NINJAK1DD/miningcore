@@ -105,7 +105,12 @@ An inconclusive pass logs a warning with operation
 `BitcoinPayoutHandler.ResolveCashAsync` and stage `Unavailable`. Check RPC
 permissions, node sync, pruning and block availability if it persists. During
 a reorg the two reads can disagree; let the next pass verify them together.
-Do not pay the finder from the wallet or resubmit manually.
+Active block and transaction depths must be equal positive integers. An
+inactive block requires block depth `-1`, a false `in_active_chain` flag
+and integer transaction depth `0`. A missing or inconsistent count
+does not establish an orphan. For a quarantine, the error log and admin
+notification identify the pool and ledger block ID. Do not pay the finder
+from the wallet or resubmit manually.
 
 A verified inactive block stays under reorg monitoring without resubmission. An unknown
 hash (`-5`) or BCHN's exact missing-body reply (`-1`, `Block not found on disk`)
@@ -166,7 +171,12 @@ Missing terminal evidence rotates the scan without changing settlement.
    the listener. A Bitaxe Gamma needs firmware that preserves the full login.
    AxeOS may show BTC, no address, 0% or a reward warning for BCH scripts;
    these labels and missing BIP54 are not proof of who receives the reward.
-4. Monitor each block's `settlementMode`, finder, gross satoshis and outputs.
+4. After independent financial and BCH consensus sign-off and separate
+   deployment approval, restrict the first mainnet trial to known miners.
+   Verify the serialized coinbase starts with the minimally encoded template
+   height. Regtest acceptance alone does not establish this. Stop intake on
+   any mismatch and preserve the original evidence. Before widening access,
+   monitor each block's `settlementMode`, finder, gross satoshis and outputs.
    Check the canonical block and coinbase with BCHN. Direct BCH confirmation
    requires at least 101 confirmations (100 blocks after the find), or the
    configured minimum if higher. Monitor reorgs. Old custodial blocks and

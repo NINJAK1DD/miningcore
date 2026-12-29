@@ -394,9 +394,7 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
                        !BitcoinDirectSubmission.RequiresReplay(quarantined.DirectSubmissionState))
                     {
                         if(IsCashDirect && quarantined?.Status == Persistence.Model.BlockStatus.Quarantined)
-                            SendDirectSubmissionNotification("BCH direct replay quarantined",
-                                $"Pool {poolConfig.Id}, block ID {block.Id}: verify the original block and " +
-                                "coinbase against independent BCHN evidence before any intervention.");
+                            BitcoinCashDirect.NotifyQuarantine(logger, messageBus, poolConfig.Id, block.Id, replay: true);
                         RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BitcoinJobManager.ReplayPreparedDirectSubmissionsAsync", failure: ex);
                         continue;
                     }
@@ -437,8 +435,7 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
                     if(await blockCandidateRecorder.CommitCashReplayAsync(block, attempts, ct))
                     {
                         if(block.Status == Persistence.Model.BlockStatus.Quarantined)
-                            SendDirectSubmissionNotification("BCH direct replay quarantined",
-                                $"Pool {poolConfig.Id}, block ID {block.Id}: reconcile with independent BCHN evidence.");
+                            BitcoinCashDirect.NotifyQuarantine(logger, messageBus, poolConfig.Id, block.Id, replay: true);
                         replayed++;
                     }
                     continue;

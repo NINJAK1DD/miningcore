@@ -207,7 +207,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     directBlock.NotifyBlockConfirmationProgressOnUpdate = false;
                     directBlock.NotifyBlockUnlockedOnUpdate = false;
                     if(poolConfig?.Coin == "bitcoin-cash")
-                        NotifyCashQuarantine(directBlock);
+                        BitcoinCashDirect.NotifyQuarantine(logger, messageBus, poolConfig.Id, directBlock.Id);
                     result.Add(directBlock);
                     RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BitcoinPayoutHandler.ClassifyBlocksAsync", failure: ex);
                 }
@@ -835,14 +835,18 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                     // two reads leaves evidence incomplete until the next pass.
                     transaction = await lookupCoinbase(id);
                     ct.ThrowIfCancellationRequested();
+                    // BCHN reports -1 for an inactive block but zero for its
+                    // transaction. Membership and depth are sampled separately,
+                    // so a reorg can contradict even a matching inactive flag.
+                    var expectedTransactionDepth = value == -1 ? 0 : value;
                     if(transaction is not { Error: null, Response: JObject coinbase } ||
                        coinbase["txid"]?.Type != JTokenType.String || coinbase.Value<string>("txid") != id ||
                        coinbase["blockhash"]?.Type != JTokenType.String ||
                        !string.Equals(coinbase.Value<string>("blockhash"), block.Hash, StringComparison.OrdinalIgnoreCase) ||
                        coinbase["in_active_chain"]?.Type != JTokenType.Boolean ||
                        coinbase.Value<bool>("in_active_chain") != (value > 0) ||
-                       (value > 0 && (coinbase["confirmations"]?.Type != JTokenType.Integer ||
-                           coinbase.Value<int>("confirmations") != value)))
+                       coinbase["confirmations"]?.Type != JTokenType.Integer ||
+                       coinbase.Value<int>("confirmations") != expectedTransactionDepth)
                         throw new InvalidDataException("BCHN did not corroborate the block-scoped coinbase");
 
                     VerifyDirectCoinbaseTransaction(block, document, coinbase);
@@ -946,7 +950,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             var (changed, depth) = await ResolveCashFromNodeAsync(block, rpcClient, logger,
                 () => SubmitDirectSettlementBlockAsync(block.DirectSubmissionBlock, ct), clock.Now, ct);
             if(block.Status == BlockStatus.Quarantined)
-                NotifyCashQuarantine(block);
+                BitcoinCashDirect.NotifyQuarantine(logger, messageBus, poolConfig.Id, block.Id);
             if(depth.HasValue)
                 return ApplyActiveDirectBlock(block, originalStatus, depth.Value);
             return changed || RotateCashScan(block, clock.Now);
@@ -1517,22 +1521,6 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
         return response.Response.Confirmations > 0
             ? BlockActivity.Active
             : BlockActivity.Unavailable;
-    }
-
-    private void NotifyCashQuarantine(Block block)
-    {
-        try
-        {
-            messageBus.SendMessage(new AdminNotification("BCH direct settlement requires reconciliation",
-                $"Pool {poolConfig.Id}, block ID {block.Id}: settlement evidence failed verification. " +
-                "Withhold settlement; compare the stored block, height and ordered coinbase outputs " +
-                "against an independent BCHN node. Do not send a replacement wallet payment.",
-                AdminNotificationImportance.FinancialOrSecurity, poolConfig.Id));
-        }
-        catch(Exception ex)
-        {
-            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Error, "BitcoinPayoutHandler.NotifyCashQuarantine", failure: ex);
-        }
     }
 
     private static bool SupportsActiveBlockGrace(Block block)

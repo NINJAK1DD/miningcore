@@ -29,7 +29,13 @@ sha256sum build/test-lab/ubuntu-test-lab.trx
 The installer checks the BCHN 29.2.0 tarball against the pinned SHA-256
 before extracting only the CLI and daemon. Keep Core and BCHN on distinct
 paths. Require a passed (not skipped) `CashDirect_FeeBearingBlockAndReorg`
-with both daemons configured. The wire test separately runs the Debug build
+with both daemons configured. Check the inactive BCHN block and transaction
+depths (-1 and 0 respectively), inconsistent reads before and after replay,
+preservation of pending and confirmed awards, orphaning and reactivation.
+Require all six `CashDirect_MainnetJobCommitsMinimalHeightAndExactSplit`
+cases. These decode synthetic jobs to check height encoding and output
+amounts; they are not evidence of mainnet acceptance or a live fork test.
+The wire test separately runs the Debug build
 with a disposable database, synthetic wallets, no P2P listener and loopback
 RPC and SV1 ports. It solves the fee-bearing job, compares outputs, restarts
 in custodial mode and checks wallet balances and zero ledger payments.
