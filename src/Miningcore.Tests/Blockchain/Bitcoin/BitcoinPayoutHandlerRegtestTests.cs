@@ -384,7 +384,8 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
         };
 
         public static async Task<BitcoinCoreRegtestNode> StartAsync(bool walletBroadcast,
-            string binaryOverride = null, string[] extraArguments = null, int initialBlocks = 110)
+            string binaryOverride = null, string[] extraArguments = null, int initialBlocks = 110,
+            bool bitcoinCash = false)
         {
             // Only chain, wallet and identification settings used by the fixtures.
             // Reject other switches before allocating resources, including alternate
@@ -424,7 +425,7 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
                 // orderly shutdown. Wallet RPC and the local mempool stay enabled.
                 "-connect=0",
                 "-dnsseed=0",
-                "-fixedseeds=0",
+                bitcoinCash ? "-allowunconnectedmining=1" : "-fixedseeds=0",
                 "-printtoconsole=1",
                 $"-datadir={dataDirectory}",
                 $"-rpcport={rpcPort}",
@@ -437,6 +438,8 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
                 $"-walletbroadcast={(walletBroadcast ? 1 : 0)}",
             })
                 startInfo.ArgumentList.Add(argument);
+            if(bitcoinCash)
+                startInfo.ArgumentList.Add("-blockmaxsize=3900000");
 
             foreach(var argument in extraArguments ?? Array.Empty<string>())
                 startInfo.ArgumentList.Add(argument);
@@ -581,7 +584,20 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
                 $"bitcoind did not become ready: {string.Join(Environment.NewLine, processOutput)}");
         }
 
+        public async Task<string> NamedAddressAsync(string wallet) =>
+            (await NamedRpcAsync(wallet, "getnewaddress")).Value<string>();
+
+        public async Task<decimal> NamedBalanceAsync(string wallet) =>
+            (await NamedRpcAsync(wallet, "getbalance")).Value<decimal>();
+
+        private async Task<JToken> NamedRpcAsync(string wallet, string method) =>
+            GetSuccessfulResult(method, await RequestAsync(method, $"/wallet/{wallet}", CancellationToken.None));
+
         private async Task<RpcEnvelope> TryRpcAsync(string method, bool wallet,
+            CancellationToken ct, params object[] parameters) =>
+            await RequestAsync(method, wallet ? $"/wallet/{WalletName}" : "/", ct, parameters);
+
+        private async Task<RpcEnvelope> RequestAsync(string method, string path,
             CancellationToken ct, params object[] parameters)
         {
             var request = new JObject
@@ -591,7 +607,6 @@ public class BitcoinPayoutHandlerRegtestTests : TestBase
                 ["method"] = method,
                 ["params"] = JArray.FromObject(parameters ?? Array.Empty<object>()),
             };
-            var path = wallet ? $"/wallet/{WalletName}" : "/";
             using var content = new StringContent(request.ToString(Formatting.None),
                 Encoding.UTF8, "application/json");
             using var response = await httpClient.PostAsync(

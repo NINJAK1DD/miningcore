@@ -157,6 +157,50 @@ public class PayoutManagerTests
             persisted, classified));
     }
 
+    [Fact]
+    public void DirectClassification_RejectsEveryChangedImmutableField()
+    {
+        Block Evidence() => new()
+        {
+            Id = 17,
+            PoolId = "cash-lab",
+            BlockHeight = 42,
+            Type = BitcoinDirectCoinbaseSettlement.BlockType,
+            SettlementMode = BitcoinDirectCoinbaseSettlement.Mode,
+            Miner = "bchreg:qexample",
+            Hash = new string('a', 64),
+            TransactionConfirmationData = new string('b', 64),
+            GrossRewardSatoshis = 100,
+            DirectMinerRewardSatoshis = 90,
+            DirectMinerScriptPubKey = "76a914",
+            DirectRecipientOutputs = "[]",
+            DirectSubmissionBlock = "00",
+        };
+        var classified = Evidence();
+        foreach(var mutate in new Action<Block>[]
+        {
+            row => row.Id++,
+            row => row.PoolId = "other",
+            row => row.BlockHeight++,
+            row => row.Type = "other",
+            row => row.SettlementMode = "other",
+            row => row.Miner = "other",
+            row => row.Hash = new string('c', 64),
+            row => row.TransactionConfirmationData = new string('c', 64),
+            row => row.GrossRewardSatoshis++,
+            row => row.DirectMinerRewardSatoshis++,
+            row => row.DirectMinerScriptPubKey = "other",
+            row => row.DirectRecipientOutputs = "[1]",
+            row => row.DirectSubmissionBlock = "01",
+        })
+        {
+            var stored = Evidence();
+            mutate(stored);
+            Assert.False(PayoutManager.SameDirectEvidence(stored, classified));
+        }
+        Assert.True(PayoutManager.SameDirectEvidence(Evidence(), classified));
+    }
+
     [Theory]
     [InlineData(BitcoinDirectSubmission.Prepared, BlockStatus.Pending, 0, 0)]
     [InlineData(BitcoinDirectSubmission.SubmittedUncertain,
@@ -176,6 +220,7 @@ public class PayoutManagerTests
             Id = fixture.Block.Id,
             PoolId = fixture.Block.PoolId,
             BlockHeight = fixture.Block.BlockHeight,
+            Miner = fixture.Block.Miner,
             Status = sourceStatus,
             DirectSubmissionState = sourceState,
             DirectSubmissionAttempts = attempts,
@@ -459,11 +504,10 @@ public class PayoutManagerTests
             });
 
         Assert.Equal(0, actionCalls);
-        await fixture.BlockRepository.Received(1)
-            .TouchBitcoinDirectReconciliationAsync(fixture.Connection,
-                fixture.Transaction, fixture.Block.Id,
-                fixture.Block.DirectSettlementLastChecked.Value,
-                Arg.Any<CancellationToken>());
+        await fixture.BlockRepository.DidNotReceive()
+            .TouchBitcoinDirectReconciliationAsync(Arg.Any<IDbConnection>(),
+                Arg.Any<IDbTransaction>(), Arg.Any<long>(),
+                Arg.Any<DateTime>(), Arg.Any<CancellationToken>());
         fixture.Transaction.Received(1).Commit();
         fixture.MessageBus.DidNotReceive().SendMessage(
             Arg.Any<BlockUnlockedNotification>(), Arg.Any<string>());

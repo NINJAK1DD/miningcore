@@ -1834,9 +1834,33 @@ public class Program : ProcessStatusBackgroundService
 
     internal static void ValidateBitcoinDirectSoloSyntax(JObject document)
     {
-        foreach(var pool in document?["pools"]?.Children<JObject>() ??
+        foreach(var pool in document?.GetValue("pools", StringComparison.OrdinalIgnoreCase)?.Children<JObject>() ??
                     Enumerable.Empty<JObject>())
         {
+            // Extension data otherwise silently swallows misspellings and selects
+            // custodial settlement. Reserve the SOLO coinbase namespace on BCH.
+            if(pool.GetValue("coin", StringComparison.OrdinalIgnoreCase)?.ToString() == "bitcoin-cash")
+            {
+                foreach(var option in pool.Properties())
+                {
+                    var key = string.Concat(option.Name.Where(char.IsLetterOrDigit));
+                    if(option.Name != "soloCoinbasePayout" &&
+                        (key.StartsWith("soloCoinbase", StringComparison.OrdinalIgnoreCase) ||
+                         key.EndsWith("coinbasePayout", StringComparison.OrdinalIgnoreCase) ||
+                         EditDistanceWithinTwo(key, "soloCoinbasePayout")))
+                        throw new JsonSerializationException(
+                            $"Pool '{pool.Value<string>("id")}' requires the exact pool property 'soloCoinbasePayout' (JSON Boolean)." +
+                            GetJsonLocationSuffix(option, option.Path));
+                }
+                foreach(var option in pool["paymentProcessing"]?.Children<JProperty>() ??
+                             Enumerable.Empty<JProperty>())
+                    if(EditDistanceWithinTwo(string.Concat(option.Name.Where(char.IsLetterOrDigit)),
+                           "soloCoinbasePayout"))
+                        throw new JsonSerializationException(
+                            $"Pool '{pool.Value<string>("id")}' must place 'soloCoinbasePayout' (JSON Boolean) on the pool, not paymentProcessing." +
+                            GetJsonLocationSuffix(option, option.Path));
+            }
+
             var property = pool.Properties().FirstOrDefault(candidate =>
                 candidate.Name.Equals("soloCoinbasePayout",
                     StringComparison.OrdinalIgnoreCase));
@@ -1855,6 +1879,24 @@ public class Program : ProcessStatusBackgroundService
                     GetJsonLocationSuffix(property.Value as IJsonLineInfo,
                         property.Path));
         }
+    }
+
+    private static bool EditDistanceWithinTwo(string candidate, string expected)
+    {
+        if(Math.Abs(candidate.Length - expected.Length) > 2)
+            return false;
+        var previous = Enumerable.Range(0, expected.Length + 1).ToArray();
+        var current = new int[previous.Length];
+        foreach(var c in candidate)
+        {
+            current[0] = previous[0] + 1;
+            for(var i = 1; i < current.Length; i++)
+                current[i] = Math.Min(Math.Min(current[i - 1] + 1,
+                    previous[i] + 1), previous[i - 1] +
+                    (char.ToUpperInvariant(c) == char.ToUpperInvariant(expected[i - 1]) ? 0 : 1));
+            (previous, current) = (current, previous);
+        }
+        return previous[^1] <= 2;
     }
 
     internal static void ValidateBitcoinBip54CoinbaseSyntax(JObject document)
@@ -2394,7 +2436,18 @@ public class Program : ProcessStatusBackgroundService
         }
 
         if(UsesLocalShareRecoveryPath(isShareRecoveryMode, clusterConfig))
-            services.GetRequiredService<IShareRecoveryPathOwnership>().Acquire();
+        {
+            try
+            {
+                services.GetRequiredService<IShareRecoveryPathOwnership>().Acquire();
+            }
+            catch(IOException) when(isShareRecoveryMode)
+            {
+                // Raw IO failures are suppressed at startup. Never expose the configured path.
+                throw new PoolStartupException("Cannot acquire exclusive recovery journal ownership. " +
+                    "Stop competing writers and verify recovery directory permissions before retrying.");
+            }
+        }
 
         if(ShouldValidateShareRecoveryState(isShareRecoveryMode, clusterConfig))
             services.GetRequiredService<IShareRecoveryFatalState>()
@@ -2838,6 +2891,16 @@ public class Program : ProcessStatusBackgroundService
               "pools to retain custodial settlement."
             : string.Empty;
 
+        foreach(var item in directPools.Where(item => item.Pool.Coin == "bitcoin-cash"))
+        {
+            var db = config.Persistence?.Postgres;
+            if(db == null || string.IsNullOrWhiteSpace(db.Host) || db.Port is < 1 or > 65535 ||
+                string.IsNullOrWhiteSpace(db.Database) || string.IsNullOrWhiteSpace(db.User) ||
+                config.PaymentProcessing?.Enabled != true || config.ShareRelay != null || config.ShareRelays?.Length > 0)
+                throw new PoolStartupException($"Pool '{item.Pool.Id}' direct BCH SOLO requires PostgreSQL " +
+                    "host, port, database and user, enabled cluster payment processing and no share relay", item.Pool.Id);
+        }
+
         if(config.Persistence?.Postgres == null)
             throw new PoolStartupException(
                 "Bitcoin direct SOLO coinbase payout requires PostgreSQL " +
@@ -2852,7 +2915,7 @@ public class Program : ProcessStatusBackgroundService
             throw new PoolStartupException(
                 "Bitcoin direct SOLO coinbase payout does not support " +
                 "share-relay sender, receiver or recorder topologies in its " +
-                "initial BTC-only contract." +
+                "direct-settlement contract." +
                 implicitDefaultHint);
 
         foreach(var directPool in directPools)
@@ -2866,11 +2929,12 @@ public class Program : ProcessStatusBackgroundService
                   "settlement."
                 : string.Empty;
 
-            if(!string.Equals(pool.Coin, "bitcoin",
+            var cash = pool.Coin == "bitcoin-cash";
+            if(!cash && !string.Equals(pool.Coin, "bitcoin",
                    StringComparison.Ordinal))
                 throw new PoolStartupException(
                     $"Pool '{pool.Id}' enables direct SOLO coinbase payout, " +
-                    "which is supported only by the canonical 'bitcoin' template" +
+                    "which requires the canonical 'bitcoin' template or explicitly supported 'bitcoin-cash'" +
                     implicitPoolHint,
                     pool.Id);
             if(pool.EnableInternalStratum != true)
@@ -2901,6 +2965,8 @@ public class Program : ProcessStatusBackgroundService
                         implicitPoolHint,
                         pool.Id);
             }
+            else if(cash)
+                BitcoinCashDirect.ValidateConfiguration(pool);
             else if(pool.Template.Family != CoinFamily.Bitcoin ||
                     !string.Equals(pool.Template.Symbol, "BTC",
                         StringComparison.Ordinal) ||

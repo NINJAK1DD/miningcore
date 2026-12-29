@@ -43,6 +43,11 @@ public class BlockTemplate
     // not race to parse or mutate transaction data.
     internal long ValidatedTransactionWeight { get; set; } = -1;
 
+    [JsonIgnore]
+    internal long ValidatedCashBytes { get; set; } = -1;
+    [JsonIgnore]
+    internal long CashSizeLimit { get; set; }
+
     /// <summary>
     /// The preferred block version
     /// </summary>

@@ -53,9 +53,8 @@ public class BitcoinPoolConfigExtra
     public JToken GBTArgs { get; set; }
 
     /// <summary>
-    /// Pay canonical Bitcoin SOLO rewards directly in the accepted block's
-    /// coinbase transaction. Enabled by default for canonical Bitcoin SOLO
-    /// pools. Set to false to retain custodial settlement.
+    /// Direct coinbase settlement defaults on for canonical Bitcoin SOLO.
+    /// Canonical Bitcoin Cash SOLO requires explicit opt-in. False retains custody.
     /// </summary>
     public bool? SoloCoinbasePayout { get; set; }
 

@@ -116,6 +116,9 @@ public class BitcoinJob
             sigScriptInitial.Length +
             extraNoncePlaceHolderLength +
             scriptSigFinalBytes.Length);
+        if(directCoinbaseTemplate != null && BlockTemplate.ValidatedCashBytes >= 0 &&
+            sigScriptLength is < 2 or > 100)
+            throw new InvalidDataException("BCH coinbase scriptSig exceeds consensus bounds");
 
         // output transaction
         txOut = CreateOutputTransaction();
@@ -973,7 +976,10 @@ public class BitcoinJob
         this.directCoinbaseTemplate = directCoinbaseTemplate;
         BlockTemplate = blockTemplate;
         JobId = jobId;
-        if(directCoinbaseTemplate != null)
+        var cashDirect = directCoinbaseTemplate != null && pc.Coin == "bitcoin-cash";
+        if(cashDirect)
+            BitcoinCashDirect.ValidateTemplate(blockTemplate, network);
+        else if(directCoinbaseTemplate != null)
             ValidateBlockTemplateTransactionWeights(blockTemplate, network);
         if(headerHasher is OdoCrypt)
             OdoCrypt.ValidateJobContract(blockTemplate, networkParams);
@@ -1060,7 +1066,15 @@ public class BitcoinJob
 
         BuildMerkleBranches();
         BuildCoinbase();
-        if(directCoinbaseTemplate != null)
+        if(cashDirect)
+        {
+            var coinbaseBytes = coinbaseInitial.Length + extraNoncePlaceHolderLength + coinbaseFinal.Length;
+            var size = 80L + CompactSizeLength((ulong) blockTemplate.Transactions.Length + 1) +
+                coinbaseBytes + blockTemplate.ValidatedCashBytes;
+            if(coinbaseBytes < 100 || size > blockTemplate.CashSizeLimit)
+                throw new InvalidDataException("BCH block exceeds template or durable submission limits, or undersized coinbase");
+        }
+        else if(directCoinbaseTemplate != null)
             DirectBlockWeight = CalculateDirectBlockWeight();
 
         jobParams = new object[]

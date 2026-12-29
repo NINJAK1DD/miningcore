@@ -50,7 +50,12 @@ internal static class BitcoinDirectSubmission
                 "A new direct submission outbox entry must be in the canonical prepared state");
 
         ValidatePayload(share.DirectSubmissionBlock, share.BlockHash,
-            share.TransactionConfirmationData);
+            share.TransactionConfirmationData, BitcoinCashDirect.IsCashFinder(share.Miner)
+                ? (ulong) Math.Max(0, share.BlockHeight) : null,
+            BitcoinCashDirect.IsCashFinder(share.Miner) ? BitcoinCashDirect.NetworkFor(share.Miner) : null);
+        BitcoinCashDirect.ValidateEvidence(share.Miner, share.DirectMinerScriptPubKey,
+            share.DirectMinerRewardSatoshis, share.DirectRecipientOutputs,
+            share.DirectSubmissionBlock, share.GrossRewardSatoshis);
     }
 
     internal static void ValidatePersistedBlock(PersistedBlock block)
@@ -67,7 +72,12 @@ internal static class BitcoinDirectSubmission
         else if(!string.Equals(block.DirectSubmissionState, LegacyObserved,
                     StringComparison.Ordinal))
             ValidatePayload(block.DirectSubmissionBlock, block.Hash,
-                block.TransactionConfirmationData);
+                block.TransactionConfirmationData, BitcoinCashDirect.IsCashFinder(block.Miner) ? block.BlockHeight : null,
+                BitcoinCashDirect.IsCashFinder(block.Miner) ? BitcoinCashDirect.NetworkFor(block.Miner) : null);
+        if(block.DirectSubmissionState != Quarantined)
+            BitcoinCashDirect.ValidateEvidence(block.Miner, block.DirectMinerScriptPubKey,
+                block.DirectMinerRewardSatoshis, block.DirectRecipientOutputs,
+                block.DirectSubmissionBlock, block.GrossRewardSatoshis);
     }
 
     internal static void ValidatePersistedProjection(PersistedBlock block)
@@ -82,7 +92,8 @@ internal static class BitcoinDirectSubmission
            (RequiresReplay(block.DirectSubmissionState) ||
             !string.IsNullOrEmpty(block.DirectSubmissionBlock)))
             ValidatePayload(block.DirectSubmissionBlock, block.Hash,
-                block.TransactionConfirmationData);
+                block.TransactionConfirmationData, BitcoinCashDirect.IsCashFinder(block.Miner) ? block.BlockHeight : null,
+                BitcoinCashDirect.IsCashFinder(block.Miner) ? BitcoinCashDirect.NetworkFor(block.Miner) : null);
     }
 
     private static void ValidatePersistedMetadata(PersistedBlock block)
@@ -156,16 +167,14 @@ internal static class BitcoinDirectSubmission
     }
 
     internal static void ValidatePayload(string blockHex, string expectedHash,
-        string expectedCoinbaseTxId)
+        string expectedCoinbaseTxId, ulong? cashHeight = null, Network cashNetwork = null)
     {
         ValidatePayloadEnvelope(blockHex);
 
         try
         {
-            // Direct settlement is restricted to canonical Bitcoin mainnet,
-            // testnet and regtest. Their wire block format and NBitcoin
-            // consensus factory are identical; Network.Main selects that
-            // factory here and does not perform address or chain validation.
+            // The supported BCH and BTC blocks share this wire format.
+            // Network.Main selects a serializer, not a chain identity.
             var block = NBitcoin.Block.Parse(blockHex, Network.Main);
             if(!block.CheckMerkleRoot())
                 throw new InvalidDataException("Direct submission transactions differ from the committed Merkle root");
@@ -185,7 +194,10 @@ internal static class BitcoinDirectSubmission
                    expectedCoinbaseTxId, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException(
                     "Direct submission payload coinbase differs from its settlement identity");
-            ValidateWitnessCommitment(block);
+            if(cashHeight.HasValue)
+                BitcoinCashDirect.ValidateReplay(block, cashHeight.Value, cashNetwork);
+            else
+                ValidateWitnessCommitment(block);
         }
         catch(InvalidDataException)
         {

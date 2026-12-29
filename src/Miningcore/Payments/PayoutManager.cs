@@ -608,6 +608,17 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             var persisted = await blockRepo.GetBlockByIdForUpdateAsync(con, tx, block.Id);
             if(persisted == null)
                 return false;
+            if(block.DirectScanOnly)
+            {
+                // Inconclusive evidence rotates the bounded terminal page, never
+                // performs an allocation or emits a settlement notification.
+                if(block.PoolId == poolConfig.Id && persisted.Status == block.Status &&
+                   persisted.Status is BlockStatus.Confirmed or BlockStatus.Orphaned &&
+                   SameDirectEvidence(persisted, block) && block.DirectSettlementLastChecked is {} scan &&
+                   !(persisted.DirectSettlementLastChecked >= scan))
+                    await blockRepo.TouchBitcoinDirectReconciliationAsync(con, tx, block.Id, scan);
+                return false;
+            }
             var ordinary=!persisted.IsMergedReward && !BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted);
             var decision = await OrdinaryRewardPolicy.EvaluateAsync(con, tx, poolConfig, persisted, ordinary, verifyTerms);
             if(decision == OrdinaryRewardPolicy.Allocation.Hold)
@@ -800,6 +811,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
             if(BitcoinPayoutHandler.IsDirectCoinbaseSettlement(persisted) &&
                BitcoinPayoutHandler.IsDirectCoinbaseSettlement(block))
             {
+                // Classification runs after daemon IO. The row can be repaired in
+                // that interval, including while it is still pending.
+                if(!SameDirectEvidence(persisted, block))
+                    return false;
                 if(!CanApplyDirectSubmissionClassification(persisted, block))
                     return false;
 
@@ -1104,10 +1119,19 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
         // The row lock is also an immutable-evidence check. If anything changed
         // between classification and commit, fail closed and let a later cycle
         // classify the current persisted record.
-        return string.Equals(persisted.PoolId, classified.PoolId,
+        return SameDirectEvidence(persisted, classified);
+    }
+
+    internal static bool SameDirectEvidence(Block persisted, Block classified) =>
+               persisted.Id == classified.Id &&
+               string.Equals(persisted.PoolId, classified.PoolId,
                    StringComparison.Ordinal) &&
                persisted.BlockHeight == classified.BlockHeight &&
                string.Equals(persisted.Type, classified.Type,
+                   StringComparison.Ordinal) &&
+               string.Equals(persisted.SettlementMode, classified.SettlementMode,
+                   StringComparison.Ordinal) &&
+               string.Equals(persisted.Miner, classified.Miner,
                    StringComparison.Ordinal) &&
                string.Equals(persisted.Hash, classified.Hash,
                    StringComparison.OrdinalIgnoreCase) &&
@@ -1123,8 +1147,10 @@ public class PayoutManager : ProcessStatusBackgroundService, IHostedLifecycleSer
                    StringComparison.Ordinal) &&
                string.Equals(persisted.DirectRecipientOutputs,
                    classified.DirectRecipientOutputs,
-                   StringComparison.Ordinal);
-    }
+                   StringComparison.Ordinal) &&
+               (string.IsNullOrEmpty(classified.DirectSubmissionBlock) ||
+                string.Equals(persisted.DirectSubmissionBlock,
+                    classified.DirectSubmissionBlock, StringComparison.Ordinal));
 
     internal async Task<bool> ApplyConfirmedBlockAsync(IDbConnection con, IDbTransaction tx,
         IMiningPool pool, Block block, IPayoutHandler handler, IPayoutScheme scheme,

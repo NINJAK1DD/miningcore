@@ -1,5 +1,109 @@
 # Persistent Ubuntu test lab
 
+## Bitcoin Cash direct SOLO
+
+Use the ordinary lab account on Linux x86-64 with the dependencies below,
+including the pinned Core and Knots binaries. From the repository root:
+
+```bash
+source /opt/miningcore-test-lab/dotnet-env.sh
+work=$(mktemp -d)
+bash scripts/test-lab/install-bchn-regtest.sh "$work/bchn"
+export MININGCORE_TEST_BCHN="$work/bchn/bin/bitcoind"
+export MININGCORE_TEST_BLAKE2B_BITCOIND="$HOME/miningcore-test-lab/knots/bin/bitcoind"
+bash scripts/test-lab/run-tests.sh
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario prefix
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario lost-reply
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario lost-side
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario header-only
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario outage
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario recovery
+bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario cutover
+for scenario in normal header-only lost-reply recovery cutover; do
+  bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario "$scenario" --large-block || exit 1
+done
+sha256sum build/test-lab/ubuntu-test-lab.trx
+```
+
+The installer checks the BCHN 29.2.0 tarball against the pinned SHA-256
+before extracting only the CLI and daemon. Keep Core and BCHN on distinct
+paths. Require a passed (not skipped) `CashDirect_FeeBearingBlockAndReorg`
+with both daemons configured. Check the inactive BCHN block and transaction
+depths (-1 and 0 respectively), inconsistent reads before and after replay,
+preservation of pending and confirmed awards, orphaning and reactivation.
+Require all six `CashDirect_MainnetJobCommitsMinimalHeightAndExactSplit`
+cases. These decode synthetic jobs to check height encoding and output
+amounts; they are not evidence of mainnet acceptance or a live fork test.
+The wire test separately runs the Debug build
+with a disposable database, synthetic wallets, no P2P listener and loopback
+RPC and SV1 ports. It solves the fee-bearing job, compares outputs, restarts
+in custodial mode and checks wallet balances and zero ledger payments.
+On that restart the RPC relay requires a transaction-ID-only block lookup
+followed by a block-scoped lookup of the exact coinbase and no resubmission.
+To repeat the near-limit settlement with a 448 MiB managed heap limit, run
+`DOTNET_GCHeapHardLimit=1C000000 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario normal --large-block`.
+This limits the .NET heap, not total process memory.
+Keep `BCH_LAB_HARDWARE_PORT` unset for all software tests. Each runs the
+direct migration twice. The prefix scenario tests the same synthetic destination
+with and without its network prefix across the custodial/direct transition.
+The lost-reply scenario withholds a real BCHN reply,
+checks the prepared payload byte for byte, kills only the disposable pool,
+checks for a dead owner and no wallet batches, and exercises audited release
+and replay. Count submissions across two restarts, including an inactive
+branch and reconsideration in `lost-side`. The `header-only` case drops the
+submission, delivers just the header and requires recovery without restart.
+The outage scenario pauses RPC, simulates expiry, then withholds templates
+across VarDiff and rebroadcast intervals. Verify refused reauthorization keeps
+the first finder, accept its proof during the outage, then authorize the new
+finder and verify both on-chain outputs against the original reservations. The
+cutover scenario settles both kinds of block under one pool
+ID and enables the disposable wallet only for historical liabilities. Both
+cutover sizes run in CI. For each historical payee compare the 12-place
+credit with the decoded output, debit and residual after rollback. In this
+fixture the wallet truncates each payment to four decimal places; unlike
+direct coinbase outputs, historical credits can include fractions of a
+satoshi. Require one transaction and batch, a public payment record only
+for the historical finder, and no wallet payment to the direct finder.
+Record amounts by role, not wallet addresses.
+
+Run the large-block cases with normal thread stack limits. They spend mature
+regtest outputs in 40 signed transactions and require BCHN to accept a
+3,800,000–3,900,000-byte block solved over SV1. A template alone is not
+evidence: compare the accepted coinbase, fees and serialized block with
+the direct reservation. Repeat with a missing body, a lost reply across
+restart and a failed reservation recovered from the journal. In the cutover
+case the **custodial** block is the large one; verify its historical wallet
+payment separately from the next direct block. CI also runs the normal large solve.
+
+The recovery scenario needs the matching PostgreSQL client tools including
+`pg_dump` and `pg_restore`. It keeps payments paused, mines one pending block
+and forces the next reservation into the real journal. With writers stopped,
+it restores a logical dump to a separate database in the disposable cluster,
+reloads backups of all three synthetic wallets and restores configuration,
+journal and terminal witness at their original paths. It checks inventory,
+ownership and wallet transactions, not just file hashes. The copy must refuse
+the original journal. This is **not** approval to rebind a replacement ledger.
+Wrong-chain and conflicting imports must also fail without consuming the
+source. A PostgreSQL lock holds one importer until a second process is
+refused. Verify one manifest, one archive, the exact block and zero ordinary
+payments across direct and custodial restarts. The PostgreSQL integration
+suite separately races active and stale outcomes on the same row.
+
+Keep sanitized IDs and totals. Fixtures stop the processes and remove their
+temporary data; after reviewing results discard only the private installer
+directory created above. Never substitute production credentials or data.
+
+For a separate physical run set `BCH_LAB_HARDWARE_PORT` to an unused
+loopback port for the wire command. On an isolated lab network forward
+**only** that SV1 port from the spare ASIC's address using a time-limited
+bridge and firewall rule. Use the printed regtest login in an unused slot,
+password `x`, SV1, difficulty 1024. Preserve and restore the original
+selection and remove the bridge, rule and test slot even on failure. Require
+two accepted sessions and matching decoded outputs. Record firmware and
+measure VarDiff separately: the bridge test alone uses fixed difficulty.
+Never publish RPC, PostgreSQL, admin endpoints or private configuration.
+
 Keep these reproducibility tools in source control and source archives, not in production
 binary packages or runtime images. Release CI runs
 `scripts/release/verify-production-contents.py` against both Ubuntu archives and every

@@ -8,6 +8,7 @@ using Dapper;
 using Miningcore.Blockchain.Bitcoin;
 using Miningcore.Configuration;
 using Miningcore.Messaging;
+using Miningcore.Mining;
 using Miningcore.Payments;
 using Miningcore.Persistence;
 using Miningcore.Persistence.Model;
@@ -24,6 +25,80 @@ namespace Miningcore.Tests.Persistence.Postgres;
 
 public class BitcoinDirectSoloIntegrationTests
 {
+    [PostgresIntegrationFact]
+    public async Task CommittedCashJournal_RequiresOriginalBlockEvidenceBeforeRetirement()
+    {
+        var schema = $"miningcore_cash_retirement_{Guid.NewGuid():N}";
+        await using var connection = new NpgsqlConnection(
+            Environment.GetEnvironmentVariable("MININGCORE_TEST_POSTGRES"));
+        await connection.OpenAsync();
+        try
+        {
+            await connection.ExecuteAsync($@"
+                CREATE SCHEMA {schema};
+                SET search_path TO {schema}, public;
+                CREATE TABLE blocks(
+                    poolid text, hash text, type text, blockheight bigint,
+                    settlementmode text, miner text, transactionconfirmationdata text,
+                    grossrewardsatoshis bigint, directminerrewardsatoshis bigint,
+                    directminerscriptpubkey text, directrecipientoutputs jsonb,
+                    directsubmissionblock text);");
+            var source = new Miningcore.Blockchain.Share
+            {
+                PoolId = "cash-direct", BlockHash = new string('a',64),
+                BlockType = BitcoinDirectCoinbaseSettlement.BlockType,
+                BlockHeight = 101, SettlementMode = BitcoinDirectCoinbaseSettlement.Mode,
+                Miner = "finder", TransactionConfirmationData = new string('b',64),
+                GrossRewardSatoshis = 5_000_000_000,
+                DirectMinerRewardSatoshis = 4_900_000_000,
+                DirectMinerScriptPubKey = "76a91400",
+                DirectRecipientOutputs = " [ ] ", DirectSubmissionBlock = "00",
+            };
+            await connection.ExecuteAsync(@"INSERT INTO blocks VALUES(
+                @PoolId,@BlockHash,@BlockType,@BlockHeight,@SettlementMode,@Miner,
+                @TransactionConfirmationData,@GrossRewardSatoshis,
+                @DirectMinerRewardSatoshis,@DirectMinerScriptPubKey,
+                CAST(@DirectRecipientOutputs AS jsonb),@DirectSubmissionBlock)", source);
+            using(var tx = connection.BeginTransaction())
+            {
+                // PostgreSQL canonicalizes JSONB; whitespace in the journal
+                // must not make an otherwise identical committed row disappear.
+                Assert.True(await ShareRecorder.CommittedDirectEvidenceMatchesAsync(
+                    connection, tx, source));
+                foreach(var (column, altered) in new[]
+                {
+                    ("miner", "other"), ("transactionconfirmationdata", "other"),
+                    ("directminerrewardsatoshis", "1"),
+                    ("directrecipientoutputs", "[{\"amount\":1}]"),
+                    ("directsubmissionblock", "01"),
+                })
+                {
+                    await connection.ExecuteAsync($"UPDATE blocks SET {column} = @altered" +
+                        (column == "directrecipientoutputs" ? "::jsonb" :
+                            column == "directminerrewardsatoshis" ? "::bigint" :
+                            string.Empty),
+                        new { altered }, tx);
+                    Assert.False(await ShareRecorder.CommittedDirectEvidenceMatchesAsync(
+                        connection, tx, source));
+                    await connection.ExecuteAsync(@"DELETE FROM blocks", transaction: tx);
+                    Assert.False(await ShareRecorder.CommittedDirectEvidenceMatchesAsync(
+                        connection, tx, source));
+                    await connection.ExecuteAsync(@"INSERT INTO blocks VALUES(
+                        @PoolId,@BlockHash,@BlockType,@BlockHeight,@SettlementMode,@Miner,
+                        @TransactionConfirmationData,@GrossRewardSatoshis,
+                        @DirectMinerRewardSatoshis,@DirectMinerScriptPubKey,
+                        CAST(@DirectRecipientOutputs AS jsonb),@DirectSubmissionBlock)", source, tx);
+                }
+                tx.Rollback();
+            }
+        }
+        finally
+        {
+            await connection.ExecuteAsync("SET search_path TO public");
+            await connection.ExecuteAsync($"DROP SCHEMA IF EXISTS {schema} CASCADE");
+        }
+    }
+
     [Fact]
     public async Task FreshAndMigrationDirectConstraintsRemainIdentical()
     {
@@ -155,6 +230,23 @@ public class BitcoinDirectSoloIntegrationTests
                     BitcoinDirectSubmission.Quarantined;
                 block.DirectSettlementLastChecked = DateTime.UtcNow;
 
+                // This session repairs the finder after classification, before
+                // the manager's separate connection takes its row lock.
+                async Task RepairFinder(string miner)
+                {
+                    await using var tx = await connection.BeginTransactionAsync();
+                    await connection.ExecuteAsync("SET LOCAL miningcore.direct_settlement_update = 'on'", transaction: tx);
+                    await connection.ExecuteAsync("UPDATE blocks SET miner=@miner WHERE id=@Id",
+                        new { miner, block.Id }, tx);
+                    await tx.CommitAsync();
+                }
+                await RepairFinder("repaired");
+                await manager.RunBlockUpdateTransactionAsync(pool, block,
+                    (_, _) => throw new InvalidOperationException("Stale classification applied"));
+                Assert.Equal(source.Item2.ToString().ToLowerInvariant(),
+                    await connection.ExecuteScalarAsync<string>("SELECT status FROM blocks WHERE id=@Id", new { block.Id }));
+                await RepairFinder(block.Miner);
+
                 await manager.RunBlockUpdateTransactionAsync(pool, block,
                     (con, tx) => repository.UpdateBlockAsync(con, tx, block));
 
@@ -165,6 +257,43 @@ public class BitcoinDirectSoloIntegrationTests
                 Assert.Equal(BitcoinDirectSubmission.Quarantined,
                     (string) stored.directsubmissionstate);
             }
+
+            pool.Id = "cash-scan";
+            for(var i = 0; i < 65; i++)
+            {
+                var row = CreateDirectBlock(BitcoinDirectSubmissionTestData.Create(),
+                    pool.Id, BitcoinDirectSubmission.ObservedActive, BlockStatus.Orphaned, 1, 0);
+                Assert.True(await repository.InsertAsync(connection, null, row, default));
+            }
+            var scan = DateTime.UtcNow;
+            Task<Block[]> ReadPage() => repository.GetBitcoinDirectBlocksForReconciliationAsync(
+                connection, pool.Id, 0, scan.AddHours(-1), 64, default);
+            var page = await ReadPage();
+            Assert.Equal(64, page.Length);
+            foreach(var row in page)
+            {
+                var (changed, depth) = await BitcoinPayoutHandler.ResolveCashAsync(row,
+                    () => Task.FromResult(new Miningcore.Rpc.RpcResponse<Newtonsoft.Json.Linq.JToken>(null,
+                        new Miningcore.JsonRpc.JsonRpcError(-5, "not found", null))),
+                    _ => throw new InvalidOperationException("Missing block queried for coinbase"),
+                    () => throw new InvalidOperationException("Terminal record resubmitted"), scan,
+                    NLog.LogManager.CreateNullLogger(), default);
+                Assert.False(changed);
+                Assert.Null(depth);
+                Assert.True(BitcoinPayoutHandler.RotateCashScan(row, scan));
+                await manager.RunBlockUpdateTransactionAsync(pool, row,
+                    (_, _) => throw new InvalidOperationException("Scan-only result allocated"));
+            }
+            var last = Assert.Single(await ReadPage());
+            Assert.DoesNotContain(page, row => row.Id == last.Id);
+            last.Status = BlockStatus.Confirmed;
+            last.Reward = 50;
+            await manager.RunBlockUpdateTransactionAsync(pool, last,
+                (con, tx) => repository.UpdateBlockAsync(con, tx, last));
+            Assert.Equal(64, await connection.ExecuteScalarAsync<int>(
+                "SELECT count(*) FROM blocks WHERE poolid='cash-scan' AND status='orphaned' AND reward=0"));
+            Assert.Equal("confirmed", await connection.ExecuteScalarAsync<string>(
+                "SELECT status FROM blocks WHERE id=@Id", new { last.Id }));
         }
         finally
         {
@@ -398,12 +527,37 @@ public class BitcoinDirectSoloIntegrationTests
                 connection.ExecuteAsync(@"
                     UPDATE blocks SET status = 'confirmed'
                     WHERE poolid = 'btc-direct'"));
+            // Hold the winning transition open until a competing reconciler is
+            // demonstrably waiting on the row. Its stale miss must not overwrite
+            // the active outcome, increment attempts or publish a second result.
+            await using var rival = new NpgsqlConnection(connectionString);
+            await rival.OpenAsync();
+            await rival.ExecuteAsync($"SET search_path TO {schema}, public");
+            await using var winner = await connection.BeginTransactionAsync();
             var observed = await repository
-                .RecordBitcoinDirectSubmissionAttemptAsync(connection, null,
+                .RecordBitcoinDirectSubmissionAttemptAsync(connection, winner,
                     direct.PoolId, direct.Hash,
                     BitcoinDirectSubmissionOutcome.ObservedActive,
                     DateTime.UtcNow, 3, DateTime.UtcNow.AddMinutes(-30));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var competing = repository.RecordBitcoinDirectSubmissionAttemptAsync(rival, null,
+                direct.PoolId, direct.Hash, BitcoinDirectSubmissionOutcome.DefinitiveMiss,
+                DateTime.UtcNow, 1, DateTime.UtcNow.AddMinutes(1), timeout.Token);
+            while(!await connection.ExecuteScalarAsync<bool>(
+                      "SELECT pg_backend_pid() = ANY(pg_blocking_pids(@pid))",
+                      new { pid = rival.ProcessID }, winner))
+                await Task.Delay(20, timeout.Token);
+            await winner.CommitAsync();
+            Assert.Null(await competing);
             Assert.NotNull(observed);
+            Assert.Equal(1, observed.DirectSubmissionAttempts);
+
+            // Replay compares immutable fields, not mutable lifecycle metadata.
+            Assert.False(await repository.InsertAsync(connection, null, direct));
+            direct.Miner = "different-finder";
+            await Assert.ThrowsAsync<InvalidDataException>(() =>
+                repository.InsertAsync(connection, null, direct));
+            direct.Miner = "miner";
             Assert.Empty(await repository
                 .GetBitcoinDirectSubmissionsForReplayAsync(connection,
                     direct.PoolId, 0, 16, CancellationToken.None));

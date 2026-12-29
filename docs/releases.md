@@ -2,6 +2,31 @@
 
 ## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
 
+Bitcoin Cash SOLO remains custodial by default. An explicit `soloCoinbasePayout: true`
+on the bundled `bitcoin-cash` template now pays the finder and configured recipients
+in the coinbase. This requires BCHN 29.2.0, prefixed P2PKH CashAddr, the direct
+settlement schema and a compatible recovery path. Read the
+[BCH cutover and rollback guide](bitcoin-cash-direct-solo.md) before changing any pool.
+Do not enable on production until independent review and hardware qualification are complete.
+Direct BCH now requires a bounded BCHN mining block size and periodic work
+refresh. A mistyped or misplaced direct opt-in is rejected before listeners
+start. Previously issued work remains eligible during a transient BCHN RPC
+outage; a changed network identity still stops new work. Recovery retains a
+committed journal if its direct block evidence is missing or changed. The
+same-hash immutable-evidence conflict check also applies to BTC direct SOLO:
+conflicting records are held for reconciliation, never silently skipped.
+Before 15 May 2027 at 12:00 UTC, qualify and deploy a Miningcore build
+and BCHN successor together. BCHN 29.x RPC expiry can stop mining and
+settlement; do not silently widen the mining version pin.
+
+**Large solved blocks (including existing pools):** the shared hex encoder
+no longer allocates stack space proportional to block size. Earlier builds,
+including v0.4.0-rc.3, can exit before a winning block is recorded or sent.
+The fix also covers custodial Bitcoin-family and merged parent jobs; it
+does not require enabling BCH direct SOLO. Qualify an updated build with
+realistic transaction counts as well as block sizes, monitoring CPU, memory
+and submission latency. A stack-size workaround does not replace the fix.
+
 Merged LTC/DOGE settlement now checks the round's original commissioned route
 before allocating rewards. A stale SOLO worker cannot bypass a pooled commission.
 Before rollout reconcile old rounds and unversioned refused relay receipts;

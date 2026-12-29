@@ -1052,6 +1052,28 @@ public class BlockRepository : IBlockRepository
                 throw new LedgerVerificationException("Merged admission held: original round policy was not captured");
         }
         else inserted=await con.ExecuteAsync(new CommandDefinition(command, mapped, tx,cancellationToken:ct))>0;
+
+        if(isBitcoinDirect && !inserted)
+        {
+            // ON CONFLICT can wait for another writer. Use a fresh statement snapshot
+            // and lock its row through import commit. A matching hash alone does not
+            // prove that the immutable outbox evidence survived a restore. Do not
+            // compare mutable submission counters, status or maturity fields.
+            const string match = @"SELECT 1 FROM blocks
+                WHERE poolid = @poolid AND hash = @hash AND type = @type
+                  AND settlementmode = @settlementmode AND blockheight = @blockheight
+                  AND miner IS NOT DISTINCT FROM @miner
+                  AND transactionconfirmationdata IS NOT DISTINCT FROM @transactionconfirmationdata
+                  AND grossrewardsatoshis = @grossrewardsatoshis
+                  AND directminerrewardsatoshis = @directminerrewardsatoshis
+                  AND directminerscriptpubkey = @directminerscriptpubkey
+                  AND directrecipientoutputs = CAST(@directrecipientoutputs AS jsonb)
+                  AND directsubmissionblock IS NOT DISTINCT FROM @directsubmissionblock
+                FOR UPDATE";
+            if(await con.QuerySingleOrDefaultAsync<int>(new CommandDefinition(match, mapped, tx,
+                   cancellationToken: ct)) != 1)
+                throw new InvalidDataException("Conflicting direct coinbase evidence; preserve the journal and reconcile the original block");
+        }
         if(inserted && BeamDeferredCredit.IsReceipt(block.TransactionConfirmationData) &&
             await IsBeamProofDisputedAsync(con,tx,block))
             await WithdrawUnsettledBeamShareAsync(con,tx,block);

@@ -512,6 +512,53 @@ public class BitcoinJobTests : TestBase
         Assert.ThrowsAny<StratumException>(() => job.ProcessShare(worker, extraNonce2, nTime, nonce));
     }
 
+    // Regtest acceptance alone does not enforce the mainnet BIP34 height
+    // commitment. Pin the actual first script bytes, including sign padding,
+    // independently of the push encoder used by job construction and replay.
+    [Theory]
+    [InlineData(227931, "035b7a03", 2_500_000_000L)]
+    [InlineData(1049999, "038f0510", 312_500_000L)]
+    [InlineData(1050000, "03900510", 156_250_000L)]
+    [InlineData(8388607, "03ffff7f", 0L)]
+    [InlineData(8388608, "0400008000", 0L)]
+    [InlineData(16777216, "0400000001", 0L)]
+    public void CashDirect_MainnetJobCommitsMinimalHeightAndExactSplit(int height, string prefix, long subsidy)
+    {
+        const string miner = "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a";
+        const string pool = "bitcoincash:qpxz0c6fvest6g7ka6fnl7zzyakw0zq86cdndq7wlh";
+        var finder = BitcoinCashDirect.Destination(miner, Network.Main);
+        var recipient = BitcoinCashDirect.Destination(pool, Network.Main);
+        var coin = (BitcoinTemplate) ModuleInitializer.CoinTemplates["bitcoin-cash"];
+        var gross = subsidy + 100_049;
+        var template = new Miningcore.Blockchain.Bitcoin.DaemonResponses.BlockTemplate
+        {
+            Height = (uint) height, Version = 0x20000000, PreviousBlockhash = new string('0', 64),
+            CoinbaseValue = gross, Bits = "1d00ffff", Target = new Target(0x1d00ffff).ToUInt256().ToString(),
+            CurTime = 1_700_000_000, Transactions = [],
+            Extra = new Dictionary<string, object> { ["sizelimit"] = 3_900_000 },
+        };
+        var job = new DirectSerializationBitcoinJob();
+        job.InitDirect(template, "cash", new PoolConfig { Coin = "bitcoin-cash", Template = coin, Address = pool },
+            new BitcoinPoolConfigExtra { SoloCoinbasePayout = true, AddressType = BitcoinAddressType.BCash },
+            new ClusterConfig(), MockMasterClock.FromTicks(DateTimeOffset.FromUnixTimeSeconds(template.CurTime).UtcTicks),
+            recipient, Network.Main, false, coin.ShareMultiplier, coin.CoinbaseHasherValue, coin.HeaderHasherValue,
+            coin.BlockHasherValue, new BitcoinDirectCoinbaseTemplate
+            {
+                MinerAddress = miner, MinerDestination = finder, MinerScriptPubKey = finder.ScriptPubKey.ToHex(),
+                Recipients = BitcoinDirectCoinbase.ValidateRecipients(
+                    [new RewardRecipient { Address = pool, Percentage = 2m }], _ => recipient),
+            });
+        var tx = Transaction.Parse(job.SerializeCoinbaseForTest("00000001", "00000000000000").ToHexString(), Network.Main);
+        var script = Assert.Single(tx.Inputs).ScriptSig;
+        Assert.StartsWith(prefix, script.ToHex());
+        Assert.InRange(script.Length, 2, 100);
+        Assert.Equal(2, tx.Outputs.Count);
+        Assert.Equal(finder.ScriptPubKey, tx.Outputs[0].ScriptPubKey);
+        Assert.Equal(gross - gross / 50, tx.Outputs[0].Value.Satoshi);
+        Assert.Equal(recipient.ScriptPubKey, tx.Outputs[1].ScriptPubKey);
+        Assert.Equal(gross / 50, tx.Outputs[1].Value.Satoshi);
+    }
+
     [Fact]
     public void DirectSoloJobs_AreDestinationSpecificAndWorkerIsolated()
     {

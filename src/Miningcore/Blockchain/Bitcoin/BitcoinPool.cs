@@ -44,6 +44,7 @@ public class BitcoinPool : PoolBase
     }
 
     protected BitcoinJobManager manager;
+    private bool CashDirect => manager?.DirectCoinbasePayoutEnabled == true && poolConfig.Coin == "bitcoin-cash";
     private async Task<bool> PublicationReadyAsync(StratumConnection connection, CancellationToken ct)
     {
         if(await CanIssueWorkAsync(ct)) return true;
@@ -159,6 +160,13 @@ public class BitcoinPool : PoolBase
             return;
         var context = connection.ContextAs<BitcoinWorkerContext>();
         var userAgent = preparedSubscription.UserAgent;
+        var admitted = CashDirect && context.IsAuthorized ? manager.GetJobForStratum() : null;
+        if(CashDirect && context.IsAuthorized && admitted == null)
+        {
+            await connection.RespondErrorAsync(StratumError.Other,
+                "work temporarily unavailable", request.Id, false);
+            return;
+        }
 
         // A recoverable login denial can precede this subscription. Do not commit
         // or publish the revoked identity's eager password override as the baseline.
@@ -217,7 +225,9 @@ public class BitcoinPool : PoolBase
 
         // Even a pre-auth subscription can issue work at the current chain ceiling.
         // Direct-SOLO must wait for an authorized payout destination to bind a job.
-        if(context.IsAuthorized || !manager.DirectCoinbasePayoutEnabled)
+        if(admitted != null)
+            await PublishTemplateAssignmentAsync(connection, admitted, cleanJob: true, announceInitialDifficulty: true);
+        else if(context.IsAuthorized || !manager.DirectCoinbasePayoutEnabled)
             await PublishTemplateAssignmentAsync(connection, cleanJob: true, announceInitialDifficulty: true);
         else
             await NotifyAssignedDifficultyAsync(connection);
@@ -254,8 +264,27 @@ public class BitcoinPool : PoolBase
         var minerName = split?.FirstOrDefault()?.Trim();
         var workerName = split?.Skip(1).FirstOrDefault()?.Trim() ?? string.Empty;
 
-        // assumes that minerName is an address
-        var valid = await ValidateWorkerAsync(context, minerName, password, ct);
+        // A temporary refusal must not change the previous finder, generation
+        // or retained jobs. Resolve the proposed destination without installing it.
+        var cash = CashDirect;
+        Task Unavailable() => connection.RespondErrorAsync(StratumError.Other,
+            "work temporarily unavailable", request.Id, false);
+        NBitcoin.IDestination proposed = null;
+        if(cash && BitcoinCashDirect.ValidLogin(workerValue))
+        {
+            if(manager.GetJobForStratum() == null)
+            {
+                await Unavailable();
+                return;
+            }
+            try { proposed = await manager.ValidateDirectPayoutAddressAsync(minerName, ct); }
+            catch(TimeoutException) when(!ct.IsCancellationRequested)
+            {
+                await Unavailable();
+                return;
+            }
+        }
+        var valid = cash ? proposed != null : await ValidateWorkerAsync(context, minerName, password, ct);
         ct.ThrowIfCancellationRequested();
         if(!CanCompleteAuthorization(connection))
             return;
@@ -273,11 +302,7 @@ public class BitcoinPool : PoolBase
                 response.Extra["error"] = null;
             }
 
-            // A held assignment must not delay the success reply. Conversely a
-            // first login must not become eligible before that enqueue succeeds.
-            await connection.RespondAsync(response);
-
-            await RunAuthorizationAssignmentAsync(connection, async () =>
+            async Task CommitAsync(BitcoinJob admitted)
             {
                 if(!CanCompleteAuthorization(connection))
                     return;
@@ -294,7 +319,7 @@ public class BitcoinPool : PoolBase
                 // Every direct login needs work for its new payout generation. For other
                 // workers, check for a missed template before static difficulty can replace it.
                 var checkTemplate = context.IsSubscribed && (manager.DirectCoinbasePayoutEnabled || newlyAuthorized);
-                var source = checkTemplate ? manager.GetJobForStratum() : null;
+                var source = checkTemplate ? admitted ?? manager.GetJobForStratum() : null;
                 var needsCleanJob = checkTemplate && (manager.DirectCoinbasePayoutEnabled || !HasTemplate(context, source));
                 await ApplyStaticDifficultyAsync(connection, staticDiff, ct, deferJob: needsCleanJob);
 
@@ -302,7 +327,36 @@ public class BitcoinPool : PoolBase
                     return;
                 if(needsCleanJob)
                     await PublishTemplateAssignmentAsync(connection, source, cleanJob: true);
-            }, ct);
+            }
+
+            if(!cash)
+            {
+                await connection.RespondAsync(response);
+                await RunAuthorizationAssignmentAsync(connection, () => CommitAsync(null), ct);
+                return;
+            }
+
+            // Serialize the reply and finder switch with both old submissions
+            // and new assignments. Pin one available template after both waits.
+            await context.EnterDirectPayoutSubmissionAsync(ct);
+            try
+            {
+                await RunTerminalAssignmentAsync(connection, async () =>
+                {
+                    if(!CanCompleteAuthorization(connection))
+                        return;
+                    var source = manager.GetJobForStratum();
+                    if(source == null)
+                    {
+                        await Unavailable();
+                        return;
+                    }
+                    await connection.RespondAsync(response);
+                    context.SetDirectPayoutAuthorization(minerName, proposed);
+                    await CommitAsync(source);
+                }, ct);
+            }
+            finally { context.ExitDirectPayoutSubmission(); }
         }
 
         else
@@ -383,7 +437,10 @@ public class BitcoinPool : PoolBase
         if(context.IsSubscribed && (!manager.DirectCoinbasePayoutEnabled || context.IsAuthorized) &&
             await PublicationReadyAsync(connection,default))
         {
-            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, false));
+            var source = manager.GetJobForStratum();
+            if(CashDirect && source == null)
+                return;
+            await connection.NotifyAsync(BitcoinStratumMethods.MiningNotify, CreateWorkerJob(connection, false, source));
             context.MergedDifficultyAwaitingWork=false;
         }
     }
@@ -918,6 +975,8 @@ public class BitcoinPool : PoolBase
 
     private async Task PublishTemplateAssignmentAsync(StratumConnection connection, BitcoinJob source, bool cleanJob, bool announceInitialDifficulty = false)
     {
+        if(CashDirect && source == null)
+            return;
         // The manager can install another template while the worker gate is held.
         // Both difficulty and job construction must use this assignment's source.
         if(!await PublicationReadyAsync(connection,default)) return;
@@ -1377,6 +1436,10 @@ public class BitcoinPool : PoolBase
         if(connection.IsDisconnectRequested || !await CanIssueWorkAsync(ct))
             return;
 
+        var cash = CashDirect;
+        var admitted = cash ? manager.GetJobForStratum() : null;
+        if(cash && admitted == null)
+            return;
         await base.OnVarDiffUpdateAsync(connection, newDiff, ct);
 
         BitcoinWorkerContext publishing=null;
@@ -1384,7 +1447,7 @@ public class BitcoinPool : PoolBase
         {
             // VarDiff calculated a proposal against the then-current chain. A new
             // template may already be installed; bound the proposal to the job we issue.
-            var source = manager.GetJobForStratum();
+            var source = admitted ?? manager.GetJobForStratum();
             if(!EnforceChainDifficultyCeiling(connection, source))
             {
                 connection.Context.DiscardPendingDifficulty();

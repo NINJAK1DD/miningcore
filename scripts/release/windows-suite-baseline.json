@@ -732,6 +732,11 @@
     },
     {
       "class": "Miningcore.Tests.Blockchain.Bitcoin.BitcoinDirectSoloRegtestTests",
+      "method": "CashDirect_FeeBearingBlockAndReorg",
+      "case": "CashDirect_FeeBearingBlockAndReorg"
+    },
+    {
+      "class": "Miningcore.Tests.Blockchain.Bitcoin.BitcoinDirectSoloRegtestTests",
       "method": "CustodialJob_SubmitsBip54CoinbaseToPreActivationNode",
       "case": "CustodialJob_SubmitsBip54CoinbaseToPreActivationNode"
     },
@@ -1599,6 +1604,11 @@
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "RealWallet_PauseAccountingResumeAndAmbiguousOutcome_PreserveBothDurableMarkers",
       "case": "RealWallet_PauseAccountingResumeAndAmbiguousOutcome_PreserveBothDurableMarkers"
+    },
+    {
+      "class": "Miningcore.Tests.Persistence.Postgres.BitcoinDirectSoloIntegrationTests",
+      "method": "CommittedCashJournal_RequiresOriginalBlockEvidenceBeforeRetirement",
+      "case": "CommittedCashJournal_RequiresOriginalBlockEvidenceBeforeRetirement"
     },
     {
       "class": "Miningcore.Tests.Persistence.Postgres.BitcoinDirectSoloIntegrationTests",
