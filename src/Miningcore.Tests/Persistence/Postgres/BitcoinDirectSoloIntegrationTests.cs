@@ -275,7 +275,9 @@ public class BitcoinDirectSoloIntegrationTests
                 var (changed, depth) = await BitcoinPayoutHandler.ResolveCashAsync(row,
                     () => Task.FromResult(new Miningcore.Rpc.RpcResponse<Newtonsoft.Json.Linq.JToken>(null,
                         new Miningcore.JsonRpc.JsonRpcError(-5, "not found", null))),
-                    () => throw new InvalidOperationException("Terminal record resubmitted"), scan);
+                    _ => throw new InvalidOperationException("Missing block queried for coinbase"),
+                    () => throw new InvalidOperationException("Terminal record resubmitted"), scan,
+                    NLog.LogManager.CreateNullLogger(), default);
                 Assert.False(changed);
                 Assert.Null(depth);
                 Assert.True(BitcoinPayoutHandler.RotateCashScan(row, scan));

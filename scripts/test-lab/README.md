@@ -33,6 +33,11 @@ with both daemons configured. The wire test separately runs the Debug build
 with a disposable database, synthetic wallets, no P2P listener and loopback
 RPC and SV1 ports. It solves the fee-bearing job, compares outputs, restarts
 in custodial mode and checks wallet balances and zero ledger payments.
+On that restart the RPC relay requires a transaction-ID-only block lookup
+followed by a block-scoped lookup of the exact coinbase and no resubmission.
+To repeat the near-limit settlement with a 448 MiB managed heap limit, run
+`DOTNET_GCHeapHardLimit=1C000000 bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-bch-direct.py --scenario normal --large-block`.
+This limits the .NET heap, not total process memory.
 Keep `BCH_LAB_HARDWARE_PORT` unset for all software tests. Each runs the
 direct migration twice. The prefix scenario tests the same synthetic destination
 with and without its network prefix across the custodial/direct transition.

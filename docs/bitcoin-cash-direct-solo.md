@@ -94,15 +94,26 @@ retained job. A temporary refusal on an existing session preserves the old
 finder and jobs. VarDiff waits for verified work. Only a successful new
 authorization switches the finder and invalidates the old generation.
 
-Startup and settlement look up reserved blocks before replay. A verified
-inactive block stays under reorg monitoring without resubmission. An unknown
+Startup and settlement look up reserved blocks before replay. Allow
+`getblock(hash, 1)` and `getrawtransaction(txid, true, hash)` on the pool's
+private BCHN RPC endpoint. The second call decodes only the first transaction
+in that block; it does not require a global transaction index. Keep block
+bodies available for reconciliation, including inactive branches. A transaction
+lookup error (even `-5`) is **not** evidence that the block is missing.
+
+An inconclusive pass logs a warning with operation
+`BitcoinPayoutHandler.ResolveCashAsync` and stage `Unavailable`. Check RPC
+permissions, node sync, pruning and block availability if it persists. During
+a reorg the two reads can disagree; let the next pass verify them together.
+Do not pay the finder from the wallet or resubmit manually.
+
+A verified inactive block stays under reorg monitoring without resubmission. An unknown
 hash (`-5`) or BCHN's exact missing-body reply (`-1`, `Block not found on disk`)
 can justify retrying the original bytes of a prepared or uncertain candidate.
 Other `-1` replies and incomplete data do not establish rejection. Before
 qualifying a successor, run the header-only regtest to check the error contract
 and both lost-reply scenarios to exclude repeat submissions of known blocks.
-If the body is
-still missing after at least three attempts and 30 minutes, automatic replay
+If the body is still missing after at least three attempts and 30 minutes, automatic replay
 stops for manual reconciliation without an extra submission. A quarantined
 candidate is not proof of rejection. Preserve the original ledger, payload
 and journal. Check the hash, height, chain membership and ordered coinbase

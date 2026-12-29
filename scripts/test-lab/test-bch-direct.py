@@ -147,7 +147,7 @@ def lost_reply(node_port):
 def temporary_rpc_outage(node_port):
     # Keep submitblock connected while one identity or template RPC is
     # unavailable. An already issued proof must survive either outage.
-    state = {"method": None, "submits": 0, "disabled": 0}
+    state = {"method": None, "submits": 0, "disabled": 0, "lookups": []}
     failed = threading.Event()
 
     class Relay(http.server.BaseHTTPRequestHandler):
@@ -158,6 +158,9 @@ def temporary_rpc_outage(node_port):
             body = self.rfile.read(int(self.headers["Content-Length"]))
             payload = json.loads(body)
             calls = payload if isinstance(payload, list) else [payload]
+            for call in calls:
+                if call["method"] in ("getblock", "getrawtransaction"):
+                    state["lookups"].append((call["method"], call.get("params")))
             blocks = [call["params"][0] for call in calls if call["method"] == "submitblock" and call.get("params")]
             if blocks:
                 state["submits"] += len(blocks)
@@ -966,8 +969,13 @@ def run(work, scenario, large_block=False):
 
         # A compatible rollback changes only future jobs.
         rpc("generatetoaddress", "101", pool)
-        with restart(False, rpc_port) as server:
+        with temporary_rpc_outage(rpc_port) as (proxy, state, _), restart(False, proxy) as server:
             wait(lambda: database() == "confirmed" + expected, server)
+            txid = digest(bytes.fromhex(tx))[::-1].hex()
+            lookups = state["lookups"].copy()
+            assert lookups[:2] == [("getblock", [block, 1]), ("getrawtransaction", [txid, True, block])]
+            assert all(call in lookups[:2] for call in lookups)
+            assert not state["submits"]
             assert sql("-c", "SELECT (SELECT count(*) FROM balances)+(SELECT count(*) FROM payments)") == "0"
             for name, amount in zip(("finder", "fee"), amounts):
                 assert Decimal(rpc("getbalance", wallet=name)) * 100_000_000 == amount

@@ -422,11 +422,9 @@ public class BitcoinJobManager : BitcoinJobManagerBase<BitcoinJob>
                     var attempts = block.DirectSubmissionAttempts.Value;
                     try
                     {
-                        var result = await BitcoinPayoutHandler.ResolveCashAsync(block,
-                            () => rpc.ExecuteAsync<JToken>(logger, BitcoinCommands.GetBlock, ct,
-                                new object[] { block.Hash, 2 }),
+                        var result = await BitcoinPayoutHandler.ResolveCashFromNodeAsync(block, rpc, logger,
                             () => rpc.ExecuteAsync<JToken>(logger, BitcoinCommands.SubmitBlock, ct,
-                                new object[] { block.DirectSubmissionBlock }), clock.Now);
+                                new object[] { block.DirectSubmissionBlock }), clock.Now, ct);
                         if(!result.Changed)
                             continue;
                     }

@@ -768,14 +768,32 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
         rpcClient.ExecuteAsync<JToken>(logger, BitcoinCommands.SubmitBlock, ct,
             new object[] { blockHex });
 
+    // At most 4 MB of transactions (at least 65 bytes each) fit in our BCH
+    // candidates. Allow space for that many hex IDs, not a fully decoded
+    // block. The coinbase has at most 64 recipients plus the finder.
+    private static readonly RpcResponseLimits CashBlockLimits = new(8 * 1024 * 1024, 128);
+    private static readonly RpcResponseLimits CashCoinbaseLimits = new(256 * 1024, 128);
+
+    internal static Task<(bool Changed, int? ActiveDepth)> ResolveCashFromNodeAsync(
+        Block block, RpcClient rpc, NLog.ILogger logger, Func<Task<RpcResponse<JToken>>> submit,
+        DateTime now, CancellationToken ct) =>
+        ResolveCashAsync(block,
+            () => rpc.ExecuteBoundedAsync<JToken>(logger, BitcoinCommands.GetBlock, ct,
+                CashBlockLimits, new object[] { block.Hash, 1 }),
+            txid => rpc.ExecuteBoundedAsync<JToken>(logger, "getrawtransaction", ct,
+                CashCoinbaseLimits, new object[] { txid, true, block.Hash }),
+            submit, now, logger, ct);
+
     // Startup and periodic recovery use the same lookup-first decision. The
     // caller validates the persisted projection before entering this method.
     internal static async Task<(bool Changed, int? ActiveDepth)> ResolveCashAsync(
         Block block, Func<Task<RpcResponse<JToken>>> lookup,
-        Func<Task<RpcResponse<JToken>>> submit, DateTime now)
+        Func<string, Task<RpcResponse<JToken>>> lookupCoinbase,
+        Func<Task<RpcResponse<JToken>>> submit, DateTime now, NLog.ILogger logger, CancellationToken ct)
     {
         var replay = BitcoinDirectSubmission.RequiresReplay(block.DirectSubmissionState);
         var response = await lookup();
+        ct.ThrowIfCancellationRequested();
         var attempted = false;
         var expired = block.DirectSubmissionAttempts >= BitcoinDirectSubmission.MinimumDefinitiveMisses &&
             now - block.Created >= BitcoinDirectSubmission.UncertainLifetime;
@@ -792,9 +810,12 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             attempted = true;
             sent = await submit();
             response = await lookup();
+            ct.ThrowIfCancellationRequested();
         }
 
         int? depth = null;
+        RpcResponse<JToken> transaction = null;
+        Exception incomplete = null;
         if(response is { Error: null, Response: JObject document })
         {
             try
@@ -802,7 +823,29 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 var value = ReadCashConfirmationDepth(block, document);
                 if(value != 0)
                 {
-                    VerifyDirectCoinbaseTransaction(block, document);
+                    if(document["tx"] is not JArray { Count: > 0 } ids ||
+                       ids[0].Type != JTokenType.String || ids[0].Value<string>() is not { Length: 64 } id ||
+                       !IsCanonicalLowerHex(id) || id.All(c => c == '0'))
+                        throw new InvalidDataException("BCHN did not supply a coinbase ID");
+                    if(!string.Equals(id, block.TransactionConfirmationData, StringComparison.OrdinalIgnoreCase))
+                        throw new BitcoinDirectSettlementMismatchException("BCHN coinbase ID differs from the reserved candidate");
+
+                    // Only the block lookup can justify replay or count a miss.
+                    // A transaction error (including -5) or reorg between the
+                    // two reads leaves evidence incomplete until the next pass.
+                    transaction = await lookupCoinbase(id);
+                    ct.ThrowIfCancellationRequested();
+                    if(transaction is not { Error: null, Response: JObject coinbase } ||
+                       coinbase["txid"]?.Type != JTokenType.String || coinbase.Value<string>("txid") != id ||
+                       coinbase["blockhash"]?.Type != JTokenType.String ||
+                       !string.Equals(coinbase.Value<string>("blockhash"), block.Hash, StringComparison.OrdinalIgnoreCase) ||
+                       coinbase["in_active_chain"]?.Type != JTokenType.Boolean ||
+                       coinbase.Value<bool>("in_active_chain") != (value > 0) ||
+                       (value > 0 && (coinbase["confirmations"]?.Type != JTokenType.Integer ||
+                           coinbase.Value<int>("confirmations") != value)))
+                        throw new InvalidDataException("BCHN did not corroborate the block-scoped coinbase");
+
+                    VerifyDirectCoinbaseTransaction(block, document, coinbase);
                     depth = value;
                 }
             }
@@ -810,8 +853,14 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             {
                 // Incomplete daemon data is not corrupt stored evidence. A
                 // well-formed contradiction instead escapes to quarantine.
+                incomplete = ex;
             }
         }
+
+        if(!depth.HasValue)
+            RpcConsumerDiagnostics.Write(logger, NLog.LogLevel.Warn, "BitcoinPayoutHandler.ResolveCashAsync",
+                failure: incomplete, code: transaction?.Error?.Code ?? response?.Error?.Code,
+                poolId: block.PoolId, stage: RpcConsumerDiagnostics.Stage.Unavailable);
 
         if(replay && (attempted || depth.HasValue))
         {
@@ -894,9 +943,8 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
 
         if(poolConfig?.Coin == "bitcoin-cash")
         {
-            var (changed, depth) = await ResolveCashAsync(block,
-                () => GetDirectSettlementBlockAsync(block.Hash, ct),
-                () => SubmitDirectSettlementBlockAsync(block.DirectSubmissionBlock, ct), clock.Now);
+            var (changed, depth) = await ResolveCashFromNodeAsync(block, rpcClient, logger,
+                () => SubmitDirectSettlementBlockAsync(block.DirectSubmissionBlock, ct), clock.Now, ct);
             if(block.Status == BlockStatus.Quarantined)
                 NotifyCashQuarantine(block);
             if(depth.HasValue)
@@ -1215,7 +1263,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
             FormatException or InvalidCastException;
 
     internal static void VerifyDirectCoinbaseTransaction(Block block,
-        JObject document)
+        JObject document, JObject decodedCoinbase = null)
     {
         ValidatePersistedDirectSettlement(block);
         var cash = BitcoinCashDirect.IsCashFinder(block.Miner);
@@ -1227,7 +1275,7 @@ public class BitcoinPayoutHandler : PayoutHandlerBase,
                 throw new BitcoinDirectSettlementMismatchException("BCHN height differs from the reserved candidate");
         }
 
-        var coinbase = (document["tx"] as JArray)?.FirstOrDefault() as
+        var coinbase = decodedCoinbase ?? (document["tx"] as JArray)?.FirstOrDefault() as
             JObject ?? throw new InvalidDataException(
                 $"Direct SOLO block {block.BlockHeight} has no decoded coinbase transaction");
         if(cash && (coinbase["txid"]?.Type != JTokenType.String ||
