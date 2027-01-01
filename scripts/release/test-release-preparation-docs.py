@@ -4,6 +4,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import shlex
 import subprocess
@@ -101,6 +102,48 @@ class ReleasePreparationTests(unittest.TestCase):
         self.mutation(guide, row, '```\n' + row + '\n```')
         self.mutation(guide, row, row + '\n' + row)
         self.mutation('docs/releases.md', 'unreleased-after-v040-rc3-custom-bitcoin-pools', 'missing')
+
+    def test_rc4_cutover_requires_order_even_after_renumbering(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        section = self.original[guide].split('### Ordered cutover\n', 1)[1].split('## Stop and rollback', 1)[0]
+        # Move the instructions, not just the list numbers.
+        items = re.split(r'^\d+\. ', section.strip(), flags=re.MULTILINE)[1:]
+        self.assertEqual(len(items), 8)
+        for i in range(len(items) - 1):
+            with self.subTest(step=i + 1):
+                swapped = items.copy()
+                swapped[i], swapped[i + 1] = swapped[i + 1], swapped[i]
+                reordered = '\n'.join(f'{n}. {item.rstrip()}' for n, item in enumerate(swapped, 1))
+                self.mutation(guide, section.strip(), reordered)
+
+    def test_rc4_requires_wallet_isolation_and_offline_recovery(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for term in ('For both installation and upgrade', 'miningcore.route_runtime_roles',
+                     'in the same psql session', 'pause database wallet admission',
+                     'This pause does not stop allocation or pruning.',
+                     'require coordinated shutdown', 'Never rely on a database pause marker',
+                     'Suspend allocation and pruning', 'Stop all writers, including classifiers and allocators.',
+                     'Run only the one-shot importer during recovery.', 'Verify import completion',
+                     'Only after reconciliation', 'Do not run an importer concurrently.',
+                     'verify a final backup'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, 'OMITTED')
+
+    def test_rc4_rollback_restore_and_stop_conditions_must_be_visible(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for term in ('Stop all writers before rollback.', 'never rely on the pause marker during rollback.',
+                     'Reconcile all effects since backup', 'restore only the database',
+                     'numeric limits for reject rates', 'Restore a post-migration backup',
+                     'Stop promotion on unexplained differences', 'restart the soak after behavior-changing fixes.'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, f'<!-- {term} -->')
+        for start, end in (('1. **Freeze intake.', '5. **Stop all writers again.'),
+                           ('Reconcile all effects since backup', '## Production soak checklist'),
+                           ('- [ ] Restore a post-migration backup', 'A same-cluster restore'),
+                           ('- [ ] Stop promotion', '## Release evidence')):
+            with self.subTest(start=start):
+                text = self.original[guide]
+                self.mutation(guide, text[text.index(start):text.index(end)], '')
 
     def test_rc3_historical_aliases_are_unique_and_attached_to_correct_headings(self):
         for slug, title in [('restricted-postgresql-operator-provisioning', 'Restricted PostgreSQL operator provisioning'),

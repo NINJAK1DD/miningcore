@@ -49,10 +49,14 @@ Earlier release matrices do not cover this change. Direct coinbases are excluded
 2. The [read-only inventory](../scripts/ops/check-ordinary-reward-cutover.sql)
    lists duplicate credited heights and ordinary and merged pending and quarantined
    rows even without any prior payment.
-   A nonzero exit is a **stop**, not permission to change schemes. Pause wallet
-   sends, stop new work and relay producers, drain transport and journals under
-   the original configuration, and let the original payout writer classify and
-   allocate outstanding wins. For unknown or disputed terms reconcile the proof,
+   A nonzero exit is a **stop**, not permission to change schemes. Follow the
+   [ordered cutover](upgrade-v0.4.0-rc.4.md#stage-and-cut-over). Prevent wallet
+   sends, close ingress and flush in-flight work. Stop writers and allocators,
+   verify a backup and import any journals offline on the original release.
+   Database wallet pause alone does not stop allocation or pruning. Reconcile
+   the complete work and round boundaries before allowing the original payout
+   writer to settle verified wins with ingress and sends still blocked.
+   For unknown or disputed terms reconcile the proof,
    miner work, fees, balances, balance changes, payment batches and wallet receipts
    against independent records. Do not copy today's fingerprint into historical
    rows, delete evidence or pay again. Keep disputed pools stopped. For duplicate

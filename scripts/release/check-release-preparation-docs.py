@@ -90,8 +90,38 @@ def guide_sections(guide, version, require):
     return dict(zip(names, sections[2::2]))
 
 
+def validate_rc4_cutover(section, require):
+    # Bind the safety conditions to the action they govern. A later warning
+    # cannot make an earlier import or restart safe.
+    steps = (
+        ('Freeze intake.', 'Suspend allocation and pruning on every affected ledger;'),
+        ('Stop before import.', 'Stop all writers, including classifiers and allocators.',
+         'before any import.', 'Run only the one-shot importer during recovery.'),
+        ('Reconcile before settlement.', 'Verify import completion, shares, winning proofs, round cutoffs',
+         'scripts/ops/check-ordinary-reward-cutover.sql', 'ambiguous entitlements block automatic settlement.'),
+        ('Drain on the original release.', 'Only after reconciliation, allow the original classifier and allocator',
+         'Keep ingress closed and wallet sends blocked.', 'Do not run an importer concurrently.'),
+        ('Stop all writers again.', 'Repeat the inventories with writes stopped.',
+         'On any nonzero exit, ambiguous ownership or unexplained difference, stop and reconcile.',
+         'Take and verify a final backup'),
+        ('Apply the selected plan', 'from the [matrix](#database-migration-matrix)'),
+        ('Activate together.', 'Never run old and new writers together.', 'Keep [Zano SOLO-only](zano-solo.md)'),
+        ('Verify before reopening.', 'Start with listeners isolated and wallet admission paused.',
+         'Only an authorized operator may resume wallet admission after reconciliation.'),
+    )
+    items = re.split(r'^ {0,3}(\d+)\.[ \t]+', section, flags=re.MULTILINE)
+    require(items[1::2] == [str(i) for i in range(1, len(steps) + 1)],
+            'RC.4 cutover steps missing, duplicated or out of order')
+    for (heading, *clauses), item in zip(steps, items[2::2]):
+        instructions = prose(item)
+        require(instructions.startswith(f'**{heading}**'), f'RC.4 misplaced cutover step: {heading}')
+        for clause in clauses:
+            require(clause in instructions, f'RC.4 {heading} missing visible instruction: {clause}')
+
+
 def validate_rc4(guide, require):
     parts = guide_sections(guide, 'RC.4', require)
+    validate_rc4_cutover(parts.get('Stage and cut over', ''), require)
     matrix = parts.get('Database migration matrix', '').splitlines()
     for label, action in {
         'Empty database': "Import RC.4's `createdb.sql` once",
@@ -113,18 +143,34 @@ def validate_rc4(guide, require):
                                        'database.md#cross-cluster-release-acceptance'),
         'Database migration matrix': ('upgrade-v0.4.0-rc.2.md#database-preparation',
                                       'Reapply the ordinary policy and Beam migrations',
+                                      'For both installation and upgrade, first set `miningcore.route_runtime_roles` '
+                                      'to a JSON array of every actual runtime login in the same psql session.',
                                       'scripts/ops/create-merged-route-control.sql',
                                       'scripts/ops/upgrade-merged-route-control-v2.sql',
                                       'add_bitcoin_direct_solo.sql', 'add_wallet_payout_control.sql',
                                       'upgrade_wallet_payout_control_v2.sql', 'operator-schema-privileges.md'),
-        'Stage and cut over': ('Drain on the original release.', 'scripts/ops/check-ordinary-reward-cutover.sql',
-                               'Repeat the inventories with writes stopped.', 'Take and verify a final backup',
-                               'Never run old and new writers together.', 'Keep [Zano SOLO-only](zano-solo.md)'),
-        'Stop and rollback': ('Do not downgrade a writer with outstanding RC.4 rewards, receipts or holds.',),
+        'Stage and cut over': ('**Verified RC.2/RC.3 protocol 2:** pause database wallet admission',
+                               'This pause does not stop allocation or pruning.',
+                               '**RC.1, older or unverified writers:** require coordinated shutdown and independently verified wallet isolation.',
+                               'Never rely on a database pause marker these binaries may ignore.',
+                               'If isolation or safe classification cannot be proven, stay stopped and reconcile offline.'),
+        'Stop and rollback': ('Stop all writers before rollback.',
+                              'Keep verified protocol-2 admission paused.',
+                              'enforce coordinated shutdown and independently verified wallet isolation;',
+                              'never rely on the pause marker during rollback.',
+                              'Do not downgrade a writer with outstanding RC.4 rewards, receipts or holds.',
+                              'Reconcile all effects since backup against chain and wallet history before deciding whether a restore is safe.',
+                              'Do not drop controls, rewrite journal identities or restore only the database over a newer wallet.',
+                              'If compatibility is unproven, remain stopped and repair forward.'),
         'Production soak checklist': ('Start a fresh observation window when RC.4 is deployed.',
+                                      'set numeric limits for reject rates, unexplained disconnects, memory growth, submission latency and database disk runway.',
                                       'Review at **72 hours** and again at **seven days**.',
                                       'Never replay a send or release ownership based on a receipt alone.',
-                                      'A same-cluster restore is not equivalent.'),
+                                      '- [ ] Restore a post-migration backup on a separately administered staging PostgreSQL cluster.',
+                                      'database.md#cross-cluster-release-acceptance',
+                                      'A same-cluster restore is not equivalent.',
+                                      '- [ ] Stop promotion on unexplained differences, repeated service failures, lost work, breached limits or unsuccessful recovery.',
+                                      'restart the soak after behavior-changing fixes.'),
         'Release evidence': ('on the exact release-preparation merge commit',
                              'all eight standard and five near-limit scenarios',
                              'Confirm stable aliases did not move.'),

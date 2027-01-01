@@ -69,10 +69,12 @@ verify included structures instead of replaying upgrade scripts.
   IDs for pooled routes. [Reconcile shared historical IDs](merged-mining-litecoin-dogecoin.md#moving-from-a-shared-pooled-doge-id)
   without moving liabilities. After schema preparation, a separate DBA follows
   [route commissioning](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
-  For a new control install `scripts/ops/create-merged-route-control.sql` once
-  with the runtime login list in the same session. For an older control on the
-  same ledger use `scripts/ops/upgrade-merged-route-control-v2.sql` instead as
-  its original owner. Verify commissions, trigger, function grants and round
+  For both installation and upgrade, first set `miningcore.route_runtime_roles`
+  to a JSON array of every actual runtime login in the same psql session.
+  Run `scripts/ops/create-merged-route-control.sql` once for a new control.
+  For a verified v1 or v2 control on the same ledger use
+  `scripts/ops/upgrade-merged-route-control-v2.sql` instead as its original DBA
+  owner. Do not reinstall an existing control. Verify commissions, trigger, function grants and round
   policies. Compare `--inspect-merged-ledger` on the payout host with
   `persistence.postgres.mergedMiningLedger` on pooled relay senders, receivers
   and offline importers. A mismatch requires investigation, not automatic approval.
@@ -103,29 +105,59 @@ verify included structures instead of replaying upgrade scripts.
 
 ## Stage and cut over
 
-1. **Drain on the original release.** Run `scripts/ops/check-ordinary-reward-cutover.sql`
-   with the correct expected database and each affected pool ID as documented
-   in [ordinary reward cutover](database.md#ordinary-reward-cutover). Also use
-   the [merged inventory](merged-mining-litecoin-dogecoin.md#pooled-round-cutover)
-   for both IDs. Pause database wallet admission and reconcile in-flight batches.
-   Stop new work and relay producers, flush recorders, and import old journals
-   under the original configuration, including unstamped and version 1 receipts.
-   Leave the old classifier and allocator running to drain eligible rewards.
-   Local `paymentProcessing.paused` stops reconciliation too; it cannot drain rounds.
-   Resolve pending or quarantined legacy rewards, duplicate heights, open windows,
-   PPS liabilities and disputed receipts before proceeding. Never fabricate a stamp.
-2. **Stop all writers.** Independently verify that miners cannot submit and that
+### Choose the wallet safeguard
+
+Keep miner ingress closed and prevent wallet sends throughout recovery and settlement.
+Include remote writers, fallback services and scheduled jobs. Reconcile in-flight batches
+against the wallet; neither control recalls a broadcast.
+
+- **Verified RC.2/RC.3 protocol 2:** pause database wallet admission on every
+  affected ledger and verify the paused state and outstanding batches independently.
+  This pause does not stop allocation or pruning. Local `paymentProcessing.paused`
+  suspends classification too; it cannot be used to drain outstanding rounds.
+- **RC.1, older or unverified writers:** require coordinated shutdown and independently
+  verified wallet isolation. Never rely on a database pause marker these binaries
+  may ignore. Prevent automatic restarts and block all paths to wallet sends outside
+  the application. If isolation or safe classification cannot be proven, stay
+  stopped and reconcile offline. Do not assume disabling payouts preserves accounting.
+
+### Ordered cutover
+
+1. **Freeze intake.** Apply the wallet safeguard above. Stop new submissions and
+   relay producers. Suspend allocation and pruning on every affected ledger;
+   finish in-flight submissions, flush recorders and preserve every journal.
+   If recording and settlement share a process, shut it down cleanly with
+   ingress closed and verify the last accepted work against the ledger.
+2. **Stop before import.** Stop all writers, including classifiers and allocators.
+   Verify shutdown, then back up the original ledger, journals and recovery state
+   before any import. Use the original release's offline recovery procedure
+   on the original ledger and configuration for outstanding journals, including
+   unstamped and version 1 receipts. Run only the one-shot importer during recovery.
+3. **Reconcile before settlement.** Verify import completion, shares, winning
+   proofs, round cutoffs, PPS liabilities, fees, balances and receipts against
+   independent evidence. Run `scripts/ops/check-ordinary-reward-cutover.sql` with
+   the expected database and each affected pool ID per [ordinary reward cutover](database.md#ordinary-reward-cutover).
+   Check the [merged inventory](merged-mining-litecoin-dogecoin.md#pooled-round-cutover)
+   for both IDs. Pending rows require a drain, not migration. Incomplete journals,
+   duplicate credits, disputed receipts or ambiguous entitlements block automatic
+   settlement. Keep affected writers stopped and reconcile offline. Never fabricate a stamp.
+4. **Drain on the original release.** Only after reconciliation, allow the original
+   classifier and allocator to settle verified rounds under their original terms.
+   Keep ingress closed and wallet sends blocked. Do not run an importer concurrently.
+   Wait for definitive confirmation or orphaning. Account for open reward windows
+   separately; a clean block inventory does not discharge unpaid work.
+5. **Stop all writers again.** Independently verify that miners cannot submit and that
    recorders, relays, recovery importers, payout owners and maintenance jobs are
    stopped. Repeat the inventories with writes stopped. On any nonzero exit,
    ambiguous ownership or unexplained difference, stop and reconcile. Take and
    verify a final backup of the database, roles and ACLs, wallet state, configuration,
    journals, archives, manifests and terminal recovery state. Preserve original
    paths and the previous build. Keep keys, addresses and raw logs private.
-3. **Apply the selected plan** from the [matrix](#database-migration-matrix).
+6. **Apply the selected plan** from the [matrix](#database-migration-matrix).
    Check each change on the approved database. Reconcile any partial migration
    before retrying. Do not bypass missing columns, invalid indexes or holds.
    Verify the offline import role's [locking and manifest permissions](database.md#upgrade-an-existing-database).
-4. **Activate together.** Deploy the same verified build to senders, recorders,
+7. **Activate together.** Deploy the same verified build to senders, recorders,
    recovery tools and payout owners while stopped. Never run old and new writers
    together. Keep persistent mounts and protected configuration. Verify authenticated
    [PPS relay settings](share-relays.md#required-pps-transport-protection-and-upgrade),
@@ -134,8 +166,8 @@ verify included structures instead of replaying upgrade scripts.
    pools, never convert a pooled ledger. Beam requires wallet validation even
    without payouts and durable admission on the payout ledger; Beam relay senders
    need `shareRelay.persistBeamCandidates`.
-5. Start with listeners isolated and wallet admission paused. Verify the service
-   version, database identity, daemon sync, operator permissions, payout ownership,
+8. **Verify before reopening.** Start with listeners isolated and wallet admission paused.
+   Verify the service version, database identity, daemon sync, operator permissions, payout ownership,
    startup checks and balances against inventory. Test work delivery and accepted
    shares before reopening traffic. Only an authorized operator may resume wallet
    admission after reconciliation. Neither pause recalls a send or stops direct
@@ -143,7 +175,10 @@ verify included structures instead of replaying upgrade scripts.
 
 ## Stop and rollback
 
-On a failed check, stop admission and preserve evidence. Follow the
+On a failed check, stop admission and preserve evidence. Stop all writers before rollback.
+Keep verified protocol-2 admission paused. For older or unverified targets,
+enforce coordinated shutdown and independently verified wallet isolation;
+never rely on the pause marker during rollback. Follow the
 [coordinated rollback procedure](emergency-wallet-stop.md#coordinated-installation-upgrade-and-rollback).
 Do not downgrade a writer with outstanding RC.4 rewards, receipts or holds.
 Reconcile all effects since backup against chain and wallet history before
@@ -156,8 +191,10 @@ ledger bindings and balances before reopening.
 ## Production soak checklist
 
 Start a fresh observation window when RC.4 is deployed. Record the exact SHA,
-UTC start, topology, comparable RC.3 baseline and agreed latency, resource
-and error thresholds. Review at **72 hours** and again at **seven days**.
+UTC start, topology and comparable RC.3 baseline. Before opening traffic, set
+numeric limits for reject rates, unexplained disconnects, memory growth,
+submission latency and database disk runway. Record measurements against
+those limits. Review at **72 hours** and again at **seven days**.
 Keep sanitized counts and document any unexercised path; elapsed time alone is not approval.
 
 - [ ] Compare accepted, stale, rejected and duplicate shares per pool, first jobs,

@@ -30,13 +30,13 @@ def main():
         for folder in ("scripts/ops", "scripts/test-lab/fixtures", "src/Miningcore/Persistence/Postgres/Scripts"):
             subprocess.run(["docker", "cp", str(root / folder), container+":"+scratch+"/"], check=True)
 
-    def run(program, *args):
+    def run(program, *args, stderr=None):
         if container:
             args = [scratch+"/"+a.parent.name+"/"+a.name if isinstance(a,Path) and a.is_relative_to(root) else a for a in args]
             command = ["docker","exec","-e","PGUSER","-e","PGPASSWORD","-e","PGHOST","-e","PGOPTIONS",container,program]
         else:
             command = [binaries / program]
-        return subprocess.check_output([*command, *args], env=env, text=True).strip()
+        return subprocess.check_output([*command, *args], env=env, text=True, stderr=stderr).strip()
 
     def sql(database, command):
         return run("psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-d", database, "-c", command)
@@ -68,8 +68,25 @@ def main():
         raise RuntimeError("unsafe provisioning unexpectedly succeeded")
     installer=root/"scripts/ops/create-merged-route-control.sql"
     upgrade=root/"scripts/ops/upgrade-merged-route-control-v2.sql"
-    def apply(path):
-        return run("psql","-XAtq","-v","ON_ERROR_STOP=1","-d",source,"-f",path)
+    def apply(path, *, stderr=None):
+        return run("psql","-XAtq","-v","ON_ERROR_STOP=1","-d",source,"-f",path,stderr=stderr)
+
+    def require_role_list(path):
+        # A previous psql session is not sufficient. Check the intended
+        # refusal, not just an error from a missing file or a bad grant.
+        options = env.pop("PGOPTIONS")
+        try:
+            apply(path, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 3 or "Set miningcore.route_runtime_roles" not in exc.stderr:
+                raise
+        else:
+            raise RuntimeError(f"{path.name} accepted a missing runtime login list")
+        finally:
+            env["PGOPTIONS"] = options
+
+    require_role_list(installer)
+    check(sql(source,"SELECT to_regnamespace('miningcore_route_control') IS NULL"),"t")
     sql(source,f"ALTER DEFAULT PRIVILEGES GRANT UPDATE ON TABLES TO {runtime}")
     rejected(lambda: apply(installer))
     check(sql(source,"SELECT to_regnamespace('miningcore_route_control') IS NULL"),"t")
@@ -86,7 +103,13 @@ def main():
         f"('shares'::regclass,'old','legacy',1,true,'SOLO','PROP'); GRANT UPDATE(revision) ON {schema}routes TO {group}")
     rejected(lambda: apply(upgrade))
     sql(source,f"REVOKE UPDATE(revision) ON {schema}routes FROM {group}")
+    routes = f"SELECT * FROM {schema}routes ORDER BY parent"
+    original_routes = sql(source, routes)
+    require_role_list(upgrade)
+    check(sql(source, routes), original_routes)
+    check(sql(source, f"SELECT to_regclass('{schema}rounds') IS NULL"), "t")
     report=apply(upgrade)
+    check(sql(source, routes), original_routes)
     check(report.splitlines()[-1], "legacy|1|1|pending")
     def admit(db, n, scheme):
         pool = "legacy" if n==1 else "doge"
