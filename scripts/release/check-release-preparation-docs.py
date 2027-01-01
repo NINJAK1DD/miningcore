@@ -17,6 +17,11 @@ DOCUMENTS = UPGRADE_ROUTES + (
              'docs/pps-arithmetic-migration.md',
              'docs/upgrade-v0.4.0-rc.2.md', 'docs/upgrade-v0.4.0-rc.3.md', 'docs/upgrade-v0.4.0-rc.4.md')
 STABLE_BOUNDARY = 'The latest stable baseline remains v0.3.0 until a newer stable release is published.'
+MERGED_RECORDER = (
+    'On a merged recorder that is not the payout owner, set root '
+    '`paymentProcessing.enabled: true` and `paymentProcessing.paused: true`. '
+    'Keep both pools enabled for accounting. Pooled recorders also need the '
+    'approved `persistence.postgres.mergedMiningLedger`.')
 NO_SQL = 'No new SQL solely for this upgrade when the v0.3.0 prerequisites are installed.'
 
 
@@ -188,7 +193,7 @@ def validate_rc4(guide, require):
         'A mismatch requires investigation, not automatic approval.',
     ))
     prerequisite('Candidate indexes', (
-        'every merged route, direct BTC/BCH coinbase SOLO (including implicit BTC and explicit BCH) and every enabled PPS pool',
+        'every merged route, direct BTC/BCH coinbase SOLO (implicit or explicit BTC, opt-in BCH) and every enabled PPS pool',
         'four valid, ready, unique indexes on the actual `blocks` relation.',
         'expressions and predicates with `add_auxpow_block_idempotency.sql`:',
         '`idx_blocks_auxpow_pool_hash`', '`idx_blocks_auxpow_claim`', '`idx_blocks_merged_parent_pool_hash`',
@@ -254,6 +259,7 @@ def validate_rc4(guide, require):
                                        'For merged LTC/DOGE, including SOLO/SOLO, configure the same enabled `mergedMining` '
                                        'route on the LTC parent on every sender, recorder and payout owner, even on hosts that accept no miners.',
                                        'Match `auxPoolId`, `routeRevision` and `requireAuxAddress`.',
+                                       MERGED_RECORDER,
                                        "Test an isolated winning block end to end and verify the recorder's reward terms and finder before admitting miners.",
                                        'For merged routes include a parent win and an auxiliary win; verify both stamps at the payout owner and check for holds.',
                                        '**Zano:** [review every historical ID](zano-solo.md#upgrading-an-existing-installation).',
@@ -346,6 +352,7 @@ def validate(documents, baseline):
             'For merged LTC/DOGE, including SOLO/SOLO, keep the same enabled `mergedMining` route on the LTC parent '
             'on every sender, recorder and payout owner, even if it accepts no miners.',
             'Match `auxPoolId`, `routeRevision` and `requireAuxAddress`.',
+            MERGED_RECORDER,
             'Test isolated parent and auxiliary wins and verify the finder and both reward stamps at the payout owner.',
         ), ()),
         ('docs/merged-mining-litecoin-dogecoin.md', (
@@ -358,7 +365,8 @@ def validate(documents, baseline):
             'Live SOLO/SOLO mining needs no new setting.',
         ), ()),
         ('docs/bitcoin-direct-solo.md', (
-            'For implicit BTC and explicit BCH direct SOLO, also verify the four shared candidate indexes',
+            'For BTC direct SOLO, whether implicit or explicitly enabled, and for opt-in BCH direct SOLO, '
+            'verify all four shared candidate indexes',
             'The outbox migration does not install or repair those indexes.',
         ), ()),
     ):

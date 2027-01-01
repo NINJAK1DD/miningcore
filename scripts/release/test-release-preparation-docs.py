@@ -199,20 +199,33 @@ class ReleasePreparationTests(unittest.TestCase):
         start = text.index('- **Earlier schemas:**')
         self.mutation(guide, text[start:text.index('\n- ', start)], '')
         for term in ('only when absent', 'Upgrade protocol 1 while', 'Verify existing protocol 2',
-                     'direct BTC/BCH coinbase SOLO', 'implicit BTC and explicit BCH', 'every enabled PPS pool',
+                     'direct BTC/BCH coinbase SOLO', 'implicit or explicit BTC, opt-in BCH', 'every enabled PPS pool',
                      'four valid, ready, unique indexes', 'add_auxpow_block_idempotency.sql',
                      'idx_blocks_auxpow_claim', 'idx_blocks_bitcoin_direct_pool_hash', 'rehearse and time the full rebuild',
                      'nonpositive historical window', 'Never apply new defaults to past work.'):
             with self.subTest(term=term):
                 self.mutation(guide, term, '')
         self.mutation('docs/bitcoin-direct-solo.md', 'does not install or repair those indexes', 'repairs those indexes')
+        self.mutation('docs/bitcoin-direct-solo.md', 'whether implicit or explicitly enabled', 'only when implicit')
+
+    def test_rc4_merged_recorder_is_not_a_relay_only_sender(self):
+        for path in ('docs/upgrade-v0.4.0-rc.4.md', 'docs/share-relays.md'):
+            start = self.original[path].index('On a merged recorder that is not the payout owner')
+            end = self.original[path].index('`persistence.postgres.mergedMiningLedger`.', start)
+            instruction = self.original[path][start:end + len('`persistence.postgres.mergedMiningLedger`.')]
+            for existing, replacement in (('not the payout owner', 'the payout owner'),
+                                          ('enabled: true', 'enabled: false'), ('paused: true', 'paused: false'),
+                                          ('Pooled recorders also need', 'Pooled recorders do not need')):
+                with self.subTest(path=path, existing=existing):
+                    self.assertIn(existing, instruction)
+                    self.mutation(path, instruction, instruction.replace(existing, replacement))
 
     def test_rc4_split_routes_and_standalone_ledger_approval(self):
         guide = 'docs/upgrade-v0.4.0-rc.4.md'
         for term in ('along with pool ID, coin, address, scheme, fees and window settings.',
                      'including SOLO/SOLO, configure the same enabled', 'even on hosts', 'on every sender, recorder and payout owner',
                      'verify both stamps at the payout owner', '`--inspect-merged-ledger`', 'Set and compare',
-                     '`persistence.postgres.mergedMiningLedger`', 'standalone SOLO/PROP', 'local processor active',
+                     '`persistence.postgres.mergedMiningLedger` before activation', 'standalone SOLO/PROP', 'local processor active',
                      'exempt from ledger approval, not route matching', 'not automatic approval'):
             with self.subTest(term=term):
                 self.mutation(guide, term, '')

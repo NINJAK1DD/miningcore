@@ -34,11 +34,11 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.True(await blocks.HasBitcoinDirectSoloSchemaAsync(db.Admin, default));
         async Task Check(bool repaired)
         {
-            foreach(var coin in new[] { "bitcoin", "bitcoin-cash" })
+            foreach(var (coin, optIn) in new[] { ("bitcoin", false), ("bitcoin", true), ("bitcoin-cash", true) })
             {
                 pool.Coin = coin;
                 pool.Template = ModuleInitializer.CoinTemplates[coin];
-                pool.Extra = coin == "bitcoin" ? null : new Dictionary<string, object> { ["soloCoinbasePayout"] = true };
+                pool.Extra = optIn ? new Dictionary<string, object> { ["soloCoinbasePayout"] = true } : null;
                 Assert.True(Program.RequiresBitcoinDirectSoloPersistence(cluster));
                 await Program.EnsureBitcoinDirectSoloSchemaAsync(cluster, db.Factory, blocks, default);
                 Task Startup() => Program.EnsureMergedMiningSchemaAsync(cluster, db.Factory, blocks, default);
@@ -49,11 +49,17 @@ public partial class WalletPayoutControlIntegrationTests
                         (await Assert.ThrowsAsync<PoolStartupException>(Startup)).Message);
             }
 
+            pool.Coin = "bitcoin-cash";
+            pool.Template = ModuleInitializer.CoinTemplates[pool.Coin];
             pool.Extra = null; // BCH without explicit opt-in stays custodial.
             Assert.False(Program.RequiresSynchronousBlockCandidatePersistence(cluster));
             await Program.EnsureMergedMiningSchemaAsync(cluster, db.Factory, blocks, default);
         }
 
+        await Check(false);
+        // A ready unique index with the right name but the wrong predicate is not a repair.
+        await db.Admin.ExecuteAsync(@"CREATE UNIQUE INDEX idx_blocks_auxpow_claim ON public.blocks
+            (poolid,hash,(regexp_replace(transactionconfirmationdata, ':[0-9]+$', ''))) WHERE type='auxpow'");
         await Check(false);
         await db.Admin.ExecuteAsync(await File.ReadAllTextAsync(PostgresTestScripts.PathFor("add_auxpow_block_idempotency.sql")));
         await Check(true);
@@ -73,6 +79,7 @@ public partial class WalletPayoutControlIntegrationTests
         {
             Id = "upgrade-doge", Enabled = true, Coin = "dogecoin", Template = ModuleInitializer.CoinTemplates["dogecoin"],
             Address = "aux-address", RewardRecipients = [],
+            Daemons = [new() { Host = "127.0.0.1", Port = 44555 }],
             PaymentProcessing = new() { Enabled = true, PayoutScheme = auxiliaryScheme },
         };
         parent.Extra = new Dictionary<string, object>
@@ -91,6 +98,7 @@ public partial class WalletPayoutControlIntegrationTests
         var blocks = new BlockRepository(AutoMapperFactory.CreateMapper());
         Task Startup()
         {
+            Program.ValidateMergedMiningDeployment(config, requireAssignedTemplates: true);
             var factory = new PgConnectionFactory(db.ConnectionString, pinRecoverySocket: false,
                 localPayout: Program.ShouldRunPaymentProcessor(config));
             return Program.EnsureMergedMiningSchemaAsync(config, factory, blocks, default);
@@ -110,6 +118,19 @@ public partial class WalletPayoutControlIntegrationTests
         Assert.True((await db.State()).Paused);
         await Startup();
 
+        // A receiver cannot copy the relay-only sender's root switch. Keep
+        // both pool switches on and pause the local processor, not accounting.
+        config.ShareRelays = [new() { Url = RelayUrl(), SharedEncryptionKey = RelayTestKey }];
+        config.PaymentProcessing.Enabled = false;
+        Assert.Contains("cluster-level payment processing",
+            (await Assert.ThrowsAsync<PoolStartupException>(Startup)).Message);
+        config.PaymentProcessing.Enabled = true;
+        config.PaymentProcessing.Paused = true;
+        Assert.False(Program.ShouldRunPaymentProcessor(config));
+        Assert.Contains("No approved", (await Assert.ThrowsAsync<LedgerVerificationException>(Startup)).Message);
+        postgres.MergedMiningLedger = await WalletLedger.InspectMergedApprovalAsync(db.Factory, default);
+        await Startup();
+
         config = UpgradePair(PayoutScheme.SOLO);
         Assert.True(Program.IsPaymentProcessorPaused(config));
         Assert.Null(config.Persistence.Postgres.MergedMiningLedger);
@@ -123,6 +144,8 @@ public partial class WalletPayoutControlIntegrationTests
         await db.SetPaused(false);
         var sender = UpgradePair(PayoutScheme.SOLO);
         sender.PaymentProcessing.Enabled = false;
+        sender.ShareRelay = new() { PublishUrl = RelayUrl(), SharedEncryptionKey = RelayTestKey };
+        Program.ValidateMergedMiningDeployment(sender, requireAssignedTemplates: true);
         OrdinaryRewardPolicy.Install(sender);
         foreach(var side in sender.Pools)
             await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,type,status,miner,networkdifficulty,created,
@@ -130,14 +153,17 @@ public partial class WalletPayoutControlIntegrationTests
                 VALUES(@Id,101,@type,'pending','alice',1,now(),'proof',50,@stamp,true)",
                 new { side.Id, type = side == sender.Pools[0] ? "merged-parent" : "auxpow", stamp = side.MergedRewardPolicies.Single() });
 
-        await using var owner = new PostgresPayoutManagerLease(db.Factory);
-        Assert.True(await owner.TryAcquireAsync(default));
         var recorder = UpgradePair(PayoutScheme.SOLO);
         recorder.PaymentProcessing.Paused = false;
+        await using var owner = new PostgresPayoutManagerLease(new PgConnectionFactory(db.ConnectionString,
+            pinRecoverySocket: false, localPayout: Program.ShouldRunPaymentProcessor(recorder)));
+        Assert.True(await owner.TryAcquireAsync(default));
         var route = recorder.Pools[0].Extra;
         var original = route["mergedMining"];
         foreach(var mode in new[] { "matching", "missing", "revision", "address", "restored" })
         {
+            if(mode == "restored")
+                Assert.Equal(0, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches"));
             if(mode == "missing")
                 route.Remove("mergedMining");
             else
@@ -149,20 +175,30 @@ public partial class WalletPayoutControlIntegrationTests
             {
                 Task Verify() => OrdinaryRewardPolicy.VerifyAsync(db.Admin, side.Id, side.OrdinaryRewardPolicy,
                     default, side.MergedRewardPolicies);
-                if(mode is "matching" or "restored")
-                    await Verify();
-                else
+                var batch = WalletPayoutBatch.Create(side.Id, [new Balance { Address = "alice", Amount = 50 }]) with
+                {
+                    OrdinaryRewardPolicy = side.OrdinaryRewardPolicy, MergedRewardPolicies = side.MergedRewardPolicies,
+                    CheckMergedOutcomes = true, CheckWalletTables = true, WalletScope = WalletLedger.Scope.MergedWallet,
+                };
+                if(mode is not ("matching" or "restored"))
                 {
                     await Assert.ThrowsAsync<PoolStartupException>(Verify);
-                    var batch = WalletPayoutBatch.Create(side.Id, [new Balance { Address = "alice", Amount = 50 }]) with
-                    {
-                        OrdinaryRewardPolicy = side.OrdinaryRewardPolicy, MergedRewardPolicies = side.MergedRewardPolicies,
-                        CheckMergedOutcomes = true,
-                    };
                     Assert.False(await owner.TryBeginWalletPayoutAsync(default, batch));
+                    continue;
+                }
+
+                await Verify();
+                if(mode == "restored")
+                {
+                    Assert.True(await owner.TryBeginWalletPayoutAsync(default, batch));
+                    Assert.Equal(1, (await db.State()).OutstandingBatches);
+                    await owner.CompleteWalletPayoutAsync(default);
+                    Assert.Equal(0, (await db.State()).OutstandingBatches);
                 }
             }
         }
-        Assert.Equal(0, await db.Admin.ExecuteScalarAsync<int>("SELECT count(*) FROM miningcore_payout_control.batches"));
+        var completed = await db.Admin.QueryAsync<string>(@"SELECT pool_id FROM miningcore_payout_control.batches
+            WHERE resolution='completed' AND completed IS NOT NULL ORDER BY pool_id");
+        Assert.Equal(new[] { "upgrade-doge", "upgrade-ltc" }, completed);
     }
 }

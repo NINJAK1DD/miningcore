@@ -206,8 +206,14 @@ session settings. Expected refusal cases must leave the ledger unchanged.
 The RC.3 direct case removes a shared candidate index and checks that only
 the idempotency migration repairs it, not outbox installation. Run the
 `FullyQualifiedName~CustodialPolicy_Upgrade_` filter under `with-postgres.sh`
-for direct BTC/BCH and custodial startup, standalone merged ledger approval
-under both kinds of pause, and payout-only route matching for both winners.
+for implicit and explicit BTC, opt-in and custodial BCH, standalone and
+recorder-only merged ledger approval, and payout-only route matching.
+The restored route must admit and complete a synthetic batch for each side
+with no outstanding batches. No wallet RPC is made.
+To reproduce the PostgreSQL CI evidence check, run the entire
+`FullyQualifiedName~CustodialPolicy_` filter with a TRX logger and run
+`python3 scripts/release/test-custodial-evidence.py --self-test <path-to-trx>`.
+Every required case must pass exactly once; extra passing cases are allowed.
 
 For the historical drain control only, include
 [LegacyWindowTests.cs](fixtures/LegacyWindowTests.cs) in a disposable copy of

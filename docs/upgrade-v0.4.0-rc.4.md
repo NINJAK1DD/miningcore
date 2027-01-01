@@ -53,12 +53,16 @@ upgrading does not require changing miner logins or enabling direct payments.
   For merged LTC/DOGE, including SOLO/SOLO, configure the same enabled `mergedMining`
   route on the LTC parent on every sender, recorder and payout owner, even on hosts
   that accept no miners. Match `auxPoolId`, `routeRevision` and `requireAuxAddress`.
+  On a merged recorder that is not the payout owner, set root
+  `paymentProcessing.enabled: true` and `paymentProcessing.paused: true`.
+  Keep both pools enabled for accounting. Pooled recorders also need the
+  approved `persistence.postgres.mergedMiningLedger`.
   Check RC.3 payout-only hosts for a missing route.
   Test an isolated winning block end to end and verify the recorder's reward terms
   and finder before admitting miners. For merged routes include a parent win and
   an auxiliary win; verify both stamps at the payout owner and check for holds.
-  Ordinary shares can pass while a mismatched
-  candidate is quarantined and blocks new wallet batches.
+  Ordinary shares can pass while a mismatched candidate is quarantined and
+  blocks new wallet batches.
 - **Zano:** [review every historical ID](zano-solo.md#upgrading-an-existing-installation).
   RC.4 requires explicit SOLO; RC.3's PPLNS example cannot restart as configured.
   Even one unstamped confirmed block can prevent cluster startup despite a clean
@@ -137,7 +141,7 @@ verify included structures instead of replaying upgrade scripts.
   SOLO/SOLO is exempt from ledger approval, not route matching.
   A mismatch requires investigation, not automatic approval.
 - **Candidate indexes:** every merged route, direct BTC/BCH coinbase SOLO
-  (including implicit BTC and explicit BCH) and every enabled PPS pool require
+  (implicit or explicit BTC, opt-in BCH) and every enabled PPS pool require
   four valid, ready, unique indexes on the actual `blocks` relation. Compare keys,
   expressions and predicates with `add_auxpow_block_idempotency.sql`:
   `idx_blocks_auxpow_pool_hash`, `idx_blocks_auxpow_claim`,
