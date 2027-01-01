@@ -50,8 +50,14 @@ upgrading does not require changing miner logins or enabling direct payments.
   Match pool-level `paymentProcessing.enabled` to the recorder (true for payable work),
   along with pool ID, coin, address, scheme, fees and window settings. Do not retain
   the RC.3 Bitcoin sender example's disabled pool payments for a payable route.
+  For merged LTC/DOGE, including SOLO/SOLO, configure the same enabled `mergedMining`
+  route on the LTC parent on every sender, recorder and payout owner, even on hosts
+  that accept no miners. Match `auxPoolId`, `routeRevision` and `requireAuxAddress`.
+  Check RC.3 payout-only hosts for a missing route.
   Test an isolated winning block end to end and verify the recorder's reward terms
-  and finder before admitting miners. Ordinary shares can pass while a mismatched
+  and finder before admitting miners. For merged routes include a parent win and
+  an auxiliary win; verify both stamps at the payout owner and check for holds.
+  Ordinary shares can pass while a mismatched
   candidate is quarantined and blocks new wallet batches.
 - **Zano:** [review every historical ID](zano-solo.md#upgrading-an-existing-installation).
   RC.4 requires explicit SOLO; RC.3's PPLNS example cannot restart as configured.
@@ -66,6 +72,9 @@ upgrading does not require changing miner logins or enabling direct payments.
 - **Configuration and schema:** rehearse startup with the staged settings.
   In PPLNS and PPLNSBF an object missing `factor` (including `{}`) used 0 in RC.3
   and now defaults to 2. A missing object defaults to factor 2 in both releases.
+  With unpaid work and a nonpositive historical window, stop and reconcile offline
+  before scheduling a drain. More confirmations cannot fix a zero divisor.
+  Never apply new defaults to past work.
   Rehearse absent, empty, factor-only and explicit zero/nonzero finder percentages.
   Check historical intent before accepting defaults. RC.4 rejects nonpositive
   factors, negative recipient percentages or totals above 100% on payment-enabled
@@ -118,12 +127,28 @@ verify included structures instead of replaying upgrade scripts.
   For a verified v1 or v2 control on the same ledger use
   `scripts/ops/upgrade-merged-route-control-v2.sql` instead as its original DBA
   owner. Do not reinstall an existing control. Verify commissions, trigger, function grants and round
-  policies. Compare `--inspect-merged-ledger` on the payout host with
-  `persistence.postgres.mergedMiningLedger` on pooled relay senders, receivers
-  and offline importers. A mismatch requires investigation, not automatic approval.
+  policies. After schema and partition changes, run `--inspect-merged-ledger`
+  against the independently verified payout database. Set and compare
+  `persistence.postgres.mergedMiningLedger` before activation on pooled relay
+  senders, receivers, offline importers and any pooled node without a local
+  payout binding. This includes a standalone SOLO/PROP pair with local
+  `paymentProcessing.paused: true`. A database wallet-admission pause with the
+  local processor active does not by itself require this setting. Live pure
+  SOLO/SOLO is exempt from ledger approval, not route matching.
+  A mismatch requires investigation, not automatic approval.
+- **Candidate indexes:** every merged route, direct BTC/BCH coinbase SOLO
+  (including implicit BTC and explicit BCH) and every enabled PPS pool require
+  four valid, ready, unique indexes on the actual `blocks` relation. Compare keys,
+  expressions and predicates with `add_auxpow_block_idempotency.sql`:
+  `idx_blocks_auxpow_pool_hash`, `idx_blocks_auxpow_claim`,
+  `idx_blocks_merged_parent_pool_hash` and `idx_blocks_bitcoin_direct_pool_hash`.
+  The direct outbox, share accounting and ordinary reward policy do not replace
+  these indexes. Standalone custodial BCH SOLO alone does not require them.
+  Do not rebuild healthy indexes. If missing or incompatible, reconcile duplicates,
+  rehearse and time the full rebuild on a restored copy, then apply the reviewed
+  script with writers stopped and verify startup before reopening.
 - **Earlier schemas:** follow the [ordered upgrade](database.md#upgrade-an-existing-database)
-  for missing prerequisites. Verify `add_auxpow_block_idempotency.sql` for merged
-  or direct Bitcoin-family PPS, `add_payout_manager_ownership.sql` for payouts
+  for missing prerequisites. Verify `add_payout_manager_ownership.sql` for payouts
   or offline recovery and `add_share_accounting.sql` for pooled merged or PPS
   accounting. An otherwise complete older accounting schema missing arithmetic
   versioning needs the [ownership preflight and standalone migration](pps-arithmetic-migration.md#explicit-one-way-activation)

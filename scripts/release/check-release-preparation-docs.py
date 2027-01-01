@@ -12,6 +12,7 @@ BASELINE = ROOT / 'scripts/release/fixtures/v0.4.0-rc.1-legacy-release-anchors.t
 UPGRADE_ROUTES = ('README.md', 'docs/README.md', 'docs/releases.md', 'docs/database.md',
               'docs/configuration.md', 'docs/operations.md', 'docs/troubleshooting.md', 'scripts/test-lab/README.md')
 DOCUMENTS = UPGRADE_ROUTES + (
+             'docs/merged-mining-litecoin-dogecoin.md', 'docs/share-relays.md', 'docs/bitcoin-direct-solo.md',
              'docs/upgrade-v0.4.0-rc.1.md', 'docs/bitcoin-minimum-difficulty.md',
              'docs/pps-arithmetic-migration.md',
              'docs/upgrade-v0.4.0-rc.2.md', 'docs/upgrade-v0.4.0-rc.3.md', 'docs/upgrade-v0.4.0-rc.4.md')
@@ -129,20 +130,25 @@ def validate_rc4_cutover(section, require):
          'for outstanding journals, including unstamped and version 1 receipts.',
          'Run only the one-shot importer during recovery.'),
         ('Reconcile before settlement.', 'Verify import completion, shares, winning proofs, round cutoffs',
-         'scripts/ops/check-ordinary-reward-cutover.sql', 'ambiguous entitlements block automatic settlement.'),
+         'scripts/ops/check-ordinary-reward-cutover.sql', 'Pending rows require a drain, not migration.',
+         'ambiguous entitlements block automatic settlement.'),
         ('Drain on the original release.', 'Only after reconciliation, allow the original classifier and allocator',
          'Keep ingress closed and wallet sends blocked.', 'Do not run an importer concurrently.',
-         'Keep relay producers stopped.', 'Block direct and proxied Stratum access outside the service',
-         'Start only the original settlement service under the wallet safeguard above, with local processing active.'),
+         'Keep relay producers stopped.', 'Block direct and proxied Stratum access outside the service and verify no connected miners.',
+         'Start only the original settlement service under the wallet safeguard above, with local processing active.',
+         'Wait for definitive confirmation or orphaning.'),
         ('Stop all writers again.', 'Repeat the inventories with writes stopped.',
          'On any nonzero exit, ambiguous ownership or unexplained difference, stop and reconcile.',
          'Take and verify a final backup'),
         ('Apply the selected plan', 'from the [matrix](#database-migration-matrix)',
+         'Do not bypass missing columns, invalid indexes or holds.',
          "Verify the offline import role's [locking and manifest permissions](database.md#upgrade-an-existing-database)."),
         ('Activate together.', 'Never run old and new writers together.',
          '[PPS and custodial relay settings](share-relays.md#required-pps-transport-protection-and-upgrade)',
          'Keep [Zano SOLO-only](zano-solo.md)'),
         ('Verify before reopening.', 'Start with listeners isolated and wallet admission paused.',
+         'Verify the service version, database identity, daemon sync, operator permissions, payout ownership,',
+         'startup checks and balances against inventory.', 'Test work delivery and accepted shares before reopening traffic.',
          'Verify the isolated relay winner test passed with the deployed terms.',
          'Only an authorized operator may resume wallet admission after reconciliation.'),
     )
@@ -163,14 +169,44 @@ def validate_rc4(guide, require):
             'RC.4 guide sections missing or out of order')
     validate_rc4_cutover(parts.get('Stage and cut over', ''), require)
     matrix_text = parts.get('Database migration matrix', '')
-    route = matrix_text.partition('- **Every pooled LTC/DOGE pair, including mixed or PPS routes:**')[2].split('\n- ', 1)[0]
-    require_ordered(route, (
+    def prerequisite(label, clauses):
+        bullet = matrix_text.partition(f'- **{label}:**')[2].split('\n- ', 1)[0]
+        require_ordered(bullet, clauses, f'RC.4 {label}', require)
+
+    prerequisite('Every pooled LTC/DOGE pair, including mixed or PPS routes', (
         'For both installation and upgrade, first set `miningcore.route_runtime_roles` '
         'to a JSON array of every actual runtime login in the same psql session.',
         'Run `scripts/ops/create-merged-route-control.sql` once for a new control.',
         'For a verified v1 or v2 control on the same ledger use `scripts/ops/upgrade-merged-route-control-v2.sql` '
         'instead as its original DBA owner. Do not reinstall an existing control.',
-    ), 'RC.4 pooled route', require)
+        'After schema and partition changes, run `--inspect-merged-ledger` against the independently verified payout database.',
+        'Set and compare `persistence.postgres.mergedMiningLedger` before activation on pooled relay senders, receivers, '
+        'offline importers and any pooled node without a local payout binding.',
+        'standalone SOLO/PROP pair with local `paymentProcessing.paused: true`',
+        'A database wallet-admission pause with the local processor active does not by itself require this setting.',
+        'Live pure SOLO/SOLO is exempt from ledger approval, not route matching.',
+        'A mismatch requires investigation, not automatic approval.',
+    ))
+    prerequisite('Candidate indexes', (
+        'every merged route, direct BTC/BCH coinbase SOLO (including implicit BTC and explicit BCH) and every enabled PPS pool',
+        'four valid, ready, unique indexes on the actual `blocks` relation.',
+        'expressions and predicates with `add_auxpow_block_idempotency.sql`:',
+        '`idx_blocks_auxpow_pool_hash`', '`idx_blocks_auxpow_claim`', '`idx_blocks_merged_parent_pool_hash`',
+        '`idx_blocks_bitcoin_direct_pool_hash`', 'Standalone custodial BCH SOLO alone does not require them.',
+        'Do not rebuild healthy indexes.', 'rehearse and time the full rebuild', 'with writers stopped',
+    ))
+    prerequisite('Earlier schemas', (
+        'database.md#upgrade-an-existing-database', '`add_payout_manager_ownership.sql` for payouts or offline recovery',
+        '`add_share_accounting.sql` for pooled merged or PPS accounting', '`add_pps_arithmetic_version.sql`',
+        'even for version 0.', 'Do not opt into an arithmetic change during this cutover.', '`add_pearl_candidates.sql`',
+    ))
+    prerequisite('Wallet payout managers', (
+        'upgrade-v0.4.0-rc.2.md#database-preparation', 'as a separate trusted administrator.',
+        'Install `add_wallet_payout_control.sql` only when absent',
+        'Upgrade protocol 1 while paused with `upgrade_wallet_payout_control_v2.sql`.',
+        'Verify existing protocol 2 rather than reinstalling.', '`add_payout_recovery_audit.sql`',
+        'operator-schema-privileges.md', 'Do not elevate the runtime role.',
+    ))
     matrix = matrix_text.splitlines()
     for label, action in {
         'Empty database': "Import RC.4's `createdb.sql` once",
@@ -212,9 +248,14 @@ def validate_rc4(guide, require):
                                        'Use bind mode and a distinct random `sharedEncryptionKey` per publisher '
                                        '(at least 32 characters after trimming), matched on every receiver endpoint, including mining-only routes.',
                                        'Keep root `paymentProcessing.enabled` false on the relay-only sender.',
-                                       'Match pool-level `paymentProcessing.enabled` to the recorder (true for payable work)',
+                                       'Match pool-level `paymentProcessing.enabled` to the recorder (true for payable work), '
+                                       'along with pool ID, coin, address, scheme, fees and window settings.',
                                        "Do not retain the RC.3 Bitcoin sender example's disabled pool payments for a payable route.",
+                                       'For merged LTC/DOGE, including SOLO/SOLO, configure the same enabled `mergedMining` '
+                                       'route on the LTC parent on every sender, recorder and payout owner, even on hosts that accept no miners.',
+                                       'Match `auxPoolId`, `routeRevision` and `requireAuxAddress`.',
                                        "Test an isolated winning block end to end and verify the recorder's reward terms and finder before admitting miners.",
+                                       'For merged routes include a parent win and an auxiliary win; verify both stamps at the payout owner and check for holds.',
                                        '**Zano:** [review every historical ID](zano-solo.md#upgrading-an-existing-installation).',
                                        'RC.4 requires explicit SOLO;',
                                        'Even one unstamped confirmed block can prevent cluster startup despite a clean inventory and successful migration.',
@@ -223,14 +264,14 @@ def validate_rc4(guide, require):
                                        'Never convert a pooled ID or backfill terms.',
                                        'For new SOLO work use a fresh pool ID, dedicated wallet, separate cluster, database and recovery directory.',
                                        'an object missing `factor` (including `{}`) used 0 in RC.3 and now defaults to 2.',
+                                       'A missing object defaults to factor 2 in both releases.',
+                                       'With unpaid work and a nonpositive historical window, stop and reconcile offline before scheduling a drain.',
+                                       'Never apply new defaults to past work.',
                                        'RC.4 rejects nonpositive factors, negative recipient percentages or totals above 100%',
                                        'port difficulties outside the coin\'s supported target range.',
                                        'Use plain or declaratively partitioned `shares`, not inheritance children.',
                                        'These are estimates, not deadlines.'),
-        'Database migration matrix': ('upgrade-v0.4.0-rc.2.md#database-preparation',
-                                      'Reapply the ordinary policy and Beam migrations',
-                                      'add_bitcoin_direct_solo.sql', 'add_wallet_payout_control.sql',
-                                      'upgrade_wallet_payout_control_v2.sql', 'operator-schema-privileges.md'),
+        'Database migration matrix': ('Reapply the ordinary policy and Beam migrations', 'add_bitcoin_direct_solo.sql'),
         'Stop and rollback': ('Stop all writers before rollback.',
                               'Keep verified protocol-2 admission paused.',
                               'enforce coordinated shutdown and independently verified wallet isolation;',
@@ -297,8 +338,29 @@ def validate(documents, baseline):
             'Record the full SHA of the exact release-preparation commit as landed on `dev`',
         ), ('drain open rounds and old journals', 'pause mining and drain unpaid merged rewards',
             'Then stop all submitting nodes, relay recorders and payout writers')),
-        ('docs/database.md', (f'For all merged routes follow the {cutover}',),
+        ('docs/database.md', (f'For all merged routes follow the {cutover}',
+                              'for every merged route, direct BTC/BCH coinbase SOLO and every enabled PPS pool.',
+                              'Only repair missing or incompatible indexes with `add_auxpow_block_idempotency.sql`'),
          ('drain open merged rounds under the old release', 'drain outstanding rewards before cutover')),
+        ('docs/share-relays.md', (
+            'For merged LTC/DOGE, including SOLO/SOLO, keep the same enabled `mergedMining` route on the LTC parent '
+            'on every sender, recorder and payout owner, even if it accepts no miners.',
+            'Match `auxPoolId`, `routeRevision` and `requireAuxAddress`.',
+            'Test isolated parent and auxiliary wins and verify the finder and both reward stamps at the payout owner.',
+        ), ()),
+        ('docs/merged-mining-litecoin-dogecoin.md', (
+            'including a payout-only host, enable the same LTC `mergedMining` route.',
+            'Match `auxPoolId`, `routeRevision` and `requireAuxAddress`',
+            'Set `persistence.postgres.mergedMiningLedger` to that exact value',
+            'any pooled node without a local payout binding.',
+            'a standalone node with local `paymentProcessing.paused: true`, even without relays.',
+            'A database wallet-admission pause alone leaves an active local processor bound.',
+            'Live SOLO/SOLO mining needs no new setting.',
+        ), ()),
+        ('docs/bitcoin-direct-solo.md', (
+            'For implicit BTC and explicit BCH direct SOLO, also verify the four shared candidate indexes',
+            'The outbox migration does not install or repair those indexes.',
+        ), ()),
     ):
         visible = prose('\n'.join(outside_fences(documents[path], operator_prose=True)))
         for clause in required:

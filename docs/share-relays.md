@@ -44,6 +44,13 @@ PUB/SUB has no settings handshake: compare the effective configuration on
 with writers stopped and follow the [reward cutover](database.md#ordinary-reward-cutover).
 If both ends are deliberately mining-only, keep both pool settings off.
 
+For merged LTC/DOGE, including SOLO/SOLO, keep the same enabled `mergedMining`
+route on the LTC parent on every sender, recorder and payout owner, even if it
+accepts no miners. Match `auxPoolId`, `routeRevision` and `requireAuxAddress`.
+Merged senders need PostgreSQL. Follow [merged commissioning](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+Test isolated parent and auxiliary wins and verify the finder and both reward
+stamps at the payout owner. Ordinary shares cannot prove route agreement.
+
 Use bind mode and a distinct private CURVE secret per publisher. Enabled
 BTC/BCH/LTC/DOGE pools require the same transport protection as PPS on **all**
 endpoints, including mining-only pools, even with root payments disabled.

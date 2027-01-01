@@ -203,6 +203,20 @@ on each major. Use a checkout containing the RC.3 commit (`8dc11d24a`).
 The drill checks the ordinary-only, merged SOLO, winning-share and combined
 layouts, repeat approvals, contradictory evidence and UTC parsing under two
 session settings. Expected refusal cases must leave the ledger unchanged.
+The RC.3 direct case removes a shared candidate index and checks that only
+the idempotency migration repairs it, not outbox installation. Run the
+`FullyQualifiedName~CustodialPolicy_Upgrade_` filter under `with-postgres.sh`
+for direct BTC/BCH and custodial startup, standalone merged ledger approval
+under both kinds of pause, and payout-only route matching for both winners.
+
+For the historical drain control only, include
+[LegacyWindowTests.cs](fixtures/LegacyWindowTests.cs) in a disposable copy of
+the RC.3 test project at `8dc11d24a`. Use the reviewed RC.4 YamlDotNet dependency
+instead of the obsolete transitive version; keep the RC.3 payment sources unchanged.
+Run `dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj -p:MiningcoreStratumListenerSmoke=true --filter FullyQualifiedName~LegacyWindowTests`
+without starting services. Expect five passes: an absent object pays under both
+schemes, while empty or bonus-only settings reproduce a zero divisor before
+any credit. Never deploy this test build or apply RC.4 defaults to unpaid work.
 
 The PostgreSQL 15–18 compatibility jobs also run the operator provisioning fixture with each major's
 own server and client. To reproduce one lane with Docker, run

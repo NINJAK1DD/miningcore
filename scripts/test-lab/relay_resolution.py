@@ -27,7 +27,7 @@ def verify_relay_resolution(root, runtime, run, sql, check, container, scratch):
             return str(path)
 
         old = stage("rc3.sql", schema)
-        for layout in ("zano", "ordinary", "solo", "winning", "solo+winning", "fresh"):
+        for layout in ("direct", "zano", "ordinary", "solo", "winning", "solo+winning", "fresh"):
             db = "relay_" + uuid4().hex
             run("createdb", db)
 
@@ -39,6 +39,20 @@ def verify_relay_resolution(root, runtime, run, sql, check, container, scratch):
             else:
                 # The RC.3 script controls its own transaction.
                 psql("-f", old)
+                if layout == "direct":
+                    # Check the documented repair on RC.3 itself; the .NET startup
+                    # test exercises both direct opt-ins and the custodial control.
+                    indexes = """SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+                        WHERE i.indrelid='public.blocks'::regclass AND i.indisvalid AND i.indisready AND i.indisunique
+                        AND c.relname IN ('idx_blocks_auxpow_pool_hash','idx_blocks_auxpow_claim',
+                            'idx_blocks_merged_parent_pool_hash','idx_blocks_bitcoin_direct_pool_hash')"""
+                    check(sql(db, indexes), "4")
+                    sql(db, "DROP INDEX public.idx_blocks_auxpow_claim")
+                    psql("-f", scripts / "add_bitcoin_direct_solo.sql")
+                    check(sql(db, indexes), "3")
+                    psql("-f", scripts / "add_auxpow_block_idempotency.sql")
+                    check(sql(db, indexes), "4")
+                    continue
                 if layout == "zano":
                     # Companion to ZanoSolo_HoldsLegacyLiabilitiesAndPaysOnlyBoundFinderOnce:
                     # the inventory can be clean without proving lifetime Zano terms.

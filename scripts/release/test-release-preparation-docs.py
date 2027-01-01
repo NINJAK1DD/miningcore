@@ -187,6 +187,59 @@ class ReleasePreparationTests(unittest.TestCase):
         end = text.index('## Stage and cut over')
         self.mutation(guide, text[start:end], text[middle:end] + text[start:middle])
 
+    def test_rc4_wallet_scripts_and_inherited_prerequisites(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        text = self.original[guide]
+        start = text.index('- **Wallet payout managers:**')
+        wallet = text[start:text.index('\n- ', start)]
+        install, upgrade = 'add_wallet_payout_control.sql', 'upgrade_wallet_payout_control_v2.sql'
+        self.assertIn(install, wallet)
+        self.assertIn(upgrade, wallet)
+        self.mutation(guide, wallet, wallet.replace(install, 'TEMP').replace(upgrade, install).replace('TEMP', upgrade))
+        start = text.index('- **Earlier schemas:**')
+        self.mutation(guide, text[start:text.index('\n- ', start)], '')
+        for term in ('only when absent', 'Upgrade protocol 1 while', 'Verify existing protocol 2',
+                     'direct BTC/BCH coinbase SOLO', 'implicit BTC and explicit BCH', 'every enabled PPS pool',
+                     'four valid, ready, unique indexes', 'add_auxpow_block_idempotency.sql',
+                     'idx_blocks_auxpow_claim', 'idx_blocks_bitcoin_direct_pool_hash', 'rehearse and time the full rebuild',
+                     'nonpositive historical window', 'Never apply new defaults to past work.'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, '')
+        self.mutation('docs/bitcoin-direct-solo.md', 'does not install or repair those indexes', 'repairs those indexes')
+
+    def test_rc4_split_routes_and_standalone_ledger_approval(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for term in ('along with pool ID, coin, address, scheme, fees and window settings.',
+                     'including SOLO/SOLO, configure the same enabled', 'even on hosts', 'on every sender, recorder and payout owner',
+                     'verify both stamps at the payout owner', '`--inspect-merged-ledger`', 'Set and compare',
+                     '`persistence.postgres.mergedMiningLedger`', 'standalone SOLO/PROP', 'local processor active',
+                     'exempt from ledger approval, not route matching', 'not automatic approval'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, '')
+        merged = 'docs/merged-mining-litecoin-dogecoin.md'
+        for path, anchor in ((guide, 'For merged LTC/DOGE, including SOLO/SOLO'),
+                             ('docs/share-relays.md', 'For merged LTC/DOGE, including SOLO/SOLO'),
+                             (merged, '**Route matching, including SOLO/SOLO.**')):
+            with self.subTest(path=path):
+                start = self.original[path].index(anchor)
+                paragraph = self.original[path][start:].split('\n\n', 1)[0]
+                for field in ('`mergedMining`', '`auxPoolId`', '`routeRevision`', '`requireAuxAddress`'):
+                    self.assertIn(field, paragraph)
+                    self.mutation(path, paragraph, paragraph.replace(field, 'OMITTED'))
+        self.mutation(merged, 'including a payout-only host', 'except a payout-only host')
+        self.mutation(merged, 'even without relays', 'only with relays')
+        self.mutation('docs/share-relays.md', 'Test isolated parent and auxiliary wins', 'Test ordinary shares')
+
+    def test_rc4_drain_and_reopening_checks(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for term in ('Pending rows require a drain, not migration.', 'Wait for definitive confirmation or orphaning.',
+                     'Do not bypass missing columns, invalid indexes or holds.', 'Verify the service version',
+                     'operator permissions, payout ownership', 'startup checks and balances against inventory.',
+                     'Test work delivery and accepted', 'shares before reopening traffic.'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, '')
+        self.mutation(guide, 'verify no connected miners', 'ignore connected miners')
+
     def test_rc4_linked_cutover_order(self):
         for path, anchor, stale in (
                 ('docs/releases.md', '**Post-RC.3 upgrade', 'drain open rounds and old journals'),

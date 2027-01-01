@@ -884,9 +884,13 @@ For activation logins with narrower authority, follow the tested
 after each migration; the schema migration itself still runs as the database administrator.
 
 The payout ownership migration is required wherever payment processing is enabled and for recorder or
-recovery-only deployments using the `-rs` importer. The AuxPoW and share-accounting migrations are
-required before enabling pooled LTC/DOGE merged mining or direct Bitcoin-family PPS, including a PPS
-share-relay sender: it relays ordinary accounting evidence but still persists accepted block
+recovery-only deployments using the `-rs` importer. Verify the four
+[candidate indexes](upgrade-v0.4.0-rc.4.md#provisioning-and-inherited-prerequisites)
+for every merged route, direct BTC/BCH coinbase SOLO and every enabled PPS pool.
+The direct outbox is separate. Only repair missing or incompatible indexes with
+`add_auxpow_block_idempotency.sql` during the stopped-writer window.
+Pooled LTC/DOGE merged mining and PPS also require share accounting. A PPS
+share-relay sender relays ordinary accounting evidence but still persists accepted block
 candidates synchronously and owns an emergency candidate journal. Share accounting is not required
 by an unchanged SOLO/SOLO topology. Every existing merged deployment upgrading past RC.3,
 including SOLO/SOLO, must apply `add_merged_solo_entitlement.sql` with writers stopped.

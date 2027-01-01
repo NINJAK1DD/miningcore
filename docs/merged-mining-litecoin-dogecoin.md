@@ -514,8 +514,14 @@ to the pool operator responsible for funds and the maintainer for a documented
 reconciliation decision. There is no automatic bypass. Do not invent a UUID,
 alter timestamps, delete evidence or mark a row paid to unblock later rounds.
 
-**Sender without a local payout lease (including paused mining).** Before
-starting a pooled merged pair, run the following read-only command using the
+**Route matching, including SOLO/SOLO.** On every sender, recorder and payout
+owner, including a payout-only host, enable the same LTC `mergedMining` route.
+Match `auxPoolId`, `routeRevision` and `requireAuxAddress` as well as both pools'
+[reward terms](share-relays.md#commissioning-custodial-reward-terms). Verify
+isolated parent and auxiliary wins before taking traffic.
+
+**Pooled ledger approval (including paused mining).** After schema and partition
+changes and before activation, run the following read-only command using the
 payout host's independently verified database configuration, with the intended
 runtime role and search path. It prints a fingerprint and does not start services.
 
@@ -523,8 +529,12 @@ runtime role and search path. It prints a fingerprint and does not start service
 ./Miningcore -c /etc/miningcore/config.json --inspect-merged-ledger
 ```
 
-Set `persistence.postgres.mergedMiningLedger` on each pooled merged relay sender (including a payout owner), receiver and
-offline importer to that exact value. Compare against the payout host; never
+Set `persistence.postgres.mergedMiningLedger` to that exact value on each pooled
+merged relay sender (including a payout owner), receiver, offline importer and
+any pooled node without a local payout binding. This includes a standalone node
+with local `paymentProcessing.paused: true`, even without relays. A database
+wallet-admission pause alone leaves an active local processor bound.
+Compare against the payout host; never
 approve a new value merely because the sender reports a mismatch. Both hosts
 must identify the same server endpoint, database, schema, tables and share
 partition layout. Use the same verified TCP backend address or resolved Unix

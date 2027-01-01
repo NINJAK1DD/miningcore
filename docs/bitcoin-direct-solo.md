@@ -42,6 +42,9 @@ Fresh databases created by a release containing this feature already have the re
 an existing database, first follow the canonical
 [candidate upgrade procedure](releases.md#upgrade-or-roll-back): extract and verify the new release
 into an immutable candidate directory, stop every Miningcore database writer, and verify a backup.
+For implicit BTC and explicit BCH direct SOLO, also verify the four shared candidate indexes
+on the active `blocks` table under [inherited prerequisites](upgrade-v0.4.0-rc.4.md#provisioning-and-inherited-prerequisites).
+The outbox migration does not install or repair those indexes.
 Then run this migration from that candidate—not the active `/opt/miningcore` symlink:
 
 ```console
