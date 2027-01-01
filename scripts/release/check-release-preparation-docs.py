@@ -9,12 +9,12 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = ROOT / 'scripts/release/fixtures/v0.4.0-rc.1-legacy-release-anchors.txt'
-RC3_ROUTES = ('README.md', 'docs/README.md', 'docs/releases.md', 'docs/database.md',
+UPGRADE_ROUTES = ('README.md', 'docs/README.md', 'docs/releases.md', 'docs/database.md',
               'docs/configuration.md', 'docs/operations.md', 'docs/troubleshooting.md', 'scripts/test-lab/README.md')
-DOCUMENTS = RC3_ROUTES + (
+DOCUMENTS = UPGRADE_ROUTES + (
              'docs/upgrade-v0.4.0-rc.1.md', 'docs/bitcoin-minimum-difficulty.md',
              'docs/pps-arithmetic-migration.md',
-             'docs/upgrade-v0.4.0-rc.2.md', 'docs/upgrade-v0.4.0-rc.3.md')
+             'docs/upgrade-v0.4.0-rc.2.md', 'docs/upgrade-v0.4.0-rc.3.md', 'docs/upgrade-v0.4.0-rc.4.md')
 STABLE_BOUNDARY = 'The latest stable baseline remains v0.3.0 until a newer stable release is published.'
 NO_SQL = 'No new SQL solely for this upgrade when the v0.3.0 prerequisites are installed.'
 
@@ -24,7 +24,7 @@ def prose(text):
 
 
 def outside_fences(text, *, operator_prose=False):
-    """Keep Markdown lines outside examples; RC.3 gate text must also be visible."""
+    """Keep Markdown lines outside examples; operator gate text must also be visible."""
     fence = None
     comment = False
     for line in text.splitlines():
@@ -82,6 +82,58 @@ def console_blocks(text, needle):
         if needle in block]
 
 
+def guide_sections(guide, version, require):
+    visible = '\n'.join(outside_fences(guide, operator_prose=True))
+    sections = re.split(r'^ {0,3}##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$', visible, flags=re.MULTILINE)
+    names = sections[1::2]
+    require(len(names) == len(set(names)), f'Duplicate {version} guide section')
+    return dict(zip(names, sections[2::2]))
+
+
+def validate_rc4(guide, require):
+    parts = guide_sections(guide, 'RC.4', require)
+    matrix = parts.get('Database migration matrix', '').splitlines()
+    for label, action in {
+        'Empty database': "Import RC.4's `createdb.sql` once",
+        'Existing RC.2 or RC.3': 'Never rerun `createdb.sql`.',
+        'RC.1, v0.3.0 or older': 'First identify missing prerequisites',
+        'Interim build': 'Compare columns, indexes, policies and grants with RC.4 on a restore.',
+        'BTC, BCH, LTC or DOGE with pool-level payments enabled; every enabled Zano pool':
+            'Apply `add_ordinary_reward_policy.sql` as table owner with `-1`.',
+        'Every merged LTC/DOGE deployment, including SOLO/SOLO': 'Apply `add_merged_solo_entitlement.sql`',
+        'Either merged side uses PROP or PPLNS': 'Also apply `add_merged_winning_share.sql`',
+        'Beam, including mining-only': 'Apply `add_beam_receipts.sql`',
+        'Long pooled histories': 'Optional performance indexes: `add_shared_round_indexes.sql`',
+    }.items():
+        rows = [line for line in matrix if line.startswith(f'| {label} |')]
+        require(len(rows) == 1 and rows[0].split('|')[2].strip().startswith(action),
+                f'Invalid RC.4 database route: {label}')
+    for section, clauses in {
+        'Before scheduling downtime': ('Verify .NET and ASP.NET Core 10.0.16 or later within .NET 10',
+                                       'database.md#cross-cluster-release-acceptance'),
+        'Database migration matrix': ('upgrade-v0.4.0-rc.2.md#database-preparation',
+                                      'Reapply the ordinary policy and Beam migrations',
+                                      'scripts/ops/create-merged-route-control.sql',
+                                      'scripts/ops/upgrade-merged-route-control-v2.sql',
+                                      'add_bitcoin_direct_solo.sql', 'add_wallet_payout_control.sql',
+                                      'upgrade_wallet_payout_control_v2.sql', 'operator-schema-privileges.md'),
+        'Stage and cut over': ('Drain on the original release.', 'scripts/ops/check-ordinary-reward-cutover.sql',
+                               'Repeat the inventories with writes stopped.', 'Take and verify a final backup',
+                               'Never run old and new writers together.', 'Keep [Zano SOLO-only](zano-solo.md)'),
+        'Stop and rollback': ('Do not downgrade a writer with outstanding RC.4 rewards, receipts or holds.',),
+        'Production soak checklist': ('Start a fresh observation window when RC.4 is deployed.',
+                                      'Review at **72 hours** and again at **seven days**.',
+                                      'Never replay a send or release ownership based on a receipt alone.',
+                                      'A same-cluster restore is not equivalent.'),
+        'Release evidence': ('on the exact release-preparation merge commit',
+                             'all eight standard and five near-limit scenarios',
+                             'Confirm stable aliases did not move.'),
+    }.items():
+        instructions = prose(parts.get(section, ''))
+        for clause in clauses:
+            require(clause in instructions, f'RC.4 {section}: missing visible instruction: {clause}')
+
+
 def validate(documents, baseline):
     errors = []
 
@@ -92,8 +144,8 @@ def validate(documents, baseline):
     expected_assignments = {
         'README.md': Counter({('MININGCORE_VERSION', 'v0.3.0'): 3}),
         'docs/releases.md': Counter({('MININGCORE_VERSION', 'v0.3.0'): 2,
-                                     ('NEXT_VERSION', 'v0.4.0-rc.3'): 1,
-                                     ('TAG', 'v0.4.0-rc.3'): 1}),
+                                     ('NEXT_VERSION', 'v0.4.0-rc.4'): 1,
+                                     ('TAG', 'v0.4.0-rc.4'): 1}),
         'docs/database.md': Counter({('MININGCORE_VERSION', 'v0.4.0-rc.1'): 1}),
     }
     for name, expected in expected_assignments.items():
@@ -105,15 +157,13 @@ def validate(documents, baseline):
         require(STABLE_BOUNDARY in prose(documents[name]), f'{name}: missing stable baseline')
 
     release = documents['docs/releases.md']
-    for name in RC3_ROUTES:
+    for name in UPGRADE_ROUTES:
         prefix = {'README.md': 'docs/', 'scripts/test-lab/README.md': '../../docs/'}.get(name, '')
-        route = re.escape(prefix + 'upgrade-v0.4.0-rc.3.md')
-        require(re.search(r'\]\(' + route + r'(?:#[\w-]+)?\)', documents[name]), f'{name}: missing current upgrade link')
-    guide = documents['docs/upgrade-v0.4.0-rc.3.md']
-    sections = re.split(r'^ {0,3}##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$', '\n'.join(outside_fences(guide, operator_prose=True)), flags=re.MULTILINE)
-    names = sections[1::2]
-    require(len(names) == len(set(names)), 'Duplicate RC.3 guide section')
-    parts = dict(zip(sections[1::2], sections[2::2]))
+        for version in ('rc.3', 'rc.4'):
+            route = re.escape(prefix + f'upgrade-v0.4.0-{version}.md')
+            require(re.search(r'\]\(' + route + r'(?:#[\w-]+)?\)', documents[name]), f'{name}: missing {version} upgrade link')
+    validate_rc4(documents['docs/upgrade-v0.4.0-rc.4.md'], require)
+    parts = guide_sections(documents['docs/upgrade-v0.4.0-rc.3.md'], 'RC.3', require)
     matrix = parts.get('Pick the right database path', '')
     for label, instructions in {
         'Working RC.2 or post-RC.2 dev build with verified RC.2 schema': (
@@ -170,7 +220,7 @@ def validate(documents, baseline):
     for level, title in headings(release):
         if re.match(r'Unreleased\b', title, re.IGNORECASE):
             require(level == '##' and re.fullmatch(
-                r'Unreleased \(after v0\.4\.0-rc\.3\): \S.*', title) is not None,
+                r'Unreleased \(after v0\.4\.0-rc\.4\): \S.*', title) is not None,
                 f'Invalid next-cycle release heading: {level} {title}')
     for fragment in ('For a stable release, put the version flip in the final release-preparation commit',
                      'so its README and packaged INSTALL.md select that same stable version.',
@@ -211,16 +261,20 @@ def validate(documents, baseline):
         require(release.count(f'<a id="{alias}"></a>') == 1 and
                 f'<a id="{alias}"></a>\n\n## v0.4.0-rc.2: {heading}\n' in release,
                 f'Incorrect historical RC.2 anchor: {alias}')
-    rc3_aliases = set()
-    for heading in ('Restricted PostgreSQL operator provisioning', 'Stratum idle-worker diagnostics',
-                    'Stratum peer shutdown'):
-        alias = 'unreleased-after-v040-rc2-' + heading.lower().replace(' ', '-')
-        rc3_aliases.add(alias)
-        require(release.count(f'<a id="{alias}"></a>') == 1 and
-                f'<a id="{alias}"></a>\n\n## v0.4.0-rc.3: {heading}\n' in release,
-                f'Incorrect historical RC.3 anchor: {alias}')
+    later_aliases = set(rc2_aliases)
+    for rc, titles in {
+        3: ('Restricted PostgreSQL operator provisioning', 'Stratum idle-worker diagnostics', 'Stratum peer shutdown'),
+        4: ('Beam block submission and login replies', 'Merged-mining reauthorization', 'Custom Bitcoin pools',
+            'Miner targets and first work', 'December 2026 security update'),
+    }.items():
+        for heading in titles:
+            alias = f'unreleased-after-v040-rc{rc - 1}-' + heading.lower().replace(' ', '-')
+            later_aliases.add(alias)
+            require(release.count(f'<a id="{alias}"></a>') == 1 and
+                    f'<a id="{alias}"></a>\n\n## v0.4.0-rc.{rc}: {heading}\n' in release,
+                    f'Incorrect historical RC.{rc} anchor: {alias}')
     actual = [alias for alias in re.findall(r'^<a id="(unreleased[^"]*)"></a>$', release, re.MULTILINE)
-              if alias not in rc2_aliases and alias not in rc3_aliases]
+              if alias not in later_aliases]
     require(Counter(actual) == Counter(expected), 'Historical release anchors differ from the frozen baseline')
     pairs = re.findall(r'^<a id="(unreleased[^"]*)"></a>\n\n## v0\.4\.0-rc\.1: (.+)$',
                        release, re.MULTILINE)

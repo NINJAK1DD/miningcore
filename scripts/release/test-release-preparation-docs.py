@@ -73,12 +73,34 @@ class ReleasePreparationTests(unittest.TestCase):
         self.mutation('docs/database.md', '`export MININGCORE_VERSION=v0.4.0-rc.2`', '`use dev`')
         for name in ('README.md', 'docs/releases.md', 'docs/database.md', 'docs/README.md',
                      'docs/configuration.md', 'docs/operations.md', 'docs/troubleshooting.md', 'scripts/test-lab/README.md'):
-            documents = self.original.copy()
-            documents[name] = documents[name].replace('upgrade-v0.4.0-rc.3.md', 'missing.md')
-            self.assertTrue(guard.validate(documents, self.baseline), name)
+            for version in ('rc.3', 'rc.4'):
+                documents = self.original.copy()
+                documents[name] = documents[name].replace(f'upgrade-v0.4.0-{version}.md', 'missing.md')
+                self.assertTrue(guard.validate(documents, self.baseline), name)
         for alias in ('emergency-wallet-control-protocol-2', 'rc2-payout-pause-deployment-and-rollback-warning',
                       'upcoming-v040-rc2', 'unreleased-after-v040-rc1-guided-payout-recovery-and-timestamp-setup'):
             self.mutation('docs/releases.md', f'id="{alias}"', 'id="missing"')
+
+    def test_rc4_cutover_and_soak_boundaries(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for old, new in (
+                ('Never rerun `createdb.sql`', 'Rerun `createdb.sql`'),
+                ('; every enabled Zano pool', ''), ('including mining-only', 'payout owners only'),
+                ('including SOLO/SOLO', 'excluding SOLO/SOLO'),
+                ('Also apply `add_merged_winning_share.sql`', 'Only apply it for PPS'),
+                ('Optional performance indexes:', 'Mandatory indexes:'),
+                ('scripts/ops/upgrade-merged-route-control-v2.sql', 'scripts/ops/create-merged-route-control.sql'),
+                ('Drain on the original release.', 'Drain after upgrade.'),
+                ('Never run old and new writers', 'Run old and new writers'),
+                ('**seven days**', '**24 hours**'),
+                ('Never replay a send', '<!-- Never replay a send -->Replay a send'),
+                ('all eight standard and five near-limit scenarios', 'a software solve')):
+            with self.subTest(old=old):
+                self.mutation(guide, old, new)
+        row = next(line for line in self.original[guide].splitlines() if line.startswith('| Beam,'))
+        self.mutation(guide, row, '```\n' + row + '\n```')
+        self.mutation(guide, row, row + '\n' + row)
+        self.mutation('docs/releases.md', 'unreleased-after-v040-rc3-custom-bitcoin-pools', 'missing')
 
     def test_rc3_historical_aliases_are_unique_and_attached_to_correct_headings(self):
         for slug, title in [('restricted-postgresql-operator-provisioning', 'Restricted PostgreSQL operator provisioning'),
@@ -185,7 +207,7 @@ class ReleasePreparationTests(unittest.TestCase):
 
     def test_future_unreleased_entry_allowed(self):
         documents = self.original.copy()
-        documents['docs/releases.md'] += '\n## Unreleased (after v0.4.0-rc.3): future fix\n'
+        documents['docs/releases.md'] += '\n## Unreleased (after v0.4.0-rc.4): future fix\n'
         self.assertEqual([], guard.validate(documents, self.baseline))
 
     def test_stale_or_unqualified_unreleased_entries_rejected(self):
@@ -193,7 +215,8 @@ class ReleasePreparationTests(unittest.TestCase):
                         '## Unreleased (after v0.3.0): future fix',
                         '## Unreleased (after v0.4.0-rc.1): stale fix',
                         '## Unreleased (after v0.4.0-rc.2): stale fix',
-                        '## Unreleased (after v0.4.0-rc.4): speculative fix'):
+                        '## Unreleased (after v0.4.0-rc.3): stale fix',
+                        '## Unreleased (after v0.4.0-rc.5): speculative fix'):
             with self.subTest(heading=heading):
                 documents = self.original.copy()
                 documents['docs/releases.md'] += '\n' + heading + '\n'
@@ -202,7 +225,7 @@ class ReleasePreparationTests(unittest.TestCase):
     def test_unreleased_heading_level_and_case_cannot_bypass_guard(self):
         for level in ('#', '##', '###', '####', '#####', '######'):
             for title in ('unreleased: fix', 'UNRELEASED: fix', 'Unreleased: fix',
-                          'Unreleased (after v0.4.0-rc.3): fix'):
+                          'Unreleased (after v0.4.0-rc.4): fix'):
                 if level == '##' and title.startswith('Unreleased (after'):
                     continue
                 with self.subTest(level=level, title=title):
@@ -219,7 +242,7 @@ class ReleasePreparationTests(unittest.TestCase):
 
     def test_setext_unreleased_entries_are_rejected(self):
         for title in ('Unreleased', 'unreleased: fix', 'UNRELEASED',
-                      'Unreleased (after v0.4.0-rc.3): fix'):
+                      'Unreleased (after v0.4.0-rc.4): fix'):
             for underline in ('===', '---'):
                 with self.subTest(title=title, underline=underline):
                     documents = self.original.copy()
@@ -323,8 +346,8 @@ git() {
                                                        failure=failure, replacements=replacements)
                 if not failure:
                     self.assertEqual(0, result.returncode, result.stderr)
-                    self.assertIn(f'tag -s v0.4.0-rc.3 {sha} -m Miningcore v0.4.0-rc.3', calls)
-                    self.assertIn('push origin v0.4.0-rc.3', calls)
+                    self.assertIn(f'tag -s v0.4.0-rc.4 {sha} -m Miningcore v0.4.0-rc.4', calls)
+                    self.assertIn('push origin v0.4.0-rc.4', calls)
                 else:
                     self.assertNotEqual(0, result.returncode, result.stderr)
                     if failure != 'push':

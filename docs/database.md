@@ -635,11 +635,12 @@ documented migration order.
 
 Use the schema files from the **release you actually selected**. The install
 examples deliberately default to published stable v0.3.0; they do not silently
-install a candidate. Select RC.3 explicitly only when its verified assets are available,
-or use an immutable RC.3 source checkout.
+install a candidate. Select RC.4 explicitly only when its verified assets are available,
+or use an immutable RC.4 source checkout.
 
 | Database state | Correct path |
 | --- | --- |
+| RC.4 (fresh or existing) | Follow the [RC.4 migration matrix](upgrade-v0.4.0-rc.4.md#database-migration-matrix). Include ordinary reward policies, merged entitlements even on SOLO/SOLO, pooled route control and Beam storage as applicable. |
 | RC.3 (fresh or existing) | Select the [RC.3 database path](upgrade-v0.4.0-rc.3.md#pick-the-right-database-path). A commissioned RC.2 database needs no new migration; restricted-role checks are separate. |
 | RC.2 (fresh or existing) | Follow the [RC.2 database checklist](upgrade-v0.4.0-rc.2.md#database-preparation). Wallet control requires a separate administrator step, even after a fresh schema import. |
 | New, empty database for RC.1 | Import that RC.1 release's `createdb.sql` once. It already includes the shared accounting/PPS arithmetic structures, direct-SOLO/payout/recovery structures and Pearl schema present in that release. Do not then replay the upgrade migrations. |

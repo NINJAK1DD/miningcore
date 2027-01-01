@@ -49,6 +49,8 @@ An active process alone does not prove mining or payouts are healthy.
 
 ## When an RC upgrade stops
 
+For RC.4 review the [migration and rollback gates](upgrade-v0.4.0-rc.4.md) before
+retrying a refused startup. Preserve journals and unresolved payout evidence.
 For RC.3 use the [upgrade and soak checklist](upgrade-v0.4.0-rc.3.md).
 For RC.2 use the [RC.2 cutover checklist](upgrade-v0.4.0-rc.2.md).
 A missing or incompatible wallet control is not fixed by the RC.1 migration

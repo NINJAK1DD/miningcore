@@ -1097,7 +1097,9 @@ deployment of RC.2 or later, also complete the [cross-cluster acceptance rehears
 between separately administered staging clusters. Record destination role/ACL, authentication and
 service checks there; a passing local drill does not establish those deployment-specific results.
 
-For the [RC.3 upgrade and soak checklist](../../docs/upgrade-v0.4.0-rc.3.md), enable the pinned Bitcoin BLAKE2b Knots regtest binary
+For [RC.4 qualification](../../docs/upgrade-v0.4.0-rc.4.md#release-evidence), also run the
+[BCHN scenarios](#bitcoin-cash-direct-solo) on the same commit.
+For both RC.4 and the [RC.3 upgrade and soak checklist](../../docs/upgrade-v0.4.0-rc.3.md), enable the pinned Bitcoin BLAKE2b Knots regtest binary
 with `MININGCORE_TEST_BLAKE2B_BITCOIND` in addition to the three standard daemon variables. Use the
 checksum/version from `.github/workflows/dotnet.yml`, keep it in the isolated lab, and run the full
 suite through `with-postgres.sh`. This includes uncertain wallet submissions, mempool loss,
