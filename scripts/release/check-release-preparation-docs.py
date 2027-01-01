@@ -95,8 +95,13 @@ def validate_rc4_cutover(section, require):
     # cannot make an earlier import or restart safe.
     steps = (
         ('Freeze intake.', 'Suspend allocation and pruning on every affected ledger;'),
-        ('Stop before import.', 'Stop all writers, including classifiers and allocators.',
-         'before any import.', 'Run only the one-shot importer during recovery.'),
+        ('Stop before import.',
+         'Stop all writers, including classifiers and allocators.',
+         'Verify shutdown, then back up the original ledger, journals and recovery state before any import.',
+         'Verify the backup.',
+         "Use the original release's offline recovery procedure on the original ledger and configuration "
+         'for outstanding journals, including unstamped and version 1 receipts.',
+         'Run only the one-shot importer during recovery.'),
         ('Reconcile before settlement.', 'Verify import completion, shares, winning proofs, round cutoffs',
          'scripts/ops/check-ordinary-reward-cutover.sql', 'ambiguous entitlements block automatic settlement.'),
         ('Drain on the original release.', 'Only after reconciliation, allow the original classifier and allocator',
@@ -104,7 +109,8 @@ def validate_rc4_cutover(section, require):
         ('Stop all writers again.', 'Repeat the inventories with writes stopped.',
          'On any nonzero exit, ambiguous ownership or unexplained difference, stop and reconcile.',
          'Take and verify a final backup'),
-        ('Apply the selected plan', 'from the [matrix](#database-migration-matrix)'),
+        ('Apply the selected plan', 'from the [matrix](#database-migration-matrix)',
+         "Verify the offline import role's [locking and manifest permissions](database.md#upgrade-an-existing-database)."),
         ('Activate together.', 'Never run old and new writers together.', 'Keep [Zano SOLO-only](zano-solo.md)'),
         ('Verify before reopening.', 'Start with listeners isolated and wallet admission paused.',
          'Only an authorized operator may resume wallet admission after reconciliation.'),
@@ -115,8 +121,12 @@ def validate_rc4_cutover(section, require):
     for (heading, *clauses), item in zip(steps, items[2::2]):
         instructions = prose(item)
         require(instructions.startswith(f'**{heading}**'), f'RC.4 misplaced cutover step: {heading}')
+        # A backup moved below the import is unsafe even within the same step.
         for clause in clauses:
-            require(clause in instructions, f'RC.4 {heading} missing visible instruction: {clause}')
+            _, found, rest = instructions.partition(clause)
+            require(bool(found), f'RC.4 {heading} missing or out-of-order visible instruction: {clause}')
+            if found:
+                instructions = rest
 
 
 def validate_rc4(guide, require):
@@ -139,7 +149,13 @@ def validate_rc4(guide, require):
         require(len(rows) == 1 and rows[0].split('|')[2].strip().startswith(action),
                 f'Invalid RC.4 database route: {label}')
     for section, clauses in {
-        'Before scheduling downtime': ('Verify .NET and ASP.NET Core 10.0.16 or later within .NET 10',
+        'Before scheduling downtime': ('**PPLNSBF:** If `payoutSchemeConfig` contains only `factor`, the finder bonus '
+                                       'changes from 0% in RC.3 to 5% in RC.4 even with unchanged configuration.',
+                                       'To preserve 0%, set `blockFinderPercentage: 0` explicitly alongside the existing '
+                                       'factor in the staged RC.4 configuration.',
+                                       'If the entire object was absent, both releases default to 5%. '
+                                       'Preserve any explicit percentage.',
+                                       'Verify .NET and ASP.NET Core 10.0.16 or later within .NET 10',
                                        'database.md#cross-cluster-release-acceptance'),
         'Database migration matrix': ('upgrade-v0.4.0-rc.2.md#database-preparation',
                                       'Reapply the ordinary policy and Beam migrations',

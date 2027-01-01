@@ -16,6 +16,12 @@ upgrading does not require changing miner logins or enabling direct payments.
    database, relay, journal, recovery path and process that can record or settle work.
    Record the original binaries and terms. Inventory open rewards and wallet batches;
    do not change fees, pool IDs, partition layouts or payout schemes during this upgrade.
+   **PPLNSBF:** If `payoutSchemeConfig` contains only `factor`, the finder bonus
+   changes from 0% in RC.3 to 5% in RC.4 even with unchanged configuration.
+   To preserve 0%, set `blockFinderPercentage: 0` explicitly alongside the existing
+   factor in the staged RC.4 configuration. If the entire object was absent,
+   both releases default to 5%. Preserve any explicit percentage. Check the
+   effective terms on every host before activation; posted balances do not change.
 2. Stage verified artifacts outside the active installation. Use `migrations/` from
    the archive, `/app/migrations/` from the pinned image or
    `src/Miningcore/Persistence/Postgres/Scripts/` from the matching source.
@@ -130,7 +136,7 @@ against the wallet; neither control recalls a broadcast.
    ingress closed and verify the last accepted work against the ledger.
 2. **Stop before import.** Stop all writers, including classifiers and allocators.
    Verify shutdown, then back up the original ledger, journals and recovery state
-   before any import. Use the original release's offline recovery procedure
+   before any import. Verify the backup. Use the original release's offline recovery procedure
    on the original ledger and configuration for outstanding journals, including
    unstamped and version 1 receipts. Run only the one-shot importer during recovery.
 3. **Reconcile before settlement.** Verify import completion, shares, winning

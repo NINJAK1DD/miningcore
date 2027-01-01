@@ -129,6 +129,37 @@ class ReleasePreparationTests(unittest.TestCase):
             with self.subTest(term=term):
                 self.mutation(guide, term, 'OMITTED')
 
+    def test_rc4_recovery_requires_backup_and_original_import_context(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for old, new in (
+                ('then back up the original ledger, journals and recovery state', 'then delete the original journals'),
+                ('before any import.', 'after import.'),
+                ('Verify the backup.', '<!-- Verify the backup. -->'),
+                ("the original release's offline recovery procedure", "the new release's offline recovery procedure"),
+                ('on the original ledger and configuration', 'on a replacement ledger and configuration'),
+                ('original ledger and configuration', 'original ledger and new configuration'),
+                ('unstamped and version 1 receipts', 'version 2 receipts only'),
+                ("Verify the offline import role's", "Ignore the offline import role's")):
+            with self.subTest(old=old):
+                self.mutation(guide, old, new)
+        # Keeping the same words but moving the backup after the import is unsafe.
+        text = self.original[guide]
+        start = text.index('Verify shutdown, then back up')
+        middle = text.index("Use the original release's", start)
+        end = text.index('3. **Reconcile before settlement.', middle)
+        self.mutation(guide, text[start:end], text[middle:end] + '   ' + text[start:middle].rstrip() + '\n')
+
+    def test_rc4_pplnsbf_preserves_effective_finder_terms(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for old, new in (
+                ('contains only `factor`', 'is missing'),
+                ('0% in RC.3 to 5% in RC.4', '5% in RC.3 to 0% in RC.4'),
+                ('`blockFinderPercentage: 0`', '`blockFinderPercentage: 5`'),
+                ('both releases default to 5%', 'both releases default to 0%'),
+                ('Preserve any explicit percentage.', 'Reset all percentages.')):
+            with self.subTest(old=old):
+                self.mutation(guide, old, new)
+
     def test_rc4_rollback_restore_and_stop_conditions_must_be_visible(self):
         guide = 'docs/upgrade-v0.4.0-rc.4.md'
         for term in ('Stop all writers before rollback.', 'never rely on the pause marker during rollback.',
