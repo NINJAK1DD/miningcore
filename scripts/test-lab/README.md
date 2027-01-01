@@ -192,7 +192,12 @@ bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-merged-rout
 The full disposable lab and PostgreSQL 15–18 CI lanes pass the restored database to
 `MergedEntitlement_UsesRecordedPolicy`, which settles the restored PROP round
 twice through the payout manager and verifies exactly one 25/75 allocation.
-The standalone Python command checks SQL, not live settlement. It also runs
+The standalone Python command checks SQL, not live settlement. It verifies
+v1 and populated v2 upgrade rollback and preservation of captured terms and
+historical approvals, using the documented runtime grants for admission.
+It also verifies that a confirmed RC.3 Zano block passes ordinary inventory
+but stays unstamped after migration. Run `ZanoSolo_HoldsLegacyLiabilitiesAndPaysOnlyBoundFinderOnce`
+to verify the corresponding startup refusal. The SQL drill runs
 the relay resolver via `psql -X -1` against fresh and upgraded RC.3 databases
 on each major. Use a checkout containing the RC.3 commit (`8dc11d24a`).
 The drill checks the ordinary-only, merged SOLO, winning-share and combined

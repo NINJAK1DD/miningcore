@@ -15,7 +15,7 @@ upgrading does not require changing miner logins or enabling direct payments.
 1. List every pool ID (including retired IDs), scheme, reward recipient, wallet,
    database, relay, journal, recovery path and process that can record or settle work.
    Record the original binaries and terms. Inventory open rewards and wallet batches;
-   do not change fees, pool IDs, partition layouts or payout schemes during this upgrade.
+   do not change fees, pool IDs, partition layouts or payout schemes on existing ledgers.
    **PPLNSBF:** If `payoutSchemeConfig` contains only `factor`, the finder bonus
    changes from 0% in RC.3 to 5% in RC.4 even with unchanged configuration.
    To preserve 0%, set `blockFinderPercentage: 0` explicitly alongside the existing
@@ -40,6 +40,43 @@ upgrading does not require changing miner logins or enabling direct payments.
    roles, grants, ownership, database identity and service ordering. A successful
    logical restore does not authorize journal import on a copied ledger.
 
+### Check the deployment before migration
+
+- **BTC, BCH, LTC and DOGE relays:** [commission custodial reward terms](share-relays.md#commissioning-custodial-reward-terms)
+  even without PPS. Use bind mode and a distinct random `sharedEncryptionKey` per
+  publisher (at least 32 characters after trimming), matched on every receiver
+  endpoint, including mining-only routes. Use distinct endpoint URLs.
+  Keep root `paymentProcessing.enabled` false on the relay-only sender.
+  Match pool-level `paymentProcessing.enabled` to the recorder (true for payable work),
+  along with pool ID, coin, address, scheme, fees and window settings. Do not retain
+  the RC.3 Bitcoin sender example's disabled pool payments for a payable route.
+  Test an isolated winning block end to end and verify the recorder's reward terms
+  and finder before admitting miners. Ordinary shares can pass while a mismatched
+  candidate is quarantined and blocks new wallet batches.
+- **Zano:** [review every historical ID](zano-solo.md#upgrading-an-existing-installation).
+  RC.4 requires explicit SOLO; RC.3's PPLNS example cannot restart as configured.
+  Even one unstamped confirmed block can prevent cluster startup despite a clean
+  inventory and successful migration. Check all blocks against the original terms;
+  financial history without a confirmed block can also prevent reuse.
+  Disable incompatible pools on every host (`enabled: false` on the pool, not just
+  payment processing). Reserve the old IDs and reconcile liabilities offline.
+  Never convert a pooled ID or backfill terms. For new SOLO work use a fresh pool ID,
+  dedicated wallet, separate cluster, database and recovery directory. Keep mainnet
+  offline pending [qualification](zano-solo.md).
+- **Configuration and schema:** rehearse startup with the staged settings.
+  In PPLNS and PPLNSBF an object missing `factor` (including `{}`) used 0 in RC.3
+  and now defaults to 2. A missing object defaults to factor 2 in both releases.
+  Rehearse absent, empty, factor-only and explicit zero/nonzero finder percentages.
+  Check historical intent before accepting defaults. RC.4 rejects nonpositive
+  factors, negative recipient percentages or totals above 100% on payment-enabled
+  pools, and port difficulties outside the coin's supported target range.
+  Use plain or declaratively partitioned `shares`, not inheritance children.
+  Resolve incompatible layouts separately before cutover.
+- **Drain time:** budget for the least mature outstanding win on each chain.
+  At nominal intervals, 102 confirmations take about 17 hours on BTC/BCH or
+  4¼ hours on LTC; 251 on DOGE take about 4 hours. Check the actual confirmation
+  settings, daemon sync and wallet maturity. These are estimates, not deadlines.
+
 ## Database migration matrix
 
 Select **all applicable rows**, once per affected ledger. Verify the actual schema,
@@ -60,7 +97,7 @@ Never apply a directory of SQL files alphabetically.
 
 | Applies to | Action after draining and stopping writers |
 | --- | --- |
-| BTC, BCH, LTC or DOGE with pool-level payments enabled; every enabled Zano pool | Apply `add_ordinary_reward_policy.sql` as table owner with `-1`. Include paused and remote settlement. Verify both the custodial-credit and unresolved-round indexes, not just column presence. Direct coinbases are not custodial credits. See [ordinary reward cutover](database.md#ordinary-reward-cutover). |
+| BTC, BCH, LTC or DOGE with pool-level payments enabled; every enabled Zano pool | Apply `add_ordinary_reward_policy.sql` as table owner with `-1`. Include paused and remote settlement. Verify both the custodial-credit and unresolved-round indexes, not just column presence. Direct coinbases are not custodial credits. See [ordinary reward cutover](database.md#ordinary-reward-cutover). Migration does not authorize [Zano ID reuse](zano-solo.md#upgrading-an-existing-installation). |
 | Every merged LTC/DOGE deployment, including SOLO/SOLO | Apply `add_merged_solo_entitlement.sql` to the blocks table. Never infer historical entitlements from current settings. |
 | Either merged side uses PROP or PPLNS | Also apply `add_merged_winning_share.sql`. No guessed winning UUIDs. Check both pool IDs for unbound pending or quarantined rows. Merged PPLNSBF is unsupported. |
 | Beam, including mining-only | Apply `add_beam_receipts.sql` using the [Beam receipt procedure](database.md#beam-receipt-storage): separate trusted administrator, `SET ROLE` to the non-superuser shares owner, then include the script in that session. Verify protected decision and hold permissions for each local and remote runtime. |
@@ -150,6 +187,11 @@ against the wallet; neither control recalls a broadcast.
 4. **Drain on the original release.** Only after reconciliation, allow the original
    classifier and allocator to settle verified rounds under their original terms.
    Keep ingress closed and wallet sends blocked. Do not run an importer concurrently.
+   Keep relay producers stopped. Block direct and proxied Stratum access outside
+   the service and verify no connected miners. Keep the original daemons available.
+   Start only the original settlement service under the wallet safeguard above,
+   with local processing active. If it also runs listeners, verify isolation before
+   starting it. If isolation cannot be guaranteed, stay stopped and reconcile offline.
    Wait for definitive confirmation or orphaning. Account for open reward windows
    separately; a clean block inventory does not discharge unpaid work.
 5. **Stop all writers again.** Independently verify that miners cannot submit and that
@@ -166,7 +208,7 @@ against the wallet; neither control recalls a broadcast.
 7. **Activate together.** Deploy the same verified build to senders, recorders,
    recovery tools and payout owners while stopped. Never run old and new writers
    together. Keep persistent mounts and protected configuration. Verify authenticated
-   [PPS relay settings](share-relays.md#required-pps-transport-protection-and-upgrade),
+   [PPS and custodial relay settings](share-relays.md#required-pps-transport-protection-and-upgrade),
    share partitions, reward terms, identities and the actual PostgreSQL backend.
    Keep [Zano SOLO-only](zano-solo.md) in a separate cluster; disable unqualified
    pools, never convert a pooled ledger. Beam requires wallet validation even
@@ -175,7 +217,8 @@ against the wallet; neither control recalls a broadcast.
 8. **Verify before reopening.** Start with listeners isolated and wallet admission paused.
    Verify the service version, database identity, daemon sync, operator permissions, payout ownership,
    startup checks and balances against inventory. Test work delivery and accepted
-   shares before reopening traffic. Only an authorized operator may resume wallet
+   shares before reopening traffic. Verify the isolated relay winner test passed
+   with the deployed terms. Only an authorized operator may resume wallet
    admission after reconciliation. Neither pause recalls a send or stops direct
    coinbase rewards.
 
@@ -230,12 +273,13 @@ Keep sanitized counts and document any unexercised path; elapsed time alone is n
 ## Release evidence
 
 Before tagging, rerun the [full lab](../scripts/test-lab/README.md#run-the-suite)
-on the exact release-preparation merge commit on `dev` with disposable PostgreSQL,
+on the exact release-preparation commit as landed on `dev` with disposable PostgreSQL,
 BTC, LTC, DOGE and pinned Knots. Include the [BCHN suite](../scripts/test-lab/README.md#bitcoin-cash-direct-solo)
 with all eight standard and five near-limit scenarios. Check required tests actually
 ran; record versions, skips, TRX digests and sanitized ledger evidence. Verify
-Linux, Windows, packaging and container checks. Results on the prior merge or
-a synthetic PR merge do not qualify the tag target.
+Linux, Windows, packaging and container checks. Record the full landed SHA
+(merge, squash or rebase) and use that same SHA for qualification and tagging.
+Do not substitute the PR head, a synthetic PR merge or a later branch tip.
 
 After publication verify the GitHub prerelease, checksums, BUILD-INFO, executable
 identity and immutable image digest against the recorded commit. Confirm stable

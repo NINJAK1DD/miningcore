@@ -90,11 +90,37 @@ def guide_sections(guide, version, require):
     return dict(zip(names, sections[2::2]))
 
 
+def require_ordered(text, clauses, context, require):
+    remaining = prose(text)
+    for clause in clauses:
+        _, found, rest = remaining.partition(clause)
+        require(bool(found), f'{context} missing or out-of-order visible instruction: {clause}')
+        if found:
+            remaining = rest
+
+
 def validate_rc4_cutover(section, require):
     # Bind the safety conditions to the action they govern. A later warning
     # cannot make an earlier import or restart safe.
+    wallet = '### Choose the wallet safeguard'
+    ordered = '### Ordered cutover'
+    headings = [line.strip() for line in section.splitlines() if line.strip().startswith('### ')]
+    require(headings == [wallet, ordered], 'RC.4 wallet safeguards must precede ordered cutover')
+    _, _, body = section.partition(wallet)
+    safeguards, _, actions = body.partition(ordered)
+    require_ordered(safeguards, (
+        'Keep miner ingress closed and prevent wallet sends throughout recovery and settlement.',
+        '**Verified RC.2/RC.3 protocol 2:** pause database wallet admission',
+        'This pause does not stop allocation or pruning.',
+        'Local `paymentProcessing.paused` suspends classification too; it cannot be used to drain outstanding rounds.',
+        '**RC.1, older or unverified writers:** require coordinated shutdown and independently verified wallet isolation.',
+        'Never rely on a database pause marker these binaries may ignore.',
+        'If isolation or safe classification cannot be proven, stay stopped and reconcile offline.',
+    ), 'RC.4 wallet safeguards', require)
     steps = (
-        ('Freeze intake.', 'Suspend allocation and pruning on every affected ledger;'),
+        ('Freeze intake.', 'Apply the wallet safeguard above.', 'Stop new submissions and relay producers.',
+         'Suspend allocation and pruning on every affected ledger;',
+         'finish in-flight submissions, flush recorders and preserve every journal.'),
         ('Stop before import.',
          'Stop all writers, including classifiers and allocators.',
          'Verify shutdown, then back up the original ledger, journals and recovery state before any import.',
@@ -105,34 +131,47 @@ def validate_rc4_cutover(section, require):
         ('Reconcile before settlement.', 'Verify import completion, shares, winning proofs, round cutoffs',
          'scripts/ops/check-ordinary-reward-cutover.sql', 'ambiguous entitlements block automatic settlement.'),
         ('Drain on the original release.', 'Only after reconciliation, allow the original classifier and allocator',
-         'Keep ingress closed and wallet sends blocked.', 'Do not run an importer concurrently.'),
+         'Keep ingress closed and wallet sends blocked.', 'Do not run an importer concurrently.',
+         'Keep relay producers stopped.', 'Block direct and proxied Stratum access outside the service',
+         'Start only the original settlement service under the wallet safeguard above, with local processing active.'),
         ('Stop all writers again.', 'Repeat the inventories with writes stopped.',
          'On any nonzero exit, ambiguous ownership or unexplained difference, stop and reconcile.',
          'Take and verify a final backup'),
         ('Apply the selected plan', 'from the [matrix](#database-migration-matrix)',
          "Verify the offline import role's [locking and manifest permissions](database.md#upgrade-an-existing-database)."),
-        ('Activate together.', 'Never run old and new writers together.', 'Keep [Zano SOLO-only](zano-solo.md)'),
+        ('Activate together.', 'Never run old and new writers together.',
+         '[PPS and custodial relay settings](share-relays.md#required-pps-transport-protection-and-upgrade)',
+         'Keep [Zano SOLO-only](zano-solo.md)'),
         ('Verify before reopening.', 'Start with listeners isolated and wallet admission paused.',
+         'Verify the isolated relay winner test passed with the deployed terms.',
          'Only an authorized operator may resume wallet admission after reconciliation.'),
     )
-    items = re.split(r'^ {0,3}(\d+)\.[ \t]+', section, flags=re.MULTILINE)
+    items = re.split(r'^ {0,3}(\d+)\.[ \t]+', actions, flags=re.MULTILINE)
     require(items[1::2] == [str(i) for i in range(1, len(steps) + 1)],
             'RC.4 cutover steps missing, duplicated or out of order')
     for (heading, *clauses), item in zip(steps, items[2::2]):
         instructions = prose(item)
         require(instructions.startswith(f'**{heading}**'), f'RC.4 misplaced cutover step: {heading}')
-        # A backup moved below the import is unsafe even within the same step.
-        for clause in clauses:
-            _, found, rest = instructions.partition(clause)
-            require(bool(found), f'RC.4 {heading} missing or out-of-order visible instruction: {clause}')
-            if found:
-                instructions = rest
+        require_ordered(instructions, clauses, f'RC.4 {heading}', require)
 
 
 def validate_rc4(guide, require):
     parts = guide_sections(guide, 'RC.4', require)
+    required_sections = ['Before scheduling downtime', 'Database migration matrix', 'Stage and cut over',
+                         'Stop and rollback', 'Production soak checklist', 'Release evidence']
+    require([name for name in parts if name in required_sections] == required_sections,
+            'RC.4 guide sections missing or out of order')
     validate_rc4_cutover(parts.get('Stage and cut over', ''), require)
-    matrix = parts.get('Database migration matrix', '').splitlines()
+    matrix_text = parts.get('Database migration matrix', '')
+    route = matrix_text.partition('- **Every pooled LTC/DOGE pair, including mixed or PPS routes:**')[2].split('\n- ', 1)[0]
+    require_ordered(route, (
+        'For both installation and upgrade, first set `miningcore.route_runtime_roles` '
+        'to a JSON array of every actual runtime login in the same psql session.',
+        'Run `scripts/ops/create-merged-route-control.sql` once for a new control.',
+        'For a verified v1 or v2 control on the same ledger use `scripts/ops/upgrade-merged-route-control-v2.sql` '
+        'instead as its original DBA owner. Do not reinstall an existing control.',
+    ), 'RC.4 pooled route', require)
+    matrix = matrix_text.splitlines()
     for label, action in {
         'Empty database': "Import RC.4's `createdb.sql` once",
         'Existing RC.2 or RC.3': 'Never rerun `createdb.sql`.',
@@ -140,14 +179,21 @@ def validate_rc4(guide, require):
         'Interim build': 'Compare columns, indexes, policies and grants with RC.4 on a restore.',
         'BTC, BCH, LTC or DOGE with pool-level payments enabled; every enabled Zano pool':
             'Apply `add_ordinary_reward_policy.sql` as table owner with `-1`.',
-        'Every merged LTC/DOGE deployment, including SOLO/SOLO': 'Apply `add_merged_solo_entitlement.sql`',
-        'Either merged side uses PROP or PPLNS': 'Also apply `add_merged_winning_share.sql`',
-        'Beam, including mining-only': 'Apply `add_beam_receipts.sql`',
+        'Every merged LTC/DOGE deployment, including SOLO/SOLO':
+            'Apply `add_merged_solo_entitlement.sql` to the blocks table. Never infer historical entitlements from current settings.',
+        'Either merged side uses PROP or PPLNS':
+            'Also apply `add_merged_winning_share.sql`. No guessed winning UUIDs.',
+        'Beam, including mining-only':
+            'Apply `add_beam_receipts.sql` using the [Beam receipt procedure](database.md#beam-receipt-storage): '
+            'separate trusted administrator, `SET ROLE` to the non-superuser shares owner, then include the script in that session.',
         'Long pooled histories': 'Optional performance indexes: `add_shared_round_indexes.sql`',
     }.items():
         rows = [line for line in matrix if line.startswith(f'| {label} |')]
         require(len(rows) == 1 and rows[0].split('|')[2].strip().startswith(action),
                 f'Invalid RC.4 database route: {label}')
+        if 'Zano' in label:
+            require(len(rows) == 1 and 'Migration does not authorize [Zano ID reuse](zano-solo.md#upgrading-an-existing-installation).' in rows[0],
+                    'RC.4 ordinary migration must not authorize Zano ID reuse')
     for section, clauses in {
         'Before scheduling downtime': ('**PPLNSBF:** If `payoutSchemeConfig` contains only `factor`, the finder bonus '
                                        'changes from 0% in RC.3 to 5% in RC.4 even with unchanged configuration.',
@@ -155,21 +201,36 @@ def validate_rc4(guide, require):
                                        'factor in the staged RC.4 configuration.',
                                        'If the entire object was absent, both releases default to 5%. '
                                        'Preserve any explicit percentage.',
+                                       'Never run migrations through the active symlink.',
                                        'Verify .NET and ASP.NET Core 10.0.16 or later within .NET 10',
-                                       'database.md#cross-cluster-release-acceptance'),
+                                       'RestartPreventExitStatus=74 78 150',
+                                       '`persistence.postgres.enableLegacyTimestamps` against the existing column types: '
+                                       'true for timestamp without time zone, false for timestamptz. Do not convert timestamps.',
+                                       'database.md#cross-cluster-release-acceptance',
+                                       '**BTC, BCH, LTC and DOGE relays:** [commission custodial reward terms]'
+                                       '(share-relays.md#commissioning-custodial-reward-terms) even without PPS.',
+                                       'Use bind mode and a distinct random `sharedEncryptionKey` per publisher '
+                                       '(at least 32 characters after trimming), matched on every receiver endpoint, including mining-only routes.',
+                                       'Keep root `paymentProcessing.enabled` false on the relay-only sender.',
+                                       'Match pool-level `paymentProcessing.enabled` to the recorder (true for payable work)',
+                                       "Do not retain the RC.3 Bitcoin sender example's disabled pool payments for a payable route.",
+                                       "Test an isolated winning block end to end and verify the recorder's reward terms and finder before admitting miners.",
+                                       '**Zano:** [review every historical ID](zano-solo.md#upgrading-an-existing-installation).',
+                                       'RC.4 requires explicit SOLO;',
+                                       'Even one unstamped confirmed block can prevent cluster startup despite a clean inventory and successful migration.',
+                                       'Disable incompatible pools on every host (`enabled: false` on the pool, not just payment processing).',
+                                       'Reserve the old IDs and reconcile liabilities offline.',
+                                       'Never convert a pooled ID or backfill terms.',
+                                       'For new SOLO work use a fresh pool ID, dedicated wallet, separate cluster, database and recovery directory.',
+                                       'an object missing `factor` (including `{}`) used 0 in RC.3 and now defaults to 2.',
+                                       'RC.4 rejects nonpositive factors, negative recipient percentages or totals above 100%',
+                                       'port difficulties outside the coin\'s supported target range.',
+                                       'Use plain or declaratively partitioned `shares`, not inheritance children.',
+                                       'These are estimates, not deadlines.'),
         'Database migration matrix': ('upgrade-v0.4.0-rc.2.md#database-preparation',
                                       'Reapply the ordinary policy and Beam migrations',
-                                      'For both installation and upgrade, first set `miningcore.route_runtime_roles` '
-                                      'to a JSON array of every actual runtime login in the same psql session.',
-                                      'scripts/ops/create-merged-route-control.sql',
-                                      'scripts/ops/upgrade-merged-route-control-v2.sql',
                                       'add_bitcoin_direct_solo.sql', 'add_wallet_payout_control.sql',
                                       'upgrade_wallet_payout_control_v2.sql', 'operator-schema-privileges.md'),
-        'Stage and cut over': ('**Verified RC.2/RC.3 protocol 2:** pause database wallet admission',
-                               'This pause does not stop allocation or pruning.',
-                               '**RC.1, older or unverified writers:** require coordinated shutdown and independently verified wallet isolation.',
-                               'Never rely on a database pause marker these binaries may ignore.',
-                               'If isolation or safe classification cannot be proven, stay stopped and reconcile offline.'),
         'Stop and rollback': ('Stop all writers before rollback.',
                               'Keep verified protocol-2 admission paused.',
                               'enforce coordinated shutdown and independently verified wallet isolation;',
@@ -187,8 +248,10 @@ def validate_rc4(guide, require):
                                       'A same-cluster restore is not equivalent.',
                                       '- [ ] Stop promotion on unexplained differences, repeated service failures, lost work, breached limits or unsuccessful recovery.',
                                       'restart the soak after behavior-changing fixes.'),
-        'Release evidence': ('on the exact release-preparation merge commit',
+        'Release evidence': ('on the exact release-preparation commit as landed on `dev`',
                              'all eight standard and five near-limit scenarios',
+                             '(merge, squash or rebase) and use that same SHA for qualification and tagging.',
+                             'Do not substitute the PR head, a synthetic PR merge or a later branch tip.',
                              'Confirm stable aliases did not move.'),
     }.items():
         instructions = prose(parts.get(section, ''))
@@ -225,6 +288,23 @@ def validate(documents, baseline):
             route = re.escape(prefix + f'upgrade-v0.4.0-{version}.md')
             require(re.search(r'\]\(' + route + r'(?:#[\w-]+)?\)', documents[name]), f'{name}: missing {version} upgrade link')
     validate_rc4(documents['docs/upgrade-v0.4.0-rc.4.md'], require)
+    cutover = '[ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover)'
+    for path, required, stale in (
+        ('docs/releases.md', (
+            'RC.4 requires explicit SOLO for Zano.',
+            f'**Post-RC.3 upgrade, including LTC/DOGE SOLO/SOLO:** follow the {cutover}',
+            f'**Pooled LTC/DOGE upgrade:** for PROP or PPLNS, follow the {cutover}',
+            'Record the full SHA of the exact release-preparation commit as landed on `dev`',
+        ), ('drain open rounds and old journals', 'pause mining and drain unpaid merged rewards',
+            'Then stop all submitting nodes, relay recorders and payout writers')),
+        ('docs/database.md', (f'For all merged routes follow the {cutover}',),
+         ('drain open merged rounds under the old release', 'drain outstanding rewards before cutover')),
+    ):
+        visible = prose('\n'.join(outside_fences(documents[path], operator_prose=True)))
+        for clause in required:
+            require(clause in visible, f'{path}: missing RC.4 guidance: {clause}')
+        for clause in stale:
+            require(clause not in visible, f'{path}: conflicting RC.4 drain order: {clause}')
     parts = guide_sections(documents['docs/upgrade-v0.4.0-rc.3.md'], 'RC.3', require)
     matrix = parts.get('Pick the right database path', '')
     for label, instructions in {
@@ -292,7 +372,7 @@ def validate(documents, baseline):
     tag_blocks = console_blocks(release, 'RELEASE_COMMIT=')
     require(len(tag_blocks) == 1, 'Expected one exact-commit release tagging example')
     if len(tag_blocks) == 1:
-        for fragment in ('RELEASE_COMMIT=REPLACE_WITH_REVIEWED_MERGE_SHA',
+        for fragment in ('RELEASE_COMMIT=REPLACE_WITH_REVIEWED_LANDED_SHA',
                          'git merge-base --is-ancestor "$RELEASE_COMMIT" origin/dev',
                          'git tag -s "$NEXT_VERSION" "$RELEASE_COMMIT" -m',
                          'echo "STOP: select the reviewed full commit SHA reachable from origin/dev" >&2\n  false'):

@@ -27,7 +27,7 @@ def verify_relay_resolution(root, runtime, run, sql, check, container, scratch):
             return str(path)
 
         old = stage("rc3.sql", schema)
-        for layout in ("ordinary", "solo", "winning", "solo+winning", "fresh"):
+        for layout in ("zano", "ordinary", "solo", "winning", "solo+winning", "fresh"):
             db = "relay_" + uuid4().hex
             run("createdb", db)
 
@@ -39,7 +39,20 @@ def verify_relay_resolution(root, runtime, run, sql, check, container, scratch):
             else:
                 # The RC.3 script controls its own transaction.
                 psql("-f", old)
+                if layout == "zano":
+                    # Companion to ZanoSolo_HoldsLegacyLiabilitiesAndPaysOnlyBoundFinderOnce:
+                    # the inventory can be clean without proving lifetime Zano terms.
+                    inventory = ("-v", "expected_database=" + db, "-v", "pool_id=confirmed-legacy-zano",
+                                 "-f", root / "scripts/ops/check-ordinary-reward-cutover.sql")
+                    sql(db, """INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,created,transactionconfirmationdata)
+                        VALUES('confirmed-legacy-zano',1,1,'confirmed',now(),'legacy')""")
+                    psql(*inventory)
                 psql("-1", "-f", scripts / "add_ordinary_reward_policy.sql")
+                if layout == "zano":
+                    psql(*inventory)
+                    check(sql(db, """SELECT status, ordinaryrewardpolicy IS NULL FROM blocks
+                        WHERE poolid='confirmed-legacy-zano'"""), "confirmed|t")
+                    continue
                 if "solo" in layout:
                     psql("-f", scripts / "add_merged_solo_entitlement.sql")
                 if "winning" in layout:

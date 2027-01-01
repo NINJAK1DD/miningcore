@@ -8,7 +8,8 @@ RC.4 is for controlled testing. **Plan downtime before replacing RC.3.** Use the
 Quick starts still select stable `v0.3.0`.
 
 - **Existing pools:** install the December runtime update. Reconcile open rewards and
-  journals on the original release. Existing LTC/DOGE SOLO/SOLO deployments need
+  journals on the original release using the [ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover).
+  Existing LTC/DOGE SOLO/SOLO deployments need
   both the ordinary reward policy and merged SOLO entitlement migrations.
 - **Miners:** worker context is initialized before publication. Alephium,
   CryptoNote, Conceal and Zano now bind each assignment to one template.
@@ -16,8 +17,10 @@ Quick starts still select stable `v0.3.0`.
 - **Payments:** recorded reward terms, ledger identity checks and settlement holds
   protect against paying an ambiguous winner or replaying credit on a restored copy.
   Review the Beam receipt and pooled merged route requirements below.
-- **Coin support:** BCH direct SOLO is opt-in. Zano remains SOLO-only under
-  [#334](https://github.com/NINJAK1DD/miningcore/issues/334); private HF7 tests
+- **Coin support:** BCH direct SOLO is opt-in. RC.4 requires explicit SOLO for Zano.
+  [Check historical IDs before migration](zano-solo.md#upgrading-an-existing-installation);
+  do not convert the RC.3 PPLNS example in place. Under
+  [#334](https://github.com/NINJAK1DD/miningcore/issues/334), private HF7 tests
   do not qualify pooled payouts or authorize a mainnet rollout.
 
 ### Bitcoin Cash direct SOLO and large blocks
@@ -53,8 +56,10 @@ Merged LTC/DOGE settlement now checks the round's original commissioned route
 before allocating rewards. A stale SOLO worker cannot bypass a pooled commission.
 Before rollout reconcile old rounds and unversioned refused relay receipts;
 see the [route commissioning procedure](merged-mining-litecoin-dogecoin.md).
-**Post-RC.3 upgrade, including LTC/DOGE SOLO/SOLO:** drain open rounds and old journals
-under the previous version using the [cutover inventory](merged-mining-litecoin-dogecoin.md#pooled-round-cutover), then stop all merged writers and apply
+**Post-RC.3 upgrade, including LTC/DOGE SOLO/SOLO:** follow the
+[ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover) and
+[cutover inventory](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+During the final stopped-writer migration window apply
 [`add_merged_solo_entitlement.sql`](../src/Miningcore/Persistence/Postgres/Scripts/add_merged_solo_entitlement.sql)
 to their blocks table before starting this revision. Fresh installations include the
 column. The recorder marks new SOLO wins, including verified journal replays, in
@@ -222,14 +227,13 @@ New auxiliary candidates and uncertain claims use the winning proof's validation
 time, not the daemon reply time, as their pooled reward cutoff. This does not
 rewrite historical candidates or change SOLO finder selection.
 
-**Pooled LTC/DOGE upgrade:** for PROP or PPLNS, pause mining and drain unpaid
-merged rewards on the previous version before cutover. Unbound pending or quarantined
+**Pooled LTC/DOGE upgrade:** for PROP or PPLNS, follow the
+[ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover). Unbound pending or quarantined
 rows prevent startup. PPLNSBF is not supported on merged LTC/DOGE. Conflicting
 height and timestamp order holds allocation; higher-height work is excluded
 from both payout selection and reported pool/finder effort. Custodial recipient
 percentages must total at most 100%; a reward outside its gross budget rolls back.
-Then stop all submitting nodes, relay recorders and payout
-writers, back up the shared database, then apply `add_merged_winning_share.sql`
+During the final stopped-writer migration window apply `add_merged_winning_share.sql`
 as the table owner before restarting on the same version. Fresh databases already
 include the column. This migration is not required for SOLO/SOLO. It does not
 guess which ordinary share won a legacy round. See the [merged round cutover
@@ -4561,7 +4565,7 @@ exact match before packaging can begin.
 This additional source-container gate makes release runs longer but catches Dockerfile-only build
 failures before publication.
 
-Record the full SHA of the release-preparation commit as it actually lands on `dev`
+Record the full SHA of the exact release-preparation commit as landed on `dev`
 (the merge commit, or the resulting squash/rebase commit). Validate and commission
 that exact source identity. Tag that recorded SHA, not the later tip of `dev` or
 the PR head/synthetic test-merge ref. Later changes may use the next-cycle Unreleased
@@ -4578,7 +4582,7 @@ Prefer a signed annotated tag:
 
 ```console
 NEXT_VERSION=v0.4.0-rc.4  # Replace with the next unused SemVer version.
-RELEASE_COMMIT=REPLACE_WITH_REVIEWED_MERGE_SHA
+RELEASE_COMMIT=REPLACE_WITH_REVIEWED_LANDED_SHA
 if [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] &&
    git fetch origin dev &&
    test "$(git rev-parse --verify "${RELEASE_COMMIT}^{commit}")" = "$RELEASE_COMMIT" &&

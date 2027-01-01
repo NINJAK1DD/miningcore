@@ -74,6 +74,17 @@ public partial class WalletPayoutControlIntegrationTests
         var pool = Substitute.For<IMiningPool>();
         pool.Config.Returns(cfg);
         var handler = new RehearsalZanoHandler(services, db, mapper, shares, blocks, balances, cfg);
+        // A single, closed RC.3 round passes the ordinary cutover inventory.
+        // The additive migration leaves its policy NULL; Zano must still refuse reuse.
+        cfg.Id = "confirmed-legacy-zano";
+        OrdinaryRewardPolicy.Install(cluster);
+        await db.Admin.ExecuteAsync(@"INSERT INTO blocks(poolid,blockheight,networkdifficulty,status,created,transactionconfirmationdata)
+            VALUES(@id,1,1,'confirmed',now(),'legacy')", new { cfg.Id });
+        await OrdinaryRewardPolicy.VerifyAsync(db.Admin, cfg.Id, cfg.OrdinaryRewardPolicy, default);
+        var refusal = await Assert.ThrowsAsync<PoolStartupException>(() =>
+            ZanoDeployment.VerifyHistoryAsync(db.Admin, cfg, default));
+        Assert.Contains("Unverified previous accounting terms", refusal.Message);
+
         foreach(var legacy in new[] { true, false })
         {
             var id = cfg.Id = legacy ? "old-zano" : "new-zano";

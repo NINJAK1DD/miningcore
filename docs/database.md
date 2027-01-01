@@ -890,10 +890,10 @@ share-relay sender: it relays ordinary accounting evidence but still persists ac
 candidates synchronously and owns an emergency candidate journal. Share accounting is not required
 by an unchanged SOLO/SOLO topology. Every existing merged deployment upgrading past RC.3,
 including SOLO/SOLO, must apply `add_merged_solo_entitlement.sql` with writers stopped.
-It does not backfill unknown historical entitlements from today's configuration. Before a
-SOLO/SOLO cutover, drain open merged rounds under the old release; the
-[cutover guide](merged-mining-litecoin-dogecoin.md#pooled-round-cutover) includes the read-only inventory.
-For merged PROP/PPLNS, drain outstanding rewards before cutover, then apply
+It does not backfill unknown historical entitlements from today's configuration.
+For all merged routes follow the [ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover)
+and [read-only inventory](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+For merged PROP/PPLNS, during the final stopped-writer migration window also apply
 `add_merged_winning_share.sql` and follow the [pooled round cutover](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
 All scripts stop instead of guessing when incompatible or duplicate state
 requires manual review. Recovery mode validates the `share_recovery_imports` table, its required columns and its

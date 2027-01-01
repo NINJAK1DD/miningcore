@@ -1,9 +1,10 @@
-"""Verify a v1 upgrade and OID-changing logical restore, only in with-postgres.sh."""
+"""Verify v1/v2 upgrades and an OID-changing logical restore, only in with-postgres.sh."""
 import os
 import re
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from uuid import uuid4
 
@@ -68,22 +69,76 @@ def main():
         raise RuntimeError("unsafe provisioning unexpectedly succeeded")
     installer=root/"scripts/ops/create-merged-route-control.sql"
     upgrade=root/"scripts/ops/upgrade-merged-route-control-v2.sql"
-    def apply(path, *, stderr=None):
-        return run("psql","-XAtq","-v","ON_ERROR_STOP=1","-d",source,"-f",path,stderr=stderr)
+    def apply(path, *, db=source, stderr=None):
+        return run("psql","-XAtq","-v","ON_ERROR_STOP=1","-d",db,"-f",path,stderr=stderr)
 
-    def require_role_list(path):
+    def require_role_list(path, db=source):
         # A previous psql session is not sufficient. Check the intended
         # refusal, not just an error from a missing file or a bad grant.
         options = env.pop("PGOPTIONS")
         try:
-            apply(path, stderr=subprocess.PIPE)
+            apply(path, db=db, stderr=subprocess.PIPE)
         except subprocess.CalledProcessError as exc:
             if exc.returncode != 3 or "Set miningcore.route_runtime_roles" not in exc.stderr:
+                print(exc.stderr, file=sys.stderr)
                 raise
         else:
             raise RuntimeError(f"{path.name} accepted a missing runtime login list")
         finally:
             env["PGOPTIONS"] = options
+
+    schema = "miningcore_route_control."
+    # Keep the runtime probe limited to the exact operator grant list.
+    grants = """GRANT USAGE ON SCHEMA miningcore_route_control TO miningcore;
+GRANT EXECUTE ON FUNCTION miningcore_route_control.verify_v1(oid,text,text,integer,boolean,text,text),
+  miningcore_route_control.ready_v2(oid,oid),
+  miningcore_route_control.captured_v3(oid,oid,bigint,text,boolean),
+  miningcore_route_control.pps_retention_v2(oid,oid,text),
+  miningcore_route_control.uncommissioned_v1(oid,text,text),
+  miningcore_route_control.settlement_v1(oid,oid,bigint,text,text),
+  miningcore_route_control.historical_v1(oid,text,text) TO miningcore;"""
+    guide = (root / "docs/merged-mining-litecoin-dogecoin.md").read_text(encoding="utf-8")
+    check(guide.count(grants), 1)
+
+    def grant_and_check(db):
+        sql(db, grants.replace("TO miningcore;", f"TO {runtime};"))
+        check(sql(db, f"""SET SESSION AUTHORIZATION {runtime};
+            SELECT {schema}ready_v2('shares'::regclass,'blocks'::regclass)
+               AND NOT has_function_privilege('{schema}capture_round()', 'EXECUTE')
+               AND NOT has_table_privilege('{schema}routes', 'UPDATE')"""), "t")
+
+    def admit(db, n, scheme, pool="doge"):
+        return sql(db, f"""SET SESSION AUTHORIZATION {runtime};
+            SELECT {schema}settlement_v1('shares'::regclass,'blocks'::regclass,{n},'{pool}','{scheme}')""")
+
+    # A verified v2 installation already has captured terms and historical receipts.
+    v2 = "route_" + uuid4().hex
+    run("createdb", v2)
+    run("psql", "-Xq", "-1", "-v", "ON_ERROR_STOP=1", "-d", v2, "-f",
+        root / "src/Miningcore/Persistence/Postgres/Scripts/createdb.sql")
+    apply(root / "scripts/test-lab/fixtures/merged-route-control-v2.sql", db=v2)
+
+    def snapshot():
+        return [sql(v2, f"SELECT * FROM {schema}{table}") for table in ("routes", "rounds", "historical_receipts")]
+
+    def trigger():
+        return sql(v2, """SELECT tgenabled, pg_get_triggerdef(oid) FROM pg_trigger
+            WHERE tgrelid='blocks'::regclass AND tgname='miningcore_capture_merged_round'""")
+
+    before, original_trigger = snapshot(), trigger()
+    check(all(before) and original_trigger.startswith("O|"), True)
+    require_role_list(upgrade, v2)
+    check(snapshot(), before)
+    check(trigger(), original_trigger)
+    check(sql(v2, f"SELECT to_regprocedure('{schema}registered_v3(oid,oid)') IS NULL"), "t")
+    apply(upgrade, db=v2)
+    check(snapshot(), before)
+    check(trigger(), original_trigger)
+    grant_and_check(v2)
+    check(sql(v2, f"""SET SESSION AUTHORIZATION {runtime};
+        SELECT revision FROM {schema}historical_v1('shares'::regclass,'old-sender',repeat('a',64))"""), "1")
+    check(admit(v2, 1, "PROP"), "t")
+    check(admit(v2, 1, "SOLO"), "f")
 
     require_role_list(installer)
     check(sql(source,"SELECT to_regnamespace('miningcore_route_control') IS NULL"),"t")
@@ -98,7 +153,6 @@ def main():
     check(sql(source,"SELECT to_regnamespace('miningcore_route_control') IS NULL"),"t")
     sql(source,f"REVOKE miningcore FROM {runtime}")
     run("psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", source, "-f", root / "scripts/test-lab/fixtures/merged-route-control-v1.sql")
-    schema = "miningcore_route_control."
     sql(source, f"INSERT INTO {schema}routes VALUES ('shares'::regclass,'ltc','doge',1,true,'SOLO','PROP'),"
         f"('shares'::regclass,'old','legacy',1,true,'SOLO','PROP'); GRANT UPDATE(revision) ON {schema}routes TO {group}")
     rejected(lambda: apply(upgrade))
@@ -111,12 +165,8 @@ def main():
     report=apply(upgrade)
     check(sql(source, routes), original_routes)
     check(report.splitlines()[-1], "legacy|1|1|pending")
-    def admit(db, n, scheme):
-        pool = "legacy" if n==1 else "doge"
-        return sql(db, f"SELECT {schema}settlement_v1('shares'::regclass,'blocks'::regclass,{n},'{pool}','{scheme}')")
-    check(admit(source, 1, "PROP"), "f")
-    sql(source, f"GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA miningcore_route_control TO {runtime}")
-    check(sql(source,f"SET ROLE {runtime}; SELECT {schema}ready_v2('shares'::regclass,'blocks'::regclass)"),"t")
+    grant_and_check(source)
+    check(admit(source, 1, "PROP", "legacy"), "f")
     proof=str(uuid4())
     sql(source, f"""BEGIN; INSERT INTO share_accounting_groups VALUES('{proof}',2,repeat('A',64),now());
         INSERT INTO shares(poolid,miner,ipaddress,blockheight,difficulty,networkdifficulty,created)
@@ -145,7 +195,7 @@ def main():
         COMMIT""")
     check(admit(restored, 2, "SOLO"), "f")
     check(admit(restored, 2, "PROP"), "t")
-    check(admit(restored, 1, "PROP"), "f")
+    check(admit(restored, 1, "PROP", "legacy"), "f")
     for firing in ("AFTER UPDATE ON blocks FOR EACH ROW", "AFTER INSERT ON blocks FOR EACH ROW WHEN (NEW.type='merged-parent')"):
         check(sql(restored,f"""BEGIN; DROP TRIGGER miningcore_capture_merged_round ON blocks;
             CREATE TRIGGER miningcore_capture_merged_round {firing} EXECUTE FUNCTION {schema}capture_round();

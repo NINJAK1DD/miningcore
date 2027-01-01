@@ -129,6 +129,76 @@ class ReleasePreparationTests(unittest.TestCase):
             with self.subTest(term=term):
                 self.mutation(guide, term, 'OMITTED')
 
+    def test_rc4_wallet_safeguards_and_freeze_order(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        text = self.original[guide]
+        start = text.index('### Choose the wallet safeguard')
+        middle = text.index('### Ordered cutover')
+        end = text.index('## Stop and rollback')
+        self.mutation(guide, text[start:end], text[middle:end] + text[start:middle])
+        for term in ('Stop new submissions and', 'relay producers.', 'finish in-flight submissions,',
+                     'flush recorders', 'preserve every journal.', 'suspends classification too;',
+                     'Block direct and proxied Stratum access', 'Keep relay producers stopped.'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, '')
+        self.mutation(guide, 'finish in-flight submissions, flush recorders',
+                      'flush recorders, finish in-flight submissions')
+
+    def test_rc4_route_roles_precede_correct_scripts(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        text = self.original[guide]
+        start = text.index('For both installation and upgrade')
+        middle = text.index('Run `scripts/ops/create-merged-route-control.sql`')
+        end = text.index('Verify commissions, trigger')
+        route = text[start:end]
+        create, upgrade = 'create-merged-route-control.sql', 'upgrade-merged-route-control-v2.sql'
+        self.mutation(guide, route, route.replace(create, 'TEMP').replace(upgrade, create).replace('TEMP', upgrade))
+        self.mutation(guide, route, text[middle:end] + text[start:middle])
+
+    def test_rc4_migration_safety_and_release_identity(self):
+        for old, new in (
+                ('Never infer historical entitlements', 'Infer historical entitlements'),
+                ('No guessed winning UUIDs', 'Guess winning UUIDs'),
+                ('true for timestamp without time zone, false for timestamptz',
+                 'false for timestamp without time zone, true for timestamptz'),
+                ('separate trusted administrator, `SET ROLE` to the non-superuser shares owner', 'runtime login'),
+                ('RestartPreventExitStatus=74 78 150', 'RestartPreventExitStatus=74'),
+                ('Never run migrations through the active symlink.', ''),
+                ('as landed on `dev`', 'on the PR branch'),
+                ('Do not substitute the PR head', 'Substitute the PR head')):
+            with self.subTest(old=old):
+                self.mutation('docs/upgrade-v0.4.0-rc.4.md', old, new)
+
+    def test_rc4_preflight_relay_zano_and_configuration(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for term in ('commissioning-custodial-reward-terms', 'even without PPS', 'Use bind mode',
+                     'at least 32 characters after trimming', 'including mining-only routes',
+                     'Keep root `paymentProcessing.enabled` false', 'Match pool-level `paymentProcessing.enabled`',
+                     'Test an isolated winning block', 'Verify the isolated relay winner test',
+                     'Even one unstamped confirmed block', 'Disable incompatible pools on every host',
+                     'Reserve the old IDs', 'Never convert a pooled ID', 'separate cluster, database and recovery directory',
+                     'Migration does not authorize [Zano ID reuse]', 'nonpositive', 'above 100%',
+                     'outside the coin\'s supported target range', 'not inheritance children', 'now defaults to 2'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, 'OMITTED')
+        text = self.original[guide]
+        start = text.index('### Check the deployment before migration')
+        middle = text.index('## Database migration matrix')
+        end = text.index('## Stage and cut over')
+        self.mutation(guide, text[start:end], text[middle:end] + text[start:middle])
+
+    def test_rc4_linked_cutover_order(self):
+        for path, anchor, stale in (
+                ('docs/releases.md', '**Post-RC.3 upgrade', 'drain open rounds and old journals'),
+                ('docs/releases.md', '**Pooled LTC/DOGE upgrade', 'pause mining and drain unpaid merged rewards'),
+                ('docs/database.md', 'For all merged routes', 'drain open merged rounds under the old release')):
+            with self.subTest(anchor=anchor):
+                text = self.original[path]
+                start = text.index(anchor)
+                paragraph = text[start:text.index('\n\n', start)]
+                self.mutation(path, paragraph, paragraph.replace('#ordered-cutover', '#stage-and-cut-over'))
+                self.mutation(path, paragraph, paragraph + '\n' + stale)
+
     def test_rc4_recovery_requires_backup_and_original_import_context(self):
         guide = 'docs/upgrade-v0.4.0-rc.4.md'
         for old, new in (
@@ -415,7 +485,7 @@ git() {
         sha = 'a' * 40
         for failure in ('', 'placeholder', 'fetch', 'rev-parse', 'merge-base', 'show', 'tag', 'push'):
             with self.subTest(failure=failure):
-                replacements = () if failure == 'placeholder' else (('REPLACE_WITH_REVIEWED_MERGE_SHA', sha),)
+                replacements = () if failure == 'placeholder' else (('REPLACE_WITH_REVIEWED_LANDED_SHA', sha),)
                 result, calls = self.run_shell_example('docs/releases.md', 'RELEASE_COMMIT=', prefix,
                                                        failure=failure, replacements=replacements)
                 if not failure:
