@@ -220,12 +220,31 @@ of result rows alone is not evidence.
 
 For the historical drain control only, include
 [LegacyWindowTests.cs](fixtures/LegacyWindowTests.cs) in a disposable copy of
-the RC.3 test project at `8dc11d24a`. Use the reviewed RC.4 YamlDotNet dependency
-instead of the obsolete transitive version; keep the RC.3 payment sources unchanged.
-Run `dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj -p:MiningcoreStratumListenerSmoke=true --filter FullyQualifiedName~LegacyWindowTests`
-without starting services. Expect five passes: an absent object pays under both
-schemes, while empty or bonus-only settings reproduce a zero divisor before
-any credit. Never deploy this test build or apply RC.4 defaults to unpaid work.
+the RC.3 test project at `8dc11d24a`. In that disposable tree only, use the RC.4
+YamlDotNet dependency instead of the obsolete transitive version. Keep the RC.3
+payment sources unchanged. Run without starting services:
+
+```console
+dotnet add src/Miningcore/Miningcore.csproj package YamlDotNet --version 18.1.2 --no-restore
+dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj -p:MiningcoreStratumListenerSmoke=true \
+  -p:UseAppHost=false -p:DisableGitVersionTask=true --filter FullyQualifiedName~LegacyWindowTests
+```
+
+Expect seven passes. The finder has no shares in the window; a different worker
+fills it. Check the individual credits and the 50-unit total. Zero means **no**
+finder entry. Compare with `WindowSettings_AgreeAtStartupInApiAndInBookedBalances`
+on RC.4 (sum its two workers' credits):
+
+| PPLNSBF settings | RC.3 finder / workers | RC.4 finder / workers |
+|---|---|---|
+| No settings object | 2.50 / 47.50 | 2.50 / 47.50 |
+| `factor: 2` only | 0 / 50 | 2.50 / 47.50 |
+| `factor: 2` and `blockFinderPercentage: 0` | 0 / 50 | 0 / 50 |
+
+On RC.3, PPLNS without a settings object credits the worker all 50 units. Empty
+settings under either scheme and bonus-only PPLNSBF settings must fail with a
+zero divisor before any credit. Never deploy this test build or apply RC.4
+defaults to unpaid work.
 
 The PostgreSQL 15–18 compatibility jobs also run the operator provisioning fixture with each major's
 own server and client. To reproduce one lane with Docker, run

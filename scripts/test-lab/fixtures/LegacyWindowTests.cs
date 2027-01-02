@@ -1,7 +1,7 @@
 // Compile only with RC.3's test project. The RC.4 allocator uses different defaults.
 using System;
 using System.Data;
-using System.Threading;
+using System.Linq;
 using System.Threading.Tasks;
 using Miningcore.Configuration;
 using Miningcore.Mining;
@@ -19,12 +19,15 @@ namespace Miningcore.Tests.Payments;
 public class LegacyWindowTests
 {
     [Theory]
-    [InlineData(PayoutScheme.PPLNS, null)]
-    [InlineData(PayoutScheme.PPLNS, "{}")]
-    [InlineData(PayoutScheme.PPLNSBF, null)]
-    [InlineData(PayoutScheme.PPLNSBF, "{}")]
-    [InlineData(PayoutScheme.PPLNSBF, "{\"blockFinderPercentage\":7}")]
-    public async Task OriginalRoundRequiresPositiveWindow(PayoutScheme kind, string json)
+    [InlineData(PayoutScheme.PPLNS, null, 0)]
+    [InlineData(PayoutScheme.PPLNS, "{}", null)]
+    [InlineData(PayoutScheme.PPLNSBF, null, 5)]
+    [InlineData(PayoutScheme.PPLNSBF, "{\"factor\":2}", 0)]
+    [InlineData(PayoutScheme.PPLNSBF, "{\"factor\":2,\"blockFinderPercentage\":0}", 0)]
+    [InlineData(PayoutScheme.PPLNSBF, "{}", null)]
+    [InlineData(PayoutScheme.PPLNSBF, "{\"blockFinderPercentage\":7}", null)]
+    public async Task OriginalRoundPreservesWindowAndFinderTerms(PayoutScheme kind, string json,
+        int? expectedFinderPercent)
     {
         var factory = Substitute.For<IConnectionFactory>();
         var read = Substitute.For<IDbConnection>();
@@ -41,22 +44,33 @@ public class LegacyWindowTests
             Enabled = true, PayoutScheme = kind, PayoutSchemeConfig = json == null ? null : JObject.Parse(json) } });
         var block = new Block { PoolId = "legacy", Miner = "finder", BlockHeight = 100,
             Created = DateTime.UnixEpoch, Status = BlockStatus.Pending };
+        // The finder has no window shares. Only a finder bonus can credit that address.
         shares.ReadSharesBeforeAsync(read, "legacy", block.Created, true, Arg.Any<int>(), default)
-            .Returns(new[] { new Share { PoolId = "legacy", Miner = "finder", Created = block.Created,
+            .Returns(new[] { new Share { PoolId = "legacy", Miner = "worker", Created = block.Created,
                 Difficulty = 200, NetworkDifficulty = 100 } });
         IPayoutScheme scheme = kind == PayoutScheme.PPLNS
             ? new PPLNSPaymentScheme(factory, shares, blocks, balances)
             : new PPLNSBFPaymentScheme(factory, shares, blocks, balances);
-        Task Allocate() => scheme.UpdateBalancesAsync(write, tx, pool, handler, block, 50m, default);
-        if(json == null)
-        {
-            await Allocate();
-            await balances.Received(1).AddAmountAsync(write, tx, "legacy", "finder", 50m, Arg.Any<string>());
-        }
-        else
+        const decimal reward = 50m;
+        Task Allocate() => scheme.UpdateBalancesAsync(write, tx, pool, handler, block, reward, default);
+        if(!expectedFinderPercent.HasValue)
         {
             await Assert.ThrowsAsync<DivideByZeroException>(Allocate);
             Assert.Empty(balances.ReceivedCalls());
+            return;
         }
+
+        await Allocate();
+        var bonus = reward * expectedFinderPercent.Value / 100m;
+        await balances.Received(1).AddAmountAsync(write, tx, "legacy", "worker", reward - bonus, Arg.Any<string>());
+        if(bonus > 0)
+            await balances.Received(1).AddAmountAsync(write, tx, "legacy", "finder", bonus, Arg.Any<string>());
+        else
+            await balances.DidNotReceive().AddAmountAsync(write, tx, "legacy", "finder", Arg.Any<decimal>(), Arg.Any<string>());
+
+        var credits = balances.ReceivedCalls().Where(call => call.GetMethodInfo().Name == nameof(IBalanceRepository.AddAmountAsync))
+            .Select(call => (decimal) call.GetArguments()[4]).ToArray();
+        Assert.Equal(bonus > 0 ? 2 : 1, credits.Length);
+        Assert.Equal(reward, credits.Sum());
     }
 }
