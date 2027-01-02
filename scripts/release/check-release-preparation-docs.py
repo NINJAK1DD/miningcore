@@ -359,8 +359,8 @@ def validate(documents, baseline):
          'miningcore --single-transaction -f - < {}'),
         ('docs/database.md', '$MININGCORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql',
          'miningcore -f "{}"'),
-        ('docs/database.md', '/opt/miningcore/migrations/add_payout_recovery_audit.sql',
-         "miningcore_restore_test -c 'SET search_path TO public' -f {}"),
+        ('docs/database.md', '$MININGCORE_RESTORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql',
+         "miningcore_restore_test -c 'SET search_path TO public' -f \"{}\""),
         ('docs/bitcoin-direct-solo.md', '$MININGCORE_CANDIDATE_DIR/migrations/add_bitcoin_direct_solo.sql',
          'miningcore -f "{}"'),
     ):

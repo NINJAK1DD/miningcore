@@ -1680,15 +1680,24 @@ Before putting the restored database into service:
    Record each exception's responsible administrator, resolved relation/endpoint mapping and effective
    permissions. Resolve and sign off each exception; an unexplained entry is not restore acceptance.
 2. Run the restored candidate's `add_payout_recovery_audit.sql` as the separate administrator
-   **for each ownership schema**, selecting that schema in the session's search path. For `public`:
+   **for each ownership schema**, selecting that schema in the session's search path.
+   Set the shell variable `MININGCORE_RESTORE_CANDIDATE_DIR` to the physical absolute path
+   of the verified, immutable release directory for this restore (no symlinks or trailing slash).
+   Never use the active `/opt/miningcore` symlink. Verify the release and its contents
+   before running the command; checking that the file exists does not verify its origin.
+   Confirm the restore endpoint and replace `miningcore_restore_test` with the restored
+   database name, not the live database. For `public`:
 
    ```console
+   test -n "${MININGCORE_RESTORE_CANDIDATE_DIR:-}" &&
+   test "$MININGCORE_RESTORE_CANDIDATE_DIR" = "$(cd -P -- "$MININGCORE_RESTORE_CANDIDATE_DIR" && pwd -P)" &&
+   test -f "$MININGCORE_RESTORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql" &&
    sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore_restore_test \
      -c 'SET search_path TO public' \
-     -f /opt/miningcore/migrations/add_payout_recovery_audit.sql
+     -f "$MININGCORE_RESTORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql"
    ```
 
-   Replace the database and candidate path with the restored deployment's values. This creates
+   Stop if any check or the migration fails. A successful migration creates
    the new OID's protected audit schema; it does not move, erase or rewrite historical receipts.
    Repeat the command for every other ownership schema; for example, use
    `-c 'SET search_path TO "second"'` for a schema named `second`. Migrating one schema can retire

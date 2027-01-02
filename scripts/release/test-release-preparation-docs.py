@@ -226,13 +226,25 @@ class ReleasePreparationTests(unittest.TestCase):
         for path, target in (('docs/database.md', '/opt/miningcore/migrations/createdb.sql'),
                              ('docs/database.md', 'src/Miningcore/Persistence/Postgres/Scripts/createdb.sql'),
                              ('docs/database.md', '$MININGCORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql'),
-                             ('docs/database.md', '/opt/miningcore/migrations/add_payout_recovery_audit.sql'),
+                             ('docs/database.md', '$MININGCORE_RESTORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql'),
                              ('docs/bitcoin-direct-solo.md', 'add_bitcoin_direct_solo.sql')):
             block, = guard.console_blocks(self.original[path], target)
             for flag in ('-X ', '-v ON_ERROR_STOP=1'):
                 with self.subTest(target=target, flag=flag):
                     self.assertIn(flag, block)
                     self.mutation(path, block, block.replace(flag, ''))
+
+    def test_restore_audit_requires_the_restore_candidate_database_and_schema(self):
+        target = '$MININGCORE_RESTORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql'
+        block, = guard.console_blocks(self.original['docs/database.md'], target)
+        # Change only the executed argument, leaving the test -f check intact.
+        for old, new in ((f'-f "{target}"\n', '-f /opt/miningcore/migrations/add_payout_recovery_audit.sql\n'),
+                         (f'-f "{target}"\n', '-f "' + target.replace('RESTORE_', '') + '"\n'),
+                         ('-d miningcore_restore_test', '-d miningcore'),
+                         ('SET search_path TO public', 'SET search_path TO other')):
+            with self.subTest(replacement=new):
+                self.assertEqual(block.count(old), 1)
+                self.mutation('docs/database.md', block, block.replace(old, new))
 
     def test_direct_solo_cannot_check_one_migration_and_run_another(self):
         argument = '-f "$MININGCORE_CANDIDATE_DIR/migrations/add_bitcoin_direct_solo.sql"'
@@ -590,7 +602,17 @@ class ReleasePreparationTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == 'nt', 'Execute shell examples in the Linux documentation suite')
     def test_direct_solo_executes_only_the_checked_candidate_migration(self):
-        filename = 'add_bitcoin_direct_solo.sql'
+        self.check_candidate_migration('docs/bitcoin-direct-solo.md', 'MININGCORE_CANDIDATE_DIR',
+                                       'add_bitcoin_direct_solo.sql', ['-d', 'miningcore'])
+
+    @unittest.skipIf(os.name == 'nt', 'Execute shell examples in the Linux documentation suite')
+    def test_restore_audit_executes_only_the_checked_candidate_migration(self):
+        self.check_candidate_migration('docs/database.md', 'MININGCORE_RESTORE_CANDIDATE_DIR',
+                                       'add_payout_recovery_audit.sql',
+                                       ['-d', 'miningcore_restore_test', '-c', 'SET search_path TO public'],
+                                       require_physical_path=True)
+
+    def check_candidate_migration(self, document, variable, filename, database_args, *, require_physical_path=False):
         # Shell builtins only. Preserve argument boundaries and repeated calls.
         stub = r'''
 PATH="$TMPDIR"
@@ -599,29 +621,33 @@ sudo() {
   return "$FAIL"
 }
 '''
-        with tempfile.TemporaryDirectory(prefix='candidate with spaces ') as directory:
-            migration = Path(directory) / 'migrations' / filename
-            migration.parent.mkdir()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            candidate = root / 'candidate with spaces'
+            migration = candidate / 'migrations' / filename
+            migration.parent.mkdir(parents=True)
+            cases = [('unset', None, 1), ('empty', '', 1), ('missing-directory', root / 'absent', 1),
+                     ('missing-file', candidate, 1), ('ready', candidate, 0), ('psql-error', candidate, 3)]
+            if require_physical_path:
+                active = root / 'active'
+                active.symlink_to(candidate, target_is_directory=True)
+                cases.extend([('symlink', active, 1), ('symlink-slash', str(active) + '/', 1)])
             expected = ['sudo', '-u', 'postgres', 'psql', '-X', '-v', 'ON_ERROR_STOP=1',
-                        '-d', 'miningcore', '-f', str(migration)]
+                        *database_args, '-f', str(migration)]
             for shell in ('bash', 'dash', 'zsh'):
                 if not shutil.which(shell):
                     continue
-                for case, status in (('unset', 1), ('missing-directory', 1), ('missing-file', 1),
-                                     ('ready', 0), ('psql-error', 3)):
+                for case, value, status in cases:
                     with self.subTest(shell=shell, case=case):
-                        candidate = directory + '/absent' if case == 'missing-directory' else directory
-                        setup = ('unset MININGCORE_CANDIDATE_DIR' if case == 'unset' else
-                                 'MININGCORE_CANDIDATE_DIR=' + shlex.quote(candidate))
-                        run = case in ('ready', 'psql-error')
-                        if run:
-                            migration.touch()
-                        else:
+                        setup = f'unset {variable}' if value is None else f'{variable}={shlex.quote(str(value))}'
+                        if case == 'missing-file':
                             migration.unlink(missing_ok=True)
+                        else:
+                            migration.touch()
                         result, calls = self.run_shell_example(
-                            'docs/bitcoin-direct-solo.md', filename, setup + stub,
+                            document, f'${variable}/migrations/{filename}', setup + stub,
                             failure='3' if case == 'psql-error' else '0', shell=shell)
-                        self.assertEqual(calls, ['\0'.join(expected) + '\0'] if run else [])
+                        self.assertEqual(calls, ['\0'.join(expected) + '\0'] if case in ('ready', 'psql-error') else [])
                         self.assertEqual(result.returncode, status, result.stderr)
 
     @unittest.skipIf(os.name == 'nt', 'Execute Bash examples in the Linux documentation suite')
