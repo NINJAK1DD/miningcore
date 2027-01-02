@@ -187,6 +187,51 @@ class ReleasePreparationTests(unittest.TestCase):
         end = text.index('## Stage and cut over')
         self.mutation(guide, text[start:end], text[middle:end] + text[start:middle])
 
+    def test_rc4_matrix_requires_psql_safeguards_before_the_table(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for flag in ('-X ', '-v ON_ERROR_STOP=1'):
+            with self.subTest(flag=flag):
+                self.mutation(guide, 'psql -X -v ON_ERROR_STOP=1', 'psql -X -v ON_ERROR_STOP=1'.replace(flag, ''))
+        text = self.original[guide]
+        start = text.index('Use `psql -X -v ON_ERROR_STOP=1`')
+        table = text.index('| Starting state |', start)
+        end = text.index('### Existing database changes', table)
+        self.mutation(guide, text[start:end], text[table:end] + text[start:table])
+
+    def test_rc4_fresh_install_excludes_additive_scripts_in_its_own_row(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        skip = 'Skip additive upgrade scripts.'
+        self.mutation(guide, skip, 'Run all additive upgrade scripts.')
+        self.mutation(guide, 'Still provision wallet control', 'Skip wallet control')
+        text = self.original[guide]
+        rows = text[text.index('| Empty database |'):text.index('| RC.1, v0.3.0 or older |')]
+        self.assertIn(skip, rows)
+        self.mutation(guide, rows, rows.replace(skip, '').replace('Never rerun', skip + ' Never rerun'))
+
+    def test_rc4_direct_outbox_and_bch_cutover_are_separate(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for old, new in (('verify the existing outbox schema', 'skip the outbox'),
+                         ('add_bitcoin_direct_solo.sql', 'createdb.sql'),
+                         ('Keep historical wallet obligations', 'Rewrite historical wallet obligations'),
+                         ('A separate\n  [BCH cutover]', 'A combined [BCH cutover]'),
+                         ('requires BCHN\n  29.2.0', 'requires any node'),
+                         ('prefixed P2PKH CashAddr', 'any address'),
+                         ('verified outputs', 'unverified outputs'),
+                         ('soloCoinbasePayout: true', 'soloCoinbasePayout: false'),
+                         ('Do not combine a production payout-mode change', 'Combine a production payout-mode change')):
+            with self.subTest(old=old):
+                self.mutation(guide, old, new)
+
+    def test_rc4_psql_examples_require_isolation_and_error_handling(self):
+        for path, target in (('docs/database.md', '/opt/miningcore/migrations/createdb.sql'),
+                             ('docs/database.md', 'src/Miningcore/Persistence/Postgres/Scripts/createdb.sql'),
+                             ('docs/bitcoin-direct-solo.md', 'add_bitcoin_direct_solo.sql')):
+            block, = guard.console_blocks(self.original[path], target)
+            for flag in ('-X ', '-v ON_ERROR_STOP=1'):
+                with self.subTest(target=target, flag=flag):
+                    self.assertIn(flag, block)
+                    self.mutation(path, block, block.replace(flag, ''))
+
     def test_rc4_wallet_scripts_and_inherited_prerequisites(self):
         guide = 'docs/upgrade-v0.4.0-rc.4.md'
         text = self.original[guide]

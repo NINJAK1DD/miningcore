@@ -213,7 +213,10 @@ with no outstanding batches. No wallet RPC is made.
 To reproduce the PostgreSQL CI evidence check, run the entire
 `FullyQualifiedName~CustodialPolicy_` filter with a TRX logger and run
 `python3 scripts/release/test-custodial-evidence.py --self-test <path-to-trx>`.
-Every required case must pass exactly once; extra passing cases are allowed.
+Use the complete, flat VSTest report, including its summary, counters,
+test definitions and execution IDs. Every required class, method and case
+must pass exactly once; extra passing cases are allowed. A filtered extract
+of result rows alone is not evidence.
 
 For the historical drain control only, include
 [LegacyWindowTests.cs](fixtures/LegacyWindowTests.cs) in a disposable copy of

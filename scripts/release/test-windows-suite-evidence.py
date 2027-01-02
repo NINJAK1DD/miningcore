@@ -16,40 +16,9 @@ import unittest
 from unittest import mock
 import xml.etree.ElementTree as ET
 
-NS = "{http://microsoft.com/schemas/VisualStudio/TeamTest/2010}"
+from trx_evidence import NS, case_identity, read_observed
+
 BASELINE = Path(__file__).with_name("windows-suite-baseline.json")
-
-
-def case_identity(case):
-    identity = tuple(case.get(key) for key in ("class", "method", "case"))
-    if any(not isinstance(value, str) or not value.strip() for value in identity):
-        raise ValueError("Case identity requires nonempty class, method and parameterized case name")
-    return identity
-
-
-def read_observed(root):
-    results = root.findall(NS + "Results/" + NS + "UnitTestResult")
-    definitions = {}
-    for definition in root.findall(NS + "TestDefinitions/" + NS + "UnitTest"):
-        test_id = definition.get("id")
-        method = definition.find(NS + "TestMethod")
-        if not test_id or test_id in definitions or method is None:
-            raise ValueError("Missing or ambiguous test definition")
-        definitions[test_id] = method
-    observed = {"Passed": collections.Counter(), "NotExecuted": collections.Counter()}
-    executions = set()
-    for result in results:
-        method = definitions.get(result.get("testId"))
-        execution = result.get("executionId")
-        if method is None or not execution or execution in executions:
-            raise ValueError("Missing test definition or missing/duplicate execution identity")
-        executions.add(execution)
-        identity = case_identity({"class": method.get("className"), "method": method.get("name"),
-                                  "case": result.get("testName")})
-        if result.get("outcome") not in observed:
-            raise ValueError("Unsuccessful or unknown test outcome")
-        observed[result.get("outcome")][identity] += 1
-    return observed
 
 
 def validate(root, baseline):
@@ -60,25 +29,11 @@ def validate(root, baseline):
     expected_skips = collections.Counter(map(case_identity, baseline["expected_skips"]))
     if not required or any(count != 1 for count in required.values()) or required.keys() & expected_skips.keys():
         raise ValueError("Required cases must be nonempty, unique and disjoint from expected skips")
-    results = root.findall(NS + "Results/" + NS + "UnitTestResult")
-    if not results:
-        raise ValueError("Nonempty test results are required")
-    counts = collections.Counter(item.get("outcome") for item in results)
-    if set(counts) - {"Passed", "NotExecuted"} or not counts["Passed"]:
-        raise ValueError(f"Unsuccessful or unknown test outcomes: {dict(counts)}")
-    summary = root.find(NS + "ResultSummary")
-    counters = summary.find(NS + "Counters") if summary is not None else None
-    if summary is None or summary.get("outcome") != "Completed" or counters is None:
-        raise ValueError("Missing or unsuccessful TRX summary")
-    for key, expected in {"total": len(results), "passed": counts["Passed"],
-                          "executed": counts["Passed"], "failed": 0}.items():
-        if int(counters.get(key, "-1")) != expected:
-            raise ValueError(f"TRX counter mismatch: {key}")
-    if len(results) < minimum:
-        raise ValueError(f"Windows test coverage decreased: {len(results)} discovered; minimum {minimum}")
-    # VSTest leaves notExecuted=0 for xUnit skips; count the individual results.
-
     observed = read_observed(root)
+    counts = {outcome: sum(cases.values()) for outcome, cases in observed.items()}
+    total = sum(counts.values())
+    if total < minimum:
+        raise ValueError(f"Windows test coverage decreased: {total} discovered; minimum {minimum}")
     for identity in required:
         if observed["Passed"][identity] != 1:
             raise ValueError(f"Required regression case missing, repeated or not passed: {identity!r}")
@@ -86,7 +41,7 @@ def validate(root, baseline):
     if skipped != expected_skips:
         raise ValueError(f"Skipped case baseline changed; added: {dict(skipped - expected_skips)!r}; "
                          f"removed: {dict(expected_skips - skipped)!r}")
-    text = (f"Windows suite: {len(results)} total (minimum {minimum}), {counts['Passed']} passed, "
+    text = (f"Windows suite: {total} total (minimum {minimum}), {counts['Passed']} passed, "
             f"{counts['NotExecuted']} skipped.\n\n"
             f"All {sum(required.values())} required regression cases passed; exact skipped-case baseline matched.\n\n")
     # Class + method + case avoid conflating identical display names from different tests.
@@ -219,6 +174,19 @@ class EvidenceTests(unittest.TestCase):
         root = self.fixture(self.cases + [{"class": "New", "method": "Test", "case": "Test"}],
                             ["Passed", "Passed", "NotExecuted", "Passed"])
         self.assertIn("4 total", self.check(root))
+
+    def test_parameterized_cases_can_share_a_definition_but_not_an_execution(self):
+        root = self.fixture(self.cases + [{**self.cases[0], "case": "Regression(value: 2)"}],
+                            ["Passed", "Passed", "NotExecuted", "Passed"])
+        definitions = root.find(NS + "TestDefinitions")
+        definitions.remove(definitions[3])
+        ET.SubElement(definitions[0], NS + "Execution", id="0")
+        extra = root.find(NS + "Results")[3]
+        extra.set("testId", "0")
+        self.assertIn("4 total", self.check(root))
+        extra.set("executionId", "0")
+        with self.assertRaises(ValueError):
+            self.check(root)
 
     def test_bad_outcomes_summaries_and_counters(self):
         for outcomes in (["NotExecuted"] * 3, ["Passed", "Failed", "NotExecuted"],

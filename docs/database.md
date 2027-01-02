@@ -679,7 +679,7 @@ CREATE DATABASE miningcore OWNER miningcore;
 Import the complete current schema from the installed migrations:
 
 ```console
-sudo -u postgres psql -v ON_ERROR_STOP=1 -d miningcore \
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore \
   --single-transaction \
   -f /opt/miningcore/migrations/createdb.sql
 ```
@@ -688,7 +688,7 @@ For a source-only installation from the repository checkout, use the reviewed so
 instead of the prebuilt `/opt/miningcore` path:
 
 ```console
-sudo -u postgres psql -v ON_ERROR_STOP=1 -d miningcore \
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore \
   --single-transaction -f - \
   < src/Miningcore/Persistence/Postgres/Scripts/createdb.sql
 ```

@@ -1344,7 +1344,7 @@ if ! (
   echo 'The documented source-checkout database import did not execute through stdin' >&2
   exit 1
 fi
-if ! grep -Fq -- '-u postgres psql -v ON_ERROR_STOP=1 -d miningcore --single-transaction -f -' \
+if ! grep -Fq -- '-u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore --single-transaction -f -' \
     "$source_db_args" ||
     ! cmp -s -- "$repository_root/src/Miningcore/Persistence/Postgres/Scripts/createdb.sql" \
       "$source_db_stdin"; then

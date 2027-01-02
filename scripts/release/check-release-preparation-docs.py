@@ -174,6 +174,11 @@ def validate_rc4(guide, require):
             'RC.4 guide sections missing or out of order')
     validate_rc4_cutover(parts.get('Stage and cut over', ''), require)
     matrix_text = parts.get('Database migration matrix', '')
+    preamble, header, _ = matrix_text.partition('| Starting state | Required action |')
+    require(header and 'Use `psql -X -v ON_ERROR_STOP=1` on the verified database and schema; '
+            'add `-1` where prescribed, not around scripts with their own transactions. Stop on any refusal.'
+            in prose(preamble), 'RC.4 migration preamble must isolate psql and stop on error')
+
     def prerequisite(label, clauses):
         bullet = matrix_text.partition(f'- **{label}:**')[2].split('\n- ', 1)[0]
         require_ordered(bullet, clauses, f'RC.4 {label}', require)
@@ -212,9 +217,19 @@ def validate_rc4(guide, require):
         'Verify existing protocol 2 rather than reinstalling.', '`add_payout_recovery_audit.sql`',
         'operator-schema-privileges.md', 'Do not elevate the runtime role.',
     ))
+    prerequisite('Direct BTC or BCH SOLO', (
+        'verify the existing outbox schema and follow [direct migration and preflight](bitcoin-direct-solo.md#database-migration)',
+        'with `add_bitcoin_direct_solo.sql` for existing databases. No separate BCH schema.',
+        'Keep historical wallet obligations on their original terms.',
+        'A separate [BCH cutover](bitcoin-cash-direct-solo.md#cutover-and-rollback) requires BCHN 29.2.0, '
+        'prefixed P2PKH CashAddr, verified outputs and explicit `soloCoinbasePayout: true`.',
+        'Do not combine a production payout-mode change with this upgrade.',
+    ))
     matrix = matrix_text.splitlines()
     for label, action in {
-        'Empty database': "Import RC.4's `createdb.sql` once",
+        'Empty database': "Import RC.4's `createdb.sql` once using the [fresh install procedure]"
+                          "(database.md#create-and-initialise-the-database). Skip additive upgrade scripts. "
+                          "Still provision wallet control, pooled route control and restricted runtime grants where applicable.",
         'Existing RC.2 or RC.3': 'Never rerun `createdb.sql`.',
         'RC.1, v0.3.0 or older': 'First identify missing prerequisites',
         'Interim build': 'Compare columns, indexes, policies and grants with RC.4 on a restore.',
@@ -277,7 +292,7 @@ def validate_rc4(guide, require):
                                        'port difficulties outside the coin\'s supported target range.',
                                        'Use plain or declaratively partitioned `shares`, not inheritance children.',
                                        'These are estimates, not deadlines.'),
-        'Database migration matrix': ('Reapply the ordinary policy and Beam migrations', 'add_bitcoin_direct_solo.sql'),
+        'Database migration matrix': ('Reapply the ordinary policy and Beam migrations',),
         'Stop and rollback': ('Stop all writers before rollback.',
                               'Keep verified protocol-2 admission paused.',
                               'enforce coordinated shutdown and independently verified wallet isolation;',
@@ -335,6 +350,15 @@ def validate(documents, baseline):
             route = re.escape(prefix + f'upgrade-v0.4.0-{version}.md')
             require(re.search(r'\]\(' + route + r'(?:#[\w-]+)?\)', documents[name]), f'{name}: missing {version} upgrade link')
     validate_rc4(documents['docs/upgrade-v0.4.0-rc.4.md'], require)
+    for path, target in (
+        ('docs/database.md', '/opt/miningcore/migrations/createdb.sql'),
+        ('docs/database.md', 'src/Miningcore/Persistence/Postgres/Scripts/createdb.sql'),
+        ('docs/bitcoin-direct-solo.md', '$MININGCORE_CANDIDATE_DIR/migrations/add_bitcoin_direct_solo.sql'),
+    ):
+        blocks = console_blocks(documents[path], target)
+        require(len(blocks) == 1 and len(re.findall(r'\bpsql\b', blocks[0])) == 1 and
+                re.search(r'^sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore\b', blocks[0], re.MULTILINE),
+                f'{path}: use isolated, fail-fast psql for {target}')
     cutover = '[ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover)'
     for path, required, stale in (
         ('docs/releases.md', (

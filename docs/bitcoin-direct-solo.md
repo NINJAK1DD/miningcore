@@ -51,7 +51,7 @@ Then run this migration from that candidate—not the active `/opt/miningcore` s
 ```console
 test -n "${MININGCORE_CANDIDATE_DIR:-}" &&
 test -f "$MININGCORE_CANDIDATE_DIR/migrations/add_bitcoin_direct_solo.sql" &&
-sudo -u postgres psql -v ON_ERROR_STOP=1 -d miningcore \
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore \
   -f "$MININGCORE_CANDIDATE_DIR/migrations/add_bitcoin_direct_solo.sql"
 ```
 
