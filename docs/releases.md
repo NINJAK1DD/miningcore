@@ -3064,9 +3064,9 @@ if role_exists="$(sudo -u postgres psql -X -A -t -v ON_ERROR_STOP=1 \
     echo "STOP: the miningcore role or database already exists; use the upgrade runbook" >&2
   elif sudo -u postgres createuser --pwprompt miningcore &&
        sudo -u postgres createdb --owner=miningcore miningcore &&
-       sudo -u postgres psql --single-transaction -v ON_ERROR_STOP=1 \
+       sudo -u postgres psql -X --single-transaction -v ON_ERROR_STOP=1 \
          -d miningcore -f /opt/miningcore/migrations/createdb.sql &&
-       psql -h 127.0.0.1 -U miningcore -d miningcore \
+       psql -X -h 127.0.0.1 -U miningcore -d miningcore \
          -c 'SELECT current_database(), current_user;'; then
     export MININGCORE_DATABASE_READY=1
     echo "READY: created and verified the miningcore database"

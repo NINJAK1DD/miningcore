@@ -350,15 +350,25 @@ def validate(documents, baseline):
             route = re.escape(prefix + f'upgrade-v0.4.0-{version}.md')
             require(re.search(r'\]\(' + route + r'(?:#[\w-]+)?\)', documents[name]), f'{name}: missing {version} upgrade link')
     validate_rc4(documents['docs/upgrade-v0.4.0-rc.4.md'], require)
-    for path, target in (
-        ('docs/database.md', '/opt/miningcore/migrations/createdb.sql'),
-        ('docs/database.md', 'src/Miningcore/Persistence/Postgres/Scripts/createdb.sql'),
-        ('docs/bitcoin-direct-solo.md', '$MININGCORE_CANDIDATE_DIR/migrations/add_bitcoin_direct_solo.sql'),
+    # Match the complete logical command, not a filename elsewhere in the block
+    # (notably the direct SOLO test -f check before invoking psql).
+    for path, target, arguments in (
+        ('docs/database.md', '/opt/miningcore/migrations/createdb.sql',
+         'miningcore --single-transaction -f {}'),
+        ('docs/database.md', 'src/Miningcore/Persistence/Postgres/Scripts/createdb.sql',
+         'miningcore --single-transaction -f - < {}'),
+        ('docs/database.md', '$MININGCORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql',
+         'miningcore -f "{}"'),
+        ('docs/database.md', '/opt/miningcore/migrations/add_payout_recovery_audit.sql',
+         "miningcore_restore_test -c 'SET search_path TO public' -f {}"),
+        ('docs/bitcoin-direct-solo.md', '$MININGCORE_CANDIDATE_DIR/migrations/add_bitcoin_direct_solo.sql',
+         'miningcore -f "{}"'),
     ):
         blocks = console_blocks(documents[path], target)
+        expected = 'sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d ' + arguments.format(target)
         require(len(blocks) == 1 and len(re.findall(r'\bpsql\b', blocks[0])) == 1 and
-                re.search(r'^sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore\b', blocks[0], re.MULTILINE),
-                f'{path}: use isolated, fail-fast psql for {target}')
+                expected in (' '.join(line.split()) for line in blocks[0].replace('\\\n', '').splitlines()),
+                f'{path}: expected isolated, fail-fast command: {expected}')
     cutover = '[ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover)'
     for path, required, stale in (
         ('docs/releases.md', (

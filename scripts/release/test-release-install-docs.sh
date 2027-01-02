@@ -896,7 +896,7 @@ for required in \
   "SELECT 1 FROM pg_database WHERE datname = 'miningcore'" \
   'sudo -u postgres createuser --pwprompt miningcore &&' \
   'sudo -u postgres createdb --owner=miningcore miningcore &&' \
-  'psql --single-transaction -v ON_ERROR_STOP=1' \
+  'psql -X --single-transaction -v ON_ERROR_STOP=1' \
   'export MININGCORE_DATABASE_READY=1'; do
   if ! grep -Fq "$required" <<<"$readme_database_block"; then
     echo "Fresh-database block is missing: $required" >&2
@@ -1686,8 +1686,8 @@ successful_database_output=$(
 )
 if ! grep -Fq 'READY: created and verified the miningcore database' \
     <<<"$successful_database_output" ||
-    ! grep -Fq -- '--single-transaction' "$trace" ||
-    ! grep -Fq 'verification ' "$trace"; then
+    ! grep -Fxq -- '-u postgres psql -X --single-transaction -v ON_ERROR_STOP=1 -d miningcore -f /opt/miningcore/migrations/createdb.sql' "$trace" ||
+    ! grep -Fq 'verification -X -h 127.0.0.1 -U miningcore -d miningcore ' "$trace"; then
   echo 'Fresh-database block did not complete its guarded success path' >&2
   exit 1
 fi

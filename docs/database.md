@@ -1370,7 +1370,7 @@ administrator**, in the same schema as `payout_manager_ownership` and `payment_b
 
 ```console
 sudo systemctl stop miningcore
-sudo -u postgres psql -v ON_ERROR_STOP=1 -d miningcore \
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore \
   -f "$MININGCORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql"
 ```
 
@@ -1683,7 +1683,7 @@ Before putting the restored database into service:
    **for each ownership schema**, selecting that schema in the session's search path. For `public`:
 
    ```console
-   sudo -u postgres psql -v ON_ERROR_STOP=1 -d miningcore_restore_test \
+   sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore_restore_test \
      -c 'SET search_path TO public' \
      -f /opt/miningcore/migrations/add_payout_recovery_audit.sql
    ```
