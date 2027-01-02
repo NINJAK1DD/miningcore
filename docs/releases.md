@@ -1,6 +1,29 @@
 # Installing a prebuilt Miningcore release
 
-## Unreleased (after v0.4.0-rc.3): Beam block submission and login replies
+## v0.4.0-rc.4 highlights
+
+RC.4 is for controlled testing. **Plan downtime before replacing RC.3.** Use the
+[RC.4 migration matrix](upgrade-v0.4.0-rc.4.md#database-migration-matrix) and
+[production soak checklist](upgrade-v0.4.0-rc.4.md#production-soak-checklist).
+Quick starts still select stable `v0.3.0`.
+
+- **Existing pools:** install the December runtime update. Reconcile open rewards and
+  journals on the original release using the [ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover).
+  Existing LTC/DOGE SOLO/SOLO deployments need
+  both the ordinary reward policy and merged SOLO entitlement migrations.
+- **Miners:** worker context is initialized before publication. Alephium,
+  CryptoNote, Conceal and Zano now bind each assignment to one template.
+  Check miner password hints, retargets and reconnects against your previous baseline.
+- **Payments:** recorded reward terms, ledger identity checks and settlement holds
+  protect against paying an ambiguous winner or replaying credit on a restored copy.
+  Review the Beam receipt and pooled merged route requirements below.
+- **Coin support:** BCH direct SOLO is opt-in. RC.4 requires explicit SOLO for Zano.
+  [Check historical IDs before migration](zano-solo.md#upgrading-an-existing-installation);
+  do not convert the RC.3 PPLNS example in place. Under
+  [#334](https://github.com/NINJAK1DD/miningcore/issues/334), private HF7 tests
+  do not qualify pooled payouts or authorize a mainnet rollout.
+
+### Bitcoin Cash direct SOLO and large blocks
 
 Bitcoin Cash SOLO remains custodial by default. An explicit `soloCoinbasePayout: true`
 on the bundled `bitcoin-cash` template now pays the finder and configured recipients
@@ -27,12 +50,16 @@ does not require enabling BCH direct SOLO. Qualify an updated build with
 realistic transaction counts as well as block sizes, monitoring CPU, memory
 and submission latency. A stack-size workaround does not replace the fix.
 
+### Reward settlement, recovery and merged mining
+
 Merged LTC/DOGE settlement now checks the round's original commissioned route
 before allocating rewards. A stale SOLO worker cannot bypass a pooled commission.
 Before rollout reconcile old rounds and unversioned refused relay receipts;
 see the [route commissioning procedure](merged-mining-litecoin-dogecoin.md).
-**Post-RC.3 upgrade, including LTC/DOGE SOLO/SOLO:** drain open rounds and old journals
-under the previous version using the [cutover inventory](merged-mining-litecoin-dogecoin.md#pooled-round-cutover), then stop all merged writers and apply
+**Post-RC.3 upgrade, including LTC/DOGE SOLO/SOLO:** follow the
+[ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover) and
+[cutover inventory](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+During the final stopped-writer migration window apply
 [`add_merged_solo_entitlement.sql`](../src/Miningcore/Persistence/Postgres/Scripts/add_merged_solo_entitlement.sql)
 to their blocks table before starting this revision. Fresh installations include the
 column. The recorder marks new SOLO wins, including verified journal replays, in
@@ -200,14 +227,13 @@ New auxiliary candidates and uncertain claims use the winning proof's validation
 time, not the daemon reply time, as their pooled reward cutoff. This does not
 rewrite historical candidates or change SOLO finder selection.
 
-**Pooled LTC/DOGE upgrade:** for PROP or PPLNS, pause mining and drain unpaid
-merged rewards on the previous version before cutover. Unbound pending or quarantined
+**Pooled LTC/DOGE upgrade:** for PROP or PPLNS, follow the
+[ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover). Unbound pending or quarantined
 rows prevent startup. PPLNSBF is not supported on merged LTC/DOGE. Conflicting
 height and timestamp order holds allocation; higher-height work is excluded
 from both payout selection and reported pool/finder effort. Custodial recipient
 percentages must total at most 100%; a reward outside its gross budget rolls back.
-Then stop all submitting nodes, relay recorders and payout
-writers, back up the shared database, then apply `add_merged_winning_share.sql`
+During the final stopped-writer migration window apply `add_merged_winning_share.sql`
 as the table owner before restarting on the same version. Fresh databases already
 include the column. This migration is not required for SOLO/SOLO. It does not
 guess which ordinary share won a legacy round. See the [merged round cutover
@@ -254,6 +280,10 @@ and visibility filters, including for empty or partial pages.
 The paginated financial API now rounds `pageCount` up for a partial last page. Negative page
 numbers and page sizes outside 1–100 return HTTP 400 on payment, balance-change and daily
 earnings routes (both API versions). Remove any client workaround for a missing final page.
+
+<a id="unreleased-after-v040-rc3-beam-block-submission-and-login-replies"></a>
+
+## v0.4.0-rc.4: Beam block submission and login replies
 
 Beam now advertises the node's login-specific nonce prefix as part of each
 worker's nonce range. It sends a candidate's full verified nonce and solution
@@ -524,7 +554,9 @@ Custom Beam subclasses calling `BeamSubscribeStratumApiSocketClient(ct, endpoint
 must remove the former optional payload and serializer arguments: the request is
 the login, and candidate writes belong to the issuing session.
 
-## Unreleased (after v0.4.0-rc.3): Merged-mining reauthorization
+<a id="unreleased-after-v040-rc3-merged-mining-reauthorization"></a>
+
+## v0.4.0-rc.4: Merged-mining reauthorization
 
 On an LTC/DOGE merged-mining port, if the DOGE daemon cannot validate the
 auxiliary address during a repeat `mining.authorize`, the pool stops broadcasting
@@ -537,7 +569,9 @@ connection remains subject to `clientConnectionTimeout`. A failed reauthorizatio
 does not start a fresh grace period. Reconnect and authorize again if the idle
 sweep has already closed the socket.
 
-## Unreleased (after v0.4.0-rc.3): Custom Bitcoin pools
+<a id="unreleased-after-v040-rc3-custom-bitcoin-pools"></a>
+
+## v0.4.0-rc.4: Custom Bitcoin pools
 
 Downstream `BitcoinPool` subclasses that override the two-argument
 `CreateWorkerJob` must migrate to
@@ -554,7 +588,9 @@ Custom pools that referenced the protected `PoolBase.regexStaticDiff` field shou
 use `GetStaticDiffFromPassparts(password?.Split(PasswordControlVarsSeparator))`
 instead. The regex is now private; override the parser if the protocol needs a different grammar.
 
-## Unreleased (after v0.4.0-rc.3): Miner targets and first work
+<a id="unreleased-after-v040-rc3-miner-targets-and-first-work"></a>
+
+## v0.4.0-rc.4: Miner targets and first work
 
 **Custom pool developers:** the entire assignment procedure below requires
 code compiled into the Miningcore assembly. It is not a public extension API:
@@ -696,7 +732,9 @@ the smallest packed difficulty that meets that minimum.
 These changes require no database migration. During soak, check first jobs,
 retargets and same-height tip changes, not just successful logins.
 
-## Unreleased (after v0.4.0-rc.3): December 2026 security update
+<a id="unreleased-after-v040-rc3-december-2026-security-update"></a>
+
+## v0.4.0-rc.4: December 2026 security update
 
 Before deploying a build containing the December update, install .NET and ASP.NET Core
 10.0.16 or later within .NET 10 on the service host. Source builds require a serviced SDK.
@@ -1138,6 +1176,7 @@ Use this guide by task:
 | Upgrade or rollback | [Upgrade or roll back](#upgrade-or-roll-back) |
 | Container deployment | [GitHub Container Registry image](#use-the-github-container-registry-image) |
 | Install or upgrade to v0.3.0 | [v0.3.0 highlights](#v030-highlights) |
+| Upgrade to RC.4, rehearse or soak | [RC.4 operator checklist](upgrade-v0.4.0-rc.4.md) |
 | Upgrade to RC.3, rehearse or soak | [RC.3 operator checklist](upgrade-v0.4.0-rc.3.md) |
 | Upgrade RC.1 or v0.3.0 to RC.2 | [RC.2 operator checklist](upgrade-v0.4.0-rc.2.md) |
 | Upgrade v0.3.0 to v0.4.0-rc.1 | [RC.1 upgrade guide](upgrade-v0.4.0-rc.1.md) |
@@ -2783,8 +2822,8 @@ download the archive matching the host and the checksum manifest:
 - `SHA256SUMS`
 
 The executable installation examples below use the published stable `v0.3.0`.
-For controlled candidate testing, follow the [RC.3 upgrade guide](upgrade-v0.4.0-rc.3.md)
-and substitute `v0.4.0-rc.3` only after its release page and required assets are available.
+For controlled candidate testing, follow the [RC.4 upgrade guide](upgrade-v0.4.0-rc.4.md)
+and substitute `v0.4.0-rc.4` only after its release page and required assets are available.
 
 ```console
 export MININGCORE_VERSION=v0.3.0
@@ -3025,9 +3064,9 @@ if role_exists="$(sudo -u postgres psql -X -A -t -v ON_ERROR_STOP=1 \
     echo "STOP: the miningcore role or database already exists; use the upgrade runbook" >&2
   elif sudo -u postgres createuser --pwprompt miningcore &&
        sudo -u postgres createdb --owner=miningcore miningcore &&
-       sudo -u postgres psql --single-transaction -v ON_ERROR_STOP=1 \
+       sudo -u postgres psql -X --single-transaction -v ON_ERROR_STOP=1 \
          -d miningcore -f /opt/miningcore/migrations/createdb.sql &&
-       psql -h 127.0.0.1 -U miningcore -d miningcore \
+       psql -X -h 127.0.0.1 -U miningcore -d miningcore \
          -c 'SELECT current_database(), current_user;'; then
     export MININGCORE_DATABASE_READY=1
     echo "READY: created and verified the miningcore database"
@@ -3112,6 +3151,11 @@ from its immutable release source, or the matching verified v0.3.0 archive's
 activation requirements using its own files. It does not use
 `MININGCORE_MIGRATION_PLAN` or the new RC.1 ownership preflight files; those files
 are not present in v0.3.0 archives. Do not run the RC.1 block below against them.
+
+### Upgrade to v0.4.0-rc.4
+
+Follow the [RC.4 stopped-writer cutover](upgrade-v0.4.0-rc.4.md#stage-and-cut-over).
+The earlier migration matrices alone are insufficient, including for merged SOLO/SOLO.
 
 ### Upgrade to v0.4.0-rc.3
 
@@ -3414,7 +3458,8 @@ Release candidates are for controlled validation, not the default production ins
 
 The setup block below is for a new container installation only. It downloads a configuration
 and creates an administrative token. Existing operators must not run it over their configuration
-or environment file. For RC.3 follow the [candidate cutover](upgrade-v0.4.0-rc.3.md#stage-and-cut-over);
+or environment file. For RC.4 follow the [candidate cutover](upgrade-v0.4.0-rc.4.md#stage-and-cut-over);
+for RC.3 follow the [RC.3 cutover](upgrade-v0.4.0-rc.3.md#stage-and-cut-over);
 for RC.2 follow the [coordinated rollout](upgrade-v0.4.0-rc.2.md);
 for RC.1 use its [container upgrade path](upgrade-v0.4.0-rc.1.md#container-upgrades).
 Retain mounts, credentials and persistent state in every case.
@@ -4250,7 +4295,7 @@ the task links at the top of this guide and the [troubleshooting guide](troubles
 
 ### Build and package contract
 
-The release workflow accepts SemVer tags reachable from `dev`, for example `v0.4.0-rc.3` or
+The release workflow accepts SemVer tags reachable from `dev`, for example `v0.4.0-rc.4` or
 `v0.3.0`. It first builds and smoke-tests the Ubuntu 26.04-based source `Dockerfile`, then builds and
 fully tests separate Ubuntu 26.04 primary and Ubuntu 22.04 compatibility archives. The Jammy archive
 is built inside an Ubuntu 22.04 job container on a maintained hosted runner, so its publication does
@@ -4484,10 +4529,10 @@ For a stable release such as v0.4.0, ship and link the stable guide
 install Ubuntu's `cmark-gfm` package so link validation uses an independent Markdown
 parser. When packaging locally, set `GITHUB_REPOSITORY`
 to the GitHub owner/repository that contains the selected commit (including fork builds).
-For changes after this candidate, use `## Unreleased (after v0.4.0-rc.3): subject`.
+For changes after this candidate, use `## Unreleased (after v0.4.0-rc.4): subject`.
 The documentation guard permits this next-cycle heading but rejects unqualified
 Unreleased entries and entries still assigned to the previous v0.3.0 boundary. Do not
-label a later change RC.3 or invent an RC.4 version just to pass CI.
+label a later change RC.4 or invent an RC.5 version just to pass CI.
 Keep the 33 pre-RC anchors in the independent frozen baseline under
 `scripts/release/fixtures/`; do not regenerate it from edited headings. The release
 documentation suite runs mutation tests for these links, both SOLO migration rows
@@ -4508,7 +4553,7 @@ fail that job rather than skipping coverage. Local/minimal environments may omit
 the flag and skip unavailable optional shells; set it to `1` to require the full matrix.
 Do not add a speculative `next-version` or edit assembly constants merely to prepare
 this PR: the validated release tag supplies the packaged version and source identity.
-Publication must mark `v0.4.0-rc.3` as a prerelease; it must not advance stable GHCR aliases.
+Publication must mark `v0.4.0-rc.4` as a prerelease; it must not advance stable GHCR aliases.
 After publication, record the actual source SHA, release URL, archive checksums/BUILD-INFO,
 runtime version, immutable container tag/digest and prerelease status. Confirm that all
 identities match the intended tag and that stable aliases were not advanced. Retain this
@@ -4520,11 +4565,11 @@ exact match before packaging can begin.
 This additional source-container gate makes release runs longer but catches Dockerfile-only build
 failures before publication.
 
-Record the full SHA of the release-preparation commit as it actually lands on `dev`
+Record the full SHA of the exact release-preparation commit as landed on `dev`
 (the merge commit, or the resulting squash/rebase commit). Validate and commission
 that exact source identity. Tag that recorded SHA, not the later tip of `dev` or
 the PR head/synthetic test-merge ref. Later changes may use the next-cycle Unreleased
-heading and must not silently enter RC.3 during a gap before tagging. If a later
+heading and must not silently enter RC.4 during a gap before tagging. If a later
 commit is deliberately selected instead, review its full delta and repeat the
 applicable validation/commissioning gates before recording the new release target.
 
@@ -4536,8 +4581,8 @@ applicable validation/commissioning gates before recording the new release targe
 Prefer a signed annotated tag:
 
 ```console
-NEXT_VERSION=v0.4.0-rc.3  # Replace with the next unused SemVer version.
-RELEASE_COMMIT=REPLACE_WITH_REVIEWED_MERGE_SHA
+NEXT_VERSION=v0.4.0-rc.4  # Replace with the next unused SemVer version.
+RELEASE_COMMIT=REPLACE_WITH_REVIEWED_LANDED_SHA
 if [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] &&
    git fetch origin dev &&
    test "$(git rev-parse --verify "${RELEASE_COMMIT}^{commit}")" = "$RELEASE_COMMIT" &&
@@ -4648,7 +4693,7 @@ do not move the Git tag:
 
 ```console
 export REPOSITORY=NINJAK1DD/miningcore
-export TAG=v0.4.0-rc.3
+export TAG=v0.4.0-rc.4
 export IMAGE=ghcr.io/ninjak1dd/miningcore
 export STAGING_TAG="publication-staging-$TAG"
 

@@ -230,10 +230,12 @@ assert_file_contains 'the v0.4.0-rc.1 database migration example' \
 assert_file_contains 'the published stable quick-start boundary' \
   'This quick start pins the published `v0.3.0` stable release.' "$readme"
 assert_readme_prose_contains 'the unpublished-artifact boundary' \
-  'Select `v0.4.0-rc.3` only if its release page and required assets are available;'
+  'Select `v0.4.0-rc.4` only if its release page and required assets are available;'
 assert_readme_prose_contains 'the retained latest stable baseline' \
   'The latest stable baseline remains v0.3.0 until a newer stable release is published.'
 assert_file_contains 'the RC release heading' \
+  '## v0.4.0-rc.4 highlights' "$document"
+assert_file_contains 'the RC.3 release heading' \
   '## v0.4.0-rc.3 highlights' "$document"
 assert_file_contains 'the previous RC release heading' \
   '## v0.4.0-rc.1 highlights' "$document"
@@ -447,10 +449,10 @@ assert_file_contains 'the terminal-logger opt-out contract' \
   'The standard `MSBUILDTERMINALLOGGER=off` environment setting remains available' "$readme"
 assert_prose_contains 'the private source-build audit-log contract' \
   'Warning enforcement uses a separate private normal-verbosity MSBuild log'
-assert_contains 'the v0.4.0-rc.3 recovery example' \
-  'export TAG=v0.4.0-rc.3'
-assert_contains 'the v0.4.0-rc.3 tagging example' \
-  'NEXT_VERSION=v0.4.0-rc.3'
+assert_contains 'the v0.4.0-rc.4 recovery example' \
+  'export TAG=v0.4.0-rc.4'
+assert_contains 'the v0.4.0-rc.4 tagging example' \
+  'NEXT_VERSION=v0.4.0-rc.4'
 assert_file_contains 'the direct PPS Bitcoin-family boundary' \
   'Direct audited `Bitcoin`-family pool' "$pps_document"
 assert_file_contains 'the PPS reserve warning' \
@@ -894,7 +896,7 @@ for required in \
   "SELECT 1 FROM pg_database WHERE datname = 'miningcore'" \
   'sudo -u postgres createuser --pwprompt miningcore &&' \
   'sudo -u postgres createdb --owner=miningcore miningcore &&' \
-  'psql --single-transaction -v ON_ERROR_STOP=1' \
+  'psql -X --single-transaction -v ON_ERROR_STOP=1' \
   'export MININGCORE_DATABASE_READY=1'; do
   if ! grep -Fq "$required" <<<"$readme_database_block"; then
     echo "Fresh-database block is missing: $required" >&2
@@ -1075,7 +1077,7 @@ release_tag_preference_line=$(
     "$release_document"
 )
 release_tag_command_line=$(
-  find_unique_line release-tag-command 'RELEASE_COMMIT=REPLACE_WITH_REVIEWED_MERGE_SHA' "$release_document"
+  find_unique_line release-tag-command 'RELEASE_COMMIT=REPLACE_WITH_REVIEWED_LANDED_SHA' "$release_document"
 )
 
 if [[ "$release_candidate_upgrade_line" -le "$release_candidate_heading_line" ||
@@ -1342,7 +1344,7 @@ if ! (
   echo 'The documented source-checkout database import did not execute through stdin' >&2
   exit 1
 fi
-if ! grep -Fq -- '-u postgres psql -v ON_ERROR_STOP=1 -d miningcore --single-transaction -f -' \
+if ! grep -Fq -- '-u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore --single-transaction -f -' \
     "$source_db_args" ||
     ! cmp -s -- "$repository_root/src/Miningcore/Persistence/Postgres/Scripts/createdb.sql" \
       "$source_db_stdin"; then
@@ -1684,8 +1686,8 @@ successful_database_output=$(
 )
 if ! grep -Fq 'READY: created and verified the miningcore database' \
     <<<"$successful_database_output" ||
-    ! grep -Fq -- '--single-transaction' "$trace" ||
-    ! grep -Fq 'verification ' "$trace"; then
+    ! grep -Fxq -- '-u postgres psql -X --single-transaction -v ON_ERROR_STOP=1 -d miningcore -f /opt/miningcore/migrations/createdb.sql' "$trace" ||
+    ! grep -Fq 'verification -X -h 127.0.0.1 -U miningcore -d miningcore ' "$trace"; then
   echo 'Fresh-database block did not complete its guarded success path' >&2
   exit 1
 fi

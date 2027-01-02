@@ -9,13 +9,19 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = ROOT / 'scripts/release/fixtures/v0.4.0-rc.1-legacy-release-anchors.txt'
-RC3_ROUTES = ('README.md', 'docs/README.md', 'docs/releases.md', 'docs/database.md',
+UPGRADE_ROUTES = ('README.md', 'docs/README.md', 'docs/releases.md', 'docs/database.md',
               'docs/configuration.md', 'docs/operations.md', 'docs/troubleshooting.md', 'scripts/test-lab/README.md')
-DOCUMENTS = RC3_ROUTES + (
+DOCUMENTS = UPGRADE_ROUTES + (
+             'docs/merged-mining-litecoin-dogecoin.md', 'docs/share-relays.md', 'docs/bitcoin-direct-solo.md',
              'docs/upgrade-v0.4.0-rc.1.md', 'docs/bitcoin-minimum-difficulty.md',
              'docs/pps-arithmetic-migration.md',
-             'docs/upgrade-v0.4.0-rc.2.md', 'docs/upgrade-v0.4.0-rc.3.md')
+             'docs/upgrade-v0.4.0-rc.2.md', 'docs/upgrade-v0.4.0-rc.3.md', 'docs/upgrade-v0.4.0-rc.4.md')
 STABLE_BOUNDARY = 'The latest stable baseline remains v0.3.0 until a newer stable release is published.'
+MERGED_RECORDER = (
+    'On a merged recorder that is not the payout owner, set root '
+    '`paymentProcessing.enabled: true` and `paymentProcessing.paused: true`. '
+    'Keep both pools enabled for accounting. Pooled recorders also need the '
+    'approved `persistence.postgres.mergedMiningLedger`.')
 NO_SQL = 'No new SQL solely for this upgrade when the v0.3.0 prerequisites are installed.'
 
 
@@ -24,7 +30,7 @@ def prose(text):
 
 
 def outside_fences(text, *, operator_prose=False):
-    """Keep Markdown lines outside examples; RC.3 gate text must also be visible."""
+    """Keep Markdown lines outside examples; operator gate text must also be visible."""
     fence = None
     comment = False
     for line in text.splitlines():
@@ -82,6 +88,239 @@ def console_blocks(text, needle):
         if needle in block]
 
 
+def guide_sections(guide, version, require):
+    visible = '\n'.join(outside_fences(guide, operator_prose=True))
+    sections = re.split(r'^ {0,3}##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$', visible, flags=re.MULTILINE)
+    names = sections[1::2]
+    require(len(names) == len(set(names)), f'Duplicate {version} guide section')
+    return dict(zip(names, sections[2::2]))
+
+
+def require_ordered(text, clauses, context, require):
+    remaining = prose(text)
+    for clause in clauses:
+        _, found, rest = remaining.partition(clause)
+        require(bool(found), f'{context} missing or out-of-order visible instruction: {clause}')
+        if found:
+            remaining = rest
+
+
+def validate_rc4_cutover(section, require):
+    # Bind the safety conditions to the action they govern. A later warning
+    # cannot make an earlier import or restart safe.
+    wallet = '### Choose the wallet safeguard'
+    ordered = '### Ordered cutover'
+    headings = [line.strip() for line in section.splitlines() if line.strip().startswith('### ')]
+    require(headings == [wallet, ordered], 'RC.4 wallet safeguards must precede ordered cutover')
+    _, _, body = section.partition(wallet)
+    safeguards, _, actions = body.partition(ordered)
+    require_ordered(safeguards, (
+        'Keep miner ingress closed and prevent wallet sends throughout recovery and settlement.',
+        '**Verified RC.2/RC.3 protocol 2:** pause database wallet admission',
+        'This pause does not stop allocation or pruning.',
+        'Local `paymentProcessing.paused` suspends classification too; it cannot be used to drain outstanding rounds.',
+        '**RC.1, older or unverified writers:** require coordinated shutdown and independently verified wallet isolation.',
+        'Never rely on a database pause marker these binaries may ignore.',
+        'If isolation or safe classification cannot be proven, stay stopped and reconcile offline.',
+    ), 'RC.4 wallet safeguards', require)
+    steps = (
+        ('Freeze intake.', 'Apply the wallet safeguard above.', 'Stop new submissions and relay producers.',
+         'Suspend allocation and pruning on every affected ledger;',
+         'finish in-flight submissions, flush recorders and preserve every journal.'),
+        ('Stop before import.',
+         'Stop all writers, including classifiers and allocators.',
+         'Verify shutdown, then back up the original ledger, journals and recovery state before any import.',
+         'Verify the backup.',
+         "Use the original release's offline recovery procedure on the original ledger and configuration "
+         'for outstanding journals, including unstamped and version 1 receipts.',
+         'Run only the one-shot importer during recovery.'),
+        ('Reconcile before settlement.', 'Verify import completion, shares, winning proofs, round cutoffs',
+         'scripts/ops/check-ordinary-reward-cutover.sql', 'Pending rows require a drain, not migration.',
+         'ambiguous entitlements block automatic settlement.'),
+        ('Drain on the original release.', 'Only after reconciliation, allow the original classifier and allocator',
+         'Keep ingress closed and wallet sends blocked.', 'Do not run an importer concurrently.',
+         'Keep relay producers stopped.', 'Block direct and proxied Stratum access outside the service and verify no connected miners.',
+         'Start only the original settlement service under the wallet safeguard above, with local processing active.',
+         'Wait for definitive confirmation or orphaning.'),
+        ('Stop all writers again.', 'Repeat the inventories with writes stopped.',
+         'On any nonzero exit, ambiguous ownership or unexplained difference, stop and reconcile.',
+         'Take and verify a final backup'),
+        ('Apply the selected plan', 'from the [matrix](#database-migration-matrix)',
+         'Do not bypass missing columns, invalid indexes or holds.',
+         "Verify the offline import role's [locking and manifest permissions](database.md#upgrade-an-existing-database)."),
+        ('Activate together.', 'Never run old and new writers together.',
+         '[PPS and custodial relay settings](share-relays.md#required-pps-transport-protection-and-upgrade)',
+         'Keep [Zano SOLO-only](zano-solo.md)'),
+        ('Verify before reopening.', 'Start with listeners isolated and wallet admission paused.',
+         'Verify the service version, database identity, daemon sync, operator permissions, payout ownership,',
+         'startup checks and balances against inventory.', 'Test work delivery and accepted shares before reopening traffic.',
+         'Verify the isolated relay winner test passed with the deployed terms.',
+         'Only an authorized operator may resume wallet admission after reconciliation.'),
+    )
+    items = re.split(r'^ {0,3}(\d+)\.[ \t]+', actions, flags=re.MULTILINE)
+    require(items[1::2] == [str(i) for i in range(1, len(steps) + 1)],
+            'RC.4 cutover steps missing, duplicated or out of order')
+    for (heading, *clauses), item in zip(steps, items[2::2]):
+        instructions = prose(item)
+        require(instructions.startswith(f'**{heading}**'), f'RC.4 misplaced cutover step: {heading}')
+        require_ordered(instructions, clauses, f'RC.4 {heading}', require)
+
+
+def validate_rc4(guide, require):
+    parts = guide_sections(guide, 'RC.4', require)
+    required_sections = ['Before scheduling downtime', 'Database migration matrix', 'Stage and cut over',
+                         'Stop and rollback', 'Production soak checklist', 'Release evidence']
+    require([name for name in parts if name in required_sections] == required_sections,
+            'RC.4 guide sections missing or out of order')
+    validate_rc4_cutover(parts.get('Stage and cut over', ''), require)
+    matrix_text = parts.get('Database migration matrix', '')
+    preamble, header, _ = matrix_text.partition('| Starting state | Required action |')
+    require(header and 'Use `psql -X -v ON_ERROR_STOP=1` on the verified database and schema; '
+            'add `-1` where prescribed, not around scripts with their own transactions. Stop on any refusal.'
+            in prose(preamble), 'RC.4 migration preamble must isolate psql and stop on error')
+
+    def prerequisite(label, clauses):
+        bullet = matrix_text.partition(f'- **{label}:**')[2].split('\n- ', 1)[0]
+        require_ordered(bullet, clauses, f'RC.4 {label}', require)
+
+    prerequisite('Every pooled LTC/DOGE pair, including mixed or PPS routes', (
+        'For both installation and upgrade, first set `miningcore.route_runtime_roles` '
+        'to a JSON array of every actual runtime login in the same psql session.',
+        'Run `scripts/ops/create-merged-route-control.sql` once for a new control.',
+        'For a verified v1 or v2 control on the same ledger use `scripts/ops/upgrade-merged-route-control-v2.sql` '
+        'instead as its original DBA owner. Do not reinstall an existing control.',
+        'After schema and partition changes, run `--inspect-merged-ledger` against the independently verified payout database.',
+        'Set and compare `persistence.postgres.mergedMiningLedger` before activation on pooled relay senders, receivers, '
+        'offline importers and any pooled node without a local payout binding.',
+        'standalone SOLO/PROP pair with local `paymentProcessing.paused: true`',
+        'A database wallet-admission pause with the local processor active does not by itself require this setting.',
+        'Live pure SOLO/SOLO is exempt from ledger approval, not route matching.',
+        'A mismatch requires investigation, not automatic approval.',
+    ))
+    prerequisite('Candidate indexes', (
+        'every merged route, direct BTC/BCH coinbase SOLO (implicit or explicit BTC, opt-in BCH) and every enabled PPS pool',
+        'four valid, ready, unique indexes on the actual `blocks` relation.',
+        'expressions and predicates with `add_auxpow_block_idempotency.sql`:',
+        '`idx_blocks_auxpow_pool_hash`', '`idx_blocks_auxpow_claim`', '`idx_blocks_merged_parent_pool_hash`',
+        '`idx_blocks_bitcoin_direct_pool_hash`', 'Standalone custodial BCH SOLO alone does not require them.',
+        'Do not rebuild healthy indexes.', 'rehearse and time the full rebuild', 'with writers stopped',
+    ))
+    prerequisite('Earlier schemas', (
+        'database.md#upgrade-an-existing-database', '`add_payout_manager_ownership.sql` for payouts or offline recovery',
+        '`add_share_accounting.sql` for pooled merged or PPS accounting', '`add_pps_arithmetic_version.sql`',
+        'even for version 0.', 'Do not opt into an arithmetic change during this cutover.', '`add_pearl_candidates.sql`',
+    ))
+    prerequisite('Wallet payout managers', (
+        'upgrade-v0.4.0-rc.2.md#database-preparation', 'as a separate trusted administrator.',
+        'Install `add_wallet_payout_control.sql` only when absent',
+        'Upgrade protocol 1 while paused with `upgrade_wallet_payout_control_v2.sql`.',
+        'Verify existing protocol 2 rather than reinstalling.', '`add_payout_recovery_audit.sql`',
+        'operator-schema-privileges.md', 'Do not elevate the runtime role.',
+    ))
+    prerequisite('Direct BTC or BCH SOLO', (
+        'verify the existing outbox schema and follow [direct migration and preflight](bitcoin-direct-solo.md#database-migration)',
+        'with `add_bitcoin_direct_solo.sql` for existing databases. No separate BCH schema.',
+        'Keep historical wallet obligations on their original terms.',
+        'A separate [BCH cutover](bitcoin-cash-direct-solo.md#cutover-and-rollback) requires BCHN 29.2.0, '
+        'prefixed P2PKH CashAddr, verified outputs and explicit `soloCoinbasePayout: true`.',
+        'Do not combine a production payout-mode change with this upgrade.',
+    ))
+    matrix = matrix_text.splitlines()
+    for label, action in {
+        'Empty database': "Import RC.4's `createdb.sql` once using the [fresh install procedure]"
+                          "(database.md#create-and-initialise-the-database). Skip additive upgrade scripts. "
+                          "Still provision wallet control, pooled route control and restricted runtime grants where applicable.",
+        'Existing RC.2 or RC.3': 'Never rerun `createdb.sql`.',
+        'RC.1, v0.3.0 or older': 'First identify missing prerequisites',
+        'Interim build': 'Compare columns, indexes, policies and grants with RC.4 on a restore.',
+        'BTC, BCH, LTC or DOGE with pool-level payments enabled; every enabled Zano pool':
+            'Apply `add_ordinary_reward_policy.sql` as table owner with `-1`.',
+        'Every merged LTC/DOGE deployment, including SOLO/SOLO':
+            'Apply `add_merged_solo_entitlement.sql` to the blocks table. Never infer historical entitlements from current settings.',
+        'Either merged side uses PROP or PPLNS':
+            'Also apply `add_merged_winning_share.sql`. No guessed winning UUIDs.',
+        'Beam, including mining-only':
+            'Apply `add_beam_receipts.sql` using the [Beam receipt procedure](database.md#beam-receipt-storage): '
+            'separate trusted administrator, `SET ROLE` to the non-superuser shares owner, then include the script in that session.',
+        'Long pooled histories': 'Optional performance indexes: `add_shared_round_indexes.sql`',
+    }.items():
+        rows = [line for line in matrix if line.startswith(f'| {label} |')]
+        require(len(rows) == 1 and rows[0].split('|')[2].strip().startswith(action),
+                f'Invalid RC.4 database route: {label}')
+        if 'Zano' in label:
+            require(len(rows) == 1 and 'Migration does not authorize [Zano ID reuse](zano-solo.md#upgrading-an-existing-installation).' in rows[0],
+                    'RC.4 ordinary migration must not authorize Zano ID reuse')
+    for section, clauses in {
+        'Before scheduling downtime': ('**PPLNSBF:** If `payoutSchemeConfig` contains only `factor`, the finder bonus '
+                                       'changes from 0% in RC.3 to 5% in RC.4 even with unchanged configuration.',
+                                       'To preserve 0%, set `blockFinderPercentage: 0` explicitly alongside the existing '
+                                       'factor in the staged RC.4 configuration.',
+                                       'If the entire object was absent, both releases default to 5%. '
+                                       'Preserve any explicit percentage.',
+                                       'Never run migrations through the active symlink.',
+                                       'Verify .NET and ASP.NET Core 10.0.16 or later within .NET 10',
+                                       'RestartPreventExitStatus=74 78 150',
+                                       '`persistence.postgres.enableLegacyTimestamps` against the existing column types: '
+                                       'true for timestamp without time zone, false for timestamptz. Do not convert timestamps.',
+                                       'database.md#cross-cluster-release-acceptance',
+                                       '**BTC, BCH, LTC and DOGE relays:** [commission custodial reward terms]'
+                                       '(share-relays.md#commissioning-custodial-reward-terms) even without PPS.',
+                                       'Use bind mode and a distinct random `sharedEncryptionKey` per publisher '
+                                       '(at least 32 characters after trimming), matched on every receiver endpoint, including mining-only routes.',
+                                       'Keep root `paymentProcessing.enabled` false on the relay-only sender.',
+                                       'Match pool-level `paymentProcessing.enabled` to the recorder (true for payable work), '
+                                       'along with pool ID, coin, address, scheme, fees and window settings.',
+                                       "Do not retain the RC.3 Bitcoin sender example's disabled pool payments for a payable route.",
+                                       'For merged LTC/DOGE, including SOLO/SOLO, configure the same enabled `mergedMining` '
+                                       'route on the LTC parent on every sender, recorder and payout owner, even on hosts that accept no miners.',
+                                       'Match `auxPoolId`, `routeRevision` and `requireAuxAddress`.',
+                                       MERGED_RECORDER,
+                                       "Test an isolated winning block end to end and verify the recorder's reward terms and finder before admitting miners.",
+                                       'For merged routes include a parent win and an auxiliary win; verify both stamps at the payout owner and check for holds.',
+                                       '**Zano:** [review every historical ID](zano-solo.md#upgrading-an-existing-installation).',
+                                       'RC.4 requires explicit SOLO;',
+                                       'Even one unstamped confirmed block can prevent cluster startup despite a clean inventory and successful migration.',
+                                       'Disable incompatible pools on every host (`enabled: false` on the pool, not just payment processing).',
+                                       'Reserve the old IDs and reconcile liabilities offline.',
+                                       'Never convert a pooled ID or backfill terms.',
+                                       'For new SOLO work use a fresh pool ID, dedicated wallet, separate cluster, database and recovery directory.',
+                                       'an object missing `factor` (including `{}`) used 0 in RC.3 and now defaults to 2.',
+                                       'A missing object defaults to factor 2 in both releases.',
+                                       'With unpaid work and a nonpositive historical window, stop and reconcile offline before scheduling a drain.',
+                                       'Never apply new defaults to past work.',
+                                       'RC.4 rejects nonpositive factors, negative recipient percentages or totals above 100%',
+                                       'port difficulties outside the coin\'s supported target range.',
+                                       'Use plain or declaratively partitioned `shares`, not inheritance children.',
+                                       'These are estimates, not deadlines.'),
+        'Database migration matrix': ('Reapply the ordinary policy and Beam migrations',),
+        'Stop and rollback': ('Stop all writers before rollback.',
+                              'Keep verified protocol-2 admission paused.',
+                              'enforce coordinated shutdown and independently verified wallet isolation;',
+                              'never rely on the pause marker during rollback.',
+                              'Do not downgrade a writer with outstanding RC.4 rewards, receipts or holds.',
+                              'Reconcile all effects since backup against chain and wallet history before deciding whether a restore is safe.',
+                              'Do not drop controls, rewrite journal identities or restore only the database over a newer wallet.',
+                              'If compatibility is unproven, remain stopped and repair forward.'),
+        'Production soak checklist': ('Start a fresh observation window when RC.4 is deployed.',
+                                      'set numeric limits for reject rates, unexplained disconnects, memory growth, submission latency and database disk runway.',
+                                      'Review at **72 hours** and again at **seven days**.',
+                                      'Never replay a send or release ownership based on a receipt alone.',
+                                      '- [ ] Restore a post-migration backup on a separately administered staging PostgreSQL cluster.',
+                                      'database.md#cross-cluster-release-acceptance',
+                                      'A same-cluster restore is not equivalent.',
+                                      '- [ ] Stop promotion on unexplained differences, repeated service failures, lost work, breached limits or unsuccessful recovery.',
+                                      'restart the soak after behavior-changing fixes.'),
+        'Release evidence': ('on the exact release-preparation commit as landed on `dev`',
+                             'all eight standard and five near-limit scenarios',
+                             '(merge, squash or rebase) and use that same SHA for qualification and tagging.',
+                             'Do not substitute the PR head, a synthetic PR merge or a later branch tip.',
+                             'Confirm stable aliases did not move.'),
+    }.items():
+        instructions = prose(parts.get(section, ''))
+        for clause in clauses:
+            require(clause in instructions, f'RC.4 {section}: missing visible instruction: {clause}')
+
+
 def validate(documents, baseline):
     errors = []
 
@@ -92,8 +331,8 @@ def validate(documents, baseline):
     expected_assignments = {
         'README.md': Counter({('MININGCORE_VERSION', 'v0.3.0'): 3}),
         'docs/releases.md': Counter({('MININGCORE_VERSION', 'v0.3.0'): 2,
-                                     ('NEXT_VERSION', 'v0.4.0-rc.3'): 1,
-                                     ('TAG', 'v0.4.0-rc.3'): 1}),
+                                     ('NEXT_VERSION', 'v0.4.0-rc.4'): 1,
+                                     ('TAG', 'v0.4.0-rc.4'): 1}),
         'docs/database.md': Counter({('MININGCORE_VERSION', 'v0.4.0-rc.1'): 1}),
     }
     for name, expected in expected_assignments.items():
@@ -105,15 +344,72 @@ def validate(documents, baseline):
         require(STABLE_BOUNDARY in prose(documents[name]), f'{name}: missing stable baseline')
 
     release = documents['docs/releases.md']
-    for name in RC3_ROUTES:
+    for name in UPGRADE_ROUTES:
         prefix = {'README.md': 'docs/', 'scripts/test-lab/README.md': '../../docs/'}.get(name, '')
-        route = re.escape(prefix + 'upgrade-v0.4.0-rc.3.md')
-        require(re.search(r'\]\(' + route + r'(?:#[\w-]+)?\)', documents[name]), f'{name}: missing current upgrade link')
-    guide = documents['docs/upgrade-v0.4.0-rc.3.md']
-    sections = re.split(r'^ {0,3}##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$', '\n'.join(outside_fences(guide, operator_prose=True)), flags=re.MULTILINE)
-    names = sections[1::2]
-    require(len(names) == len(set(names)), 'Duplicate RC.3 guide section')
-    parts = dict(zip(sections[1::2], sections[2::2]))
+        for version in ('rc.3', 'rc.4'):
+            route = re.escape(prefix + f'upgrade-v0.4.0-{version}.md')
+            require(re.search(r'\]\(' + route + r'(?:#[\w-]+)?\)', documents[name]), f'{name}: missing {version} upgrade link')
+    validate_rc4(documents['docs/upgrade-v0.4.0-rc.4.md'], require)
+    # Match the complete logical command, not a filename elsewhere in the block
+    # (notably the direct SOLO test -f check before invoking psql).
+    for path, target, arguments in (
+        ('docs/database.md', '/opt/miningcore/migrations/createdb.sql',
+         'miningcore --single-transaction -f {}'),
+        ('docs/database.md', 'src/Miningcore/Persistence/Postgres/Scripts/createdb.sql',
+         'miningcore --single-transaction -f - < {}'),
+        ('docs/database.md', '$MININGCORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql',
+         'miningcore -f "{}"'),
+        ('docs/database.md', '$MININGCORE_RESTORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql',
+         "miningcore_restore_test -c 'SET search_path TO public' -f \"{}\""),
+        ('docs/bitcoin-direct-solo.md', '$MININGCORE_CANDIDATE_DIR/migrations/add_bitcoin_direct_solo.sql',
+         'miningcore -f "{}"'),
+    ):
+        blocks = console_blocks(documents[path], target)
+        expected = 'sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d ' + arguments.format(target)
+        require(len(blocks) == 1 and len(re.findall(r'\bpsql\b', blocks[0])) == 1 and
+                expected in (' '.join(line.split()) for line in blocks[0].replace('\\\n', '').splitlines()),
+                f'{path}: expected isolated, fail-fast command: {expected}')
+    cutover = '[ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover)'
+    for path, required, stale in (
+        ('docs/releases.md', (
+            'RC.4 requires explicit SOLO for Zano.',
+            f'**Post-RC.3 upgrade, including LTC/DOGE SOLO/SOLO:** follow the {cutover}',
+            f'**Pooled LTC/DOGE upgrade:** for PROP or PPLNS, follow the {cutover}',
+            'Record the full SHA of the exact release-preparation commit as landed on `dev`',
+        ), ('drain open rounds and old journals', 'pause mining and drain unpaid merged rewards',
+            'Then stop all submitting nodes, relay recorders and payout writers')),
+        ('docs/database.md', (f'For all merged routes follow the {cutover}',
+                              'for every merged route, direct BTC/BCH coinbase SOLO and every enabled PPS pool.',
+                              'Only repair missing or incompatible indexes with `add_auxpow_block_idempotency.sql`'),
+         ('drain open merged rounds under the old release', 'drain outstanding rewards before cutover')),
+        ('docs/share-relays.md', (
+            'For merged LTC/DOGE, including SOLO/SOLO, keep the same enabled `mergedMining` route on the LTC parent '
+            'on every sender, recorder and payout owner, even if it accepts no miners.',
+            'Match `auxPoolId`, `routeRevision` and `requireAuxAddress`.',
+            MERGED_RECORDER,
+            'Test isolated parent and auxiliary wins and verify the finder and both reward stamps at the payout owner.',
+        ), ()),
+        ('docs/merged-mining-litecoin-dogecoin.md', (
+            'including a payout-only host, enable the same LTC `mergedMining` route.',
+            'Match `auxPoolId`, `routeRevision` and `requireAuxAddress`',
+            'Set `persistence.postgres.mergedMiningLedger` to that exact value',
+            'any pooled node without a local payout binding.',
+            'a standalone node with local `paymentProcessing.paused: true`, even without relays.',
+            'A database wallet-admission pause alone leaves an active local processor bound.',
+            'Live SOLO/SOLO mining needs no new setting.',
+        ), ()),
+        ('docs/bitcoin-direct-solo.md', (
+            'For BTC direct SOLO, whether implicit or explicitly enabled, and for opt-in BCH direct SOLO, '
+            'verify all four shared candidate indexes',
+            'The outbox migration does not install or repair those indexes.',
+        ), ()),
+    ):
+        visible = prose('\n'.join(outside_fences(documents[path], operator_prose=True)))
+        for clause in required:
+            require(clause in visible, f'{path}: missing RC.4 guidance: {clause}')
+        for clause in stale:
+            require(clause not in visible, f'{path}: conflicting RC.4 drain order: {clause}')
+    parts = guide_sections(documents['docs/upgrade-v0.4.0-rc.3.md'], 'RC.3', require)
     matrix = parts.get('Pick the right database path', '')
     for label, instructions in {
         'Working RC.2 or post-RC.2 dev build with verified RC.2 schema': (
@@ -170,7 +466,7 @@ def validate(documents, baseline):
     for level, title in headings(release):
         if re.match(r'Unreleased\b', title, re.IGNORECASE):
             require(level == '##' and re.fullmatch(
-                r'Unreleased \(after v0\.4\.0-rc\.3\): \S.*', title) is not None,
+                r'Unreleased \(after v0\.4\.0-rc\.4\): \S.*', title) is not None,
                 f'Invalid next-cycle release heading: {level} {title}')
     for fragment in ('For a stable release, put the version flip in the final release-preparation commit',
                      'so its README and packaged INSTALL.md select that same stable version.',
@@ -180,7 +476,7 @@ def validate(documents, baseline):
     tag_blocks = console_blocks(release, 'RELEASE_COMMIT=')
     require(len(tag_blocks) == 1, 'Expected one exact-commit release tagging example')
     if len(tag_blocks) == 1:
-        for fragment in ('RELEASE_COMMIT=REPLACE_WITH_REVIEWED_MERGE_SHA',
+        for fragment in ('RELEASE_COMMIT=REPLACE_WITH_REVIEWED_LANDED_SHA',
                          'git merge-base --is-ancestor "$RELEASE_COMMIT" origin/dev',
                          'git tag -s "$NEXT_VERSION" "$RELEASE_COMMIT" -m',
                          'echo "STOP: select the reviewed full commit SHA reachable from origin/dev" >&2\n  false'):
@@ -211,16 +507,20 @@ def validate(documents, baseline):
         require(release.count(f'<a id="{alias}"></a>') == 1 and
                 f'<a id="{alias}"></a>\n\n## v0.4.0-rc.2: {heading}\n' in release,
                 f'Incorrect historical RC.2 anchor: {alias}')
-    rc3_aliases = set()
-    for heading in ('Restricted PostgreSQL operator provisioning', 'Stratum idle-worker diagnostics',
-                    'Stratum peer shutdown'):
-        alias = 'unreleased-after-v040-rc2-' + heading.lower().replace(' ', '-')
-        rc3_aliases.add(alias)
-        require(release.count(f'<a id="{alias}"></a>') == 1 and
-                f'<a id="{alias}"></a>\n\n## v0.4.0-rc.3: {heading}\n' in release,
-                f'Incorrect historical RC.3 anchor: {alias}')
+    later_aliases = set(rc2_aliases)
+    for rc, titles in {
+        3: ('Restricted PostgreSQL operator provisioning', 'Stratum idle-worker diagnostics', 'Stratum peer shutdown'),
+        4: ('Beam block submission and login replies', 'Merged-mining reauthorization', 'Custom Bitcoin pools',
+            'Miner targets and first work', 'December 2026 security update'),
+    }.items():
+        for heading in titles:
+            alias = f'unreleased-after-v040-rc{rc - 1}-' + heading.lower().replace(' ', '-')
+            later_aliases.add(alias)
+            require(release.count(f'<a id="{alias}"></a>') == 1 and
+                    f'<a id="{alias}"></a>\n\n## v0.4.0-rc.{rc}: {heading}\n' in release,
+                    f'Incorrect historical RC.{rc} anchor: {alias}')
     actual = [alias for alias in re.findall(r'^<a id="(unreleased[^"]*)"></a>$', release, re.MULTILINE)
-              if alias not in rc2_aliases and alias not in rc3_aliases]
+              if alias not in later_aliases]
     require(Counter(actual) == Counter(expected), 'Historical release anchors differ from the frozen baseline')
     pairs = re.findall(r'^<a id="(unreleased[^"]*)"></a>\n\n## v0\.4\.0-rc\.1: (.+)$',
                        release, re.MULTILINE)

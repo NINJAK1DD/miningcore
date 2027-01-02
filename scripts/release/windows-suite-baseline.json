@@ -1,7 +1,7 @@
 {
-  "source_commit": "ae606320038ea52f288a52916617f8461640182e",
-  "source_run": "https://github.com/NINJAK1DD/miningcore/actions/runs/43850106259",
-  "minimum_total": 6284,
+  "source_commit": "ccbcbeaf93b4ea8c8722ade047fb058339e0b00e",
+  "source_run": "https://github.com/NINJAK1DD/miningcore/actions/runs/53213008730",
+  "minimum_total": 6994,
   "required_passes": [
     {
       "class": "Miningcore.Tests.Blockchain.Bitcoin.BitcoinPayoutHandlerRegtestTests",
@@ -1459,6 +1459,21 @@
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
       "method": "CustodialPolicy_MergedPairBindsBothSidesAndWallet",
       "case": "CustodialPolicy_MergedPairBindsBothSidesAndWallet"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_Upgrade_DirectSoloOutboxDoesNotReplaceCandidateIndexes",
+      "case": "CustodialPolicy_Upgrade_DirectSoloOutboxDoesNotReplaceCandidateIndexes"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_Upgrade_StandaloneMergedLedgerDistinguishesLocalPauseFromWalletPause",
+      "case": "CustodialPolicy_Upgrade_StandaloneMergedLedgerDistinguishesLocalPauseFromWalletPause"
+    },
+    {
+      "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",
+      "method": "CustodialPolicy_Upgrade_PayoutOnlyOwnerRequiresMatchingSoloRouteForBothWinners",
+      "case": "CustodialPolicy_Upgrade_PayoutOnlyOwnerRequiresMatchingSoloRouteForBothWinners"
     },
     {
       "class": "Miningcore.Tests.Payments.WalletPayoutControlIntegrationTests",

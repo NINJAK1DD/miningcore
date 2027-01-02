@@ -192,12 +192,59 @@ bash scripts/test-lab/with-postgres.sh python3 scripts/test-lab/test-merged-rout
 The full disposable lab and PostgreSQL 15–18 CI lanes pass the restored database to
 `MergedEntitlement_UsesRecordedPolicy`, which settles the restored PROP round
 twice through the payout manager and verifies exactly one 25/75 allocation.
-The standalone Python command checks SQL, not live settlement. It also runs
+The standalone Python command checks SQL, not live settlement. It verifies
+v1 and populated v2 upgrade rollback and preservation of captured terms and
+historical approvals, using the documented runtime grants for admission.
+It also verifies that a confirmed RC.3 Zano block passes ordinary inventory
+but stays unstamped after migration. Run `ZanoSolo_HoldsLegacyLiabilitiesAndPaysOnlyBoundFinderOnce`
+to verify the corresponding startup refusal. The SQL drill runs
 the relay resolver via `psql -X -1` against fresh and upgraded RC.3 databases
 on each major. Use a checkout containing the RC.3 commit (`8dc11d24a`).
 The drill checks the ordinary-only, merged SOLO, winning-share and combined
 layouts, repeat approvals, contradictory evidence and UTC parsing under two
 session settings. Expected refusal cases must leave the ledger unchanged.
+The RC.3 direct case removes a shared candidate index and checks that only
+the idempotency migration repairs it, not outbox installation. Run the
+`FullyQualifiedName~CustodialPolicy_Upgrade_` filter under `with-postgres.sh`
+for implicit and explicit BTC, opt-in and custodial BCH, standalone and
+recorder-only merged ledger approval, and payout-only route matching.
+The restored route must admit and complete a synthetic batch for each side
+with no outstanding batches. No wallet RPC is made.
+To reproduce the PostgreSQL CI evidence check, run the entire
+`FullyQualifiedName~CustodialPolicy_` filter with a TRX logger and run
+`python3 scripts/release/test-custodial-evidence.py --self-test <path-to-trx>`.
+Use the complete, flat VSTest report, including its summary, counters,
+test definitions and execution IDs. Every required class, method and case
+must pass exactly once; extra passing cases are allowed. A filtered extract
+of result rows alone is not evidence.
+
+For the historical drain control only, include
+[LegacyWindowTests.cs](fixtures/LegacyWindowTests.cs) in a disposable copy of
+the RC.3 test project at `8dc11d24a`. In that disposable tree only, use the RC.4
+YamlDotNet dependency instead of the obsolete transitive version. Keep the RC.3
+payment sources unchanged. Run without starting services:
+
+```console
+dotnet add src/Miningcore/Miningcore.csproj package YamlDotNet --version 18.1.2 --no-restore
+dotnet test src/Miningcore.Tests/Miningcore.Tests.csproj -p:MiningcoreStratumListenerSmoke=true \
+  -p:UseAppHost=false -p:DisableGitVersionTask=true --filter FullyQualifiedName~LegacyWindowTests
+```
+
+Expect seven passes. The finder has no shares in the window; a different worker
+fills it. Check the individual credits and the 50-unit total. Zero means **no**
+finder entry. Compare with `WindowSettings_AgreeAtStartupInApiAndInBookedBalances`
+on RC.4 (sum its two workers' credits):
+
+| PPLNSBF settings | RC.3 finder / workers | RC.4 finder / workers |
+|---|---|---|
+| No settings object | 2.50 / 47.50 | 2.50 / 47.50 |
+| `factor: 2` only | 0 / 50 | 2.50 / 47.50 |
+| `factor: 2` and `blockFinderPercentage: 0` | 0 / 50 | 0 / 50 |
+
+On RC.3, PPLNS without a settings object credits the worker all 50 units. Empty
+settings under either scheme and bonus-only PPLNSBF settings must fail with a
+zero divisor before any credit. Never deploy this test build or apply RC.4
+defaults to unpaid work.
 
 The PostgreSQL 15–18 compatibility jobs also run the operator provisioning fixture with each major's
 own server and client. To reproduce one lane with Docker, run
@@ -1097,7 +1144,9 @@ deployment of RC.2 or later, also complete the [cross-cluster acceptance rehears
 between separately administered staging clusters. Record destination role/ACL, authentication and
 service checks there; a passing local drill does not establish those deployment-specific results.
 
-For the [RC.3 upgrade and soak checklist](../../docs/upgrade-v0.4.0-rc.3.md), enable the pinned Bitcoin BLAKE2b Knots regtest binary
+For [RC.4 qualification](../../docs/upgrade-v0.4.0-rc.4.md#release-evidence), also run the
+[BCHN scenarios](#bitcoin-cash-direct-solo) on the same commit.
+For both RC.4 and the [RC.3 upgrade and soak checklist](../../docs/upgrade-v0.4.0-rc.3.md), enable the pinned Bitcoin BLAKE2b Knots regtest binary
 with `MININGCORE_TEST_BLAKE2B_BITCOIND` in addition to the three standard daemon variables. Use the
 checksum/version from `.github/workflows/dotnet.yml`, keep it in the isolated lab, and run the full
 suite through `with-postgres.sh`. This includes uncertain wallet submissions, mempool loss,

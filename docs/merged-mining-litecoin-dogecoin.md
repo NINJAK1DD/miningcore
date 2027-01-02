@@ -355,11 +355,12 @@ historical rewards were SOLO. Parent-bound pooled attribution is a [separate des
 
 When either side uses PROP or PPLNS, **drain the previous version before upgrading**.
 PPLNSBF is not a supported LTC/DOGE merged-mining configuration.
-Pause miner ingress on every sender, but keep the nodes, recorders and daemons
-running to finish in-flight submissions, deliver all ordinary accounting records
-and flush the journals. Keep ingress closed throughout the drain. Back up the
-ledger and journals and reconcile the shares and cutoffs for each unpaid round
-before letting the previous payout writer finish classification and settlement.
+Follow the [wallet safeguards and ordered cutover](upgrade-v0.4.0-rc.4.md#stage-and-cut-over).
+Close miner ingress on every sender, prevent wallet sends and suspend allocation
+and pruning. Finish in-flight submissions and flush recorders. Stop all writers
+before backing up the ledger and journals and importing outstanding work offline.
+Reconcile the shares and cutoffs for each unpaid round before letting the previous
+payout writer finish classification and settlement with ingress and sends blocked.
 Do not let it settle ambiguous work (including inverted sender timestamps or
 an incomplete journal); keep payouts paused and escalate instead.
 
@@ -513,8 +514,14 @@ to the pool operator responsible for funds and the maintainer for a documented
 reconciliation decision. There is no automatic bypass. Do not invent a UUID,
 alter timestamps, delete evidence or mark a row paid to unblock later rounds.
 
-**Sender without a local payout lease (including paused mining).** Before
-starting a pooled merged pair, run the following read-only command using the
+**Route matching, including SOLO/SOLO.** On every sender, recorder and payout
+owner, including a payout-only host, enable the same LTC `mergedMining` route.
+Match `auxPoolId`, `routeRevision` and `requireAuxAddress` as well as both pools'
+[reward terms](share-relays.md#commissioning-custodial-reward-terms). Verify
+isolated parent and auxiliary wins before taking traffic.
+
+**Pooled ledger approval (including paused mining).** After schema and partition
+changes and before activation, run the following read-only command using the
 payout host's independently verified database configuration, with the intended
 runtime role and search path. It prints a fingerprint and does not start services.
 
@@ -522,8 +529,12 @@ runtime role and search path. It prints a fingerprint and does not start service
 ./Miningcore -c /etc/miningcore/config.json --inspect-merged-ledger
 ```
 
-Set `persistence.postgres.mergedMiningLedger` on each pooled merged relay sender (including a payout owner), receiver and
-offline importer to that exact value. Compare against the payout host; never
+Set `persistence.postgres.mergedMiningLedger` to that exact value on each pooled
+merged relay sender (including a payout owner), receiver, offline importer and
+any pooled node without a local payout binding. This includes a standalone node
+with local `paymentProcessing.paused: true`, even without relays. A database
+wallet-admission pause alone leaves an active local processor bound.
+Compare against the payout host; never
 approve a new value merely because the sender reports a mismatch. Both hosts
 must identify the same server endpoint, database, schema, tables and share
 partition layout. Use the same verified TCP backend address or resolved Unix
@@ -538,9 +549,11 @@ redirecting the sender does not transfer approval. Live SOLO/SOLO mining needs n
 Stop senders, receivers and payouts; reconcile the old journals, commissions and
 open rounds first. Every merged deployment upgrading past RC.3 (including pure SOLO)
 needs `add_merged_solo_entitlement.sql` before restarting. No pooled route registration
-is needed for pure SOLO. **Before a SOLO/SOLO upgrade**, stop new submissions, flush the recorder
-and finish importing old journals. Leave classification and settlement running on the previous
-version. Check the original ledger for both pool IDs (substitute your actual IDs):
+is needed for pure SOLO. **Before a SOLO/SOLO upgrade**, use the same
+[ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover): stop all writers before
+offline journal recovery. Only after reconciliation may the previous version
+settle verified rounds with ingress and wallet sends blocked.
+Check the original ledger for both pool IDs (substitute your actual IDs):
 
 ```sql
 SELECT poolid,id,blockheight,type,status FROM blocks
@@ -566,7 +579,10 @@ write grant, including column grants, or access to the DBA role aborts provision
 Review default grants too. The installer deliberately refuses
 an existing control schema. For a previous installation on the **same ledger**, run
 [`upgrade-merged-route-control-v2.sql`](../scripts/ops/upgrade-merged-route-control-v2.sql)
-instead, as its original DBA owner, with the same psql options. This preserves existing
+instead, as its original DBA owner, with the same psql options. For both install
+and upgrade, set `miningcore.route_runtime_roles` to the complete JSON login
+array in the same session before including the selected script. The upgrade
+calls the installer and enforces the same permission checks. This preserves existing
 commissions, round policies and historical approvals. Review every pending round it
 lists against original evidence; absent a proven policy, leave it held. Do not
 reconstruct historical policy from the current configuration. Apply the function

@@ -49,10 +49,14 @@ Earlier release matrices do not cover this change. Direct coinbases are excluded
 2. The [read-only inventory](../scripts/ops/check-ordinary-reward-cutover.sql)
    lists duplicate credited heights and ordinary and merged pending and quarantined
    rows even without any prior payment.
-   A nonzero exit is a **stop**, not permission to change schemes. Pause wallet
-   sends, stop new work and relay producers, drain transport and journals under
-   the original configuration, and let the original payout writer classify and
-   allocate outstanding wins. For unknown or disputed terms reconcile the proof,
+   A nonzero exit is a **stop**, not permission to change schemes. Follow the
+   [ordered cutover](upgrade-v0.4.0-rc.4.md#stage-and-cut-over). Prevent wallet
+   sends, close ingress and flush in-flight work. Stop writers and allocators,
+   verify a backup and import any journals offline on the original release.
+   Database wallet pause alone does not stop allocation or pruning. Reconcile
+   the complete work and round boundaries before allowing the original payout
+   writer to settle verified wins with ingress and sends still blocked.
+   For unknown or disputed terms reconcile the proof,
    miner work, fees, balances, balance changes, payment batches and wallet receipts
    against independent records. Do not copy today's fingerprint into historical
    rows, delete evidence or pay again. Keep disputed pools stopped. For duplicate
@@ -635,11 +639,12 @@ documented migration order.
 
 Use the schema files from the **release you actually selected**. The install
 examples deliberately default to published stable v0.3.0; they do not silently
-install a candidate. Select RC.3 explicitly only when its verified assets are available,
-or use an immutable RC.3 source checkout.
+install a candidate. Select RC.4 explicitly only when its verified assets are available,
+or use an immutable RC.4 source checkout.
 
 | Database state | Correct path |
 | --- | --- |
+| RC.4 (fresh or existing) | Follow the [RC.4 migration matrix](upgrade-v0.4.0-rc.4.md#database-migration-matrix). Include ordinary reward policies, merged entitlements even on SOLO/SOLO, pooled route control and Beam storage as applicable. |
 | RC.3 (fresh or existing) | Select the [RC.3 database path](upgrade-v0.4.0-rc.3.md#pick-the-right-database-path). A commissioned RC.2 database needs no new migration; restricted-role checks are separate. |
 | RC.2 (fresh or existing) | Follow the [RC.2 database checklist](upgrade-v0.4.0-rc.2.md#database-preparation). Wallet control requires a separate administrator step, even after a fresh schema import. |
 | New, empty database for RC.1 | Import that RC.1 release's `createdb.sql` once. It already includes the shared accounting/PPS arithmetic structures, direct-SOLO/payout/recovery structures and Pearl schema present in that release. Do not then replay the upgrade migrations. |
@@ -674,7 +679,7 @@ CREATE DATABASE miningcore OWNER miningcore;
 Import the complete current schema from the installed migrations:
 
 ```console
-sudo -u postgres psql -v ON_ERROR_STOP=1 -d miningcore \
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore \
   --single-transaction \
   -f /opt/miningcore/migrations/createdb.sql
 ```
@@ -683,7 +688,7 @@ For a source-only installation from the repository checkout, use the reviewed so
 instead of the prebuilt `/opt/miningcore` path:
 
 ```console
-sudo -u postgres psql -v ON_ERROR_STOP=1 -d miningcore \
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore \
   --single-transaction -f - \
   < src/Miningcore/Persistence/Postgres/Scripts/createdb.sql
 ```
@@ -879,16 +884,20 @@ For activation logins with narrower authority, follow the tested
 after each migration; the schema migration itself still runs as the database administrator.
 
 The payout ownership migration is required wherever payment processing is enabled and for recorder or
-recovery-only deployments using the `-rs` importer. The AuxPoW and share-accounting migrations are
-required before enabling pooled LTC/DOGE merged mining or direct Bitcoin-family PPS, including a PPS
-share-relay sender: it relays ordinary accounting evidence but still persists accepted block
+recovery-only deployments using the `-rs` importer. Verify the four
+[candidate indexes](upgrade-v0.4.0-rc.4.md#provisioning-and-inherited-prerequisites)
+for every merged route, direct BTC/BCH coinbase SOLO and every enabled PPS pool.
+The direct outbox is separate. Only repair missing or incompatible indexes with
+`add_auxpow_block_idempotency.sql` during the stopped-writer window.
+Pooled LTC/DOGE merged mining and PPS also require share accounting. A PPS
+share-relay sender relays ordinary accounting evidence but still persists accepted block
 candidates synchronously and owns an emergency candidate journal. Share accounting is not required
 by an unchanged SOLO/SOLO topology. Every existing merged deployment upgrading past RC.3,
 including SOLO/SOLO, must apply `add_merged_solo_entitlement.sql` with writers stopped.
-It does not backfill unknown historical entitlements from today's configuration. Before a
-SOLO/SOLO cutover, drain open merged rounds under the old release; the
-[cutover guide](merged-mining-litecoin-dogecoin.md#pooled-round-cutover) includes the read-only inventory.
-For merged PROP/PPLNS, drain outstanding rewards before cutover, then apply
+It does not backfill unknown historical entitlements from today's configuration.
+For all merged routes follow the [ordered cutover](upgrade-v0.4.0-rc.4.md#ordered-cutover)
+and [read-only inventory](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
+For merged PROP/PPLNS, during the final stopped-writer migration window also apply
 `add_merged_winning_share.sql` and follow the [pooled round cutover](merged-mining-litecoin-dogecoin.md#pooled-round-cutover).
 All scripts stop instead of guessing when incompatible or duplicate state
 requires manual review. Recovery mode validates the `share_recovery_imports` table, its required columns and its
@@ -1361,7 +1370,7 @@ administrator**, in the same schema as `payout_manager_ownership` and `payment_b
 
 ```console
 sudo systemctl stop miningcore
-sudo -u postgres psql -v ON_ERROR_STOP=1 -d miningcore \
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore \
   -f "$MININGCORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql"
 ```
 
@@ -1671,15 +1680,24 @@ Before putting the restored database into service:
    Record each exception's responsible administrator, resolved relation/endpoint mapping and effective
    permissions. Resolve and sign off each exception; an unexplained entry is not restore acceptance.
 2. Run the restored candidate's `add_payout_recovery_audit.sql` as the separate administrator
-   **for each ownership schema**, selecting that schema in the session's search path. For `public`:
+   **for each ownership schema**, selecting that schema in the session's search path.
+   Set the shell variable `MININGCORE_RESTORE_CANDIDATE_DIR` to the physical absolute path
+   of the verified, immutable release directory for this restore (no symlinks or trailing slash).
+   Never use the active `/opt/miningcore` symlink. Verify the release and its contents
+   before running the command; checking that the file exists does not verify its origin.
+   Confirm the restore endpoint and replace `miningcore_restore_test` with the restored
+   database name, not the live database. For `public`:
 
    ```console
-   sudo -u postgres psql -v ON_ERROR_STOP=1 -d miningcore_restore_test \
+   test -n "${MININGCORE_RESTORE_CANDIDATE_DIR:-}" &&
+   test "$MININGCORE_RESTORE_CANDIDATE_DIR" = "$(cd -P -- "$MININGCORE_RESTORE_CANDIDATE_DIR" && pwd -P)" &&
+   test -f "$MININGCORE_RESTORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql" &&
+   sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore_restore_test \
      -c 'SET search_path TO public' \
-     -f /opt/miningcore/migrations/add_payout_recovery_audit.sql
+     -f "$MININGCORE_RESTORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql"
    ```
 
-   Replace the database and candidate path with the restored deployment's values. This creates
+   Stop if any check or the migration fails. A successful migration creates
    the new OID's protected audit schema; it does not move, erase or rewrite historical receipts.
    Repeat the command for every other ownership schema; for example, use
    `-c 'SET search_path TO "second"'` for a schema named `second`. Migrating one schema can retire

@@ -4,6 +4,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import shlex
 import subprocess
@@ -73,12 +74,308 @@ class ReleasePreparationTests(unittest.TestCase):
         self.mutation('docs/database.md', '`export MININGCORE_VERSION=v0.4.0-rc.2`', '`use dev`')
         for name in ('README.md', 'docs/releases.md', 'docs/database.md', 'docs/README.md',
                      'docs/configuration.md', 'docs/operations.md', 'docs/troubleshooting.md', 'scripts/test-lab/README.md'):
-            documents = self.original.copy()
-            documents[name] = documents[name].replace('upgrade-v0.4.0-rc.3.md', 'missing.md')
-            self.assertTrue(guard.validate(documents, self.baseline), name)
+            for version in ('rc.3', 'rc.4'):
+                documents = self.original.copy()
+                documents[name] = documents[name].replace(f'upgrade-v0.4.0-{version}.md', 'missing.md')
+                self.assertTrue(guard.validate(documents, self.baseline), name)
         for alias in ('emergency-wallet-control-protocol-2', 'rc2-payout-pause-deployment-and-rollback-warning',
                       'upcoming-v040-rc2', 'unreleased-after-v040-rc1-guided-payout-recovery-and-timestamp-setup'):
             self.mutation('docs/releases.md', f'id="{alias}"', 'id="missing"')
+
+    def test_rc4_cutover_and_soak_boundaries(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for old, new in (
+                ('Never rerun `createdb.sql`', 'Rerun `createdb.sql`'),
+                ('; every enabled Zano pool', ''), ('including mining-only', 'payout owners only'),
+                ('including SOLO/SOLO', 'excluding SOLO/SOLO'),
+                ('Also apply `add_merged_winning_share.sql`', 'Only apply it for PPS'),
+                ('Optional performance indexes:', 'Mandatory indexes:'),
+                ('scripts/ops/upgrade-merged-route-control-v2.sql', 'scripts/ops/create-merged-route-control.sql'),
+                ('Drain on the original release.', 'Drain after upgrade.'),
+                ('Never run old and new writers', 'Run old and new writers'),
+                ('**seven days**', '**24 hours**'),
+                ('Never replay a send', '<!-- Never replay a send -->Replay a send'),
+                ('all eight standard and five near-limit scenarios', 'a software solve')):
+            with self.subTest(old=old):
+                self.mutation(guide, old, new)
+        row = next(line for line in self.original[guide].splitlines() if line.startswith('| Beam,'))
+        self.mutation(guide, row, '```\n' + row + '\n```')
+        self.mutation(guide, row, row + '\n' + row)
+        self.mutation('docs/releases.md', 'unreleased-after-v040-rc3-custom-bitcoin-pools', 'missing')
+
+    def test_rc4_cutover_requires_order_even_after_renumbering(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        section = self.original[guide].split('### Ordered cutover\n', 1)[1].split('## Stop and rollback', 1)[0]
+        # Move the instructions, not just the list numbers.
+        items = re.split(r'^\d+\. ', section.strip(), flags=re.MULTILINE)[1:]
+        self.assertEqual(len(items), 8)
+        for i in range(len(items) - 1):
+            with self.subTest(step=i + 1):
+                swapped = items.copy()
+                swapped[i], swapped[i + 1] = swapped[i + 1], swapped[i]
+                reordered = '\n'.join(f'{n}. {item.rstrip()}' for n, item in enumerate(swapped, 1))
+                self.mutation(guide, section.strip(), reordered)
+
+    def test_rc4_requires_wallet_isolation_and_offline_recovery(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for term in ('For both installation and upgrade', 'miningcore.route_runtime_roles',
+                     'in the same psql session', 'pause database wallet admission',
+                     'This pause does not stop allocation or pruning.',
+                     'require coordinated shutdown', 'Never rely on a database pause marker',
+                     'Suspend allocation and pruning', 'Stop all writers, including classifiers and allocators.',
+                     'Run only the one-shot importer during recovery.', 'Verify import completion',
+                     'Only after reconciliation', 'Do not run an importer concurrently.',
+                     'verify a final backup'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, 'OMITTED')
+
+    def test_rc4_wallet_safeguards_and_freeze_order(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        text = self.original[guide]
+        start = text.index('### Choose the wallet safeguard')
+        middle = text.index('### Ordered cutover')
+        end = text.index('## Stop and rollback')
+        self.mutation(guide, text[start:end], text[middle:end] + text[start:middle])
+        for term in ('Stop new submissions and', 'relay producers.', 'finish in-flight submissions,',
+                     'flush recorders', 'preserve every journal.', 'suspends classification too;',
+                     'Block direct and proxied Stratum access', 'Keep relay producers stopped.'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, '')
+        self.mutation(guide, 'finish in-flight submissions, flush recorders',
+                      'flush recorders, finish in-flight submissions')
+
+    def test_rc4_route_roles_precede_correct_scripts(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        text = self.original[guide]
+        start = text.index('For both installation and upgrade')
+        middle = text.index('Run `scripts/ops/create-merged-route-control.sql`')
+        end = text.index('Verify commissions, trigger')
+        route = text[start:end]
+        create, upgrade = 'create-merged-route-control.sql', 'upgrade-merged-route-control-v2.sql'
+        self.mutation(guide, route, route.replace(create, 'TEMP').replace(upgrade, create).replace('TEMP', upgrade))
+        self.mutation(guide, route, text[middle:end] + text[start:middle])
+
+    def test_rc4_migration_safety_and_release_identity(self):
+        for old, new in (
+                ('Never infer historical entitlements', 'Infer historical entitlements'),
+                ('No guessed winning UUIDs', 'Guess winning UUIDs'),
+                ('true for timestamp without time zone, false for timestamptz',
+                 'false for timestamp without time zone, true for timestamptz'),
+                ('separate trusted administrator, `SET ROLE` to the non-superuser shares owner', 'runtime login'),
+                ('RestartPreventExitStatus=74 78 150', 'RestartPreventExitStatus=74'),
+                ('Never run migrations through the active symlink.', ''),
+                ('as landed on `dev`', 'on the PR branch'),
+                ('Do not substitute the PR head', 'Substitute the PR head')):
+            with self.subTest(old=old):
+                self.mutation('docs/upgrade-v0.4.0-rc.4.md', old, new)
+
+    def test_rc4_preflight_relay_zano_and_configuration(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for term in ('commissioning-custodial-reward-terms', 'even without PPS', 'Use bind mode',
+                     'at least 32 characters after trimming', 'including mining-only routes',
+                     'Keep root `paymentProcessing.enabled` false', 'Match pool-level `paymentProcessing.enabled`',
+                     'Test an isolated winning block', 'Verify the isolated relay winner test',
+                     'Even one unstamped confirmed block', 'Disable incompatible pools on every host',
+                     'Reserve the old IDs', 'Never convert a pooled ID', 'separate cluster, database and recovery directory',
+                     'Migration does not authorize [Zano ID reuse]', 'nonpositive', 'above 100%',
+                     'outside the coin\'s supported target range', 'not inheritance children', 'now defaults to 2'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, 'OMITTED')
+        text = self.original[guide]
+        start = text.index('### Check the deployment before migration')
+        middle = text.index('## Database migration matrix')
+        end = text.index('## Stage and cut over')
+        self.mutation(guide, text[start:end], text[middle:end] + text[start:middle])
+
+    def test_rc4_matrix_requires_psql_safeguards_before_the_table(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for flag in ('-X ', '-v ON_ERROR_STOP=1'):
+            with self.subTest(flag=flag):
+                self.mutation(guide, 'psql -X -v ON_ERROR_STOP=1', 'psql -X -v ON_ERROR_STOP=1'.replace(flag, ''))
+        text = self.original[guide]
+        start = text.index('Use `psql -X -v ON_ERROR_STOP=1`')
+        table = text.index('| Starting state |', start)
+        end = text.index('### Existing database changes', table)
+        self.mutation(guide, text[start:end], text[table:end] + text[start:table])
+
+    def test_rc4_fresh_install_excludes_additive_scripts_in_its_own_row(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        skip = 'Skip additive upgrade scripts.'
+        self.mutation(guide, skip, 'Run all additive upgrade scripts.')
+        self.mutation(guide, 'Still provision wallet control', 'Skip wallet control')
+        text = self.original[guide]
+        rows = text[text.index('| Empty database |'):text.index('| RC.1, v0.3.0 or older |')]
+        self.assertIn(skip, rows)
+        self.mutation(guide, rows, rows.replace(skip, '').replace('Never rerun', skip + ' Never rerun'))
+
+    def test_rc4_direct_outbox_and_bch_cutover_are_separate(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for old, new in (('verify the existing outbox schema', 'skip the outbox'),
+                         ('add_bitcoin_direct_solo.sql', 'createdb.sql'),
+                         ('Keep historical wallet obligations', 'Rewrite historical wallet obligations'),
+                         ('A separate\n  [BCH cutover]', 'A combined [BCH cutover]'),
+                         ('requires BCHN\n  29.2.0', 'requires any node'),
+                         ('prefixed P2PKH CashAddr', 'any address'),
+                         ('verified outputs', 'unverified outputs'),
+                         ('soloCoinbasePayout: true', 'soloCoinbasePayout: false'),
+                         ('Do not combine a production payout-mode change', 'Combine a production payout-mode change')):
+            with self.subTest(old=old):
+                self.mutation(guide, old, new)
+
+    def test_rc4_psql_examples_require_isolation_and_error_handling(self):
+        for path, target in (('docs/database.md', '/opt/miningcore/migrations/createdb.sql'),
+                             ('docs/database.md', 'src/Miningcore/Persistence/Postgres/Scripts/createdb.sql'),
+                             ('docs/database.md', '$MININGCORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql'),
+                             ('docs/database.md', '$MININGCORE_RESTORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql'),
+                             ('docs/bitcoin-direct-solo.md', 'add_bitcoin_direct_solo.sql')):
+            block, = guard.console_blocks(self.original[path], target)
+            for flag in ('-X ', '-v ON_ERROR_STOP=1'):
+                with self.subTest(target=target, flag=flag):
+                    self.assertIn(flag, block)
+                    self.mutation(path, block, block.replace(flag, ''))
+
+    def test_restore_audit_requires_the_restore_candidate_database_and_schema(self):
+        target = '$MININGCORE_RESTORE_CANDIDATE_DIR/migrations/add_payout_recovery_audit.sql'
+        block, = guard.console_blocks(self.original['docs/database.md'], target)
+        # Change only the executed argument, leaving the test -f check intact.
+        for old, new in ((f'-f "{target}"\n', '-f /opt/miningcore/migrations/add_payout_recovery_audit.sql\n'),
+                         (f'-f "{target}"\n', '-f "' + target.replace('RESTORE_', '') + '"\n'),
+                         ('-d miningcore_restore_test', '-d miningcore'),
+                         ('SET search_path TO public', 'SET search_path TO other')):
+            with self.subTest(replacement=new):
+                self.assertEqual(block.count(old), 1)
+                self.mutation('docs/database.md', block, block.replace(old, new))
+
+    def test_direct_solo_cannot_check_one_migration_and_run_another(self):
+        argument = '-f "$MININGCORE_CANDIDATE_DIR/migrations/add_bitcoin_direct_solo.sql"'
+        # Leave the preceding test -f intact. Only change the argument supplied to psql.
+        self.mutation('docs/bitcoin-direct-solo.md', '\n  ' + argument,
+                      '\n  ' + argument.replace('bitcoin_direct_solo', 'merged_solo_entitlement'))
+
+    def test_rc4_wallet_scripts_and_inherited_prerequisites(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        text = self.original[guide]
+        start = text.index('- **Wallet payout managers:**')
+        wallet = text[start:text.index('\n- ', start)]
+        install, upgrade = 'add_wallet_payout_control.sql', 'upgrade_wallet_payout_control_v2.sql'
+        self.assertIn(install, wallet)
+        self.assertIn(upgrade, wallet)
+        self.mutation(guide, wallet, wallet.replace(install, 'TEMP').replace(upgrade, install).replace('TEMP', upgrade))
+        start = text.index('- **Earlier schemas:**')
+        self.mutation(guide, text[start:text.index('\n- ', start)], '')
+        for term in ('only when absent', 'Upgrade protocol 1 while', 'Verify existing protocol 2',
+                     'direct BTC/BCH coinbase SOLO', 'implicit or explicit BTC, opt-in BCH', 'every enabled PPS pool',
+                     'four valid, ready, unique indexes', 'add_auxpow_block_idempotency.sql',
+                     'idx_blocks_auxpow_claim', 'idx_blocks_bitcoin_direct_pool_hash', 'rehearse and time the full rebuild',
+                     'nonpositive historical window', 'Never apply new defaults to past work.'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, '')
+        self.mutation('docs/bitcoin-direct-solo.md', 'does not install or repair those indexes', 'repairs those indexes')
+        self.mutation('docs/bitcoin-direct-solo.md', 'whether implicit or explicitly enabled', 'only when implicit')
+
+    def test_rc4_merged_recorder_is_not_a_relay_only_sender(self):
+        for path in ('docs/upgrade-v0.4.0-rc.4.md', 'docs/share-relays.md'):
+            start = self.original[path].index('On a merged recorder that is not the payout owner')
+            end = self.original[path].index('`persistence.postgres.mergedMiningLedger`.', start)
+            instruction = self.original[path][start:end + len('`persistence.postgres.mergedMiningLedger`.')]
+            for existing, replacement in (('not the payout owner', 'the payout owner'),
+                                          ('enabled: true', 'enabled: false'), ('paused: true', 'paused: false'),
+                                          ('Pooled recorders also need', 'Pooled recorders do not need')):
+                with self.subTest(path=path, existing=existing):
+                    self.assertIn(existing, instruction)
+                    self.mutation(path, instruction, instruction.replace(existing, replacement))
+
+    def test_rc4_split_routes_and_standalone_ledger_approval(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for term in ('along with pool ID, coin, address, scheme, fees and window settings.',
+                     'including SOLO/SOLO, configure the same enabled', 'even on hosts', 'on every sender, recorder and payout owner',
+                     'verify both stamps at the payout owner', '`--inspect-merged-ledger`', 'Set and compare',
+                     '`persistence.postgres.mergedMiningLedger` before activation', 'standalone SOLO/PROP', 'local processor active',
+                     'exempt from ledger approval, not route matching', 'not automatic approval'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, '')
+        merged = 'docs/merged-mining-litecoin-dogecoin.md'
+        for path, anchor in ((guide, 'For merged LTC/DOGE, including SOLO/SOLO'),
+                             ('docs/share-relays.md', 'For merged LTC/DOGE, including SOLO/SOLO'),
+                             (merged, '**Route matching, including SOLO/SOLO.**')):
+            with self.subTest(path=path):
+                start = self.original[path].index(anchor)
+                paragraph = self.original[path][start:].split('\n\n', 1)[0]
+                for field in ('`mergedMining`', '`auxPoolId`', '`routeRevision`', '`requireAuxAddress`'):
+                    self.assertIn(field, paragraph)
+                    self.mutation(path, paragraph, paragraph.replace(field, 'OMITTED'))
+        self.mutation(merged, 'including a payout-only host', 'except a payout-only host')
+        self.mutation(merged, 'even without relays', 'only with relays')
+        self.mutation('docs/share-relays.md', 'Test isolated parent and auxiliary wins', 'Test ordinary shares')
+
+    def test_rc4_drain_and_reopening_checks(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for term in ('Pending rows require a drain, not migration.', 'Wait for definitive confirmation or orphaning.',
+                     'Do not bypass missing columns, invalid indexes or holds.', 'Verify the service version',
+                     'operator permissions, payout ownership', 'startup checks and balances against inventory.',
+                     'Test work delivery and accepted', 'shares before reopening traffic.'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, '')
+        self.mutation(guide, 'verify no connected miners', 'ignore connected miners')
+
+    def test_rc4_linked_cutover_order(self):
+        for path, anchor, stale in (
+                ('docs/releases.md', '**Post-RC.3 upgrade', 'drain open rounds and old journals'),
+                ('docs/releases.md', '**Pooled LTC/DOGE upgrade', 'pause mining and drain unpaid merged rewards'),
+                ('docs/database.md', 'For all merged routes', 'drain open merged rounds under the old release')):
+            with self.subTest(anchor=anchor):
+                text = self.original[path]
+                start = text.index(anchor)
+                paragraph = text[start:text.index('\n\n', start)]
+                self.mutation(path, paragraph, paragraph.replace('#ordered-cutover', '#stage-and-cut-over'))
+                self.mutation(path, paragraph, paragraph + '\n' + stale)
+
+    def test_rc4_recovery_requires_backup_and_original_import_context(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for old, new in (
+                ('then back up the original ledger, journals and recovery state', 'then delete the original journals'),
+                ('before any import.', 'after import.'),
+                ('Verify the backup.', '<!-- Verify the backup. -->'),
+                ("the original release's offline recovery procedure", "the new release's offline recovery procedure"),
+                ('on the original ledger and configuration', 'on a replacement ledger and configuration'),
+                ('original ledger and configuration', 'original ledger and new configuration'),
+                ('unstamped and version 1 receipts', 'version 2 receipts only'),
+                ("Verify the offline import role's", "Ignore the offline import role's")):
+            with self.subTest(old=old):
+                self.mutation(guide, old, new)
+        # Keeping the same words but moving the backup after the import is unsafe.
+        text = self.original[guide]
+        start = text.index('Verify shutdown, then back up')
+        middle = text.index("Use the original release's", start)
+        end = text.index('3. **Reconcile before settlement.', middle)
+        self.mutation(guide, text[start:end], text[middle:end] + '   ' + text[start:middle].rstrip() + '\n')
+
+    def test_rc4_pplnsbf_preserves_effective_finder_terms(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for old, new in (
+                ('contains only `factor`', 'is missing'),
+                ('0% in RC.3 to 5% in RC.4', '5% in RC.3 to 0% in RC.4'),
+                ('`blockFinderPercentage: 0`', '`blockFinderPercentage: 5`'),
+                ('both releases default to 5%', 'both releases default to 0%'),
+                ('Preserve any explicit percentage.', 'Reset all percentages.')):
+            with self.subTest(old=old):
+                self.mutation(guide, old, new)
+
+    def test_rc4_rollback_restore_and_stop_conditions_must_be_visible(self):
+        guide = 'docs/upgrade-v0.4.0-rc.4.md'
+        for term in ('Stop all writers before rollback.', 'never rely on the pause marker during rollback.',
+                     'Reconcile all effects since backup', 'restore only the database',
+                     'numeric limits for reject rates', 'Restore a post-migration backup',
+                     'Stop promotion on unexplained differences', 'restart the soak after behavior-changing fixes.'):
+            with self.subTest(term=term):
+                self.mutation(guide, term, f'<!-- {term} -->')
+        for start, end in (('1. **Freeze intake.', '5. **Stop all writers again.'),
+                           ('Reconcile all effects since backup', '## Production soak checklist'),
+                           ('- [ ] Restore a post-migration backup', 'A same-cluster restore'),
+                           ('- [ ] Stop promotion', '## Release evidence')):
+            with self.subTest(start=start):
+                text = self.original[guide]
+                self.mutation(guide, text[text.index(start):text.index(end)], '')
 
     def test_rc3_historical_aliases_are_unique_and_attached_to_correct_headings(self):
         for slug, title in [('restricted-postgresql-operator-provisioning', 'Restricted PostgreSQL operator provisioning'),
@@ -185,7 +482,7 @@ class ReleasePreparationTests(unittest.TestCase):
 
     def test_future_unreleased_entry_allowed(self):
         documents = self.original.copy()
-        documents['docs/releases.md'] += '\n## Unreleased (after v0.4.0-rc.3): future fix\n'
+        documents['docs/releases.md'] += '\n## Unreleased (after v0.4.0-rc.4): future fix\n'
         self.assertEqual([], guard.validate(documents, self.baseline))
 
     def test_stale_or_unqualified_unreleased_entries_rejected(self):
@@ -193,7 +490,8 @@ class ReleasePreparationTests(unittest.TestCase):
                         '## Unreleased (after v0.3.0): future fix',
                         '## Unreleased (after v0.4.0-rc.1): stale fix',
                         '## Unreleased (after v0.4.0-rc.2): stale fix',
-                        '## Unreleased (after v0.4.0-rc.4): speculative fix'):
+                        '## Unreleased (after v0.4.0-rc.3): stale fix',
+                        '## Unreleased (after v0.4.0-rc.5): speculative fix'):
             with self.subTest(heading=heading):
                 documents = self.original.copy()
                 documents['docs/releases.md'] += '\n' + heading + '\n'
@@ -202,7 +500,7 @@ class ReleasePreparationTests(unittest.TestCase):
     def test_unreleased_heading_level_and_case_cannot_bypass_guard(self):
         for level in ('#', '##', '###', '####', '#####', '######'):
             for title in ('unreleased: fix', 'UNRELEASED: fix', 'Unreleased: fix',
-                          'Unreleased (after v0.4.0-rc.3): fix'):
+                          'Unreleased (after v0.4.0-rc.4): fix'):
                 if level == '##' and title.startswith('Unreleased (after'):
                     continue
                 with self.subTest(level=level, title=title):
@@ -219,7 +517,7 @@ class ReleasePreparationTests(unittest.TestCase):
 
     def test_setext_unreleased_entries_are_rejected(self):
         for title in ('Unreleased', 'unreleased: fix', 'UNRELEASED',
-                      'Unreleased (after v0.4.0-rc.3): fix'):
+                      'Unreleased (after v0.4.0-rc.4): fix'):
             for underline in ('===', '---'):
                 with self.subTest(title=title, underline=underline):
                     documents = self.original.copy()
@@ -302,6 +600,56 @@ class ReleasePreparationTests(unittest.TestCase):
                 inspect(Path(directory), result, calls)
         return result, calls
 
+    @unittest.skipIf(os.name == 'nt', 'Execute shell examples in the Linux documentation suite')
+    def test_direct_solo_executes_only_the_checked_candidate_migration(self):
+        self.check_candidate_migration('docs/bitcoin-direct-solo.md', 'MININGCORE_CANDIDATE_DIR',
+                                       'add_bitcoin_direct_solo.sql', ['-d', 'miningcore'])
+
+    @unittest.skipIf(os.name == 'nt', 'Execute shell examples in the Linux documentation suite')
+    def test_restore_audit_executes_only_the_checked_candidate_migration(self):
+        self.check_candidate_migration('docs/database.md', 'MININGCORE_RESTORE_CANDIDATE_DIR',
+                                       'add_payout_recovery_audit.sql',
+                                       ['-d', 'miningcore_restore_test', '-c', 'SET search_path TO public'],
+                                       require_physical_path=True)
+
+    def check_candidate_migration(self, document, variable, filename, database_args, *, require_physical_path=False):
+        # Shell builtins only. Preserve argument boundaries and repeated calls.
+        stub = r'''
+PATH="$TMPDIR"
+sudo() {
+  printf '%s\0' sudo "$@" >> "$TRACE"
+  return "$FAIL"
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            candidate = root / 'candidate with spaces'
+            migration = candidate / 'migrations' / filename
+            migration.parent.mkdir(parents=True)
+            cases = [('unset', None, 1), ('empty', '', 1), ('missing-directory', root / 'absent', 1),
+                     ('missing-file', candidate, 1), ('ready', candidate, 0), ('psql-error', candidate, 3)]
+            if require_physical_path:
+                active = root / 'active'
+                active.symlink_to(candidate, target_is_directory=True)
+                cases.extend([('symlink', active, 1), ('symlink-slash', str(active) + '/', 1)])
+            expected = ['sudo', '-u', 'postgres', 'psql', '-X', '-v', 'ON_ERROR_STOP=1',
+                        *database_args, '-f', str(migration)]
+            for shell in ('bash', 'dash', 'zsh'):
+                if not shutil.which(shell):
+                    continue
+                for case, value, status in cases:
+                    with self.subTest(shell=shell, case=case):
+                        setup = f'unset {variable}' if value is None else f'{variable}={shlex.quote(str(value))}'
+                        if case == 'missing-file':
+                            migration.unlink(missing_ok=True)
+                        else:
+                            migration.touch()
+                        result, calls = self.run_shell_example(
+                            document, f'${variable}/migrations/{filename}', setup + stub,
+                            failure='3' if case == 'psql-error' else '0', shell=shell)
+                        self.assertEqual(calls, ['\0'.join(expected) + '\0'] if case in ('ready', 'psql-error') else [])
+                        self.assertEqual(result.returncode, status, result.stderr)
+
     @unittest.skipIf(os.name == 'nt', 'Execute Bash examples in the Linux documentation suite')
     def test_tagging_example_uses_reviewed_commit_and_fails_closed(self):
         prefix = r'''
@@ -318,13 +666,13 @@ git() {
         sha = 'a' * 40
         for failure in ('', 'placeholder', 'fetch', 'rev-parse', 'merge-base', 'show', 'tag', 'push'):
             with self.subTest(failure=failure):
-                replacements = () if failure == 'placeholder' else (('REPLACE_WITH_REVIEWED_MERGE_SHA', sha),)
+                replacements = () if failure == 'placeholder' else (('REPLACE_WITH_REVIEWED_LANDED_SHA', sha),)
                 result, calls = self.run_shell_example('docs/releases.md', 'RELEASE_COMMIT=', prefix,
                                                        failure=failure, replacements=replacements)
                 if not failure:
                     self.assertEqual(0, result.returncode, result.stderr)
-                    self.assertIn(f'tag -s v0.4.0-rc.3 {sha} -m Miningcore v0.4.0-rc.3', calls)
-                    self.assertIn('push origin v0.4.0-rc.3', calls)
+                    self.assertIn(f'tag -s v0.4.0-rc.4 {sha} -m Miningcore v0.4.0-rc.4', calls)
+                    self.assertIn('push origin v0.4.0-rc.4', calls)
                 else:
                     self.assertNotEqual(0, result.returncode, result.stderr)
                     if failure != 'push':

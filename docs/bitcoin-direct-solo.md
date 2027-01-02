@@ -42,12 +42,16 @@ Fresh databases created by a release containing this feature already have the re
 an existing database, first follow the canonical
 [candidate upgrade procedure](releases.md#upgrade-or-roll-back): extract and verify the new release
 into an immutable candidate directory, stop every Miningcore database writer, and verify a backup.
+For BTC direct SOLO, whether implicit or explicitly enabled, and for opt-in BCH direct SOLO,
+verify all four shared candidate indexes
+on the active `blocks` table under [inherited prerequisites](upgrade-v0.4.0-rc.4.md#provisioning-and-inherited-prerequisites).
+The outbox migration does not install or repair those indexes.
 Then run this migration from that candidate—not the active `/opt/miningcore` symlink:
 
 ```console
 test -n "${MININGCORE_CANDIDATE_DIR:-}" &&
 test -f "$MININGCORE_CANDIDATE_DIR/migrations/add_bitcoin_direct_solo.sql" &&
-sudo -u postgres psql -v ON_ERROR_STOP=1 -d miningcore \
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d miningcore \
   -f "$MININGCORE_CANDIDATE_DIR/migrations/add_bitcoin_direct_solo.sql"
 ```
 

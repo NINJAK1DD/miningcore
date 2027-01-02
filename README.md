@@ -57,8 +57,9 @@ different runtime packages; Ubuntu 24.04 is a source-build target. Use the
 > This quick start pins the published `v0.3.0` stable release.
 > The latest stable baseline remains v0.3.0 until a newer stable release is published.
 > For controlled candidate testing, read the
-> [RC.3 installation and upgrade checklist](docs/upgrade-v0.4.0-rc.3.md).
-> Select `v0.4.0-rc.3` only if its release page and required assets are available;
+> [RC.4 installation and upgrade checklist](docs/upgrade-v0.4.0-rc.4.md).
+> Existing payment and merged-mining deployments need a database cutover, including LTC/DOGE SOLO/SOLO.
+> Select `v0.4.0-rc.4` only if its release page and required assets are available;
 > otherwise use the stable version below. Never substitute an unpublished tag into download commands.
 > To install another published version, select it
 > from the [releases page](https://github.com/NINJAK1DD/miningcore/releases) and substitute that tag
@@ -188,9 +189,9 @@ if role_exists="$(sudo -u postgres psql -X -A -t -v ON_ERROR_STOP=1 \
     echo "STOP: the miningcore role or database already exists; use the upgrade runbook" >&2
   elif sudo -u postgres createuser --pwprompt miningcore &&
        sudo -u postgres createdb --owner=miningcore miningcore &&
-       sudo -u postgres psql --single-transaction -v ON_ERROR_STOP=1 \
+       sudo -u postgres psql -X --single-transaction -v ON_ERROR_STOP=1 \
          -d miningcore -f /opt/miningcore/migrations/createdb.sql &&
-       psql -h 127.0.0.1 -U miningcore -d miningcore \
+       psql -X -h 127.0.0.1 -U miningcore -d miningcore \
          -c 'SELECT current_database(), current_user;'; then
     export MININGCORE_DATABASE_READY=1
     echo "READY: created and verified the miningcore database"
@@ -753,7 +754,8 @@ public API, binds the admin and metrics ports to host loopback, and publishes th
 Stratum port. Publish every additional port used by your configuration:
 
 The setup block below is for a new container installation. For an upgrade, choose
-the **destination version**: [RC.3 candidate cutover](docs/upgrade-v0.4.0-rc.3.md#stage-and-cut-over),
+the **destination version**: [RC.4 candidate cutover](docs/upgrade-v0.4.0-rc.4.md#stage-and-cut-over),
+[RC.3 candidate cutover](docs/upgrade-v0.4.0-rc.3.md#stage-and-cut-over),
 [RC.2 coordinated rollout](docs/upgrade-v0.4.0-rc.2.md), or
 [RC.1 container upgrade path](docs/upgrade-v0.4.0-rc.1.md#container-upgrades).
 Retain configuration, service environment and persistent state; do not rerun the new-install downloads over them.
